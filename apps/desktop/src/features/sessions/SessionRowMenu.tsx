@@ -1,4 +1,4 @@
-import { useState, type ComponentProps } from "react";
+import { useRef, useState, type ComponentProps } from "react";
 import { UserMinus, Users } from "lucide-react";
 import {
   extractProjectAgentFailure,
@@ -40,6 +40,7 @@ import {
 } from "@agentkib/ui/dropdown-menu";
 import { Input } from "@agentkib/ui/input";
 import { createDesktopConversationClient } from "@/core/conversation-bridge";
+import { useLiquidGlass } from "@/core/liquid-glass";
 import type { ConversationSessionSummary } from "@/core/types";
 import { useI18n } from "@/core/useI18n";
 import { displaySessionTitle } from "@/features/workspace/session-title";
@@ -138,6 +139,7 @@ export function SessionRowMenu({
   onOpenLeadPanel?: (targetSessionId: string) => void;
 }) {
   const { locale, tr } = useI18n();
+  const liquidGlass = useLiquidGlass();
   const copy = sessionCopy[locale];
   const dialogs = useAppDialogs();
   const windowConversation = useDesktopConversationWindow();
@@ -160,6 +162,23 @@ export function SessionRowMenu({
     session.availability !== "readable" ||
     session.archived ||
     session.sidechain;
+  const latestLeadGuardRef = useRef({
+    sessionId: session.id,
+    isExistingLead,
+    assignmentUnavailable,
+  });
+  latestLeadGuardRef.current = {
+    sessionId: session.id,
+    isExistingLead,
+    assignmentUnavailable,
+  };
+  const staleLeadNotice = {
+    "zh-CN": "会话状态已更新，请重新打开菜单后再试",
+    "zh-Hant": "對話狀態已更新，請重新開啟選單後再試",
+    "en-US": "Session state changed while the menu was open; reopen the menu to try again",
+    "ja-JP":
+      "メニュー表示中にセッションの状態が更新されたため、もう一度メニューを開いて選択してください",
+  }[locale];
   const confirmReleaseLead = async () => {
     if (releaseBusy) return;
     setReleaseBusy(true);
@@ -264,11 +283,12 @@ export function SessionRowMenu({
         triggerClassName={
           sidebar?.workerMenu
             ? "worker-drawer-icon-btn inline-flex size-6 shrink-0 items-center justify-center rounded-md"
-            : "session-row-menu size-8 shrink-0 rounded-lg p-0 text-muted-foreground opacity-0 transition-opacity group-hover/session:opacity-100 group-has-[:focus-visible]/session:opacity-100 hover:text-foreground data-[popup-open]:opacity-100 [@media(hover:none)]:opacity-100"
+            : "session-row-menu size-8 shrink-0 rounded-lg p-0 text-muted-foreground opacity-0 transition-opacity group-hover/session:opacity-100 group-has-[:focus-visible]/session:opacity-100 hover:text-foreground data-[popup-open]:opacity-100 data-[retrying]:opacity-100 [@media(hover:none)]:opacity-100"
         }
         triggerSize="sm"
         iconSize={sidebar?.workerMenu ? 14 : 15}
         extraMenuItems={(features, capabilityState) => {
+          const boundSessionId = session.id;
           const projectAgent = features?.projectAgent ?? rowProjectAgent;
           if (projectAgent?.lead === true) {
             const needsCapabilities = session.agent === "antigravity" && !assignmentUnavailable;
@@ -284,7 +304,15 @@ export function SessionRowMenu({
                 aria-busy={(needsCapabilities && capabilityState.loading) || undefined}
                 data-capability-error={(needsCapabilities && capabilityState.failed) || undefined}
                 closeOnClick={deferred ? false : undefined}
-                onClick={() => !disabled && !deferred && setAssigningWorkers(true)}
+                onClick={() => {
+                  if (disabled || deferred) return;
+                  const latest = latestLeadGuardRef.current;
+                  if (latest.sessionId !== boundSessionId || latest.assignmentUnavailable) {
+                    void dialogs.notify({ title: assignment.menu, description: staleLeadNotice });
+                    return;
+                  }
+                  setAssigningWorkers(true);
+                }}
               >
                 <Users aria-hidden="true" />
                 {assignment.menu}
@@ -296,6 +324,14 @@ export function SessionRowMenu({
             return (
               <DropdownMenuItem
                 onClick={() => {
+                  const latest = latestLeadGuardRef.current;
+                  if (latest.sessionId !== boundSessionId || !latest.isExistingLead) {
+                    void dialogs.notify({
+                      title: projectAgentText.release,
+                      description: staleLeadNotice,
+                    });
+                    return;
+                  }
                   setReleaseError("");
                   setReleasingLead(true);
                 }}
@@ -310,6 +346,7 @@ export function SessionRowMenu({
         RenameDialog={RenameDialog}
         RenameFooter={DialogFooter}
         DeleteDialog={DeleteDialog}
+        prewarmOnHover={liquidGlass.active}
         errorMessage={(_, code) => sessionReason(locale, code).text}
         onArchiveError={(description) => dialogs.notify({ description })}
         onChanged={onChanged}

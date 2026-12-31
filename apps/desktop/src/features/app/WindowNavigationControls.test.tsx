@@ -54,4 +54,22 @@ describe("WindowNavigationControls", () => {
     expect(container.querySelectorAll("button")).toHaveLength(3);
     expect(screen.getByRole("button", { name: "展开侧栏" })).toBeTruthy();
   });
+
+  it("groups Back and Forward inside a continuous history capsule between standalone circular controls", () => {
+    const onOpenSearch = vi.fn();
+    const { container } = render(<WindowNavigationControls onOpenSearch={onOpenSearch} />);
+    const sidebarBtn = screen.getByRole("button", { name: "收起侧栏" });
+    const backBtn = screen.getByRole("button", { name: "后退" });
+    const forwardBtn = screen.getByRole("button", { name: "前进" });
+    const searchBtn = screen.getByRole("button", { name: "搜索" });
+    const capsule = container.querySelector('[data-toolbar-capsule="history"]');
+
+    expect(capsule).not.toBeNull();
+    expect(capsule?.contains(backBtn)).toBe(true);
+    expect(capsule?.contains(forwardBtn)).toBe(true);
+    expect(capsule?.contains(sidebarBtn)).toBe(false);
+    expect(capsule?.contains(searchBtn)).toBe(false);
+    expect(sidebarBtn.className).toContain("app-nav-circle");
+    expect(searchBtn.className).toContain("app-nav-circle");
+  });
 });

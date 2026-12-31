@@ -1212,20 +1212,34 @@ describe("popover material hook", () => {
       expect(vsDetail, `${mode} disabled vs enabled detail`).toBeGreaterThanOrEqual(1.9);
     }
 
-    // MB-2 / MB-3 / MB-4: near-solid content cards (88% light / 86% dark), lightly translucent
-    // header pills, and 100% solid overflow menu in glass mode.
+    // MB-2 / MB-3 / MB-4 + WWDC25 HIG (no glass-on-glass): transparent outer CSS shell over
+    // native NSGlassEffectView, concentric 14px/12px padding & 13px matte platters (88% light / 86% dark,
+    // no specular inset rim or drop shadow), quiet matte pills, and 100% solid overflow menu.
     const glassLight = css.match(
       /\n\n\.menubar-popover\[data-material="glass"\]\s*\{([\s\S]*?)\}/,
     )?.[1];
     const glassDark = css.match(
       /:root\[data-theme="dark"\]\s+\.menubar-popover\[data-material="glass"\]\s*\{([\s\S]*?)\}/,
     )?.[1];
+    expect(glassLight).toMatch(/--mb-pad-x:\s*14px;/);
+    expect(glassLight).toMatch(/--mb-pad-y:\s*12px;/);
+    expect(glassLight).toMatch(/--mb-tile-radius:\s*13px;/);
+    expect(glassLight).toMatch(/--mb-shell-bg:\s*transparent;/);
+    expect(glassLight).toMatch(/--mb-shell-border:\s*transparent;/);
     expect(glassLight).toMatch(/--mb-tile-bg:\s*rgba\(255,\s*255,\s*255,\s*0\.88\);/);
+    expect(glassLight).toMatch(/--mb-tile-shadow:\s*none;/);
     expect(glassLight).toMatch(/--mb-pill-bg:\s*rgba\(255,\s*255,\s*255,\s*0\.72\);/);
+    expect(glassLight).toMatch(/--mb-pill-border:\s*rgba\(15,\s*23,\s*42,\s*0\.07\);/);
     expect(glassLight).toMatch(/--mb-menu-bg:\s*#ffffff;/);
+    expect(glassLight).toMatch(/box-shadow:\s*none;/);
+    expect(glassDark).toMatch(/--mb-shell-bg:\s*transparent;/);
+    expect(glassDark).toMatch(/--mb-shell-border:\s*transparent;/);
     expect(glassDark).toMatch(/--mb-tile-bg:\s*rgba\(28,\s*31,\s*38,\s*0\.86\);/);
-    expect(glassDark).toMatch(/--mb-pill-bg:\s*rgba\(38,\s*41,\s*50,\s*0\.28\);/);
+    expect(glassDark).toMatch(/--mb-tile-shadow:\s*none;/);
+    expect(glassDark).toMatch(/--mb-pill-bg:\s*rgba\(38,\s*41,\s*50,\s*0\.52\);/);
+    expect(glassDark).toMatch(/--mb-pill-border:\s*rgba\(255,\s*255,\s*255,\s*0\.08\);/);
     expect(glassDark).toMatch(/--mb-menu-bg:\s*#1e2128;/);
+    expect(glassDark).toMatch(/box-shadow:\s*none;/);
 
     // U273 / D26 §2.1: solid primary hover & solid disabled tokens (no whole-control opacity).
     expect(css).toMatch(/--mb-primary-hover:\s*color-mix\(/);

@@ -11,8 +11,17 @@ import {
   sessionContinuationRegistration,
   SessionMenuCapabilitiesCacheProvider,
 } from "@agentkib/session-ui";
-import { ApiError, sessionProviderDeclaration } from "@agentkib/web-client";
+import { ApiError, WebClient, sessionProviderDeclaration } from "@agentkib/web-client";
+import {
+  createDesktopConversationAdapter,
+  type DesktopConversationBridge,
+} from "@/core/conversation-bridge";
 import { initializeI18n } from "@/core/i18n";
+import { resetLiquidGlassStoreForTests } from "@/core/liquid-glass";
+import {
+  setUiDefaultNativeActionMenuSource,
+  type UiNativeActionMenuSource,
+} from "@agentkib/ui/config";
 import { AppDialogProvider } from "@/components/AppDialogProvider";
 import type { ConversationSessionSummary } from "@/core/types";
 import { sessionCopy, sessionReason } from "./conversation/session-copy";
@@ -32,6 +41,7 @@ const { client, claudeRequest, createConversationClient, getDesktop } = vi.hoist
   client: {
     sessionCapabilities: vi.fn(),
     managedResumeCommand: vi.fn(),
+    markReadState: vi.fn(),
     access: vi.fn(),
     live: vi.fn(),
     sessionAction: vi.fn(),
@@ -74,6 +84,8 @@ beforeEach(() => {
   client.sessionAction.mockResolvedValue({ accepted: true });
 });
 afterEach(() => {
+  setUiDefaultNativeActionMenuSource(null);
+  resetLiquidGlassStoreForTests();
   cleanup();
   vi.unstubAllGlobals();
 });
@@ -4865,6 +4877,546 @@ describe("a session row's menu on the desktop", () => {
       expect(sessionContinuationRegistration(agent)?.resumeCommandScope).toBe(
         sessionResumeCommandScope(agent),
       );
+    }
+  });
+
+  it("pops native NSMenu once across skeleton and 650ms capability arrivals, dispatching the first Pin choice immediately (F2)", async () => {
+    vi.useFakeTimers();
+    try {
+      const capRead = deferred<{
+        sessionId: string;
+        features: Record<string, { available: boolean }>;
+      }>();
+      client.sessionCapabilities.mockReturnValue(capRead.promise);
+      client.setSessionPinned.mockResolvedValue({ pinned: true });
+      const popupWaiter = deferred<string | null>();
+      const popup = vi.fn<UiNativeActionMenuSource["popup"]>(() => popupWaiter.promise);
+      setUiDefaultNativeActionMenuSource({ isActive: () => true, popup });
+
+      render(
+        <AppDialogProvider>
+          <SessionRowMenu
+            session={{ ...summary("codex"), pinningAvailable: true, pinned: false }}
+          />
+        </AppDialogProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+
+      // 120ms snapshot budget expires -> single popup opens with Pin enabled and unconfirmed actions disabled.
+      await act(async () => {
+        vi.advanceTimersByTime(125);
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(1);
+      const items = popup.mock.calls[0]![0].items;
+      const pinItem = items.find((entry) => entry.label === "Pin session");
+      expect(pinItem?.enabled).toBe(true);
+      expect(items.find((entry) => entry.label === copy.rename)?.enabled).toBe(false);
+
+      // Skeleton timer at 300ms and capability arrival at 650ms re-render SessionRowMenu without re-popping.
+      await act(async () => {
+        vi.advanceTimersByTime(200);
+        await Promise.resolve();
+        vi.advanceTimersByTime(330);
+        capRead.resolve({
+          sessionId: "session",
+          features: {
+            rename: { available: true },
+            archive: { available: true },
+            delete: { available: true },
+          },
+        });
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(1);
+
+      // User picks Pin from that first popup at 870ms -> dispatches once immediately.
+      await act(async () => {
+        vi.advanceTimersByTime(220);
+        popupWaiter.resolve(pinItem?.id ?? null);
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(1);
+      expect(client.setSessionPinned).toHaveBeenCalledExactlyOnceWith("session", true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("disables capability-dependent native actions on read failure and completes Retry into a refreshed popup (F3)", async () => {
+    client.sessionCapabilities
+      .mockRejectedValueOnce(new Error("transient read failure"))
+      .mockResolvedValueOnce({
+        sessionId: "session",
+        features: {
+          rename: { available: true },
+          archive: { available: true },
+          delete: { available: true },
+        },
+      });
+
+    const popup = vi.fn<UiNativeActionMenuSource["popup"]>(async (request) => {
+      const retry = request.items.find((entry) => entry.label?.includes("Retry"));
+      if (retry) return retry.id ?? null;
+      return request.items.find((entry) => entry.label === copy.rename)?.id ?? null;
+    });
+    setUiDefaultNativeActionMenuSource({ isActive: () => true, popup });
+
+    open(summary("codex"));
+
+    await waitFor(() => expect(popup).toHaveBeenCalledTimes(2));
+    const firstItems = popup.mock.calls[0]![0].items;
+    expect(firstItems.find((entry) => entry.label?.includes("Retry"))?.enabled).toBe(true);
+    expect(firstItems.find((entry) => entry.label === copy.rename)?.enabled).toBe(false);
+    expect(firstItems.find((entry) => entry.label === copy.archive)?.enabled).toBe(false);
+    expect(firstItems.find((entry) => entry.label === copy.delete)?.enabled).toBe(false);
+
+    expect(client.sessionCapabilities).toHaveBeenCalledTimes(2);
+    const secondItems = popup.mock.calls[1]![0].items;
+    expect(secondItems.find((entry) => entry.label === copy.rename)?.enabled).toBe(true);
+    expect(await screen.findByRole("dialog", { name: copy.rename })).toBeInTheDocument();
+  });
+
+  it("blocks stale Pin and Mark-as-read submissions with zero RPCs and prompts re-selection when the row refreshes while native NSMenu is open (F2b)", async () => {
+    vi.useFakeTimers();
+    try {
+      client.sessionCapabilities.mockResolvedValue({
+        sessionId: "session",
+        features: { rename: { available: true } },
+      });
+      client.access.mockResolvedValue({
+        status: "approved",
+        csrfToken: "csrf",
+        bootId: "boot-1",
+        readStateMarkVersion: 1,
+        experimentalEnabled: false,
+      });
+
+      // 1) Visible "Pin session" -> row updates to pinned:true at 460ms -> click at 870ms -> 0 RPCs + notice dialog.
+      const pinPopup = deferred<string | null>();
+      const popup = vi.fn<UiNativeActionMenuSource["popup"]>(() => pinPopup.promise);
+      setUiDefaultNativeActionMenuSource({ isActive: () => true, popup });
+
+      const baseSession = {
+        ...summary("codex"),
+        pinningAvailable: true,
+        pinned: false,
+      };
+      const pinView = render(
+        <AppDialogProvider>
+          <SessionRowMenu session={baseSession} />
+        </AppDialogProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+      await act(async () => {
+        vi.advanceTimersByTime(50);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(1);
+      const stagedPin = popup.mock.calls[0]![0].items.find(
+        (entry) => entry.label === "Pin session",
+      );
+      expect(stagedPin?.enabled).toBe(true);
+
+      // Row refreshes to pinned:true at 460ms while NSMenu is still open.
+      await act(async () => {
+        vi.advanceTimersByTime(410);
+        pinView.rerender(
+          <AppDialogProvider>
+            <SessionRowMenu session={{ ...baseSession, pinned: true }} />
+          </AppDialogProvider>,
+        );
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(410);
+        pinPopup.resolve(stagedPin?.id ?? null);
+        await Promise.resolve();
+      });
+      expect(client.setSessionPinned).not.toHaveBeenCalled();
+      expect(screen.getByRole("dialog", { name: "Pin session" })).toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent(/Session state changed/);
+      pinView.unmount();
+
+      // 2) Visible "Mark as read" (unread v1/r1) -> row updates to read v2/r2 -> click -> 0 RPCs + notice dialog.
+      // 3) Visible "Mark as read" (unread v1/r1) -> row updates to new unread result v2/r2 -> click -> 0 RPCs + notice dialog.
+      for (const refreshedStatus of ["read", "unread"] as const) {
+        cleanup();
+        client.markReadState.mockClear();
+        const readPopup = deferred<string | null>();
+        popup.mockReset().mockImplementation(() => readPopup.promise);
+        const unreadV1: ConversationSessionSummary = {
+          ...summary("codex"),
+          readState: {
+            source: "agentkib",
+            status: "unread",
+            freshness: "current",
+            version: "v1",
+            firstUnread: null,
+            latestResult: {
+              id: "r1",
+              turnId: "t1",
+              itemId: "i1",
+              outcome: "completed",
+              completedAt: "2026-12-31T00:00:00Z",
+            },
+          },
+        };
+        const readView = render(
+          <AppDialogProvider>
+            <SessionRowMenu session={unreadV1} />
+          </AppDialogProvider>,
+        );
+        fireEvent.click(screen.getByRole("button", { name: copy.rowMenu }));
+        await act(async () => {
+          vi.advanceTimersByTime(50);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(popup).toHaveBeenCalledTimes(1);
+        const stagedRead = popup.mock.calls[0]![0].items.find(
+          (entry) => entry.label === "Mark as read",
+        );
+        expect(stagedRead?.enabled).toBe(true);
+
+        await act(async () => {
+          vi.advanceTimersByTime(410);
+          readView.rerender(
+            <AppDialogProvider>
+              <SessionRowMenu
+                session={{
+                  ...unreadV1,
+                  readState: {
+                    source: "agentkib",
+                    status: refreshedStatus,
+                    freshness: "current",
+                    version: "v2",
+                    firstUnread: null,
+                    latestResult: {
+                      id: "r2",
+                      turnId: "t2",
+                      itemId: "i2",
+                      outcome: "completed",
+                      completedAt: "2026-12-31T00:01:00Z",
+                    },
+                  },
+                }}
+              />
+            </AppDialogProvider>,
+          );
+          await Promise.resolve();
+        });
+        expect(popup).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+          vi.advanceTimersByTime(410);
+          readPopup.resolve(stagedRead?.id ?? null);
+          await Promise.resolve();
+        });
+        expect(client.markReadState).not.toHaveBeenCalled();
+        expect(screen.getByRole("dialog", { name: "Mark as read" })).toBeInTheDocument();
+        expect(screen.getByRole("alert")).toHaveTextContent(/Session state changed/);
+        readView.unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retains late capability failures (>120ms) for the next open and shows 300ms in-place spinner feedback during a 900ms Retry (F3b)", async () => {
+    vi.useFakeTimers();
+    try {
+      const firstRead = deferred<never>();
+      const secondAutoRead = deferred<never>();
+      const thirdRetryRead = deferred<{
+        sessionId: string;
+        features: Record<string, { available: boolean }>;
+      }>();
+      client.sessionCapabilities
+        .mockReturnValueOnce(firstRead.promise)
+        .mockReturnValueOnce(secondAutoRead.promise)
+        .mockReturnValueOnce(thirdRetryRead.promise);
+
+      const firstOpenPopup = deferred<string | null>();
+      const secondOpenPopup = deferred<string | null>();
+      const thirdRetriedPopup = deferred<string | null>();
+      const popups = [firstOpenPopup, secondOpenPopup, thirdRetriedPopup];
+      let popupIdx = 0;
+      const popup = vi.fn<UiNativeActionMenuSource["popup"]>(() => {
+        const next = popups[popupIdx]!;
+        popupIdx += 1;
+        return next.promise;
+      });
+      setUiDefaultNativeActionMenuSource({ isActive: () => true, popup });
+
+      render(
+        <AppDialogProvider>
+          <SessionRowMenu session={summary("codex")} />
+        </AppDialogProvider>,
+      );
+      const trigger = screen.getByRole("button", { name: copy.rowMenu });
+
+      // Open #1: 120ms snapshot pops with disabled items; capability read fails late at 235ms; user closes Open #1.
+      fireEvent.click(trigger);
+      await act(async () => {
+        vi.advanceTimersByTime(122);
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(1);
+      expect(
+        popup.mock.calls[0]![0].items.find((entry) => entry.label?.includes("Retry")),
+      ).toBeUndefined();
+
+      await act(async () => {
+        vi.advanceTimersByTime(115);
+        firstRead.reject(new Error("late failure at 235ms"));
+        await Promise.resolve();
+      });
+      await act(async () => {
+        firstOpenPopup.resolve(null);
+        await Promise.resolve();
+      });
+
+      // Open #2: Immediately stages "Failed to load · Retry" in visible native NSMenu even when background re-read also rejects at 235ms!
+      fireEvent.click(trigger);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(2);
+      const retryEntry = popup.mock.calls[1]![0].items.find((entry) =>
+        entry.label?.includes("Retry"),
+      );
+      expect(retryEntry?.enabled).toBe(true);
+      expect(retryEntry?.label).toBe("Failed to load · Retry");
+
+      await act(async () => {
+        vi.advanceTimersByTime(235);
+        secondAutoRead.reject(new Error("second late failure at 235ms"));
+        await Promise.resolve();
+      });
+
+      // User clicks Retry -> retry read takes 900ms -> spinner appears after 300ms -> refreshed popup opens at 900ms.
+      await act(async () => {
+        secondOpenPopup.resolve(retryEntry?.id ?? null);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(trigger).toHaveAttribute("aria-busy", "true");
+      expect(trigger.querySelector("[data-native-menu-retry-spinner]")).toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(310);
+      });
+      expect(trigger.querySelector("[data-native-menu-retry-spinner]")).not.toBeNull();
+      expect(popup).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        vi.advanceTimersByTime(590);
+        thirdRetryRead.resolve({
+          sessionId: "session",
+          features: { rename: { available: true } },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(popup).toHaveBeenCalledTimes(3);
+      const renameEntry = popup.mock.calls[2]![0].items.find(
+        (entry) => entry.label === copy.rename,
+      );
+      expect(renameEntry?.enabled).toBe(true);
+      expect(trigger.querySelector("[data-native-menu-retry-spinner]")).toBeNull();
+
+      await act(async () => {
+        thirdRetriedPopup.resolve(renameEntry?.id ?? null);
+        await Promise.resolve();
+      });
+      expect(screen.getByRole("dialog", { name: copy.rename })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds prewarm concurrency slots until non-cancellable IPC service requests settle across WebClient -> conversation-bridge, capping service in-flight at 2 across 10 Codex rows (F5)", async () => {
+    vi.useFakeTimers();
+    try {
+      let inFlightOnService = 0;
+      let peakInFlightOnService = 0;
+      let totalDispatchedToService = 0;
+      let cancelReadCalls = 0;
+      const dispatchedRoutes: string[] = [];
+      const serviceResolvers: Array<() => void> = [];
+
+      // Models preload ipcRenderer.invoke("agentkib:conversation:request") -> registerConversationIpc -> service.localRequest,
+      // where managed/capabilities and managed/resume-command are non-history GET routes that run without cancelRead.
+      const realIpcBridge: DesktopConversationBridge = {
+        request: (route: string, _body?: unknown, requestId?: string) => {
+          expect(requestId).toBeUndefined();
+          dispatchedRoutes.push(route);
+          inFlightOnService += 1;
+          totalDispatchedToService += 1;
+          peakInFlightOnService = Math.max(peakInFlightOnService, inFlightOnService);
+          return new Promise<{ status: number; body: unknown }>((resolve) => {
+            serviceResolvers.push(() => {
+              inFlightOnService -= 1;
+              const response = route.includes("access")
+                ? {
+                    status: 200,
+                    body: { status: "approved", bootId: "boot", csrfToken: "" },
+                  }
+                : route.includes("resume-command")
+                  ? { status: 200, body: { available: true, command: "codex resume s" } }
+                  : {
+                      status: 200,
+                      body: { sessionId: "s", features: { rename: { available: true } } },
+                    };
+              resolve(response);
+            });
+          });
+        },
+        cancelRead: async () => {
+          cancelReadCalls += 1;
+        },
+        upload: vi.fn(),
+        subscribe: vi.fn(),
+        acknowledge: vi.fn(),
+        unsubscribe: vi.fn(),
+        onEvent: () => () => undefined,
+        onUnavailable: () => () => undefined,
+        onControlChanged: () => () => undefined,
+      };
+      createConversationClient.mockImplementation(
+        () =>
+          new WebClient(
+            undefined,
+            { type: "same-origin" },
+            createDesktopConversationAdapter(() => realIpcBridge, true),
+            { claudeUpdates: true },
+          ),
+      );
+
+      let pushGlassListener:
+        | ((settings: { supported: boolean; enabled: boolean; active: boolean }) => void)
+        | undefined;
+      getDesktop.mockReturnValue({
+        claude: { request: claudeRequest },
+        events: {
+          onLiquidGlassChanged: (
+            listener: (settings: { supported: boolean; enabled: boolean; active: boolean }) => void,
+          ) => {
+            pushGlassListener = listener;
+            return () => {
+              pushGlassListener = undefined;
+            };
+          },
+        },
+        shell: {
+          liquidGlass: async () => ({ supported: true, enabled: false, active: false }),
+        },
+      });
+
+      const cache = createSessionMenuCapabilitiesCache();
+      const { container } = render(
+        <AppDialogProvider>
+          <SessionMenuCapabilitiesCacheProvider value={cache}>
+            {Array.from({ length: 10 }, (_, index) => (
+              <div key={index} data-session-menu-row={`s-${index}`}>
+                <SessionRowMenu
+                  session={{ ...summary("codex"), id: `s-${index}`, title: `Row ${index}` }}
+                  sidebar={{ local: true }}
+                />
+              </div>
+            ))}
+          </SessionMenuCapabilitiesCacheProvider>
+        </AppDialogProvider>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const rows = [...container.querySelectorAll<HTMLElement>("[data-session-menu-row]")];
+
+      // 1) With Liquid Glass inactive: sweeping all 10 rows dispatches 0 prewarm requests to service.localRequest.
+      for (let i = 0; i < 10; i += 1) {
+        fireEvent.pointerEnter(rows[i]!);
+        await act(async () => {
+          vi.advanceTimersByTime(120);
+        });
+        fireEvent.pointerLeave(rows[i]!);
+        await act(async () => {
+          vi.advanceTimersByTime(16);
+        });
+      }
+      expect(totalDispatchedToService).toBe(0);
+
+      // 2) Enable Liquid Glass and sweep all 10 local Codex rows (120ms hover, 16ms gap, no menu opened):
+      //    service.localRequest peak in-flight stays strictly 2 (never 4, 6, ..., 20).
+      act(() => {
+        pushGlassListener?.({ supported: true, enabled: true, active: true });
+      });
+      expect(document.documentElement.dataset.liquidGlass).toBe("true");
+
+      for (let i = 0; i < 10; i += 1) {
+        fireEvent.pointerEnter(rows[i]!);
+        await act(async () => {
+          vi.advanceTimersByTime(120);
+          await Promise.resolve();
+        });
+        fireEvent.pointerLeave(rows[i]!);
+        await act(async () => {
+          vi.advanceTimersByTime(16);
+          await Promise.resolve();
+        });
+      }
+
+      expect(peakInFlightOnService).toBe(2);
+      expect(inFlightOnService).toBe(2);
+      expect(totalDispatchedToService).toBe(2);
+      expect(cancelReadCalls).toBe(0);
+
+      // Once the 2 in-flight service.localRequest calls settle, abandoned rows 1..9 do NOT fire retroactively.
+      await act(async () => {
+        while (serviceResolvers.length > 0) {
+          serviceResolvers.shift()?.();
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(inFlightOnService).toBe(0);
+      expect(totalDispatchedToService).toBe(2);
+
+      // Hovering row 9 dispatches its 2 service reads (capabilities + resume-command), and clicking row 9 reuses both with 0 duplicates (only adding the foreground access probe).
+      dispatchedRoutes.length = 0;
+      fireEvent.pointerEnter(rows[9]!);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(totalDispatchedToService).toBe(4);
+      expect(inFlightOnService).toBe(2);
+      expect(dispatchedRoutes.filter((r) => r.includes("capabilities"))).toHaveLength(1);
+      expect(dispatchedRoutes.filter((r) => r.includes("resume-command"))).toHaveLength(1);
+
+      fireEvent.click(within(rows[9]!).getByRole("button", { name: copy.rowMenu }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(dispatchedRoutes.filter((r) => r.includes("capabilities"))).toHaveLength(1);
+      expect(dispatchedRoutes.filter((r) => r.includes("resume-command"))).toHaveLength(1);
+
+      await act(async () => {
+        while (serviceResolvers.length > 0) {
+          serviceResolvers.shift()?.();
+        }
+        await Promise.resolve();
+      });
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

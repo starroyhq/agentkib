@@ -147,6 +147,7 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
           : undefined
       }
       isMacOS={desktop?.isMacOS}
+      liquidGlassActive={Boolean(desktop?.liquidGlassActive)}
       livePreview={
         preview.canOpen(access) ? (
           <preview.Panel
@@ -163,28 +164,163 @@ export function SessionArtifactBrowser({ session, ...controls }: SessionArtifact
   );
 }
 
+const DROPLET_OFFSET_PX = 34;
+const DROPLET_DURATION_MS = 260;
+
+function shouldAnimateLiquidDroplet(liquidGlassActive: boolean): boolean {
+  if (!liquidGlassActive || typeof window === "undefined") return false;
+  if (window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) return false;
+  if (window.matchMedia?.("(prefers-contrast: more)")?.matches) return false;
+  return true;
+}
+
 function ModeBarControls({
   copy,
+  liquidGlassActive = false,
   Button,
   SheetClose,
 }: {
   copy: ReturnType<typeof artifactCopy>;
+  liquidGlassActive?: boolean;
   Button: ArtifactBrowserUI["Button"];
   SheetClose: ArtifactBrowserUI["SheetClose"];
 }) {
   const { canWiden, widened, toggleWiden } = useArtifactPanelLayout();
+  const panelOpen = useArtifactPanelOpen();
+  const rawFilterId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const filterId = `ak-droplet-${rawFilterId}`;
   const widenLabel = widened ? copy.restoreWidth : copy.widen;
+
+  const [morphState, setMorphState] = useState<{
+    active: boolean;
+    collapsed: boolean;
+  }>(() =>
+    canWiden && panelOpen && shouldAnimateLiquidDroplet(liquidGlassActive)
+      ? { active: true, collapsed: true }
+      : { active: false, collapsed: !panelOpen },
+  );
+  const prevOpenRef = useRef(panelOpen);
+
+  useLayoutEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = panelOpen;
+    if (!canWiden || !shouldAnimateLiquidDroplet(liquidGlassActive)) {
+      setMorphState({ active: false, collapsed: !panelOpen });
+      return;
+    }
+
+    let frameId: number | undefined;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+
+    if (panelOpen && (!wasOpen || morphState.collapsed)) {
+      setMorphState({ active: true, collapsed: true });
+      frameId = requestAnimationFrame(() => {
+        setMorphState({ active: true, collapsed: false });
+      });
+      timerId = setTimeout(() => {
+        setMorphState({ active: false, collapsed: false });
+      }, DROPLET_DURATION_MS + 30);
+    } else if (!panelOpen && wasOpen) {
+      setMorphState({ active: true, collapsed: false });
+      frameId = requestAnimationFrame(() => {
+        setMorphState({ active: true, collapsed: true });
+      });
+      timerId = setTimeout(() => {
+        setMorphState({ active: false, collapsed: true });
+      }, DROPLET_DURATION_MS + 30);
+    }
+
+    return () => {
+      if (frameId !== undefined) cancelAnimationFrame(frameId);
+      if (timerId !== undefined) clearTimeout(timerId);
+    };
+  }, [canWiden, liquidGlassActive, panelOpen]);
+
+  const filterActive = canWiden && morphState.active;
+  const collapsed = canWiden && morphState.active && morphState.collapsed;
+  const travelTransform = collapsed
+    ? `translateX(${DROPLET_OFFSET_PX}px) scale(0.76)`
+    : "translateX(0px) scale(1)";
+
   return (
-    <div className="flex shrink-0 items-center gap-1">
+    <div
+      data-artifact-mode-controls=""
+      data-droplet-morphing={filterActive ? "true" : undefined}
+      className="relative flex shrink-0 items-center gap-1.5"
+    >
+      {filterActive && (
+        <>
+          <svg
+            aria-hidden="true"
+            width="0"
+            height="0"
+            className="pointer-events-none absolute size-0 overflow-hidden"
+          >
+            <defs>
+              <filter id={filterId} x="-35%" y="-35%" width="170%" height="170%">
+                <feGaussianBlur in="SourceAlpha" stdDeviation="3.4" result="blur" />
+                <feColorMatrix
+                  in="blur"
+                  type="matrix"
+                  values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 19 -8"
+                  result="hull"
+                />
+                <feMorphology in="hull" operator="erode" radius="1" result="core" />
+                <feFlood style={{ floodColor: "var(--border)" }} result="borderColor" />
+                <feComposite in="borderColor" in2="hull" operator="in" result="borderRing" />
+                <feFlood style={{ floodColor: "var(--card)" }} result="fillColor" />
+                <feComposite in="fillColor" in2="core" operator="in" result="fillBody" />
+                <feMerge>
+                  <feMergeNode in="borderRing" />
+                  <feMergeNode in="fillBody" />
+                </feMerge>
+              </filter>
+            </defs>
+          </svg>
+          <div
+            aria-hidden="true"
+            data-droplet-backing=""
+            className="pointer-events-none absolute inset-0 flex items-center justify-end gap-1.5"
+            style={{ filter: `url(#${filterId})` }}
+          >
+            <span
+              className="artifact-droplet-disc block size-7 rounded-full bg-black"
+              style={{ transform: travelTransform }}
+            />
+            <span className="block size-7 rounded-full bg-black" />
+          </div>
+        </>
+      )}
       {canWiden && (
         <Button
           variant="ghost"
           size="icon"
-          className="size-[26px] shrink-0 rounded-md text-muted-foreground hover:text-foreground"
+          className={`artifact-mode-circle relative z-10 size-7 shrink-0 rounded-full text-muted-foreground hover:text-foreground ${
+            filterActive ? "border-transparent! bg-transparent! hover:bg-transparent!" : ""
+          }`}
+          style={
+            morphState.active
+              ? {
+                  transform: travelTransform,
+                  opacity: collapsed ? 0 : 1,
+                }
+              : undefined
+          }
           aria-label={widenLabel}
           title={widenLabel}
           aria-pressed={widened}
           onClick={toggleWiden}
+          onTransitionEnd={(event) => {
+            if (
+              event.target === event.currentTarget &&
+              event.propertyName === "transform" &&
+              panelOpen &&
+              morphState.active &&
+              !collapsed
+            ) {
+              setMorphState({ active: false, collapsed: false });
+            }
+          }}
         >
           {widened ? (
             <Minimize2 className="size-3.5" aria-hidden="true" />
@@ -198,7 +334,9 @@ function ModeBarControls({
           <Button
             variant="ghost"
             size="icon"
-            className="size-[26px] shrink-0 rounded-md text-muted-foreground hover:text-foreground"
+            className={`artifact-mode-circle relative z-10 size-7 shrink-0 rounded-full text-muted-foreground hover:text-foreground ${
+              filterActive ? "border-transparent! bg-transparent! hover:bg-transparent!" : ""
+            }`}
             aria-label={copy.close}
             title={copy.close}
           />
@@ -243,6 +381,7 @@ export function ArtifactBrowser({
   livePreview,
   nativeFileAction,
   isMacOS,
+  liquidGlassActive = false,
 }: ArtifactBrowserControls & {
   session: {
     client: WebClient;
@@ -257,6 +396,7 @@ export function ArtifactBrowser({
   livePreview?: ReactNode;
   nativeFileAction?: (action: "open" | "reveal", entry: ArtifactEntry) => void;
   isMacOS?: boolean;
+  liquidGlassActive?: boolean;
 }) {
   const { client, access, current, selected, locale, embedded } = session;
   const {
@@ -885,7 +1025,12 @@ export function ArtifactBrowser({
                 );
               })}
             </TabsList>
-            <ModeBarControls copy={copy} Button={Button} SheetClose={SheetClose} />
+            <ModeBarControls
+              copy={copy}
+              liquidGlassActive={liquidGlassActive}
+              Button={Button}
+              SheetClose={SheetClose}
+            />
           </div>
           {(!fileView || !entry) && rootPicker && (
             <div

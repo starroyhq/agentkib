@@ -10,8 +10,8 @@ import { cn } from "cn";
 import { useAppStore } from "@/stores/app-store";
 import { ArrowLeft, ArrowRight, PanelLeftClose, PanelLeftOpen, Search } from "lucide-react";
 
-const navigationButtonClassName =
-  "grid size-6 place-items-center text-[color:color-mix(in_srgb,var(--foreground)_58%,transparent)] transition-[transform,scale,color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] enabled:hover:scale-[1.06] enabled:hover:text-foreground enabled:active:scale-[0.92] disabled:text-[color:color-mix(in_srgb,var(--foreground)_28%,transparent)] disabled:cursor-default focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 motion-reduce:transition-none";
+const historyButtonClassName =
+  "focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2 motion-reduce:transition-none";
 
 export function WindowNavigationControls({
   canGoBack = false,
@@ -26,9 +26,9 @@ export function WindowNavigationControls({
   sidebarFixed?: boolean;
   canGoBack?: boolean;
   canGoForward?: boolean;
-  onBack?: () => void;
-  onForward?: () => void;
-  onOpenSearch?: () => void;
+  onBack?: void | (() => void);
+  onForward?: void | (() => void);
+  onOpenSearch?: void | (() => void);
 }) {
   const { tr } = useI18n();
   const storedSidebarCollapsed = useAppStore((state) => state.sidebarCollapsed);
@@ -44,7 +44,7 @@ export function WindowNavigationControls({
       <Button
         variant="bare"
         size="content"
-        className="app-sidebar-collapse-button max-lg:hidden grid size-6 place-items-center border-0 bg-transparent text-[color:color-mix(in_srgb,var(--sidebar-foreground)_58%,transparent)] transition-[transform,scale,color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] pointer-events-auto [-webkit-app-region:no-drag] hover:scale-[1.06] hover:text-sidebar-accent-foreground active:scale-[0.92] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 motion-reduce:transition-none"
+        className="app-sidebar-collapse-button app-nav-circle max-lg:hidden pointer-events-auto [-webkit-app-region:no-drag] focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 motion-reduce:transition-none"
         type="button"
         aria-label={tr(sidebarCollapsed ? "common.expandSidebar" : "common.collapseSidebar")}
         aria-keyshortcuts={ariaShortcut(getShortcutDefinition("toggle-sidebar"), platform)}
@@ -57,45 +57,47 @@ export function WindowNavigationControls({
         <span className="app-sidebar-collapse-icon" aria-hidden="true">
           <PanelLeftClose
             className={cn("app-sidebar-collapse-icon-close", sidebarCollapsed && "is-hidden")}
-            size={17}
+            size={16}
           />
           <PanelLeftOpen
             className={cn("app-sidebar-collapse-icon-open", !sidebarCollapsed && "is-hidden")}
-            size={17}
+            size={16}
           />
         </span>
       </Button>
-      <Button
-        variant="bare"
-        size="content"
-        className={cn("app-history-button", navigationButtonClassName)}
-        type="button"
-        disabled={!canGoBack}
-        aria-label={tr("shortcuts.back")}
-        aria-keyshortcuts={ariaShortcut(backShortcut, platform)}
-        title={tr("shortcuts.back")}
-        onClick={onBack}
-      >
-        <ArrowLeft size={17} aria-hidden="true" />
-      </Button>
-      <Button
-        variant="bare"
-        size="content"
-        className={cn("app-history-button", navigationButtonClassName)}
-        type="button"
-        disabled={!canGoForward}
-        aria-label={tr("shortcuts.forward")}
-        aria-keyshortcuts={ariaShortcut(forwardShortcut, platform)}
-        title={tr("shortcuts.forward")}
-        onClick={onForward}
-      >
-        <ArrowRight size={17} aria-hidden="true" />
-      </Button>
-      {onOpenSearch && (
+      <div className="app-history-capsule" data-toolbar-capsule="history">
         <Button
           variant="bare"
           size="content"
-          className={cn("app-global-search-button", navigationButtonClassName)}
+          className={cn("app-history-button", historyButtonClassName)}
+          type="button"
+          disabled={!canGoBack}
+          aria-label={tr("shortcuts.back")}
+          aria-keyshortcuts={ariaShortcut(backShortcut, platform)}
+          title={tr("shortcuts.back")}
+          onClick={onBack || undefined}
+        >
+          <ArrowLeft size={16} aria-hidden="true" />
+        </Button>
+        <Button
+          variant="bare"
+          size="content"
+          className={cn("app-history-button", historyButtonClassName)}
+          type="button"
+          disabled={!canGoForward}
+          aria-label={tr("shortcuts.forward")}
+          aria-keyshortcuts={ariaShortcut(forwardShortcut, platform)}
+          title={tr("shortcuts.forward")}
+          onClick={onForward || undefined}
+        >
+          <ArrowRight size={16} aria-hidden="true" />
+        </Button>
+      </div>
+      {onOpenSearch ? (
+        <Button
+          variant="bare"
+          size="content"
+          className="app-global-search-button app-nav-circle focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2 motion-reduce:transition-none"
           type="button"
           data-global-search-trigger
           aria-label={tr("search.open")}
@@ -103,9 +105,9 @@ export function WindowNavigationControls({
           title={`${tr("search.open")} (${formatShortcut(searchShortcut)})`}
           onClick={onOpenSearch}
         >
-          <Search size={17} aria-hidden="true" />
+          <Search size={16} aria-hidden="true" />
         </Button>
-      )}
+      ) : null}
     </div>
   );
 }

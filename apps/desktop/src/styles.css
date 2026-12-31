@@ -3,6 +3,7 @@
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
 @import "./theme-tokens.css";
+@import "./toolbar-capsules.css";
 @import "./features/sessions/conversation/conversation.css";
 @import "./features/sessions/worker-drawer.css";
 @import "../../../packages/session-ui/src/conversation/sessions/project-agent-narrowed.css";

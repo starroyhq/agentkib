@@ -678,6 +678,8 @@
   "settings.theme.light": "ライト",
   "settings.theme.dark": "ダーク",
   "settings.theme.system": "システムに従う",
+  "settings.liquidGlass.label": "Liquid Glass (Beta)",
+  "settings.liquidGlass.tooltip": "macOS Tahoe 26 以降に対応",
   "settings.updates": "アプリの更新",
   "settings.checkForUpdates": "アップデートを確認",
   "settings.updateCurrentVersion": "現在のバージョン {{version}}",

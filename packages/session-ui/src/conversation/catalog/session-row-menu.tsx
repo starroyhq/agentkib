@@ -49,11 +49,11 @@ import { useDelayedBusy } from "../../delayed-busy";
 import { CLAUDE_MISSING_HISTORY_REASON } from "../../reason-code-presentation";
 import type { InteractionLocale } from "../../interaction-model";
 import type { SessionPlatform } from "../../session-platform";
-import { retryBusyRead, waitForSessionRead } from "../../session-read-retry";
+import { retryBusyRead } from "../../session-read-retry";
 import {
-  CAPABILITY_READ_TIMEOUT_MS,
   MenuCapabilitySkeleton,
   createSessionMenuCapabilitiesCache,
+  runSharedMenuRead,
   sessionMenuCapabilityKey,
   useSessionMenuCapabilitiesCache,
   type SessionMenuCapabilitiesCache,
@@ -155,6 +155,14 @@ const capabilityStatusCopy: Record<InteractionLocale, { failed: string; retry: s
   "zh-Hant": { failed: "讀取失敗", retry: "重試" },
   "en-US": { failed: "Failed to load", retry: "Retry" },
   "ja-JP": { failed: "読み込み失敗", retry: "再試行" },
+};
+
+const staleMenuCopy: Record<InteractionLocale, string> = {
+  "zh-CN": "会话状态已更新，请重新打开菜单后再试",
+  "zh-Hant": "對話狀態已更新，請重新開啟選單後再試",
+  "en-US": "Session state changed while the menu was open; reopen the menu to try again",
+  "ja-JP":
+    "メニュー表示中にセッションの状態が更新されたため、もう一度メニューを開いて選択してください",
 };
 
 function managementFeaturesFromCapabilities(
@@ -305,6 +313,7 @@ export type SessionManagementRowMenuProps = {
   RenameDialog?: SessionPlatform["components"]["SessionDialog"];
   RenameFooter?: ComponentType<{ children: ReactNode }>;
   DeleteDialog?: SessionPlatform["components"]["SessionDialog"];
+  prewarmOnHover?: boolean;
   errorMessage(action: SessionManagementAction, code: string): string;
   onArchiveError?(message: string): void | Promise<void>;
   onChanged?(): void;
@@ -336,6 +345,7 @@ export function SessionManagementRowMenu({
   RenameDialog = components.SessionDialog,
   RenameFooter,
   DeleteDialog = components.SessionDialog,
+  prewarmOnHover = false,
   errorMessage,
   onArchiveError,
   onChanged,
@@ -364,6 +374,7 @@ export function SessionManagementRowMenu({
   const open = workerMenu?.open ?? rowOpen;
   const setOpen = workerMenu?.onOpenChange ?? setRowOpen;
   const [pointerAnchor, setPointerAnchor] = useState<{ x: number; y: number }>();
+  const [prewarmKey, setPrewarmKey] = useState<string>();
   const cacheHost = readStateMark?.cacheHost ?? client;
   const cacheScopeKey = readStateMark?.scopeKey ?? "";
   const latestScopeKey = useRef(readStateMark?.scopeKey);
@@ -518,41 +529,42 @@ export function SessionManagementRowMenu({
     if (currentFeatures) effectiveCache.setFeatures(capKey, currentFeatures);
   }, [effectiveCache, capKey, currentFeatures]);
 
+  const warming = open || (prewarmOnHover && prewarmKey === capKey);
+
   useEffect(() => {
-    if (!open || !canManage || !managementAllowed || currentFeatures) return;
+    if (!warming || !canManage || !managementAllowed || currentFeatures) return;
     const cached = effectiveCache.get(capKey)?.features;
+    if (!open && cached !== undefined) return;
     const closeAbort = new AbortController();
-    const requestAbort = new AbortController();
-    const onClose = () => requestAbort.abort();
-    closeAbort.signal.addEventListener("abort", onClose, { once: true });
-    const timer = setTimeout(() => {
-      requestAbort.abort(new DOMException("Timed out", "TimeoutError"));
-    }, CAPABILITY_READ_TIMEOUT_MS);
-    waitForSessionRead(
-      retryBusyRead(
-        () => sessionManagementFeatures(client, { id, agent }, requestAbort.signal),
-        requestAbort.signal,
-      ),
-      requestAbort.signal,
-    )
-      .then((value) => {
-        clearTimeout(timer);
-        if (closeAbort.signal.aborted) return;
+    runSharedMenuRead({
+      scope: effectiveCache,
+      flightKey: `features:${capKey}`,
+      prewarm: !open,
+      signal: closeAbort.signal,
+      execute: (requestSignal) =>
+        retryBusyRead(
+          () => sessionManagementFeatures(client, { id, agent }, requestSignal),
+          requestSignal,
+        ),
+      onSettledValue: (value) => {
         effectiveCache.setFeatures(capKey, value);
+      },
+    })
+      .then((value) => {
+        if (closeAbort.signal.aborted) return;
         setCapState({ key: capKey, status: "ready", features: value });
       })
       .catch(() => {
-        clearTimeout(timer);
-        if (closeAbort.signal.aborted) return;
+        if (closeAbort.signal.aborted || !open) return;
         if (cached) return;
         setCapState({ key: capKey, status: "error" });
       });
     return () => {
-      clearTimeout(timer);
       closeAbort.abort();
     };
   }, [
     open,
+    warming,
     canManage,
     managementAllowed,
     currentFeatures,
@@ -565,40 +577,67 @@ export function SessionManagementRowMenu({
   ]);
 
   useEffect(() => {
-    if (!open || !loadResume || !hasClipboard) return;
+    if (!warming || !loadResume || !hasClipboard) return;
     const cached = effectiveCache.get(capKey)?.resumeCommand;
+    if (!open && cached !== undefined) return;
     const closeAbort = new AbortController();
-    const requestAbort = new AbortController();
-    const onClose = () => requestAbort.abort();
-    closeAbort.signal.addEventListener("abort", onClose, { once: true });
-    const timer = setTimeout(() => {
-      requestAbort.abort(new DOMException("Timed out", "TimeoutError"));
-    }, CAPABILITY_READ_TIMEOUT_MS);
-    waitForSessionRead(loadResume(client, id, requestAbort.signal), requestAbort.signal).then(
-      (result) => {
-        clearTimeout(timer);
-        if (closeAbort.signal.aborted) return;
+    runSharedMenuRead({
+      scope: effectiveCache,
+      flightKey: `resume:${capKey}`,
+      prewarm: !open,
+      signal: closeAbort.signal,
+      execute: (requestSignal) => loadResume(client, id, requestSignal),
+      onSettledValue: (result) => {
         const command = result.available && result.command.trim() ? result.command : null;
         effectiveCache.setResumeCommand(capKey, command);
+      },
+    }).then(
+      (result) => {
+        if (closeAbort.signal.aborted) return;
+        const command = result.available && result.command.trim() ? result.command : null;
         setResumeState({ key: capKey, status: "ready", command });
       },
       (error) => {
-        clearTimeout(timer);
         if (closeAbort.signal.aborted) return;
         if (isResumeCommandScopeRefusal(error)) {
           effectiveCache.delete(capKey);
           setResumeState({ key: capKey, status: "ready", command: null });
           return;
         }
-        if (cached !== undefined) return;
+        if (!open || cached !== undefined) return;
         setResumeState({ key: capKey, status: "error" });
       },
     );
     return () => {
-      clearTimeout(timer);
       closeAbort.abort();
     };
-  }, [open, loadResume, hasClipboard, client, id, capKey, effectiveCache, resumeRetry]);
+  }, [open, warming, loadResume, hasClipboard, client, id, capKey, effectiveCache, resumeRetry]);
+
+  useEffect(() => {
+    if (!prewarmOnHover) return;
+    const button = trigger.current;
+    const row = button?.closest<HTMLElement>("[data-session-menu-row]");
+    const warm = () => setPrewarmKey(capKey);
+    const cool = () => setPrewarmKey((current) => (current === capKey ? undefined : current));
+    const coolButton = () => {
+      if (row?.matches?.(":hover")) return;
+      cool();
+    };
+    row?.addEventListener("pointerenter", warm, { passive: true });
+    row?.addEventListener("pointerleave", cool, { passive: true });
+    button?.addEventListener("pointerenter", warm, { passive: true });
+    button?.addEventListener("pointerleave", coolButton, { passive: true });
+    button?.addEventListener("focus", warm, { passive: true });
+    button?.addEventListener("blur", coolButton, { passive: true });
+    return () => {
+      row?.removeEventListener("pointerenter", warm);
+      row?.removeEventListener("pointerleave", cool);
+      button?.removeEventListener("pointerenter", warm);
+      button?.removeEventListener("pointerleave", coolButton);
+      button?.removeEventListener("focus", warm);
+      button?.removeEventListener("blur", coolButton);
+    };
+  }, [prewarmOnHover, capKey]);
 
   useEffect(() => {
     const row = trigger.current?.closest<HTMLElement>("[data-session-menu-row]");
@@ -625,8 +664,76 @@ export function SessionManagementRowMenu({
   }, [sidebarMenu, setOpen]);
   if (!canManage && !showPin && !sidebar && !showReadStateMark) return null;
 
-  async function toggleReadState() {
-    if (!readStateEnabled || !readTarget || inFlight.current) return;
+  const close = () => setDialog(null);
+  const archiveAction = archived ? "unarchive" : "archive";
+  const removesMissingHistory =
+    !archived && features?.sessionReason === CLAUDE_MISSING_HISTORY_REASON;
+  const archiveLabel = removesMissingHistory
+    ? copy.removeFromList
+    : archived
+      ? copy.unarchive
+      : copy.archive;
+  const offers = (action: SessionManagementAction) =>
+    canManage &&
+    registered.includes(action) &&
+    (!workerMenu || action === "rename" || action === "fork");
+  const capDeferred = canManage && managementAllowed && !features;
+  const confirmedUnavailable = (action: SessionManagementAction) =>
+    busy || !managementAllowed || (features !== undefined && features[action]?.available !== true);
+  const resumeDeferred = !!loadResume && hasClipboard && resumeCommand === undefined;
+  const resumeConfirmedUnavailable = busy || !hasClipboard || resumeCommand === null;
+
+  const latestMenuGuardRef = useRef({
+    sessionId: id,
+    title,
+    pinned: Boolean(session.pinned),
+    pinEnabled,
+    readStateEnabled,
+    readTarget,
+    archiveAction,
+    removesMissingHistory,
+    confirmedUnavailable,
+    resumeCommand,
+    resumeConfirmedUnavailable,
+  });
+  latestMenuGuardRef.current = {
+    sessionId: id,
+    title,
+    pinned: Boolean(session.pinned),
+    pinEnabled,
+    readStateEnabled,
+    readTarget,
+    archiveAction,
+    removesMissingHistory,
+    confirmedUnavailable,
+    resumeCommand,
+    resumeConfirmedUnavailable,
+  };
+
+  const notifyStaleMenuAction = (actionTitle: string) => {
+    setFailure(staleMenuCopy[locale]);
+    setNoticeTitle(actionTitle);
+    setDialog("action-notice");
+  };
+
+  async function toggleReadState(
+    expectedSessionId: string,
+    expectedTarget: ManualReadStateTarget | null,
+    actionTitle: string,
+  ) {
+    if (!expectedTarget || inFlight.current) return;
+    const latest = latestMenuGuardRef.current;
+    if (
+      latest.sessionId !== expectedSessionId ||
+      !latest.readStateEnabled ||
+      !latest.readTarget ||
+      latest.readTarget.mark !== expectedTarget.mark ||
+      latest.readTarget.expectedVersion !== expectedTarget.expectedVersion ||
+      latest.readTarget.seenResultId !== expectedTarget.seenResultId
+    ) {
+      notifyStaleMenuAction(actionTitle);
+      return;
+    }
     inFlight.current = true;
     setBusy(true);
     const dispatchScopeKey = readStateMark?.getScopeKey?.() ?? readStateMark?.scopeKey;
@@ -641,25 +748,25 @@ export function SessionManagementRowMenu({
     try {
       const result = readStateMark?.submit
         ? await readStateMark.submit(
-            readTarget.expectedVersion,
-            readTarget.seenResultId,
-            readTarget.mark,
+            expectedTarget.expectedVersion,
+            expectedTarget.seenResultId,
+            expectedTarget.mark,
           )
         : await client.markReadState(
-            id,
-            readTarget.expectedVersion,
-            readTarget.seenResultId,
-            readTarget.mark,
+            expectedSessionId,
+            expectedTarget.expectedVersion,
+            expectedTarget.seenResultId,
+            expectedTarget.mark,
           );
       if (!isSameScope()) return;
       readStateMark?.onUpdated?.(result.readState, dispatch);
-      publishSessionInvalidation(client, id, ["catalog", "read-state"]);
+      publishSessionInvalidation(client, expectedSessionId, ["catalog", "read-state"]);
       onChanged?.();
     } catch {
       if (!isSameScope()) return;
       onChanged?.();
       setFailure(readMark.failed);
-      setNoticeTitle(readStateLabel);
+      setNoticeTitle(actionTitle);
       setDialog("action-notice");
     } finally {
       inFlight.current = false;
@@ -667,12 +774,21 @@ export function SessionManagementRowMenu({
     }
   }
 
-  async function togglePin() {
-    if (!pinEnabled || inFlight.current) return;
+  async function togglePin(expectedSessionId: string, targetPinned: boolean, actionTitle: string) {
+    if (inFlight.current) return;
+    const latest = latestMenuGuardRef.current;
+    if (
+      latest.sessionId !== expectedSessionId ||
+      !latest.pinEnabled ||
+      !latest.pinned !== targetPinned
+    ) {
+      notifyStaleMenuAction(actionTitle);
+      return;
+    }
     inFlight.current = true;
     setBusy(true);
     try {
-      await client.setSessionPinned(id, !session.pinned);
+      await client.setSessionPinned(expectedSessionId, targetPinned);
       onChanged?.();
     } catch {
       setFailure(pin.failed);
@@ -718,22 +834,6 @@ export function SessionManagementRowMenu({
     }
   }
 
-  const close = () => setDialog(null);
-  const archiveAction = archived ? "unarchive" : "archive";
-  const removesMissingHistory =
-    !archived && features?.sessionReason === CLAUDE_MISSING_HISTORY_REASON;
-  const archiveLabel = removesMissingHistory
-    ? copy.removeFromList
-    : archived
-      ? copy.unarchive
-      : copy.archive;
-  const offers = (action: SessionManagementAction) =>
-    canManage &&
-    registered.includes(action) &&
-    (!workerMenu || action === "rename" || action === "fork");
-  const capDeferred = canManage && managementAllowed && !features;
-  const confirmedUnavailable = (action: SessionManagementAction) =>
-    busy || !managementAllowed || (features !== undefined && features[action]?.available !== true);
   const capabilityView: SessionMenuCapabilityView = {
     features,
     loading: capFirstLoading,
@@ -766,8 +866,6 @@ export function SessionManagementRowMenu({
       menu;
     nextFocus.focus({ preventScroll: true });
   }, [open, capFailed, resumeFailed]);
-  const resumeDeferred = !!loadResume && hasClipboard && resumeCommand === undefined;
-  const resumeConfirmedUnavailable = busy || !hasClipboard || resumeCommand === null;
   const shortcut = (key: string) => (
     <span aria-hidden="true" className="ms-auto ps-4 text-xs text-muted-foreground">
       {key.toUpperCase()}
@@ -836,8 +934,17 @@ export function SessionManagementRowMenu({
             retryFocusMenu.current = null;
           } else {
             retryFocusMenu.current = null;
-            setCapState({ key: capKey, status: "idle" });
-            setResumeState({ key: capKey, status: "idle" });
+            // Retain late capability/resume failures (>120ms) across close so the next open immediately exposes the error and Retry.
+            setCapState((prev) =>
+              prev.key === capKey && prev.status === "error"
+                ? prev
+                : { key: capKey, status: "idle" },
+            );
+            setResumeState((prev) =>
+              prev.key === capKey && prev.status === "error"
+                ? prev
+                : { key: capKey, status: "idle" },
+            );
           }
           setOpen(value);
         }}
@@ -906,6 +1013,7 @@ export function SessionManagementRowMenu({
                 closeOnClick={false}
                 data-menu-capability-error="true"
                 data-menu-capability-retry="true"
+                aria-label={`${capCopy.failed} · ${capCopy.retry}`}
                 className="justify-between gap-2 py-1 text-xs"
                 onClick={(event) => retryCapabilities(event)}
               >
@@ -929,7 +1037,12 @@ export function SessionManagementRowMenu({
               aria-keyshortcuts="R"
               onClick={() => {
                 if (capDeferred) return;
-                setName(title ?? "");
+                const latest = latestMenuGuardRef.current;
+                if (latest.sessionId !== id || latest.confirmedUnavailable("rename")) {
+                  notifyStaleMenuAction(copy.rename);
+                  return;
+                }
+                setName(latest.title ?? "");
                 setFailure("");
                 setDialog("rename");
               }}
@@ -944,7 +1057,7 @@ export function SessionManagementRowMenu({
               disabled={busy || !pinEnabled}
               data-shortcut="p"
               aria-keyshortcuts="P"
-              onClick={() => void togglePin()}
+              onClick={() => void togglePin(id, !session.pinned, pinLabel)}
             >
               {session.pinned ? <PinOff aria-hidden="true" /> : <Pin aria-hidden="true" />}
               {pinLabel}
@@ -952,7 +1065,10 @@ export function SessionManagementRowMenu({
             </DropdownMenuItem>
           )}
           {showReadStateMark && (
-            <DropdownMenuItem disabled={!readStateEnabled} onClick={() => void toggleReadState()}>
+            <DropdownMenuItem
+              disabled={!readStateEnabled}
+              onClick={() => void toggleReadState(id, readTarget, readStateLabel)}
+            >
               {session.readState?.status === "read" ? (
                 <Mail aria-hidden="true" />
               ) : (
@@ -975,6 +1091,11 @@ export function SessionManagementRowMenu({
                   closeOnClick={capDeferred ? false : undefined}
                   onClick={() => {
                     if (capDeferred) return;
+                    const latest = latestMenuGuardRef.current;
+                    if (latest.sessionId !== id || latest.confirmedUnavailable("fork")) {
+                      notifyStaleMenuAction(copy.fork);
+                      return;
+                    }
                     sidebar.onOpenFork?.();
                   }}
                 >
@@ -985,7 +1106,13 @@ export function SessionManagementRowMenu({
               )}
               <DropdownMenuItem
                 disabled={busy || !hasClipboard}
-                onClick={() => void action(rowCopy.id, () => navigator.clipboard.writeText(id))}
+                onClick={() => {
+                  if (latestMenuGuardRef.current.sessionId !== id) {
+                    notifyStaleMenuAction(rowCopy.id);
+                    return;
+                  }
+                  void action(rowCopy.id, () => navigator.clipboard.writeText(id));
+                }}
               >
                 <ClipboardCopy aria-hidden="true" />
                 {rowCopy.id}
@@ -998,6 +1125,15 @@ export function SessionManagementRowMenu({
                   closeOnClick={resumeDeferred ? false : undefined}
                   onClick={() => {
                     if (resumeDeferred || !resumeCommand) return;
+                    const latest = latestMenuGuardRef.current;
+                    if (
+                      latest.sessionId !== id ||
+                      latest.resumeConfirmedUnavailable ||
+                      latest.resumeCommand !== resumeCommand
+                    ) {
+                      notifyStaleMenuAction(rowCopy.resume);
+                      return;
+                    }
                     void action(rowCopy.resume, () => navigator.clipboard.writeText(resumeCommand));
                   }}
                 >
@@ -1037,6 +1173,16 @@ export function SessionManagementRowMenu({
               aria-keyshortcuts="A"
               onClick={() => {
                 if (capDeferred) return;
+                const latest = latestMenuGuardRef.current;
+                if (
+                  latest.sessionId !== id ||
+                  latest.archiveAction !== archiveAction ||
+                  latest.removesMissingHistory !== removesMissingHistory ||
+                  latest.confirmedUnavailable(archiveAction)
+                ) {
+                  notifyStaleMenuAction(archiveLabel);
+                  return;
+                }
                 void run(archiveAction);
               }}
             >
@@ -1056,6 +1202,11 @@ export function SessionManagementRowMenu({
                 variant="destructive"
                 onClick={() => {
                   if (capDeferred) return;
+                  const latest = latestMenuGuardRef.current;
+                  if (latest.sessionId !== id || latest.confirmedUnavailable("delete")) {
+                    notifyStaleMenuAction(copy.delete);
+                    return;
+                  }
                   openingDelete.current = true;
                   setFailure("");
                   setDialog("delete");

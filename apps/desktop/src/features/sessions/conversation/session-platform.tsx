@@ -48,6 +48,8 @@ import { Textarea } from "@agentkib/ui/textarea";
 import { useOptionalAppDialogs } from "@/components/AppDialogProvider";
 import { createWorkspaceResumeConfirmation } from "../confirm-workspace-resume";
 import { api } from "@/core/api";
+import { useLiquidGlass } from "@/core/liquid-glass";
+import { popupDesktopActionMenu } from "@/core/native-action-menu-client";
 import { conversationWords, formatDateTime } from "@/core/i18n";
 import { useOptionalAppNavigationContext } from "@/features/app/AppNavigationContext";
 import { useAppStore } from "@/stores/app-store";
@@ -213,6 +215,7 @@ export function useDesktopSessionPlatform(client: WebClient): SessionPlatform {
   const openSettings = useOptionalAppNavigationContext()?.app.openSettings;
   const hasDesktopBridge = !!globalThis.window?.agentkibDesktop;
   const isMacOS = globalThis.document?.documentElement.dataset.platform === "macos";
+  const liquidGlass = useLiquidGlass();
   return useMemo<SessionPlatform>(
     () => ({
       kind: "desktop",
@@ -265,17 +268,19 @@ export function useDesktopSessionPlatform(client: WebClient): SessionPlatform {
       desktop: hasDesktopBridge
         ? {
             isMacOS,
+            liquidGlassActive: liquidGlass.active,
             requestBridge: api.claudeRequest,
             confirmWorkspaceResume: dialogs
               ? createWorkspaceResumeConfirmation(dialogs.confirm)
               : undefined,
             readClipboardFiles: isMacOS ? readDesktopClipboardFiles : undefined,
             openExternal: api.openExternal,
+            popupActionMenu: liquidGlass.active ? popupDesktopActionMenu : undefined,
             artifactAction: (request) => desktopApi().shell.artifactAction(request),
             components: desktopComponents,
           }
         : undefined,
     }),
-    [client, dialogs, hasDesktopBridge, isMacOS, openSettings],
+    [client, dialogs, hasDesktopBridge, isMacOS, liquidGlass.active, openSettings],
   );
 }

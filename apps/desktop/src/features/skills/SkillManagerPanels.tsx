@@ -207,7 +207,7 @@ function SkillUsageActions({
                 aria-label={action.label}
                 title={action.label}
               >
-                <span className="min-w-0 truncate">{action.label}</span>
+                <span className="min-w-0 truncate whitespace-pre">{action.label}</span>
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>

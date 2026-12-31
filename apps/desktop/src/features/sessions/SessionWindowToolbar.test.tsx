@@ -95,12 +95,18 @@ describe("SessionWindowToolbar", () => {
     expect(divider).toHaveAttribute("aria-hidden", "true");
     const end = container.querySelector("[data-session-window-files-slot]");
     expect(end).toContainElement(divider);
-    for (const control of [
-      screen.getByRole("button", { name: tr("sessions.newConversation") }),
-      container.querySelector("[data-session-window-pending-slot]"),
-      screen.getByRole("button", { name: tr("common.moreActions") }),
-      container.querySelector("[data-session-window-activity-slot]"),
-    ]) {
+    const newBtn = screen.getByRole("button", { name: tr("sessions.newConversation") });
+    const pendingSlot = container.querySelector("[data-session-window-pending-slot]");
+    const moreBtn = screen.getByRole("button", { name: tr("common.moreActions") });
+    const activitySlot = container.querySelector("[data-session-window-activity-slot]");
+    const capsule = container.querySelector('[data-toolbar-action-capsule="conversation"]');
+    expect(capsule).not.toBeNull();
+    expect(capsule).toContainElement(pendingSlot as HTMLElement);
+    expect(capsule).toContainElement(moreBtn);
+    expect(capsule).toContainElement(activitySlot as HTMLElement);
+    expect(capsule).not.toContainElement(newBtn);
+    expect(newBtn).toHaveClass("session-toolbar-circle");
+    for (const control of [newBtn, pendingSlot, moreBtn, activitySlot]) {
       expect(control?.compareDocumentPosition(end!)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     }
   });

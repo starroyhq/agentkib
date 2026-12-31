@@ -279,15 +279,52 @@ it.each(["send", "advancedControl"] as const)(
   },
 );
 
-it("shows the return-to-bottom control on Web before new output arrives", () => {
+it("shows the return-to-bottom control on Web before new output arrives, disables immediately, and unmounts after 150ms", () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const view = reader();
+    fireEvent.wheel(view.viewport, { deltaY: -200 });
+    view.viewport.scrollTop = 200;
+    fireEvent.scroll(view.viewport);
+
+    const jump = screen.getByRole("button", { name: webLayoutCopy["en-US"].jumpToLatest });
+    expect(jump).toHaveAttribute("aria-label", webLayoutCopy["en-US"].jumpToLatest);
+    expect(jump).toHaveTextContent("");
+    fireEvent.click(jump);
+    flushFrames();
+    expect(view.viewport.scrollTop).toBe(600);
+    // Immediately exits accessibility tree and becomes non-interactive while fading out over 150ms.
+    expect(jump).toBeDisabled();
+    expect(jump).toHaveAttribute("tabindex", "-1");
+    expect(jump.parentElement).toHaveAttribute("aria-hidden", "true");
+    expect(screen.queryByRole("button", { name: webLayoutCopy["en-US"].jumpToLatest })).toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(149);
+    });
+    expect(jump).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(jump).not.toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("unmounts the return-to-bottom control immediately on Web when prefers-reduced-motion is active", () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(prefers-reduced-motion: reduce)",
+    addEventListener() {},
+    removeEventListener() {},
+  }));
   const view = reader();
   fireEvent.wheel(view.viewport, { deltaY: -200 });
   view.viewport.scrollTop = 200;
   fireEvent.scroll(view.viewport);
 
   const jump = screen.getByRole("button", { name: webLayoutCopy["en-US"].jumpToLatest });
-  expect(jump).toHaveAttribute("aria-label", webLayoutCopy["en-US"].jumpToLatest);
-  expect(jump).toHaveTextContent("");
   fireEvent.click(jump);
   flushFrames();
   expect(view.viewport.scrollTop).toBe(600);

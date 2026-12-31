@@ -13,6 +13,7 @@ const channels = (source: string, pattern: RegExp) =>
 const preload = read("preload/index.ts");
 const main = [
   "main/index.ts",
+  "main/native-action-menu.ts",
   "main/app-updates.ts",
   "main/quit-work-preview.ts",
   "main/web-link-preview.ts",

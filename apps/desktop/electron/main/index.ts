@@ -65,6 +65,7 @@ import {
 import { registerRuntimeIpc } from "./ipc/runtime";
 import { createIpcRegistrar } from "./ipc/registrar";
 import { ElectronNativeShell, resolveNativeShellTrayIcon } from "./native-shell";
+import { registerNativeShellIpc } from "./native-action-menu";
 import { TraySessionWatcher, traySessionSource, type TraySessionSource } from "./tray-sessions";
 import { createSessionNotifications } from "./push/session-notifications";
 import { NotificationPolicyStore } from "./push/policy";
@@ -959,11 +960,11 @@ function registerShellIpc(): void {
   handle("agentkib:shell:open-main", (_event, request: unknown) =>
     openMainWindowAt(request === undefined ? undefined : requireMainWindowRequest(request)),
   );
-  handle("agentkib:shell:popover-height", (event, height: unknown) => {
-    if (typeof height !== "number") throw new TypeError("height must be a number");
-    nativeShell?.resizePopover(event.sender, height);
-  });
-  handle("agentkib:shell:popover-material", () => nativeShell?.activePopoverMaterial() ?? "solid");
+  registerNativeShellIpc(
+    handle,
+    () => nativeShell,
+    () => mainWindow,
+  );
   handle("agentkib:shell:quit", async (event, input: unknown) => {
     const trusted =
       event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame;

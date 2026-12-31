@@ -149,7 +149,7 @@ vi.mock("electron", () => ({
     backgroundColor?: string;
     handlers = new Map<string, () => void>();
     webContents = {
-      send: electron.send,
+      send: vi.fn((...args: unknown[]) => electron.send(...args)),
       setWindowOpenHandler: vi.fn(),
       on: vi.fn(),
       mainFrame: {},
@@ -999,12 +999,18 @@ describe("menu bar icon and popover", () => {
     });
 
     // Turning reduced transparency off while standard solid window is visible never leaks "glass" to it;
-    // the solid->glass upgrade stays deferred until the next hidden open.
+    // the solid->glass upgrade stays deferred until the next hidden open while main window updates live.
     electron.send.mockClear();
+    solidWin.webContents.send.mockClear();
     electron.reducedTransparency = false;
     electron.emitThemeUpdate();
     expect(solidWin.destroyed).toBe(false);
-    expect(electron.send).not.toHaveBeenCalled();
+    expect(solidWin.webContents.send).not.toHaveBeenCalled();
+    expect(electron.send).toHaveBeenCalledExactlyOnceWith("agentkib:liquid-glass-changed", {
+      supported: true,
+      enabled: true,
+      active: true,
+    });
     expect(shell.activePopoverMaterial()).toBe("solid");
 
     // Reopen as glass, then verify enabling increased contrast while visible also immediately detaches and swaps to solid.
@@ -1399,6 +1405,47 @@ describe("menu bar icon and popover", () => {
     await Promise.resolve();
     expect(inFlightGlassWin.showCount).toBe(0);
     expect(loadLibrary).not.toHaveBeenCalled();
+    shell.destroy();
+  });
+
+  it("steps down from glass to vibrancy and broadcasts to the main window when Liquid Glass is toggled off on macOS 26+", async () => {
+    electron.osRelease = "25.0.0";
+    electron.systemVersion = "26.1";
+    const glassBridge: MacMenubarGlassBridge = {
+      isEligible: vi.fn(() => true),
+      attach: vi.fn(() => true),
+      detach: vi.fn(() => true),
+    };
+    const { shell, tray, mainWindow } = startTray("darwin", { menubarGlass: glassBridge });
+    const mainSend = (mainWindow as unknown as FakeWindow).webContents.send;
+    expect(mainSend).toHaveBeenCalledExactlyOnceWith("agentkib:liquid-glass-changed", {
+      supported: true,
+      enabled: true,
+      active: true,
+    });
+    expect(shell.liquidGlassSettings()).toEqual({
+      supported: true,
+      enabled: true,
+      active: true,
+    });
+    expect(shell.popoverMaterial()).toBe("glass");
+
+    const firstShow = electron.waitForNextShow();
+    tray.handlers.get("click")!({}, tray.getBounds());
+    const glassWin = await firstShow;
+    glassWin.hide();
+    mainSend.mockClear();
+
+    const off = shell.setLiquidGlassEnabled(false);
+    expect(off).toEqual({
+      supported: true,
+      enabled: false,
+      active: false,
+    });
+    expect(shell.popoverMaterial()).toBe("vibrancy");
+    expect(glassBridge.detach).toHaveBeenCalledWith(glassWin);
+    expect(glassWin.destroyed).toBe(true);
+    expect(mainSend).toHaveBeenCalledExactlyOnceWith("agentkib:liquid-glass-changed", off);
     shell.destroy();
   });
 });

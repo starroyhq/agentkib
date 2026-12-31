@@ -35,6 +35,7 @@ export function SessionWorkspaceMenu({
   localProject,
   onResetOrder,
   open,
+  pointerAnchor,
   onOpenChange,
   onMenuOpenChange,
 }: {
@@ -42,6 +43,7 @@ export function SessionWorkspaceMenu({
   localProject: boolean;
   onResetOrder?: () => void;
   open?: boolean;
+  pointerAnchor?: { x: number; y: number };
   onOpenChange?: (open: boolean) => void;
   onMenuOpenChange?: (open: boolean) => void;
 }) {
@@ -73,7 +75,17 @@ export function SessionWorkspaceMenu({
       >
         <MoreHorizontal size={15} aria-hidden="true" />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="min-w-52" positionerClassName="z-80">
+      <DropdownMenuContent
+        anchor={
+          pointerAnchor && {
+            getBoundingClientRect: () => new DOMRect(pointerAnchor.x, pointerAnchor.y, 0, 0),
+          }
+        }
+        align={pointerAnchor ? "start" : "end"}
+        sideOffset={pointerAnchor ? 0 : undefined}
+        className="min-w-52"
+        positionerClassName="z-80"
+      >
         {localProject && <ProjectActions workspace={workspace} />}
         {onResetOrder && (
           <>

@@ -127,10 +127,23 @@ type LocalBridgeRequest =
 
 type DesktopSessionOperations = {
   isMacOS: boolean;
+  liquidGlassActive?: boolean;
   requestBridge(request: LocalBridgeRequest): Promise<unknown>;
   confirmWorkspaceResume?: ConfirmWorkspaceResume;
   readClipboardFiles?(): Promise<File[] | undefined>;
   openExternal(url: string): Promise<void>;
+  popupActionMenu?(request: {
+    items: {
+      type?: "normal" | "separator" | "checkbox";
+      id?: string;
+      label?: string;
+      enabled?: boolean;
+      checked?: boolean;
+      symbol?: string;
+    }[];
+    x?: number;
+    y?: number;
+  }): Promise<string | null>;
   artifactAction?(
     request: { sessionId: string } & (
       | ({ action: "reveal" } & ({ reference: string } | { artifactId: string }))

@@ -271,11 +271,11 @@ export function ArtifactPanel({
   }, [docked, host, open]);
   if (!open && !retained) return null;
   const reservesWidth = layout === "dock" || layout === "center";
-  const canWiden = open && layout === "dock" && !!width && !alternate;
+  const canWiden = (open || retained) && layout === "dock" && !!width && !alternate;
   const widened = geometry?.widthBeforeWiden !== undefined;
   const toggleWiden = () => {
     const node = panel.current;
-    if (!canWiden || !width || !node || !geometry) return;
+    if (!open || !canWiden || !width || !node || !geometry) return;
     const room = dockAvailableWidth(node);
     if (room <= 0) return;
     const previous = width.current.preferred;
@@ -331,14 +331,16 @@ export function ArtifactPanel({
               return true;
             }}
           >
-            <ArtifactPanelOpenContext value={open}>{alternate}</ArtifactPanelOpenContext>
-            <div className={alternate ? "hidden" : "contents"} inert={!open || !!alternate}>
-              <ArtifactPanelLayoutContext value={{ canWiden, widened, toggleWiden }}>
-                <FileContents open={open} releaseOnClose={releaseOnClose}>
-                  {children}
-                </FileContents>
-              </ArtifactPanelLayoutContext>
-            </div>
+            <ArtifactPanelOpenContext value={open}>
+              {alternate}
+              <div className={alternate ? "hidden" : "contents"} inert={!open || !!alternate}>
+                <ArtifactPanelLayoutContext value={{ canWiden, widened, toggleWiden }}>
+                  <FileContents open={open} releaseOnClose={releaseOnClose}>
+                    {children}
+                  </FileContents>
+                </ArtifactPanelLayoutContext>
+              </div>
+            </ArtifactPanelOpenContext>
           </SheetContent>
         </Sheet>
       )}

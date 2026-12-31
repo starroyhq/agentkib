@@ -64,6 +64,7 @@ export function sameManagedBinding(a: ManagedBinding | undefined, b: ManagedBind
     a.verifiedCwd === b.verifiedCwd &&
     a.storageScope === b.storageScope &&
     a.slotId === b.slotId &&
+    (a.originRequestId ?? null) === (b.originRequestId ?? null) &&
     a.ownershipMode === b.ownershipMode &&
     a.createdAt === b.createdAt
   );
@@ -160,6 +161,7 @@ export class AntigravityTargets {
     },
     private readonly checks: {
       enabled(): boolean;
+      verifyUnbound?(sessionId: string, nativeId?: string): void;
       runner(id: string): AntigravityRunnerRecord | undefined;
       checkWritable(
         binding: ManagedBinding | undefined,
@@ -448,6 +450,7 @@ export class AntigravityTargets {
   #managedBinding(
     sessionId: string,
     check?: AntigravityAdmissionCheck,
+    nativeId?: string,
   ): ManagedBinding | undefined {
     let evidence: "changed" | "unverified" = "unverified";
     try {
@@ -456,11 +459,15 @@ export class AntigravityTargets {
         provider: "antigravity",
         hostId: managedBindingHostId(this.host.store.sessions.identitySalt()),
       });
-      if (result.status === "missing") return undefined;
+      if (result.status === "missing") {
+        this.checks.verifyUnbound?.(sessionId, nativeId);
+        return undefined;
+      }
       if (result.status === "active" && eligibleAntigravityBinding(result.binding))
         return result.binding;
       if (result.status === "retired") evidence = "changed";
-    } catch {
+    } catch (error) {
+      if (error instanceof AcpUndispatchedError) throw error;
       // Older sessions also require a successful ledger read to prove they have no binding.
     }
     if (check) this.#traceBinding(check, evidence);
@@ -513,7 +520,7 @@ export class AntigravityTargets {
     check: AntigravityAdmissionCheck = "dispatch-check",
   ): void {
     const { sessions, workspaces } = this.host.store;
-    const binding = this.#managedBinding(sessionId, check);
+    const binding = this.#managedBinding(sessionId, check, target.nativeId);
     if (!sameManagedBinding(binding, target.binding)) {
       this.#traceBinding(check, "changed");
       throw new AcpUndispatchedError("session-unavailable");
@@ -734,7 +741,11 @@ export class AntigravityTargets {
     const started = performance.now();
     let binding;
     try {
-      binding = this.#managedBinding(sessionId, check);
+      binding = this.#managedBinding(
+        sessionId,
+        check,
+        hint && this.host.store.sessions.id("antigravity", hint) === sessionId ? hint : undefined,
+      );
     } catch (error) {
       traceAntigravityAdmission({ stage: "target-scope", result: "unverified", check }, started);
       throw error;

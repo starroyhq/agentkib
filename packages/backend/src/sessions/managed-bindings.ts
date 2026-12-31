@@ -19,6 +19,7 @@ import {
 } from "./managed-binding-record";
 import { managedSlotIdSchema as slotIdSchema } from "./managed-slot-id";
 import { bindingActivityOwners } from "./activity-identities";
+import { registrationColumnsWritable, registrationKeysSupported } from "./registration-constraints";
 import {
   hasManagedActivity,
   optionalActivityWrite,
@@ -36,6 +37,28 @@ export type { ManagedBinding, ManagedBindingIdentity } from "./managed-binding-r
 
 const timeSchema = z.number().int().nonnegative();
 type BindingScope = Pick<ManagedBindingIdentity, "sessionId" | "hostId" | "provider">;
+
+const bindingInsertColumns = [
+  "session_id",
+  "provider",
+  "native_id",
+  "slot_id",
+  "verified_cwd",
+  "workspace_id",
+  "workspace_root",
+  "host_id",
+  "storage_scope",
+  "ownership_mode",
+  "created_at",
+  "retired_at",
+  "origin_request_id",
+];
+const insertBinding = `INSERT INTO managed_bindings (${bindingInsertColumns.join(", ")})
+    VALUES ($sessionId,$provider,$nativeId,$slotId,$verifiedCwd,$workspaceId,$workspaceRoot,$hostId,
+      $storageScope,$ownershipMode,$createdAt,NULL,$originRequestId)`;
+const findNativeBinding = `SELECT 1 FROM managed_bindings
+      WHERE host_id=? AND provider=? AND storage_scope=? AND coalesce(slot_id, '')=?
+        AND native_id=? AND retired_at IS NULL LIMIT 1`;
 
 const schema = `
   CREATE TABLE IF NOT EXISTS managed_bindings (
@@ -102,7 +125,7 @@ function schemaReady(database: DatabaseSync) {
   );
 }
 
-function hasOriginRequestId(database: DatabaseSync) {
+export function hasOriginRequestId(database: DatabaseSync) {
   return !!database
     .prepare("SELECT 1 FROM pragma_table_info('managed_bindings') WHERE name='origin_request_id'")
     .get();
@@ -114,7 +137,53 @@ function readColumns(database: DatabaseSync) {
   return `${columns}, ${origin} AS originRequestId`;
 }
 
-function ensureSchema(database: DatabaseSync) {
+/** Verify that the caller can still register a binding after its schema preparation. */
+export function verifyManagedBindingRegistrationSchema(database: DatabaseSync): void {
+  if (!schemaReady(database)) throw new Error("invalid-managed-bindings-schema");
+  database.prepare(`SELECT ${columns}, origin_request_id FROM managed_bindings LIMIT 0`);
+  database.prepare(insertBinding);
+  database.prepare(findNativeBinding);
+  if (
+    !uniqueBindingKey(database) ||
+    !registrationKeysSupported(database, "managed_bindings", 2) ||
+    !registrationColumnsWritable(database, "managed_bindings", bindingInsertColumns, [
+      "slot_id",
+      "retired_at",
+    ])
+  )
+    throw new Error("invalid-managed-bindings-schema");
+}
+
+function uniqueBindingKey(database: DatabaseSync) {
+  const primary = database
+    .prepare("SELECT name FROM pragma_table_info('managed_bindings') WHERE pk>0")
+    .all();
+  const native = database
+    .prepare(`SELECT name FROM pragma_index_list('managed_bindings')
+    WHERE name='managed_bindings_active_native' AND "unique"=1 AND partial=1`)
+    .get();
+  if (primary.length !== 1 || primary[0]?.name !== "session_id" || !native) return false;
+  const columns = database
+    .prepare(`SELECT name FROM pragma_index_xinfo('managed_bindings_active_native')
+    WHERE key=1 ORDER BY seqno`)
+    .all()
+    .map(({ name }) => name);
+  const expected = ["host_id", "provider", "storage_scope", null, "native_id"];
+  if (columns.length !== expected.length || columns.some((name, i) => name !== expected[i]))
+    return false;
+  const sql = database
+    .prepare(`SELECT sql FROM sqlite_schema
+    WHERE type='index' AND name='managed_bindings_active_native'`)
+    .get()?.sql;
+  return (
+    typeof sql === "string" &&
+    /coalesce\s*\(\s*slot_id\s*,\s*''\s*\)\s*,\s*native_id\s*\)\s*WHERE\s+retired_at\s+IS\s+NULL\s*$/i.test(
+      sql,
+    )
+  );
+}
+
+export function ensureManagedBindingSchema(database: DatabaseSync) {
   if (schemaReady(database) && hasOriginRequestId(database)) return;
   // A binding schema failure must stay out of the shared ledger's opening path.
   withWrite(database, () => {
@@ -251,45 +320,63 @@ function registerBinding(
   const database = openManagedLedger(dataDir, true);
   if (!database) throw new Error("session-unavailable");
   try {
-    ensureSchema(database);
-    return withWrite(database, () => {
-      if (lease && !sharedSlotLeaseMatches(database, lease)) return { status: "scope-mismatch" };
-      const existing = readBinding(database, identity);
-      if (existing.status === "scope-mismatch") return { status: "scope-mismatch" };
-      if ("binding" in existing) {
-        if (!sameIdentity(existing.binding, identity)) return { status: "conflict" };
-        return {
-          status: existing.status === "retired" ? "retired" : "existing",
-          binding: existing.binding,
-        };
-      }
-
-      const { slotId, storageScope, provider, hostId, nativeId } = identity;
-      if (
-        (slotId !== null &&
-          ((storageScope !== "shared-slot" && sharedSlotReserved(database, slotId)) ||
-            slotConflicts(database, identity, slotId))) ||
-        database
-          .prepare(`SELECT 1 FROM managed_bindings
-          WHERE host_id=? AND provider=? AND storage_scope=? AND coalesce(slot_id, '')=?
-            AND native_id=? AND retired_at IS NULL LIMIT 1`)
-          .get(hostId, provider, storageScope, slotId ?? "", nativeId)
-      )
-        return { status: "conflict" };
-
-      const binding = { ...identity, originRequestId: identity.originRequestId ?? null, createdAt };
-      database
-        .prepare(`INSERT INTO managed_bindings (
-        session_id, provider, native_id, slot_id, verified_cwd, workspace_id, workspace_root, host_id,
-        storage_scope, ownership_mode, created_at, retired_at, origin_request_id)
-        VALUES ($sessionId,$provider,$nativeId,$slotId,$verifiedCwd,$workspaceId,$workspaceRoot,$hostId,
-          $storageScope,$ownershipMode,$createdAt,NULL,$originRequestId)`)
-        .run(binding);
-      return { status: "created", binding: { ...binding, retiredAt: null } };
-    });
+    ensureManagedBindingSchema(database);
+    return withWrite(database, () =>
+      lease && !sharedSlotLeaseMatches(database, lease)
+        ? { status: "scope-mismatch" }
+        : registerBindingFrom(database, identity, createdAt),
+    );
   } finally {
     database.close();
   }
+}
+
+/** Register only a new private origin inside its caller's create settlement. */
+export function registerManagedCreateBinding(
+  database: DatabaseSync,
+  input: ManagedBindingIdentity,
+): ManagedBinding {
+  const identity = identitySchema.parse(input);
+  if (
+    !database.isTransaction ||
+    identity.storageScope !== "provider-default" ||
+    identity.ownershipMode !== "agentkib-managed" ||
+    !identity.originRequestId
+  )
+    throw new Error("create-binding-unverified");
+  const registration = registerBindingFrom(database, identity, Date.now());
+  if (registration.status !== "created") throw new Error("create-binding-conflict");
+  return registration.binding;
+}
+
+function registerBindingFrom(
+  database: DatabaseSync,
+  identity: ManagedBindingIdentity,
+  createdAt: number,
+): Registration {
+  const existing = readBinding(database, identity);
+  if (existing.status === "scope-mismatch") return { status: "scope-mismatch" };
+  if ("binding" in existing) {
+    if (!sameIdentity(existing.binding, identity)) return { status: "conflict" };
+    return {
+      status: existing.status === "retired" ? "retired" : "existing",
+      binding: existing.binding,
+    };
+  }
+
+  const { slotId, storageScope, provider, hostId, nativeId } = identity;
+  if (
+    (slotId !== null &&
+      ((storageScope !== "shared-slot" && sharedSlotReserved(database, slotId)) ||
+        slotConflicts(database, identity, slotId))) ||
+    database.prepare(findNativeBinding).get(hostId, provider, storageScope, slotId ?? "", nativeId)
+  )
+    return { status: "conflict" };
+
+  const binding = { ...identity, originRequestId: identity.originRequestId ?? null, createdAt };
+  const { changes } = database.prepare(insertBinding).run(binding);
+  if (changes !== 1) return { status: "conflict" };
+  return { status: "created", binding: { ...binding, retiredAt: null } };
 }
 
 /** A physical slot is never shared across scopes, providers, or duplicate native IDs. */

@@ -81,6 +81,9 @@ export class AntigravityOptions {
       executable(): string;
       writerRefusal(): Promise<string | null>;
       checkWritable(): Promise<void>;
+      environmentForLaunch?():
+        | { root: string; environment: NodeJS.ProcessEnv; verify(): void }
+        | undefined;
       shared(executable: string): AntigravityAttachOptions["shared"];
     },
   ) {}
@@ -112,11 +115,15 @@ export class AntigravityOptions {
       Date.now() - this.#options.at > OPTION_CACHE_MS
     ) {
       const choices = (async () => {
-        const directory = await mkdtemp(path.join(os.tmpdir(), "agentkib-antigravity-"));
+        const scope = this.host.environmentForLaunch?.();
+        const directory = await mkdtemp(
+          path.join(scope?.root ?? os.tmpdir(), "agentkib-antigravity-"),
+        );
         let runner: AntigravityManagedRunner | undefined;
         let shared: AntigravityAttachOptions["shared"];
         try {
           const verify = () => {
+            scope?.verify();
             if (!this.host.enabled() || this.host.launchRevision?.() !== revision)
               throw new AcpUndispatchedError("stale-or-disabled-control");
           };
@@ -125,7 +132,7 @@ export class AntigravityOptions {
             executable,
             directory,
             "",
-            { ...process.env, ...this.host.environment },
+            scope?.environment ?? { ...process.env, ...this.host.environment },
             undefined,
             undefined,
             0,
@@ -230,22 +237,24 @@ export class AntigravityOptions {
     cached?.client?.shutdown();
     const support = this.host
       .checkWritable()
-      .then(() =>
-        prepareAntigravityLaunch(
+      .then(() => {
+        const scope = this.host.environmentForLaunch?.();
+        return prepareAntigravityLaunch(
           executable,
           this.host.launchRevision,
           false,
-          this.host.environment,
-        ),
-      )
-      .then(async (ticket) => {
+          scope?.environment ?? this.host.environment,
+        ).then((ticket) => ({ ticket, scope }));
+      })
+      .then(async ({ ticket, scope }) => {
         const probe = this.#attachmentProbe;
         if (probe?.support !== support) return undefined;
+        scope?.verify();
         const client = AntigravityAcp.spawn(
           ticket,
           antigravityAcpArgs(executable),
           canonicalize(this.host.dataDir),
-          this.host.environment,
+          scope?.environment ?? this.host.environment,
           { timeout: ATTACHMENT_PROBE_TIMEOUT_MS, version: "0.15.1" },
         );
         probe.client = client;

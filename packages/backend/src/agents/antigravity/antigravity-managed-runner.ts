@@ -224,7 +224,7 @@ export class AntigravityManagedRunner {
       await options.beforeAttach?.();
       if (options.create) {
         attached = await waitForResponse(
-          await client.newSession(workspace, mcpServers),
+          await client.newSession(workspace, mcpServers, authorize),
           "session/new",
           deadline,
         );
@@ -437,7 +437,7 @@ export class AntigravityManagedRunner {
   publishAttachmentSnapshot() {
     this.#publishSnapshot();
   }
-  observeSharedTurn(observer: AntigravityTurnObserver) {
+  observeManagedTurn(observer: AntigravityTurnObserver) {
     this.observeTurn = observer;
   }
   /** Start publishing once the standalone provider has verified and registered the attachment. */

@@ -21,6 +21,10 @@ export class AntigravityDispatchStore {
       shared: boolean,
       check?: AntigravityAdmissionCheck,
     ) => Promise<void>,
+    private readonly verifyOrigin: (
+      binding: ManagedBinding,
+      version: AntigravityTrajectoryVersion,
+    ) => void,
   ) {}
 
   version(
@@ -41,11 +45,12 @@ export class AntigravityDispatchStore {
       );
     };
     let version;
+    const defaultBinding = binding?.storageScope === "provider-default";
     try {
       version = (this.shared(binding) ?? this.local).trajectoryVersion(
         nativeId,
         true,
-        requireUniqueCli,
+        requireUniqueCli || defaultBinding,
       );
     } catch (error) {
       throw unavailable(error);
@@ -63,6 +68,13 @@ export class AntigravityDispatchStore {
       throw new AcpUndispatchedError("session-read-only");
     }
     if (version.cli === null && !creating) throw unavailable();
+    if (defaultBinding) {
+      try {
+        this.verifyOrigin(binding, version);
+      } catch (error) {
+        throw unavailable(error);
+      }
+    }
     return version;
   }
 
@@ -140,8 +152,8 @@ export class AntigravityDispatchStore {
     binding: ManagedBinding | undefined,
     baseline: AntigravityTrajectoryVersion,
   ): boolean {
-    if (binding) return true;
     try {
+      if (binding && binding.storageScope !== "provider-default") return true;
       this.verifyAttachmentSource(nativeId, binding, baseline, "attached");
       return true;
     } catch (error) {

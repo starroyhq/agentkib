@@ -1,13 +1,31 @@
 import { describe, expect, it } from "vitest";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { rpcFailure } from "../../../packages/backend/src/rpc";
 import {
   classifySessionHistoryError,
   readSessionHistory,
 } from "../../../packages/backend/src/session-history-errors";
 import {
   classifyHistoryReadReason,
+  historyReadFailure,
   sessionEventsFailure,
 } from "../electron/main/web/read-request-errors";
+import { RuntimeRequestError } from "../electron/main/runtime-host";
+import { historyCall } from "../electron/main/web/session-history";
+
+async function rpcRoundTrip(error: unknown) {
+  const reply = rpcFailure("history-test", error);
+  return new RuntimeRequestError(reply.error!);
+}
+
+async function captureFailure(run: () => Promise<unknown>) {
+  try {
+    await run();
+  } catch (error) {
+    return error;
+  }
+  throw new Error("expected history read to fail");
+}
 
 describe("session history failure classification and bounded retry", () => {
   it("transparently retries one transient read and records both attempts", async () => {
@@ -78,6 +96,65 @@ describe("session history failure classification and bounded retry", () => {
       category: "fenced-unproven",
       retry: "manual-review",
       reason: REMOTE_ERROR_CODES.historyReadFailed,
+    });
+  });
+
+  it("preserves an unknown reason as fenced through the production RPC boundary", async () => {
+    const failure = await captureFailure(() =>
+      readSessionHistory(
+        () => {
+          throw new Error("new-unregistered-history-failure");
+        },
+        { retryDelayMs: 0 },
+      ),
+    );
+
+    const remote = await rpcRoundTrip(failure);
+    expect(sessionEventsFailure(remote, false)).toMatchObject({
+      category: "fenced-unproven",
+      retry: "manual-review",
+    });
+    expect(remote.data).toMatchObject({
+      historyClass: "fenced-unproven",
+      retryAction: "manual-review",
+      historyReadAttempts: 1,
+    });
+  });
+
+  it("preserves a source change through RPC and historyCall", async () => {
+    const failure = await captureFailure(() =>
+      readSessionHistory(
+        () => {
+          throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
+        },
+        { retryDelayMs: 0 },
+      ),
+    );
+
+    const remote = await rpcRoundTrip(failure);
+    expect(sessionEventsFailure(remote, false)).toMatchObject({
+      category: "source-changed",
+      retry: "refresh-source",
+      reason: REMOTE_ERROR_CODES.historySourceChanged,
+    });
+    const mapped = historyReadFailure(remote);
+    expect(mapped).toMatchObject({
+      category: "source-changed",
+      retry: "refresh-source",
+      reason: REMOTE_ERROR_CODES.historySourceChanged,
+    });
+
+    const service = {
+      options: {
+        historyRequest: async () => {
+          throw remote;
+        },
+      },
+    } as never;
+    await expect(historyCall(service, "events", {})).rejects.toMatchObject({
+      historyClass: "source-changed",
+      retryAction: "refresh-source",
+      reason: REMOTE_ERROR_CODES.historySourceChanged,
     });
   });
 });

@@ -132,6 +132,7 @@ async function fixture({
   const runSettings: Body[] = [];
   let signedIn = true;
   let accountRead: ((timeoutMs: number | undefined) => unknown) | undefined;
+  let queueRejection: { method: string; message: string } | undefined;
   let owner: OfflineServer | undefined;
   const sandbox = {
     type: "workspaceWrite",
@@ -274,6 +275,8 @@ async function fixture({
     ): Promise<unknown> {
       dispatch?.();
       requests.push({ method, params });
+      if (queueRejection?.method === method)
+        throw new CodexAppServerError({ code: 400, message: queueRejection.message });
       switch (method) {
         case "model/list":
           return {
@@ -514,6 +517,9 @@ async function fixture({
     boot,
     setAccountRead: (read: typeof accountRead) => {
       accountRead = read;
+    },
+    rejectQueueMethod: (method: string, message: string) => {
+      queueRejection = { method, message };
     },
     replaceAccountFile: () => writeFileSync(join(codexHome, "auth.json"), "synthetic credentials"),
     breakCredentialStat: () => symlinkSync("auth.json", join(codexHome, "auth.json"), "file"),
@@ -1315,33 +1321,52 @@ describe("Codex quit continuation through the backend runtime", () => {
     },
   );
 
-  it("keeps a lost continuation enqueue unconfirmed across restart without resubmitting", async () => {
-    const f = await fixture({ lostContinuationAdd: true });
-    await f.enqueueNativeBeforeUpgrade("First queued");
-    const preview = await f.before.preview();
-    const id = preview.work.find((item) => item.agent === "codex")!.id;
-    await f.before.quit(preview.ticket);
+  it.each([
+    ["lost native reply", undefined, undefined],
+    ["catalog rejection at reorder", "thread/queue/reorder", "model_not_in_accessible_catalog"],
+    ["catalog rejection at start", "thread/queue/start", "model_not_in_accessible_catalog"],
+    ["busy at start", "thread/queue/start", "server_busy"],
+  ] as const)(
+    "keeps a continuation with %s unconfirmed across restart without resubmitting",
+    async (_label, method, message) => {
+      const f = await fixture({ lostContinuationAdd: method === undefined });
+      await f.enqueueNativeBeforeUpgrade("First queued");
+      const preview = await f.before.preview();
+      const id = preview.work.find((item) => item.agent === "codex")!.id;
+      await f.before.quit(preview.ticket);
+      if (method && message) f.rejectQueueMethod(method, message);
 
-    const after = await f.boot();
-    after.backend.activateQuitWork();
-    const unconfirmed = [
-      expect.objectContaining({ id, sessionId: f.sessionId, status: "unknown", resumable: false }),
-    ];
-    await vi.waitFor(async () =>
-      expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(unconfirmed),
-    );
-    expect(f.queued.map((item) => item.id)).toEqual(["queued-1", "queued-2"]);
-    expect(f.queued[1]).toMatchObject({ clientUserMessageId: id });
-    await after.backend.closeAsync();
+      const after = await f.boot();
+      after.backend.activateQuitWork();
+      const unconfirmed = [
+        expect.objectContaining({
+          id,
+          sessionId: f.sessionId,
+          status: "unknown",
+          resumable: false,
+        }),
+      ];
+      await vi.waitFor(async () =>
+        expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(unconfirmed),
+      );
+      expect(f.queued.map((item) => item.id).toSorted()).toEqual(["queued-1", "queued-2"]);
+      expect(f.queued.filter((item) => item.clientUserMessageId === id)).toHaveLength(1);
+      expect(readControlReceipt(f.data, { requestId: id, deviceId })).toMatchObject({
+        status: "unknown",
+      });
+      expect(f.requests.some((request) => request.method === "thread/queue/delete")).toBe(false);
+      await after.backend.closeAsync();
 
-    const reopened = await f.boot();
-    reopened.backend.activateQuitWork();
-    await expect(reopened.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual(unconfirmed);
-    expect(
-      f.requests.filter(
-        ({ method, params }) => method === "thread/queue/add" && params.clientUserMessageId === id,
-      ),
-    ).toHaveLength(1);
-    expect(f.nativeRuns).toEqual(["Original task"]);
-  });
+      const reopened = await f.boot();
+      reopened.backend.activateQuitWork();
+      await expect(reopened.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual(unconfirmed);
+      expect(
+        f.requests.filter(
+          ({ method, params }) =>
+            method === "thread/queue/add" && params.clientUserMessageId === id,
+        ),
+      ).toHaveLength(1);
+      expect(f.nativeRuns).toEqual(["Original task"]);
+    },
+  );
 });

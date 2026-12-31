@@ -1,5 +1,6 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
+import { isCodexAccountModelRejection } from "./codex-account-model-access";
 import { readManagedQueue } from "./codex-quit-work";
 
 type Session = Pick<CodexAppServerSession, "request">;
@@ -19,6 +20,7 @@ type CodexHostQueueRecovery = CodexHostQueueOutcome | { outcome: "retired-unconf
 
 function explicitlyRejected(error: unknown): boolean {
   return (
+    !isCodexAccountModelRejection(error) &&
     error instanceof CodexAppServerError &&
     error.code !== undefined &&
     [-32600, -32601, -32602].includes(error.code)

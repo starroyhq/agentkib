@@ -14,18 +14,22 @@ export const CODEX_TURN_START_REJECTED = REMOTE_ERROR_CODES.codexTurnStartReject
 const isObject = (value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+export function codexTurnAccountModelRejected(error: unknown): boolean {
+  return (
+    isObject(error) &&
+    (codexAccountModelRejectionDetails(error) ||
+      codexAccountModelRejectionText(error.message) ||
+      codexAccountModelRejectionText(error.additionalDetails ?? error.additional_details))
+  );
+}
+
 /** The message, then the detail when that adds anything. */
 export function codexErrorText(error: unknown): string | null {
   if (!isObject(error)) return null;
+  if (codexTurnAccountModelRejected(error)) return REMOTE_ERROR_CODES.accountRestricted;
   const message = typeof error.message === "string" ? error.message.trim() : "";
   const raw = error.additionalDetails ?? error.additional_details;
   const detail = typeof raw === "string" ? raw.trim() : "";
-  if (
-    codexAccountModelRejectionDetails(error) ||
-    codexAccountModelRejectionText(message) ||
-    codexAccountModelRejectionText(detail)
-  )
-    return REMOTE_ERROR_CODES.accountRestricted;
   const text =
     detail && detail !== message ? (message ? `${message}\n${detail}` : detail) : message;
   return text || null;

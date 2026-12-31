@@ -8,6 +8,7 @@ import {
   type NoteQuitWorkReason,
 } from "../../sessions/quit-work-result";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
+import { isCodexAccountModelRejection } from "./codex-account-model-access";
 import { managedTurnMode, managedTurnSettings } from "./managed-policy";
 import { CodexRunnerAccountChanged } from "./codex-runner-credentials";
 import { CODEX_AUTH_UNAVAILABLE, type CodexAccountStartupProbe } from "./codex-send-auth";
@@ -95,14 +96,21 @@ export async function dispatchCodexQuitContinuation(
   assertDispatchable: () => void,
   assertSameTarget: () => void,
   auth: (startupProbe?: CodexAccountStartupProbe) => Promise<void>,
+  beforeTurnStart: () => void,
+  noteQueueWrite: () => void,
 ): Promise<unknown> {
   if (!queued) throw new CodexQuitQueueManual();
   await auth("quit-work");
-  if (!queued.length) return session.request("turn/start", params, claimDispatch);
+  if (!queued.length)
+    return session.request("turn/start", params, () => {
+      claimDispatch();
+      beforeTurnStart();
+    });
 
   const clientUserMessageId = params.clientUserMessageId;
   const queue = () => readManagedQueue(session, threadId, 100);
   const explicitlyRejected = (error: unknown) =>
+    !isCodexAccountModelRejection(error) &&
     error instanceof CodexAppServerError &&
     error.code !== undefined &&
     [-32600, -32601, -32602].includes(error.code);
@@ -113,7 +121,10 @@ export async function dispatchCodexQuitContinuation(
     added = await session.request(
       "thread/queue/add",
       { threadId, input: params.input, clientUserMessageId },
-      claimDispatch,
+      () => {
+        claimDispatch();
+        noteQueueWrite();
+      },
     );
   } catch (error) {
     if (explicitlyRejected(error)) throw new CodexQuitQueueManual();
@@ -180,11 +191,10 @@ export async function dispatchCodexQuitContinuation(
     return abandon(CODEX_AUTH_UNAVAILABLE);
   }
   try {
-    return await session.request(
-      "thread/queue/start",
-      { threadId, queuedSubmissionId: id },
-      assertDispatchable,
-    );
+    return await session.request("thread/queue/start", { threadId, queuedSubmissionId: id }, () => {
+      assertDispatchable();
+      beforeTurnStart();
+    });
   } catch (error) {
     if (error instanceof CodexRunnerAccountChanged) return abandon(CODEX_AUTH_UNAVAILABLE);
     if (explicitlyRejected(error)) return abandon();

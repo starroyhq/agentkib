@@ -6,6 +6,7 @@ import { readManagedRecord } from "../../managed-ledger";
 import { SCHEDULE_DISPATCH_REFUSED } from "../../schedule-rejection";
 import { managedRecordSchema } from "./managed-session-catalog";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
+import { isCodexAccountModelRejection } from "./codex-account-model-access";
 import type { ManagedRecord } from "./managed-records";
 import { persistIdleCodexRetirement } from "./idle-retirement";
 import { managedTurnSettings } from "./managed-policy";
@@ -378,6 +379,8 @@ export class CodexHostQueue {
     attempt,
     flush,
     currentRecord,
+    beforeTurnStart,
+    onModelRejection,
     onTurn,
     idle,
   }: {
@@ -394,6 +397,8 @@ export class CodexHostQueue {
     attempt: ReturnType<CodexUsageLimits["hostQueueAttempt"]>;
     flush: () => Promise<void>;
     currentRecord: () => ManagedRecord;
+    beforeTurnStart?: () => void;
+    onModelRejection?: () => void;
     onTurn: (turn: { id: string; status: unknown }) => void;
     idle: () => boolean;
   }) {
@@ -410,10 +415,29 @@ export class CodexHostQueue {
       if (state.lastTurnId === id || codexTurnMeta(turn)) state.settleTurnDispatch(requestId);
       return { accepted: true, controlOutcome: "accepted" };
     };
+    const requestTurn = async (...args: Parameters<CodexAppServerSession["request"]>) => {
+      const [method, , beforeWrite] = args;
+      let written = false;
+      try {
+        return await session.request(
+          args[0],
+          args[1],
+          () => {
+            beforeWrite?.();
+            if (method === "turn/start" || method === "thread/queue/start") beforeTurnStart?.();
+            written = true;
+          },
+          args[3],
+        );
+      } catch (error) {
+        if (written && isCodexAccountModelRejection(error)) onModelRejection?.();
+        throw error;
+      }
+    };
     if (!hasNativeQueue) {
       let response: unknown;
       try {
-        response = await session.request(
+        response = await requestTurn(
           "turn/start",
           {
             threadId: nativeId,
@@ -430,6 +454,7 @@ export class CodexHostQueue {
       } catch (error) {
         if (
           dispatched &&
+          !isCodexAccountModelRejection(error) &&
           error instanceof CodexAppServerError &&
           [-32600, -32601, -32602].includes(error.code ?? 0)
         )
@@ -451,6 +476,8 @@ export class CodexHostQueue {
     const guardedSession = {
       request: async (...args: Parameters<CodexAppServerSession["request"]>) => {
         if (args[0] === "thread/queue/start") await flush();
+        if (args[0] === "thread/queue/add" || args[0] === "thread/queue/start")
+          return requestTurn(...args);
         return session.request(...args);
       },
     };

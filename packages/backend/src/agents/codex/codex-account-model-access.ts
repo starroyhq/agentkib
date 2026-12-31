@@ -62,18 +62,51 @@ async function readScope(session: CodexAppServerSession): Promise<AccountScope> 
   }
 }
 
+type CatalogGeneration = { id: number; denied: Set<string> };
+
+/** A terminal notice can precede the reply that binds this dispatch to its turn. */
+export class CodexModelTurnObservation {
+  #turnId?: string;
+  #earlyCompletions = new Map<string, { rejected: boolean; succeeded: boolean }>();
+  finished = false;
+
+  constructor(
+    readonly block: () => void,
+    readonly confirm: () => void,
+  ) {}
+
+  accept(turnId: string) {
+    this.#turnId = turnId;
+    const completion = this.#earlyCompletions.get(turnId);
+    this.#earlyCompletions.clear();
+    if (completion) this.complete(turnId, completion);
+  }
+
+  complete(turnId: string, completion: { rejected: boolean; succeeded: boolean }) {
+    if (this.finished) return;
+    if (this.#turnId === turnId) {
+      this.finished = true;
+      if (completion.rejected) this.block();
+      else if (completion.succeeded) this.confirm();
+    } else if (this.#turnId === undefined) {
+      if (this.#earlyCompletions.size >= 8)
+        this.#earlyCompletions.delete(this.#earlyCompletions.keys().next().value!);
+      this.#earlyCompletions.set(turnId, completion);
+    }
+  }
+}
+
 /** Observations and explicit native denials are scoped to the current login and home. */
 export class CodexAccountModelCatalog {
-  #denied = new Map<string, Set<string>>();
-  #sessionDenials = new WeakMap<CodexAppServerSession, { key: string; models: Set<string> }>();
-  #catalogEpochs = new Map<string, number>();
+  #generations = new Map<string, CatalogGeneration>();
+  #sessions = new WeakMap<CodexAppServerSession, { key: string; generation: CatalogGeneration }>();
   #epoch = 0;
 
   accountChanged(session: CodexAppServerSession) {
-    const prior = this.#sessionDenials.get(session);
+    const prior = this.#sessions.get(session);
     if (!prior) return;
-    this.#sessionDenials.delete(session);
-    this.#catalogEpochs.delete(prior.key);
+    this.#sessions.delete(session);
+    if (this.#generations.get(prior.key) === prior.generation) this.#generations.delete(prior.key);
   }
 
   async observe(session: CodexAppServerSession, home: string) {
@@ -81,17 +114,26 @@ export class CodexAccountModelCatalog {
     const credentials = codexCredentialVersion(home);
     const access = await readScope(session);
     const key = JSON.stringify([home, credentials, access.scopeKey]);
-    let epoch = this.#catalogEpochs.get(key);
-    if (epoch === undefined) {
-      if (this.#catalogEpochs.size >= 128)
-        this.#catalogEpochs.delete(this.#catalogEpochs.keys().next().value!);
-      epoch = ++this.#epoch;
-      this.#catalogEpochs.set(key, epoch);
+    if (!session.connected || !sameAccount() || codexCredentialVersion(home) !== credentials)
+      throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+    const prior = this.#sessions.get(session);
+    if (prior && prior.key !== key) this.accountChanged(session);
+    let generation = this.#generations.get(key);
+    if (!generation) {
+      if (this.#generations.size >= 128)
+        this.#generations.delete(this.#generations.keys().next().value!);
+      generation = { id: ++this.#epoch, denied: new Set() };
+      this.#generations.set(key, generation);
     }
+    this.#sessions.set(session, { key, generation });
+    const isCurrentGeneration = () =>
+      access.verified &&
+      codexCredentialVersion(home) === credentials &&
+      this.#generations.get(key) === generation;
     const sameScope = () =>
       sameAccount() &&
       codexCredentialVersion(home) === credentials &&
-      this.#catalogEpochs.get(key) === epoch;
+      this.#generations.get(key) === generation;
     const assertScope = () => {
       if (!sameScope()) throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
     };
@@ -100,36 +142,33 @@ export class CodexAccountModelCatalog {
       assertScope();
     };
     assertCurrent();
-    let local = this.#sessionDenials.get(session);
-    if (local?.key !== key) {
-      local = { key, models: new Set() };
-      this.#sessionDenials.set(session, local);
-    }
+    const denied = generation.denied;
     const block = (model: string) => {
-      if (!session.connected || !sameScope()) return;
-      const denied = this.#denied.get(key) ?? new Set<string>();
-      for (const models of [local.models, denied]) {
-        if (models.size >= 128) models.delete(models.values().next().value!);
-        models.add(model);
-      }
-      if (!this.#denied.has(key) && this.#denied.size >= 64)
-        this.#denied.delete(this.#denied.keys().next().value!);
-      this.#denied.set(key, denied);
+      if (!session.connected || !sameScope() || denied.has(model)) return false;
+      if (denied.size >= 128) denied.delete(denied.values().next().value!);
+      denied.add(model);
+      return true;
     };
-    const reason = (model: string, models: ManagedModelOption[], complete: boolean) => {
+    const reason = (
+      model: string,
+      models: ManagedModelOption[],
+      complete: boolean,
+      inherited?: () => boolean,
+    ) => {
       if (!access.verified) return "model-unverified" as const;
-      if (local.models.has(model) || this.#denied.get(key)?.has(model))
-        return REMOTE_ERROR_CODES.accountRestricted;
+      if (denied.has(model)) return REMOTE_ERROR_CODES.accountRestricted;
+      if (inherited?.()) return;
       if (!models.some(({ id }) => id === model))
-        return complete ? REMOTE_ERROR_CODES.accountRestricted : ("model-unverified" as const);
+        return complete ? ("model-not-offered" as const) : REMOTE_ERROR_CODES.modelUnverified;
     };
     const selection = (
       model: string | null | undefined,
       models: ManagedModelOption[],
       complete: boolean,
+      inherited?: () => boolean,
     ): ModelAvailability => {
       const unavailable = model
-        ? reason(model, models, complete)
+        ? reason(model, models, complete, inherited)
         : REMOTE_ERROR_CODES.modelUnverified;
       return unavailable
         ? { available: false, reason: unavailable }
@@ -139,21 +178,24 @@ export class CodexAccountModelCatalog {
       models.map((model) => {
         const unavailable = !access.verified
           ? REMOTE_ERROR_CODES.modelUnverified
-          : local.models.has(model.id) || this.#denied.get(key)?.has(model.id)
+          : denied.has(model.id)
             ? REMOTE_ERROR_CODES.accountRestricted
             : undefined;
-        return unavailable
-          ? {
-              ...model,
-              isDefault: false,
-              availability: { available: false as const, reason: unavailable },
-            }
-          : model;
+        return {
+          ...model,
+          isDefault: false,
+          availability: unavailable
+            ? { available: false as const, reason: unavailable }
+            : { available: true as const, verification: "on-use" as const },
+        };
       });
     const recheck = async () => {
       const after = await readScope(session);
-      if (after.scopeKey !== access.scopeKey) throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
       assertCurrent();
+      if (after.scopeKey !== access.scopeKey) {
+        this.accountChanged(session);
+        throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+      }
     };
     const readModels = async () => {
       try {
@@ -168,7 +210,9 @@ export class CodexAccountModelCatalog {
     };
     return {
       access,
-      catalogGeneration: epoch,
+      catalogGeneration: generation.id,
+      isCurrentGeneration,
+      generation,
       assertScope,
       assertCurrent,
       block,
@@ -181,19 +225,37 @@ export class CodexAccountModelCatalog {
 
   async read(session: CodexAppServerSession, home: string) {
     const observation = await this.observe(session, home);
-    const { models: offered, complete } = await observation.readModels();
+    const { models: offered, complete } = await observation
+      .readModels()
+      .catch(() => ({ models: [], complete: false }));
     await observation.recheck();
     const models = observation.project(offered);
-    const selection = (model: string | null | undefined) =>
-      observation.selection(model, offered, complete);
-    const requireModel = (model: string) => {
+    const selection = (model: string | null | undefined, inherited?: () => boolean) =>
+      observation.selection(model, offered, complete, inherited);
+    const requireModel = (model: string, inherited?: () => boolean) => {
       observation.assertCurrent();
-      const availability = selection(model);
-      if (!availability.available) throw new Error(availability.reason);
+      const availability = selection(model, inherited);
+      if (!availability.available)
+        throw new Error(
+          availability.reason === "model-not-offered"
+            ? inherited
+              ? REMOTE_ERROR_CODES.modelUnverified
+              : "unsupported-model"
+            : availability.reason,
+        );
     };
-    return { ...observation, models, requireModel, selection };
+    const carryProof = (proof: CodexModelExecutionProof | undefined, model: string) => () =>
+      observation.access.cacheable &&
+      proof?.model === model &&
+      proof.generation === observation.generation &&
+      observation.isCurrentGeneration();
+    const proveModel = (model: string): CodexModelExecutionProof | undefined =>
+      observation.isCurrentGeneration() ? { model, generation: observation.generation } : undefined;
+    return { ...observation, models, carryProof, proveModel, requireModel, selection };
   }
 }
+
+export type CodexModelExecutionProof = { model: string; generation: CatalogGeneration };
 
 export function codexAccountModelRejectionDetails(value: unknown): boolean {
   const data = record(value);

@@ -77,6 +77,13 @@ input.on('line', (line) => {
       // Close after recording the actual received native frame, before any ack.
       const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
       if (mode === 'disconnect') process.exit(0);
+      if (mode === 'terminal-restrict' || mode === 'terminal-busy') {
+        const turn = { id: '01900000-0000-7000-8000-000000000002', status: 'inProgress', items: [] };
+        frame({ method: 'turn/started', params: { threadId: id, turn } });
+        frame({ id: request.id, result: { turn } });
+        frame({ method: 'turn/completed', params: { threadId: id, turn: { ...turn, status: 'failed', error: { message: mode === 'terminal-restrict' ? 'private-fixture@example.invalid model_not_in_accessible_catalog' : 'server_busy', codexErrorInfo: null, additionalDetails: null } } } });
+        return;
+      }
       if (mode === 'restrict' || mode === 'restrict-after-start') {
         if (mode === 'restrict-after-start') frame({ method: 'turn/started', params: { threadId: id, turn: { id: '01900000-0000-7000-8000-000000000001', status: 'inProgress', items: [] } } });
         frame({ id: request.id, error: { code: 400, message: 'private-fixture@example.invalid', data: { error: { code: 'model_not_found', subreason: 'model_not_in_accessible_catalog' } } } });
@@ -363,6 +370,9 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
     disconnect: () => fs.writeFile(modeFile, "disconnect"),
     restrictModel: (afterStart: boolean) =>
       fs.writeFile(modeFile, afterStart ? "restrict-after-start" : "restrict"),
+    failAcceptedTurn: (restricted: boolean) =>
+      fs.writeFile(modeFile, restricted ? "terminal-restrict" : "terminal-busy"),
+    respond: () => fs.writeFile(modeFile, "respond"),
     restart: async () => {
       await router.stop();
       await start();
@@ -371,6 +381,51 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
 }
 
 describe("history references through the real Backend and native protocol", () => {
+  it.each([true, false])(
+    "updates model options only for a catalog rejection on an accepted turn (%s)",
+    async (restricted) => {
+      const f = await fixture();
+      await f.failAcceptedTurn(restricted);
+      const request = await f.input("Keep the original receipt");
+      expect(await f.local("/send", request)).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      await vi.waitFor(async () => expect(await f.live()).toMatchObject({ status: "idle" }));
+      expect(await f.receipt(request.requestId)).toMatchObject({ body: { status: "accepted" } });
+      const options = await f.local("/managed/options");
+      expect(options).toMatchObject({
+        status: 200,
+        body: {
+          defaults: { model: null },
+          models: [
+            {
+              id: "offline-model",
+              availability: restricted
+                ? { available: false, reason: "account-restricted" }
+                : { available: true, verification: "on-use" },
+            },
+          ],
+        },
+      });
+      if (restricted)
+        expect(options).toMatchObject({
+          body: {
+            models: [
+              {
+                id: "offline-model",
+                availability: { available: false, reason: "account-restricted" },
+              },
+            ],
+          },
+        });
+      await f.respond();
+      expect(await f.local("/send", await f.input("A separate request"))).toMatchObject({
+        status: restricted ? 409 : 200,
+      });
+      expect(await f.mutationFrames()).toHaveLength(restricted ? 1 : 2);
+    },
+  );
   it.each([false, true])(
     "preserves the public account refusal phase after native start=%s",
     async (afterStart) => {

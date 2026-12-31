@@ -1469,6 +1469,41 @@ describe("Web NewSessionComposer", () => {
     expect(takeNewSessionDraft("unconfirmed-session")).toBeUndefined();
   });
 
+  it("does not prefill a Codex candidate whose account access is checked on use", async () => {
+    const { client } = setup({
+      codexOptions: {
+        ...options.codex,
+        models: [
+          {
+            id: "candidate-a",
+            isDefault: true,
+            availability: { available: true, verification: "on-use" },
+          },
+          { id: "candidate-b", availability: { available: true, verification: "on-use" } },
+          { id: "denied", availability: { available: false, reason: "account-restricted" } },
+        ],
+        defaults: { model: "candidate-a", effort: "medium" },
+      },
+    });
+    const user = userEvent.setup();
+    expect(
+      screen.queryByRole("button", { name: /select model: candidate-a/i }),
+    ).not.toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: /select model/i }));
+    const candidate = await screen.findByRole("button", {
+      name: /candidate-b.*account access checked on use/i,
+    });
+    expect(screen.getByRole("button", { name: "denied" })).toBeDisabled();
+    await user.click(candidate);
+    expect(client.managedAction).not.toHaveBeenCalled();
+    await write("Use the model I chose");
+    await user.click(send());
+    expect(client.managedAction).toHaveBeenCalledWith(
+      "create",
+      expect.objectContaining({ model: "candidate-b" }),
+    );
+  });
+
   it("disables the fixed permission slot when a host explicitly does not support it", async () => {
     const provider = sessionProviderCapabilities("codex")!;
     const { client } = setup({

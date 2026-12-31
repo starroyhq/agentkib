@@ -1225,7 +1225,7 @@ it("preserves a released Worker's model and does not send when the account catal
   expect(outcome).toMatchObject({
     accepted: false,
     controlOutcome: "not-dispatched",
-    reason: "account-restricted",
+    reason: "model-unverified",
     operation: "send",
     requestId: expect.any(String),
   });

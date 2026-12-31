@@ -757,9 +757,13 @@ export function ComposerModelPicker({
                           <Button
                             type="button"
                             variant="ghost"
-                            className="h-9 w-full justify-between gap-3 rounded-lg px-2 text-left font-normal"
+                            className="min-h-9 w-full justify-between gap-3 rounded-lg px-2 text-left font-normal"
                             aria-pressed={model?.id === item.id}
-                            disabled={!writable || !settings.writable.model?.available}
+                            disabled={
+                              !writable ||
+                              !settings.writable.model?.available ||
+                              item.availability?.available === false
+                            }
                             onClick={() => {
                               if (
                                 !nativeVariants ||
@@ -816,7 +820,15 @@ export function ComposerModelPicker({
                               });
                             }}
                           >
-                            <span className="truncate">{modelName(item.id, item)}</span>
+                            <span className="min-w-0">
+                              <span className="block truncate">{modelName(item.id, item)}</span>
+                              {item.availability?.available === true &&
+                                item.availability.verification === "on-use" && (
+                                  <span className="block text-xs text-muted-foreground">
+                                    {copy.accountCheckOnUse}
+                                  </span>
+                                )}
+                            </span>
                             {model?.id === item.id && (
                               <Check className="size-4 text-muted-foreground" aria-hidden="true" />
                             )}

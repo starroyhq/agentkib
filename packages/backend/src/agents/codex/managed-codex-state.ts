@@ -6,7 +6,12 @@ import { createContextUsageGeneration, projectContextUsage } from "../../context
 import { type ToolContext } from "../../conversation-tools";
 import { compactionBoundaryEvent } from "../../session-compaction-boundary";
 import { TurnSummaryProjection } from "../../session-turn-summary";
-import { CODEX_TURN_START_REJECTED, codexErrorText, codexTurnErrorEvent } from "./codex-turn-error";
+import {
+  CODEX_TURN_START_REJECTED,
+  codexErrorText,
+  codexTurnAccountModelRejected,
+  codexTurnErrorEvent,
+} from "./codex-turn-error";
 import { codexTurnEndEvent, codexTurnMeta } from "./codex-turn-end";
 import type { UsageLimitView } from "../../usage-limit";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
@@ -42,6 +47,7 @@ export type AppliedCodexEvent = {
   publishState?: true;
   reply?: ServerRequestReply;
   turnReply?: string;
+  accountModelRejected?: true;
 };
 
 /**
@@ -96,7 +102,7 @@ export class ManagedCodexState {
   #retry: CodexApiRetry | null = null;
   #turnStartError: string | null = null;
   /** The final `error` of the running turn, for a completion that carries none itself. */
-  #turnError: { turnId: string; text: string } | null = null;
+  #turnError: { turnId: string; text: string; accountModelRejected: boolean } | null = null;
   /** The last completed turn met the account's usage limit (`codexErrorInfo` 0.167.0). */
   #limitedTurn: { turnId: string; message: string } | null = null;
   /** The running turn's final `error` said so, for a completion that does not repeat it. */
@@ -396,7 +402,7 @@ export class ManagedCodexState {
         this.#items.clear();
         this.#workerCommands = undefined;
         this.#retry = null;
-        const reported = this.#turnError?.turnId === id ? this.#turnError.text : null;
+        const reported = this.#turnError?.turnId === id ? this.#turnError : null;
         this.#turnError = null;
         // Each completion decides from its own turn: its error, or the final `error` before it.
         const turnError = isObject(params.turn.error) ? params.turn.error : null;
@@ -404,7 +410,7 @@ export class ManagedCodexState {
         this.#errorLimit = null;
         this.#limitedTurn =
           turnError?.codexErrorInfo === "usageLimitExceeded"
-            ? { turnId: id, message: codexErrorText(turnError) || reported || "" }
+            ? { turnId: id, message: codexErrorText(turnError) || reported?.text || "" }
             : fromError;
         // The native turn reports its duration; history readers attach the same
         // value to the turn's last item, so the live row carries it too.
@@ -425,7 +431,13 @@ export class ManagedCodexState {
           ...(reply?.turn_id === id && isAgentReply(reply) ? { turnReply: reply.content } : {}),
         };
         // A failed turn ends with the CLI's own error text, which the rollout keeps as well.
-        const failure = turnErrorEvent(params.turn, reported);
+        const failure = turnErrorEvent(params.turn, reported?.text ?? null);
+        if (
+          failure &&
+          (codexTurnAccountModelRejected(turnError) ||
+            (!codexErrorText(turnError) && reported?.accountModelRejected))
+        )
+          completion.accountModelRejected = true;
         if (failure) completion.event = meta ? { ...failure, turn_meta: meta } : failure;
         else if (meta)
           completion.event =
@@ -445,7 +457,12 @@ export class ManagedCodexState {
           return this.#changed(false, true);
         }
         const text = codexErrorText(params.error);
-        if (text) this.#turnError = { turnId: this.#turn, text };
+        if (text)
+          this.#turnError = {
+            turnId: this.#turn,
+            text,
+            accountModelRejected: codexTurnAccountModelRejected(params.error),
+          };
         if (params.error.codexErrorInfo === "usageLimitExceeded")
           this.#errorLimit = { turnId: this.#turn, message: text ?? "" };
         if (this.#retry === null) return { changed: false };

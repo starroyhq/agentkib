@@ -17,14 +17,17 @@ export function newSessionModelSettings(
 ): SessionSettings | undefined {
   if (!options?.available || !options.models?.length) return undefined;
   const reported = options.defaults?.model;
-  const defaultModel = reported
+  const candidate = reported
     ? (options.models.find((item) => item.id === reported) ??
       options.models.find((item) => item.resolvedModel === reported))
     : options.models.find((item) => item.isDefault);
+  const evidence = options.defaults?.modelAvailability ?? candidate?.availability;
+  const permitsDefault =
+    evidence === undefined || (evidence.available && evidence.verification === "prechecked");
   const defaults = {
-    modelId: defaultModel?.id ?? reported ?? undefined,
-    effort: options.defaults?.effort ?? undefined,
-    serviceTierId: options.defaults?.serviceTierId ?? undefined,
+    modelId: permitsDefault ? (candidate?.id ?? reported ?? undefined) : undefined,
+    effort: permitsDefault ? (options.defaults?.effort ?? undefined) : undefined,
+    serviceTierId: permitsDefault ? (options.defaults?.serviceTierId ?? undefined) : undefined,
   };
   const serviceTiers = provider?.create.serviceTiers ? (options.serviceTiers ?? []) : [];
   return {
@@ -52,6 +55,8 @@ export function newSessionModelSettings(
         defaultEffort: item.defaultEffort,
         serviceTierIds: provider?.create.serviceTiers ? (item.serviceTierIds ?? []) : [],
         variants: item.variants,
+        availability: item.availability,
+        blockedSelections: item.blockedSelections,
         maxContextTokens: item.maxContextTokens,
       })),
       policies: [],
@@ -134,7 +139,7 @@ export function useNewSessionModel({
     }
 
     const nextModel = update.model ? models.find((item) => item.id === update.model) : current;
-    if (!nextModel) return false;
+    if (!nextModel || nextModel.availability?.available === false) return false;
     if (provider?.models.selection === "variants" && update.model !== undefined) {
       setDraft({ scope, model: nextModel.id, effort: "" });
       return true;

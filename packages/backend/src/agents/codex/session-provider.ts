@@ -287,6 +287,8 @@ import {
 } from "./codex-managed-models";
 import {
   CodexAccountModelCatalog,
+  CodexModelTurnObservation,
+  type CodexModelExecutionProof,
   isCodexAccountModelRejection,
 } from "./codex-account-model-access";
 import type { LaneObserver } from "../../sessions/lane-observer";
@@ -480,6 +482,7 @@ type ManagedRunner = {
    */
   written?: boolean;
   confirmedTurnPolicy?: { turnId: string; policyId: CodexPolicyId };
+  modelDispatch?: CodexModelTurnObservation;
 };
 
 type CodexExecutor = SessionProviders["codex"];
@@ -576,6 +579,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   #settingsCatalogNotifications = new Map<string, object>();
   #settingsCatalogScopes = new Set<string>();
   #accountModels = new CodexAccountModelCatalog();
+  #executedModels = new Map<string, CodexModelExecutionProof>();
   #settingsCatalogReads = new CodexCatalogCache<
     CodexSettingsCatalog & {
       assertScope: () => void;
@@ -829,6 +833,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const selected = runner.state.record as ManagedRecord;
     const settings = stableJson(managedTurnSettings(selected, cwd));
     let assertModelAccount: (() => void) | undefined;
+    let modelDispatch: ManagedRunner["modelDispatch"];
     const guard = () => {
       blocked();
       const current = readCodexHostQueueRecord(this.host.dataDir, id);
@@ -866,7 +871,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const model = selected.model;
     if (model) {
       const catalog = await this.#accountModels.read(session, home);
-      assertModelAccount = () => catalog.requireModel(model);
+      const inherited = catalog.carryProof(this.#executedModels.get(id), model);
+      assertModelAccount = () => catalog.requireModel(model, inherited);
+      modelDispatch = this.#observeCodexModelTurn(id, model, catalog);
     }
     await runner.bridge.flush();
     guard();
@@ -884,7 +891,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       attempt: this.#usageLimits.hostQueueAttempt(request, restricted, beforeAdd),
       flush: () => runner.bridge.flush(),
       currentRecord: () => runner.state.record as ManagedRecord,
+      beforeTurnStart: () => {
+        runner.modelDispatch = modelDispatch;
+      },
+      onModelRejection: () => modelDispatch?.block(),
       onTurn: (turn) => {
+        this.#acceptCodexModelTurn(runner, modelDispatch, turn.id);
         const activity = runner.bridge.acceptStartedTurn(turn);
         this.#hostQueue.serial.observeTaskStart(id, request.requestId, (origin, itemId) =>
           notifyCodexTaskStart(this.host, id, origin, turn.id, itemId),
@@ -894,6 +906,39 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       },
       idle: () => runner.state.status === "idle",
     });
+  }
+
+  #blockCodexModel(id: string, block: () => boolean) {
+    if (block()) this.host.publishConversationEvent?.(id, "invalidate", { domains: ["settings"] });
+  }
+
+  #observeCodexModelTurn(
+    id: string,
+    model: string,
+    catalog: Awaited<ReturnType<CodexAccountModelCatalog["read"]>>,
+  ) {
+    return new CodexModelTurnObservation(
+      () => this.#blockCodexModel(id, () => catalog.block(model)),
+      () => this.#rememberCodexModelExecution(id, catalog.proveModel(model)),
+    );
+  }
+
+  #rememberCodexModelExecution(id: string, proof: CodexModelExecutionProof | undefined) {
+    if (!proof) return;
+    this.#executedModels.delete(id);
+    if (this.#executedModels.size >= 256)
+      this.#executedModels.delete(this.#executedModels.keys().next().value!);
+    this.#executedModels.set(id, proof);
+  }
+
+  #acceptCodexModelTurn(
+    runner: ManagedRunner,
+    observation: CodexModelTurnObservation | undefined,
+    turnId: string,
+  ) {
+    if (!observation || runner.modelDispatch !== observation) return;
+    observation.accept(turnId);
+    if (observation.finished) runner.modelDispatch = undefined;
   }
 
   async #recoverHostQueue(id: string, requestId: string) {
@@ -1977,7 +2022,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         home,
       );
       const defaultModel = models.find(
-        (model) => model.isDefault && model.availability?.available !== false,
+        (model) =>
+          model.isDefault &&
+          model.availability?.available === true &&
+          model.availability.verification === "prechecked",
       );
       const serviceTiers = new Map(
         models.flatMap((model) =>
@@ -3205,7 +3253,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       throw new Error("session-workspace-mismatch");
     this.#assertManagedHome(record);
     this.#managedCwd(record);
-    const { models, assertCurrent, selection } = await this.#accountModels.read(
+    const { models, assertCurrent, selection, carryProof } = await this.#accountModels.read(
       runner.session,
       record.home,
     );
@@ -3256,7 +3304,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         },
       },
       models,
-      nextTurnModelAvailability: selection(record.model),
+      nextTurnModelAvailability: selection(
+        record.model,
+        record.model ? carryProof(this.#executedModels.get(record.id), record.model) : undefined,
+      ),
       collaborationModes,
       policies: managedPolicyCatalog(),
       sessionId: record.id,
@@ -3326,7 +3377,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (resident?.session.connected && !resident.retiring) {
         resident.credentials.assertCurrent();
         const record = resident.state.record as ManagedRecord;
-        const { models, assertCurrent, selection } = await this.#accountModels.read(
+        const { models, assertCurrent, selection, carryProof } = await this.#accountModels.read(
           resident.session,
           record.home,
         );
@@ -3336,7 +3387,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         resident.credentials.assertCurrent();
         return {
           ...projectWorkerModelCatalog(models),
-          nextTurnModelAvailability: selection(record.model),
+          nextTurnModelAvailability: selection(
+            record.model,
+            record.model
+              ? carryProof(this.#executedModels.get(record.id), record.model)
+              : undefined,
+          ),
         };
       }
       const stored = readManagedRecord(this.host.dataDir, sessionId);
@@ -3928,7 +3984,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             ? defaults?.id
             : (request.model ?? record.model ?? defaults?.id);
           const availability = selection(selected);
-          if (selected && !availability.available) throw new Error(availability.reason);
+          if (selected && !availability.available)
+            throw new Error(
+              availability.reason === "model-not-offered"
+                ? "unsupported-model"
+                : availability.reason,
+            );
           const withDefaults = {
             default_model: defaults?.id ?? null,
             default_effort: defaults?.defaultEffort ?? null,
@@ -4410,7 +4471,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       let localMutation: Partial<ReturnType<typeof codexSettingsMutation>> | undefined;
       let assertSettingsAccount: (() => void) | undefined;
       let assertTurnModelAccount: (() => void) | undefined;
-      let blockTurnModel: (() => void) | undefined;
+      let modelDispatch: ManagedRunner["modelDispatch"];
+      let quitQueueWritten = false;
       if (request.operation === "send") {
         if (snapshot.status !== "idle" || snapshot.sendEnabled !== true)
           throw new Error("session-busy");
@@ -4789,6 +4851,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         );
         return result;
       } else {
+        const noteModelDispatch = () => {
+          dispatchRunner.modelDispatch = modelDispatch;
+        };
         try {
           const session = runner.session;
           const verify = (startupProbe?: CodexAccountStartupProbe) =>
@@ -4811,9 +4876,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           const model = record.model;
           if (method === "turn/start" && model) {
             const catalog = await this.#accountModels.read(session, record.home);
-            catalog.requireModel(model);
-            assertTurnModelAccount = () => catalog.requireModel(model);
-            blockTurnModel = () => catalog.block(model);
+            const inherited = catalog.carryProof(this.#executedModels.get(record.id), model);
+            catalog.requireModel(model, inherited);
+            assertTurnModelAccount = () => catalog.requireModel(model, inherited);
+            modelDispatch = this.#observeCodexModelTurn(record.id, model, catalog);
           }
           response =
             quitResume && method === "turn/start" && isObject(params)
@@ -4826,15 +4892,27 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   assertDispatchable,
                   assertSameTarget,
                   verify,
+                  () => {
+                    assertTurnModelAccount?.();
+                    noteModelDispatch();
+                  },
+                  () => {
+                    quitQueueWritten = true;
+                  },
                 )
               : await runner.session.request(
                   method,
                   params,
-                  beforeDispatch,
+                  () => {
+                    beforeDispatch();
+                    if (method === "turn/start") noteModelDispatch();
+                  },
                   workerRestart ? 4_000 : undefined,
                 );
         } catch (error) {
           const accountRestricted = method === "turn/start" && isCodexAccountModelRejection(error);
+          if (modelDispatch && runner.modelDispatch === modelDispatch)
+            runner.modelDispatch = undefined;
           if (
             !accountRestricted &&
             (error instanceof CodexQuitQueueManual ||
@@ -4852,13 +4930,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             throw error;
           await runner.bridge.flush();
           const live = runner.state.snapshot(this.host.runtimeBootId, true);
-          if (accountRestricted) {
-            blockTurnModel?.();
-            this.host.publishConversationEvent?.(request.sessionId, "invalidate", {
-              domains: ["settings"],
-            });
-          }
+          if (accountRestricted) modelDispatch?.block();
           if (
+            quitQueueWritten ||
             !runner.session.connected ||
             runner.state.turnsStarted !== turnsBefore ||
             live.status !== "idle" ||
@@ -5000,6 +5074,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           response.turn.status !== "inProgress"
         )
           throw new Error("unconfirmed-turn");
+        this.#acceptCodexModelTurn(runner, modelDispatch, response.turn.id);
         const activity = runner.bridge.acceptStartedTurn(response.turn, request.expectedRevision);
         const selectedPolicy = record.policy_id ?? "workspace-write-on-request";
         if (runner.state.lastTurnId === response.turn.id && isCodexPolicyId(selectedPolicy))
@@ -5982,6 +6057,22 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           const managed = current.record as ManagedRecord;
           const item = result.event && this.#managedHistory.liveItem(managed, result.event);
           const turn = method === "turn/completed" && isObject(params.turn) ? params.turn : null;
+          const modelDispatch = startingRunner?.modelDispatch;
+          if (
+            startingRunner &&
+            modelDispatch &&
+            typeof turn?.id === "string" &&
+            params.threadId === current.nativeId
+          ) {
+            modelDispatch.complete(turn.id, {
+              rejected: result.accountModelRejected === true,
+              succeeded:
+                turn.status === "completed" &&
+                turn.error == null &&
+                result.event?.cli_output !== true,
+            });
+            if (modelDispatch.finished) startingRunner.modelDispatch = undefined;
+          }
           const quitInterrupted =
             turn?.status === "interrupted" && this.#quitInterruptions.get(record.id) === turn.id;
           const terminal = typeof turn?.id === "string" && !quitInterrupted ? turn : null;
@@ -6142,12 +6233,17 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           const catalog = await this.#accountModels.read(session, home);
           models = catalog.models;
           if (requestedModel) {
-            catalog.requireModel(requestedModel);
-            assertModelAccount = () => catalog.requireModel(requestedModel);
+            const inherited =
+              validateModelChoice || stagedModelSettings
+                ? undefined
+                : catalog.carryProof(this.#executedModels.get(record.id), requestedModel);
+            catalog.requireModel(requestedModel, inherited);
+            assertModelAccount = () => catalog.requireModel(requestedModel, inherited);
             blockModel = () => catalog.block(requestedModel);
           } else assertModelAccount = catalog.assertCurrent;
         } else {
-          models = projectManagedModels(await session.request("model/list", { limit: 100 }));
+          const listed = projectManagedModels(await session.request("model/list", { limit: 100 }));
+          models = listed.map((model) => ({ ...model, isDefault: false }));
         }
       } catch (error) {
         if (verifyModel || !session.connected) throw error;

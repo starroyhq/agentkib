@@ -3892,7 +3892,7 @@ describe("a Codex Project Agent's thread", () => {
     expect(await call("worker_settings")).toMatchObject({
       settings: {
         model: { id: "model-a" },
-        nextTurnModelAvailability: { available: false, reason: "account-restricted" },
+        nextTurnModelAvailability: { available: false, reason: "model-not-offered" },
       },
       options: { models: [{ id: "model-b" }] },
     });
@@ -5845,8 +5845,14 @@ describe("Codex Plan mode", () => {
       );
       const observe = () => f.web.workerSettingsObservation(f.summary.id, "codex", "worker");
       expect(await f.web.sessionProviderOptions("codex")).toMatchObject({
-        models: [{ id: "model-a" }],
-        defaults: { model: "model-a" },
+        models: [
+          {
+            id: "model-a",
+            isDefault: false,
+            availability: { available: true, verification: "on-use" },
+          },
+        ],
+        defaults: { model: null, effort: null, serviceTier: null },
       });
       expect(await settingsState(f)).toMatchObject({ models: [{ id: "model-a" }] });
       if (location === "resident")
@@ -5867,7 +5873,7 @@ describe("Codex Plan mode", () => {
       expect(refusal).toMatchObject({
         accepted: false,
         controlOutcome: "not-dispatched",
-        reason: "account-restricted",
+        reason: "unsupported-model",
       });
       expect(readManagedRecord(f.root, f.summary.id)).toEqual(before);
       if (location === "resident") {
@@ -5875,7 +5881,7 @@ describe("Codex Plan mode", () => {
         expect(await control(f, "send")).toMatchObject({
           accepted: false,
           controlOutcome: "not-dispatched",
-          reason: "account-restricted",
+          reason: "model-unverified",
         });
         expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(starts);
       }
@@ -5899,7 +5905,7 @@ describe("Codex Plan mode", () => {
     expect(await create("model-a")).toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
-      reason: "account-restricted",
+      reason: "unsupported-model",
     });
     expect(f.methods).not.toContain("thread/start");
     expect(await create("model-b")).toMatchObject({ accepted: true });
@@ -5929,7 +5935,8 @@ describe("Codex Plan mode", () => {
       expect(result).toMatchObject({ available: false, reason: "session-retiring", models: [] });
     expect(f.methods.filter((method) => method === "model/list")).toHaveLength(1);
     expect(await f.web.sessionProviderOptions("codex")).toMatchObject({
-      defaults: { model: "model-b" },
+      models: [{ id: "model-b", availability: { available: true, verification: "on-use" } }],
+      defaults: { model: null },
     });
   });
 
@@ -5947,11 +5954,14 @@ describe("Codex Plan mode", () => {
     });
     expect(await settingsState(f)).toMatchObject({ models: [{ id: "model-a" }] });
     const options = () => f.web.sessionProviderOptions("codex");
-    expect(await options()).toMatchObject({ defaults: { model: "model-b" } });
-    expect(await options()).toMatchObject({ defaults: { model: "model-b" } });
+    expect(await options()).toMatchObject({
+      models: [{ id: "model-b" }],
+      defaults: { model: null },
+    });
+    expect(await options()).toMatchObject({ models: [{ id: "model-b" }] });
     expect(readCold).toHaveBeenCalledTimes(1);
     resident.emit("notification", { method: "account/updated", params: { reason: "unknown" } });
-    expect(await options()).toMatchObject({ defaults: { model: "model-b" } });
+    expect(await options()).toMatchObject({ models: [{ id: "model-b" }] });
     expect(readCold).toHaveBeenCalledTimes(1);
   });
 
@@ -5979,6 +5989,51 @@ describe("Codex Plan mode", () => {
       reason: "model-unverified",
     });
     expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+  });
+
+  it("carries a successfully executed model in the same account and never offers an unlisted model for a new choice", async () => {
+    const f = fixture();
+    let user = "account-a";
+    f.intercept((method) =>
+      method === "account/read" ? chatgptAccount(user, "workspace-a") : undefined,
+    );
+    expect(await f.send()).toMatchObject({ accepted: true });
+    const resident = f.servers.at(-1)!;
+    resident.complete();
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    f.setModels([listedCodexModel("model-b")]);
+    expect(await control(f, "settings", { model: "model-a" })).toMatchObject({
+      accepted: false,
+      reason: "unsupported-model",
+    });
+    expect(await control(f, "send")).toMatchObject({ accepted: true });
+    expect(f.requests.filter(({ method }) => method === "turn/start").at(-1)?.params).toMatchObject(
+      { model: "model-a" },
+    );
+    resident.complete();
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    user = "account-b";
+    expect(await control(f, "send")).toMatchObject({ accepted: false, reason: "model-unverified" });
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(2);
+  });
+
+  it("keeps an unlisted candidate on an incomplete page unverified", async () => {
+    const f = fixture();
+    f.intercept((method) =>
+      method === "model/list"
+        ? { data: [listedCodexModel("model-b")], nextCursor: "100" }
+        : undefined,
+    );
+    expect(
+      await f.web.sessionProviderCreate("codex", {
+        workspaceId: "workspace",
+        deviceId: "fixture",
+        requestId: randomUUID(),
+        policyId: "workspace-write-on-request",
+        model: "model-a",
+      }),
+    ).toMatchObject({ accepted: false, reason: "model-unverified" });
+    expect(f.methods).not.toContain("thread/start");
   });
 
   it("keeps the account refusal on replay and sends again only after explicit model selection", async () => {
@@ -6021,6 +6076,50 @@ describe("Codex Plan mode", () => {
     );
   });
 
+  it.each([true, false])(
+    "rechecks a returned account without reusing its previous model denial (notification %s)",
+    async (notify) => {
+      const f = fixture();
+      let account = "account-a";
+      f.intercept((method) =>
+        method === "account/read" ? chatgptAccount(account, "same-workspace") : undefined,
+      );
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const resident = f.servers.at(-1)!;
+      resident.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      f.setTurnFailure(
+        new CodexAppServerError({ code: 400, message: "model_not_in_accessible_catalog" }),
+      );
+      expect(await control(f, "send")).toMatchObject({ reason: "account-restricted" });
+      f.setTurnFailure(undefined);
+      const options = () => f.web.sessionProviderOptions("codex");
+      expect(await options()).toMatchObject({
+        models: [
+          { id: "model-a", availability: { available: false, reason: "account-restricted" } },
+        ],
+        defaults: { model: null },
+      });
+      for (const switched of ["account-b", "account-a"]) {
+        if (notify)
+          resident.emit("notification", {
+            method: "account/updated",
+            params: { reason: "unknown" },
+          });
+        account = switched;
+        expect(await settingsState(f)).toMatchObject({
+          models: [{ id: "model-a", availability: { available: true } }],
+        });
+        expect(await options()).toMatchObject({
+          models: [{ id: "model-a", availability: { available: true, verification: "on-use" } }],
+          defaults: { model: null },
+        });
+      }
+      expect(await control(f, "send")).toMatchObject({ accepted: true });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(3);
+    },
+  );
+
   it("refuses to resume a released session on a model missing from the new standard catalog", async () => {
     const f = fixture();
     expect(await f.send()).toMatchObject({ accepted: true });
@@ -6060,7 +6159,7 @@ describe("Codex Plan mode", () => {
     expect(await resume()).toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
-      reason: "account-restricted",
+      reason: "model-unverified",
     });
     expect(resumes()).toHaveLength(count);
     expect(readManagedRecord(f.root, f.summary.id)).toMatchObject({
@@ -7243,14 +7342,14 @@ describe("Codex fork model recovery", () => {
         accepted: false,
         controlOutcome: "not-dispatched",
       });
-      expect(explicit.reason ?? explicit.error).toBe("account-restricted");
+      expect(explicit.reason ?? explicit.error).toBe("unsupported-model");
       expect(f.methods).not.toContain("turn/start");
       expect(readUnknownManagedCommands(f.root, id)).toEqual([]);
       const requestId = randomUUID();
       expect(await action(f, id, "send", { requestId })).toMatchObject({
         accepted: false,
         controlOutcome: "not-dispatched",
-        reason: "account-restricted",
+        reason: "model-unverified",
       });
       expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
         found: true,
@@ -7296,7 +7395,7 @@ describe("Codex fork model recovery", () => {
   });
 
   it.each([
-    [{ model: "invented-model" }, "account-restricted"],
+    [{ model: "invented-model" }, "unsupported-model"],
     [{ model: "model-a", effort: "invented-effort" }, "unsupported-effort"],
   ] as const)("continues to validate explicit user settings %s", async (settings, error) => {
     const f = fixture();
@@ -7431,7 +7530,7 @@ describe("Codex fork model recovery", () => {
     ).toMatchObject({
       accepted: false,
       controlOutcome: "not-dispatched",
-      reason: "account-restricted",
+      reason: "unsupported-model",
     });
     expect(f.methods).not.toContain("thread/start");
     expect(f.methods).not.toContain("turn/start");
@@ -14237,6 +14336,77 @@ describe("a managed Codex turn that meets the usage limit", () => {
             ].includes(method),
           ),
       ).toBe(false);
+      const queue = await f.web.managedQueueList({
+        operation: "queue-list",
+        sessionId: row!.sessionId,
+      });
+      expect(queue.data).toMatchObject([{ id: row!.next!.itemId }]);
+    },
+  );
+
+  it.each([
+    ["native", true],
+    ["legacy", true],
+    ["native", false],
+    ["legacy", false],
+  ] as const)(
+    "updates the %s queue model default only for an explicit catalog refusal (%s)",
+    async (mode, restricted) => {
+      const f = fixture();
+      f.setServerUserAgent(`agentkib/${mode === "native" ? "0.167.0" : "0.147.0"}`);
+      if (mode === "legacy") f.withoutQueue();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      expect(
+        await f.send({ operation: "queue-add", text: "Retain the original queued input" }),
+      ).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      const [row] = await provider.ownerWaitScheduleList();
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId: row!.next!.itemId,
+        requestId: row!.next!.requestId,
+        deviceId: row!.next!.deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true });
+      const start = mode === "native" ? "thread/queue/start" : "turn/start";
+      f.intercept((method) =>
+        method === start
+          ? new CodexAppServerError({
+              code: 400,
+              message: restricted ? "model_not_in_accessible_catalog" : "server_busy",
+            })
+          : undefined,
+      );
+      const before = f.requests.length;
+      expect(
+        await provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+          restrictNativePolicy: true,
+        }),
+      ).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+      expect(f.requests.slice(before).filter(({ method }) => method === start)).toHaveLength(1);
+      expect(await f.web.sessionProviderOptions("codex")).toMatchObject({
+        defaults: { model: null },
+        models: [
+          {
+            id: "model-a",
+            availability: restricted
+              ? { available: false, reason: "account-restricted" }
+              : { available: true, verification: "on-use" },
+          },
+        ],
+      });
       const queue = await f.web.managedQueueList({
         operation: "queue-list",
         sessionId: row!.sessionId,

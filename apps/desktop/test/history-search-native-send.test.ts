@@ -91,7 +91,16 @@ input.on('line', (line) => {
       }
       result = { turn: { id: 'offline-turn', status: 'inProgress' } }; break;
     case 'turn/steer': result = { turnId: p.expectedTurnId }; break;
-    case 'thread/queue/add': result = { queuedSubmission: { id: 'offline-queued', clientUserMessageId: p.clientUserMessageId, input: p.input } }; break;
+    case 'thread/queue/add': {
+      const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
+      if (mode === 'queue-denied' || mode === 'queue-busy') {
+        frame({ id: request.id, error: { code: 400, message: 'synthetic queue refusal',
+          data: { error: { subreason: mode === 'queue-denied' ? 'model_not_in_accessible_catalog' : 'server_busy' } } } });
+        return;
+      }
+      result = { queuedSubmission: { id: 'offline-queued', clientUserMessageId: p.clientUserMessageId, input: p.input } };
+      break;
+    }
     case 'thread/queue/list': result = { data: [], nextCursor: null }; break;
     case 'turn/interrupt': result = {}; break;
     default: frame({ id: request.id, error: { code: -32601, message: 'unexpected-offline-method' } }); return;
@@ -372,6 +381,8 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
       fs.writeFile(modeFile, afterStart ? "restrict-after-start" : "restrict"),
     failAcceptedTurn: (restricted: boolean) =>
       fs.writeFile(modeFile, restricted ? "terminal-restrict" : "terminal-busy"),
+    failNativeAdd: (restricted: boolean) =>
+      fs.writeFile(modeFile, restricted ? "queue-denied" : "queue-busy"),
     respond: () => fs.writeFile(modeFile, "respond"),
     restart: async () => {
       await router.stop();
@@ -449,6 +460,45 @@ describe("history references through the real Backend and native protocol", () =
       );
     },
   );
+  it.each([true, false])(
+    "applies a direct native queue refusal across requests while keeping the first receipt unknown (%s)",
+    async (restricted) => {
+      const f = await fixture();
+      expect(await f.local("/send", await f.input("Open a turn first"))).toMatchObject({
+        status: 200,
+      });
+      await f.failNativeAdd(restricted);
+      const queued = await f.input("Preserve the original queue request");
+      expect(await f.local("/codex/queue-add", queued)).toMatchObject({
+        status: 502,
+        body: { error: "outcome_unknown" },
+      });
+      expect(await f.local("/codex/queue-add", queued)).toMatchObject({ status: 409 });
+      expect((await f.receipt(queued.requestId)).body).toMatchObject({ status: "unknown" });
+      expect(
+        (await f.mutationFrames()).filter(({ method }) => method === "thread/queue/add"),
+      ).toEqual([
+        expect.objectContaining({
+          params: expect.objectContaining({ clientUserMessageId: queued.requestId }),
+        }),
+      ]);
+      const options = await f.local("/managed/options?agent=codex");
+      expect(options).toMatchObject({
+        status: 200,
+        body: {
+          models: [
+            {
+              id: "offline-model",
+              availability: restricted
+                ? { available: false, reason: "account-restricted" }
+                : { available: true, verification: "on-use" },
+            },
+          ],
+        },
+      });
+    },
+  );
+
   it("waits for the managed native process to close before Runtime shutdown completes", async () => {
     const f = await fixture("codex", true);
     expect(await f.local("/send", await f.input())).toMatchObject({

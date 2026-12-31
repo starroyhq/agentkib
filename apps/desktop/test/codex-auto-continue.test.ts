@@ -81,7 +81,11 @@ import * as codexFollowerLocks from "../../../packages/backend/src/agents/codex/
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { CodexUsageLimits } from "../../../packages/backend/src/agents/codex/usage-limits";
 import { withPersonStop } from "../../../packages/backend/src/sessions/person-stop";
-import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import {
+  acceptNativeControlReceipt,
+  isPendingNativeReceipt,
+  readControlReceipt,
+} from "../../../packages/backend/src/control-receipt";
 import {
   claimManagedCommand,
   dispatchManagedCommand,
@@ -4333,10 +4337,17 @@ describe("Codex start probes", () => {
     async (method) => {
       const f = fixture();
       f.exitOn(method);
-      expect(await f.send()).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      const afterResume = method === "thread/queue/list";
+      expect(await f.send()).toMatchObject({
+        accepted: false,
+        controlOutcome: afterResume ? "unknown" : "not-dispatched",
+      });
       expect(f.methods).toContain(method);
+      expect(f.methods.filter((name) => name === "thread/resume")).toHaveLength(
+        Number(afterResume),
+      );
       expect(f.methods).not.toContain("turn/start");
-      expect(readUnknownManagedCommands(f.root, f.summary.id)).toEqual([]);
+      expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(Number(afterResume));
       expect(commandOperations(f.root, f.summary.id)).toEqual(["send"]);
     },
   );
@@ -5982,7 +5993,14 @@ describe("Codex Plan mode", () => {
   it.each(["send", "compact", "resume"] as const)(
     "r7 %s keeps the original attach outcome when native settings conflict",
     async (operation) => {
-      for (const difference of ["matching", "model", "effort", "tier"]) {
+      for (const difference of [
+        "matching",
+        "model",
+        "effort",
+        "tier",
+        "wrong-thread",
+        "missing-thread",
+      ]) {
         const f = fixture();
         const account = chatgptAccount("account-a");
         f.intercept((method) => (method === "account/read" ? account : undefined));
@@ -6000,6 +6018,10 @@ describe("Codex Plan mode", () => {
         f.setPolicyReply({
           reasoningEffort: "low",
           serviceTier: difference === "tier" ? null : "priority",
+          ...(difference === "wrong-thread" && {
+            thread: { id: forkId, cwd: f.workspace, status: { type: "idle" }, turns: [] },
+          }),
+          ...(difference === "missing-thread" && { thread: undefined }),
           collaborationMode: {
             mode: "default",
             settings: {
@@ -6056,6 +6078,250 @@ describe("Codex Plan mode", () => {
           });
           expect(frames()).toEqual(["thread/resume"]);
         }
+      }
+    },
+  );
+
+  it.each(["send", "compact"] as const)(
+    "r8 keeps an explicit native refusal separate from an unconfirmed %s attachment",
+    async (operation) => {
+      const f = fixture();
+      const denied = new CodexAppServerError({ code: -32602, message: "Invalid parameters" });
+      f.setFailure(denied);
+      const live = await f.live();
+      const requestId = randomUUID();
+      const request = {
+        operation,
+        sessionId: f.summary.id,
+        requestId,
+        deviceId: "fixture",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        ...(operation === "send" && { text: "Continue after checking the attachment" }),
+      };
+      const from = f.methods.length;
+      for (let i = 0; i < 2; i++)
+        expect(await f.web.managedControl(request)).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+        });
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: "not-dispatched",
+      });
+      expect(
+        f.methods
+          .slice(from)
+          .filter((method) =>
+            ["thread/resume", "turn/start", "thread/compact/start"].includes(method),
+          ),
+      ).toEqual(["thread/resume"]);
+    },
+  );
+
+  it.each([
+    "matching",
+    "model",
+    "effort",
+    "camel-effort",
+    "wrong-thread",
+    "partial-policy",
+    "late",
+    "restored",
+  ] as const)(
+    "r8 uses the latest native mode evidence for a current turn (%s)",
+    async (variant) => {
+      const f = fixture();
+      f.setModels([listedCodexModel("model-a"), listedCodexModel("model-b", false)]);
+      f.setPolicyReply({ reasoningEffort: "low" });
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const server = f.servers.at(-1)!;
+      const { native_settings } = readManagedRecord(f.root, f.summary.id)!;
+      const notify = (value: typeof variant) =>
+        server.emit("notification", {
+          method: "thread/settings/updated",
+          params: {
+            threadId: value === "wrong-thread" ? forkId : nativeId,
+            threadSettings: {
+              ...native_settings,
+              collaborationMode: {
+                mode: "default",
+                settings: {
+                  model: ["model", "late", "wrong-thread"].includes(value) ? "model-b" : "model-a",
+                  reasoning_effort: value === "effort" ? "high" : "low",
+                  ...(value === "camel-effort" && { reasoningEffort: "high" }),
+                },
+              },
+            },
+          },
+        });
+      if (variant === "late") {
+        f.beforeNativeDispatch((method) => {
+          if (method === "turn/steer") notify(variant);
+          return undefined;
+        });
+      } else if (variant === "restored") {
+        notify("model");
+        const off = f.methods.length;
+        await f.live();
+        expect(await f.send({ operation: "steer", turnId: "new-turn" })).toMatchObject({
+          reason: "model-unverified",
+        });
+        expect(f.methods.slice(off)).not.toContain("turn/steer");
+        notify("matching");
+      } else if (variant === "partial-policy") {
+        server.emit("notification", {
+          method: "thread/settings/updated",
+          params: { threadId: nativeId, threadSettings: { approvalPolicy: "on-request" } },
+        });
+      } else notify(variant);
+      const live = await f.live();
+      const from = f.methods.length;
+      const allowed = ["matching", "wrong-thread", "partial-policy", "restored"].includes(variant);
+      expect(await f.sendWithState(live, { operation: "steer", turnId: "new-turn" })).toMatchObject(
+        allowed
+          ? { accepted: true }
+          : { accepted: false, reason: "model-unverified", controlOutcome: "not-dispatched" },
+      );
+      expect(f.methods.slice(from).filter((method) => method === "turn/steer")).toHaveLength(
+        allowed ? 1 : 0,
+      );
+    },
+  );
+
+  it.each(["rejected", "other-turn", "early-rejected", "healthy"] as const)(
+    "r8 relates compaction completion to its own model use (%s)",
+    async (variant) => {
+      const f = fixture();
+      f.setModels([listedCodexModel("model-a")]);
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const server = f.servers.at(-1)!;
+      server.complete({ status: "failed" });
+      const denial = { status: "failed", error: { message: "model_not_in_accessible_catalog" } };
+      if (variant === "early-rejected")
+        f.intercept((method) => {
+          if (method !== "thread/compact/start") return undefined;
+          server.emit("notification", {
+            method: "turn/started",
+            params: { threadId: nativeId, turn: { id: "compact-turn", status: "inProgress" } },
+          });
+          server.complete({ id: "compact-turn", ...denial });
+          return {};
+        });
+      const from = f.methods.length;
+      expect(await f.send({ operation: "compact", text: undefined })).toMatchObject({
+        accepted: true,
+      });
+      expect(
+        f.methods.slice(from).filter((method) => method === "thread/compact/start"),
+      ).toHaveLength(1);
+      if (variant !== "early-rejected")
+        expect(await f.live()).toMatchObject({ status: "running", turnId: "compact-turn" });
+      if (variant === "other-turn") server.complete({ id: "other-turn", ...denial });
+      if (variant === "rejected") server.complete({ id: "compact-turn", ...denial });
+      if (variant === "healthy" || variant === "other-turn")
+        server.complete({ id: "compact-turn" });
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      const denied = variant === "rejected" || variant === "early-rejected";
+      const options = await f.web.sessionProviderOptions("codex");
+      expect(options.models[0]?.availability).toMatchObject(
+        denied
+          ? { available: false, reason: "account-restricted" }
+          : { available: true, verification: "on-use" },
+      );
+      const first = f.methods.length;
+      if (denied) {
+        expect(
+          await f.web.sessionProviderCreate("codex", {
+            workspaceId: "workspace",
+            policyId: "workspace-write-on-request",
+            model: "model-a",
+            requestId: randomUUID(),
+            deviceId: "fixture",
+          }),
+        ).toMatchObject({ accepted: false, reason: "account-restricted" });
+        expect(f.methods.slice(first)).not.toContain("thread/start");
+      } else {
+        f.setModels([listedCodexModel("model-b")]);
+        expect(await f.send()).toMatchObject({ accepted: false, reason: "model-unverified" });
+        expect(f.methods.slice(first)).not.toContain("turn/start");
+      }
+    },
+  );
+
+  it.each([
+    "queue-add",
+    "queue-update",
+    "goal-start",
+    "goal-update",
+    "goal-resume",
+    "goal-pause",
+  ] as const)(
+    "r8 checks the operative native combination for %s without fencing goal management",
+    async (action) => {
+      const f = fixture();
+      f.setModels([listedCodexModel("model-a"), listedCodexModel("model-b", false)]);
+      f.setPolicyReply({ reasoningEffort: "low" });
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const server = f.servers.at(-1)!;
+      const goal = {
+        objective: "Existing goal",
+        status: action === "goal-resume" ? "paused" : "active",
+      };
+      const queue = [{ id: "pending", input: [{ type: "text", text: "Queued draft" }] }];
+      f.intercept((method, params) => {
+        if (method === "thread/queue/list") return { data: queue, nextCursor: null };
+        if (method === "thread/queue/update") return { queuedSubmission: queue[0] };
+        if (method === "thread/goal/set") return { goal: { ...goal, ...params } };
+      });
+      const isGoal = action.startsWith("goal-");
+      if (isGoal) server.complete({ status: "failed" });
+      if (isGoal && action !== "goal-start")
+        server.emit("notification", {
+          method: "thread/goal/updated",
+          params: { threadId: nativeId, goal },
+        });
+      const current = readManagedRecord(f.root, f.summary.id)!.native_settings!;
+      const target = isGoal
+        ? "thread/goal/set"
+        : action === "queue-add"
+          ? "thread/queue/add"
+          : "thread/queue/update";
+      const request = {
+        operation: action === "goal-start" || action === "goal-update" ? "goal-set" : action,
+        ...(isGoal ? { text: undefined } : { queuedSubmissionId: "pending" }),
+        ...((action === "goal-start" || action === "goal-update") && {
+          goal: {
+            objective: "Explicit new objective",
+            intent: action === "goal-start" ? "start" : "update",
+          },
+        }),
+      };
+      for (const matching of [false, true]) {
+        server.emit("notification", {
+          method: "thread/settings/updated",
+          params: {
+            threadId: nativeId,
+            threadSettings: {
+              ...current,
+              collaborationMode: {
+                mode: "default",
+                settings: { model: matching ? "model-a" : "model-b", reasoning_effort: "low" },
+              },
+            },
+          },
+        });
+        const from = f.methods.length;
+        const accepted = matching || action === "goal-pause";
+        expect(await f.send(request)).toMatchObject(
+          accepted
+            ? { accepted: true }
+            : { accepted: false, reason: "model-unverified", controlOutcome: "not-dispatched" },
+        );
+        expect(f.methods.slice(from).filter((method) => method === target)).toHaveLength(
+          Number(accepted),
+        );
+        if (action === "goal-pause") break;
       }
     },
   );
@@ -6156,7 +6422,7 @@ describe("Codex Plan mode", () => {
   );
   async function control(
     f: ReturnType<typeof fixture>,
-    operation: "send" | "settings",
+    operation: "send" | "settings" | "compact",
     fields: Record<string, unknown> = {},
   ) {
     const state = await f.live();
@@ -6485,9 +6751,17 @@ describe("Codex Plan mode", () => {
     },
   );
 
-  it.each(["malformed before release", "malformed after release", "known account switch"])(
-    "keeps the last denial until a verified account change (%s)",
-    async (scenario) => {
+  it.each([
+    ["empty response", false],
+    ["empty response", true],
+    ["missing user", false],
+    ["missing user", true],
+    ["malformed route", false],
+    ["malformed route", true],
+    ["known account switch", true],
+  ] as const)(
+    "keeps the last denial until a verified account change (%s, released: %s)",
+    async (scenario, released) => {
       const f = fixture();
       const a = chatgptAccount("account-a", "same-workspace");
       let account: unknown = a;
@@ -6520,9 +6794,14 @@ describe("Codex Plan mode", () => {
             deviceId: "fixture",
           }),
         ).toMatchObject({ accepted: true });
-      if (scenario !== "malformed before release") await release();
+      if (released) await release();
       const switched = scenario === "known account switch";
-      account = switched ? chatgptAccount("account-b", "same-workspace") : {};
+      account = {
+        "empty response": {},
+        "missing user": { ...a, userId: null },
+        "malformed route": { ...a, workspaceRouting: {} },
+        "known account switch": chatgptAccount("account-b", "same-workspace"),
+      }[scenario];
       expect(await options()).toMatchObject({
         models: [
           {
@@ -6532,7 +6811,7 @@ describe("Codex Plan mode", () => {
         ],
       });
       account = a;
-      if (scenario === "malformed before release") await release();
+      if (!released) await release();
       expect(await options()).toMatchObject({
         models: [{ id: "model-a", availability: switched ? offered : denied }],
       });
@@ -6551,6 +6830,69 @@ describe("Codex Plan mode", () => {
       expect(
         f.requests.slice(first).filter(({ method }) => method === "thread/start"),
       ).toHaveLength(switched ? 1 : 0);
+    },
+  );
+
+  it.each([false, true])(
+    "checks account evidence after reading the send catalog (missing plan type: %s)",
+    async (missingPlanType) => {
+      const f = fixture();
+      const account = chatgptAccount("account-a", "routing-a");
+      let nextIsPostCatalog = false;
+      let postCatalogObserved = 0;
+      f.intercept((method) => {
+        if (method === "model/list") nextIsPostCatalog = true;
+        if (method !== "account/read") return;
+        if (!nextIsPostCatalog) return account;
+        nextIsPostCatalog = false;
+        postCatalogObserved++;
+        return missingPlanType
+          ? { ...account, account: { type: "chatgpt", email: account.account.email } }
+          : account;
+      });
+      expect(await f.send()).toMatchObject(
+        missingPlanType
+          ? { accepted: false, reason: "model-unverified", controlOutcome: "not-dispatched" }
+          : { accepted: true },
+      );
+      expect(postCatalogObserved).toBeGreaterThan(0);
+      expect(
+        f.methods.filter((method) => method === "thread/resume" || method === "turn/start"),
+      ).toEqual(missingPlanType ? [] : ["thread/resume", "turn/start"]);
+    },
+  );
+
+  it.each([false, true])(
+    "saves an API key model choice only on the connection that will use it (resident: %s)",
+    async (resident) => {
+      const f = fixture();
+      f.setModels([listedCodexModel("model-a"), listedCodexModel("model-b", false)]);
+      f.intercept((method) => (method === "account/read" ? apiKeyAccount : undefined));
+      if (resident) {
+        expect(await f.send()).toMatchObject({ accepted: true });
+        f.servers.at(-1)!.complete();
+        expect(await f.live()).toMatchObject({ status: "idle" });
+      }
+      const original = await settingsState(f);
+      const before = f.requests.length;
+      expect(await control(f, "settings", { model: "model-b" })).toMatchObject(
+        resident ? { accepted: true } : { accepted: false, reason: "model-unverified" },
+      );
+      if (resident) {
+        expect(await control(f, "send")).toMatchObject({ accepted: true });
+        expect(
+          f.requests.slice(before).filter(({ method }) => method === "turn/start"),
+        ).toMatchObject([{ params: { model: "model-b" } }]);
+      } else {
+        expect(await settingsState(f)).toMatchObject({ settings: original.settings });
+        expect(
+          f.requests
+            .slice(before)
+            .filter(({ method }) =>
+              ["thread/resume", "thread/settings/update", "turn/start"].includes(method),
+            ),
+        ).toEqual([]);
+      }
     },
   );
 
@@ -6639,75 +6981,95 @@ describe("Codex Plan mode", () => {
     ]);
   });
 
-  it.each(["stable", "malformed", "notification before its first reply"])(
-    "rechecks cross-connection execution proof after a cold sample is %s",
-    async (scenario) => {
-      const f = fixture();
-      const a = chatgptAccount("account-a", "same-workspace");
-      let account: unknown = a;
-      f.intercept((method) => (method === "account/read" ? account : undefined));
-      expect(await f.send()).toMatchObject({ accepted: true });
-      f.servers.at(-1)!.complete();
-      expect(await f.live()).toMatchObject({ status: "idle" });
-      const options = () => f.web.sessionProviderOptions("codex");
-      if (scenario === "malformed") {
-        account = {};
-        expect(await options()).toMatchObject({
-          models: [
-            {
-              id: "model-a",
-              availability: { available: false, reason: "model-unverified" },
-            },
-          ],
-        });
-        account = a;
-      } else if (scenario !== "stable") {
-        let delivered = false;
-        f.intercept((method, _params, server) => {
-          if (method !== "account/read") return;
-          if (!delivered) {
-            delivered = true;
-            server.emit("notification", {
-              method: "account/updated",
-              params: { reason: "unknown" },
-            });
-          }
-          return a;
-        });
-        expect(await options()).toMatchObject({ available: false, reason: "session-retiring" });
-        expect(delivered).toBe(true);
-      }
-      expect(
-        await f.web.managedLifecycle({
-          operation: "release",
-          sessionId: f.summary.id,
-          requestId: randomUUID(),
-          deviceId: "fixture",
-        }),
-      ).toMatchObject({ accepted: true });
-      f.setModels([listedCodexModel("model-b")]);
+  it.each([
+    "stable",
+    "malformed",
+    "notification before its first reply",
+    "RPC error on first read",
+    "RPC error on last read",
+    "timeout on first read",
+    "timeout on last read",
+  ])("rechecks cross-connection execution proof after a cold sample is %s", async (scenario) => {
+    const f = fixture();
+    const a = chatgptAccount("account-a", "same-workspace");
+    let account: unknown = a;
+    f.intercept((method) => (method === "account/read" ? account : undefined));
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    expect(await f.live()).toMatchObject({ status: "idle" });
+    const options = () => f.web.sessionProviderOptions("codex");
+    if (scenario === "malformed") {
+      account = {};
       expect(await options()).toMatchObject({
-        models: [{ id: "model-b", availability: { available: true } }],
+        models: [
+          {
+            id: "model-a",
+            availability: { available: false, reason: "model-unverified" },
+          },
+        ],
       });
-      const first = f.requests.length;
-      const stillCurrent = scenario === "stable";
-      expect(await control(f, "send")).toMatchObject(
-        stillCurrent
-          ? { accepted: true }
-          : {
-              accepted: false,
-              reason: "model-unverified",
-              controlOutcome: "not-dispatched",
-            },
+      account = a;
+    } else if (scenario === "notification before its first reply") {
+      let delivered = false;
+      f.intercept((method, _params, server) => {
+        if (method !== "account/read") return;
+        if (!delivered) {
+          delivered = true;
+          server.emit("notification", {
+            method: "account/updated",
+            params: { reason: "unknown" },
+          });
+        }
+        return a;
+      });
+      expect(await options()).toMatchObject({ available: false, reason: "session-retiring" });
+      expect(delivered).toBe(true);
+    } else if (scenario !== "stable") {
+      const fault = scenario.startsWith("RPC error")
+        ? new CodexAppServerError({ code: -32603, message: "Fixture account read failed" })
+        : new CodexAppServerTimeout();
+      const read = vi.fn((method: string) => {
+        if (method !== "account/read") return;
+        const count = read.mock.calls.filter(([name]) => name === "account/read").length;
+        return count === (scenario.endsWith("first read") ? 1 : 2) ? fault : a;
+      });
+      f.intercept(read);
+      expect(await options()).toMatchObject({ available: false, reason: "account_unavailable" });
+      expect(read.mock.calls.filter(([name]) => name === "account/read")).toHaveLength(
+        scenario.endsWith("first read") ? 1 : 2,
       );
-      expect(
-        f.requests
-          .slice(first)
-          .filter(({ method }) => method === "thread/resume" || method === "turn/start")
-          .map(({ method }) => method),
-      ).toEqual(stillCurrent ? ["thread/resume", "turn/start"] : []);
-    },
-  );
+      f.intercept((method) => (method === "account/read" ? a : undefined));
+    }
+    expect(
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      }),
+    ).toMatchObject({ accepted: true });
+    f.setModels([listedCodexModel("model-b")]);
+    expect(await options()).toMatchObject({
+      models: [{ id: "model-b", availability: { available: true } }],
+    });
+    const first = f.requests.length;
+    const stillCurrent = scenario === "stable";
+    expect(await control(f, "send")).toMatchObject(
+      stillCurrent
+        ? { accepted: true }
+        : {
+            accepted: false,
+            reason: "model-unverified",
+            controlOutcome: "not-dispatched",
+          },
+    );
+    expect(
+      f.requests
+        .slice(first)
+        .filter(({ method }) => method === "thread/resume" || method === "turn/start")
+        .map(({ method }) => method),
+    ).toEqual(stillCurrent ? ["thread/resume", "turn/start"] : []);
+  });
 
   it.each([
     [
@@ -6973,6 +7335,82 @@ describe("Codex Plan mode", () => {
       );
       expect(f.requests.filter(({ method }) => method === "thread/resume").slice(1)).toHaveLength(
         switched ? 0 : 1,
+      );
+    },
+  );
+
+  it.each([
+    ["older failure", "RPC error"],
+    ["newer failure", "RPC error"],
+    ["older failure", "invalid reply"],
+    ["newer failure", "invalid reply"],
+  ] as const)(
+    "orders overlapping cold account samples before reusing cross-connection execution proof (%s, %s)",
+    async (scenario, kind) => {
+      const f = fixture();
+      const account = chatgptAccount("account-a", "same-workspace");
+      f.intercept((method) => (method === "account/read" ? account : undefined));
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      const oldStarted = Promise.withResolvers<void>();
+      const oldResult = Promise.withResolvers<unknown>();
+      const fail = new CodexAppServerError({ code: -32603, message: "Fixture read failed" });
+      const invalid = { ...account, account: { type: "chatgpt", email: account.account.email } };
+      let oldPending = true;
+      f.intercept((method) => {
+        if (method !== "account/read") return;
+        if (oldPending) {
+          oldPending = false;
+          oldStarted.resolve();
+          return oldResult.promise;
+        }
+        return scenario === "older failure" ? account : kind === "RPC error" ? fail : invalid;
+      });
+      const old = f.web.sessionProviderOptions("codex");
+      await oldStarted.promise;
+      try {
+        await expect(control(f, "settings", { model: "model-a" })).resolves.toMatchObject(
+          scenario === "older failure"
+            ? { accepted: true }
+            : kind === "RPC error"
+              ? { accepted: false, error: "account_unavailable" }
+              : { accepted: false, reason: "model-unverified" },
+        );
+      } finally {
+        if (scenario === "older failure") {
+          if (kind === "RPC error") oldResult.reject(fail);
+          else oldResult.resolve(invalid);
+        } else {
+          f.intercept((method) => (method === "account/read" ? account : undefined));
+          oldResult.resolve(account);
+        }
+      }
+      await expect(old).resolves.toMatchObject(
+        scenario === "older failure"
+          ? {
+              available: false,
+              reason: kind === "RPC error" ? "account_unavailable" : "session-retiring",
+              models: [],
+            }
+          : { available: true },
+      );
+      expect(
+        await f.web.managedLifecycle({
+          operation: "release",
+          sessionId: f.summary.id,
+          requestId: randomUUID(),
+          deviceId: "fixture",
+        }),
+      ).toMatchObject({ accepted: true });
+      const before = f.requests.length;
+      expect(await control(f, "send")).toMatchObject(
+        scenario === "older failure"
+          ? { accepted: true }
+          : { accepted: false, reason: "model-unverified" },
+      );
+      expect(f.requests.slice(before).filter(({ method }) => method === "turn/start")).toHaveLength(
+        scenario === "older failure" ? 1 : 0,
       );
     },
   );
@@ -8983,12 +9421,13 @@ describe("Codex managed sandbox verification", () => {
                         : f.workspace;
     f.setSandboxRoots(roots);
     const rejected = await f.send();
-    expect(rejected).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(rejected).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+    expect(f.methods.filter((method) => method === "thread/resume")).toHaveLength(1);
     expect(f.methods).not.toContain("turn/start");
-    expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(0);
+    expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(1);
     expect(
       readControlReceipt(f.root, { requestId: rejected.requestId, deviceId: "fixture" }),
-    ).toMatchObject({ status: "not-dispatched" });
+    ).toMatchObject({ status: "unknown" });
   });
 
   it.each(["workspace-write-on-request", "workspace-write-auto-review"] as const)(
@@ -10218,9 +10657,9 @@ describe("Codex automatic CLI continuation", () => {
     const f = fixture(true);
     f.setFailure(new Error("Codex app-server request timed out"));
     expect(await f.send()).toMatchObject({
-      controlOutcome: "not-dispatched",
+      controlOutcome: "unknown",
     });
-    expect(readUnknownManagedCommands(f.root, f.summary.id)).toEqual([]);
+    expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(1);
     expect(commandOperations(f.root, f.summary.id)).toEqual(["send"]);
     await f.live();
     expect(f.methods.filter((method) => method === "thread/resume")).toHaveLength(1);
@@ -10373,26 +10812,21 @@ describe("Codex automatic CLI continuation", () => {
       const requestId = randomUUID();
       const sending = f.sendWithState(live, { requestId });
       await dispatched;
+      const atWrite = readUnknownManagedCommands(f.root, f.summary.id);
+      expect(atWrite).toEqual([expect.objectContaining({ requestId })]);
+      expect(atWrite[0]?.evidence?.attachmentOnly === true).toBe(method === "thread/resume");
       const closing = f.web.closeAsync();
       const sent = await sending;
       await closing;
-      expect(sent).toMatchObject({
-        controlOutcome: method === "thread/resume" ? "not-dispatched" : "unknown",
-      });
+      expect(sent).toMatchObject({ controlOutcome: "unknown" });
       const unresolved = readUnknownManagedCommands(f.root, f.summary.id);
-      expect(unresolved).toEqual(
-        method === "thread/resume"
-          ? []
-          : [
-              expect.objectContaining({
-                requestId,
-                evidence: expect.objectContaining({ operation: "send" }),
-              }),
-            ],
+      expect(unresolved).toEqual(atWrite);
+      expect(f.methods.filter((name) => name === "turn/start")).toHaveLength(
+        Number(method === "turn/start"),
       );
       expect(commandOperations(f.root, f.summary.id)).toEqual(["send"]);
       expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
-        status: method === "thread/resume" ? "not-dispatched" : "unknown",
+        status: "unknown",
       });
       expect(f.servers[0]?.closed).toBe(true);
       const release = acquireManagedSessionLease(f.root, f.summary.id);
@@ -11248,12 +11682,12 @@ describe("Codex automatic CLI continuation", () => {
         });
       } else {
         expect(sent).toMatchObject({
-          controlOutcome: "not-dispatched",
-          reason: "codex-policy-mismatch",
+          controlOutcome: "unknown",
+          reason: "control-outcome-unconfirmed",
         });
         expect(turn).toBeUndefined();
       }
-      expect(readUnknownManagedCommands(f.root, f.summary.id)).toEqual([]);
+      expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(nativeMatch ? 0 : 1);
       expect(commandOperations(f.root, f.summary.id)).toEqual(["settings", "send"]);
     },
   );
@@ -11391,23 +11825,46 @@ describe("Codex automatic CLI continuation", () => {
     expect(await f.send({ requestId })).toMatchObject({
       requestId,
       accepted: false,
-      controlOutcome: "not-dispatched",
+      controlOutcome: "unknown",
     });
-    expect(readUnknownManagedCommands(f.root, f.summary.id)).toEqual([]);
+    expect(readUnknownManagedCommands(f.root, f.summary.id)).toHaveLength(1);
     expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
       found: true,
-      status: "not-dispatched",
+      status: "unknown",
       operation: "send",
-      ack: { controlOutcome: "not-dispatched" },
     });
     expect(commandOperations(f.root, f.summary.id)).toEqual(["send"]);
     f.setFailure(undefined);
-    expect(await f.live()).toMatchObject({ sendEnabled: true });
+    expect(await f.live()).toMatchObject({
+      sendEnabled: false,
+      reason: "control-outcome-unconfirmed",
+    });
     expect(f.methods.filter((method) => method === "thread/resume")).toHaveLength(1);
     expect(f.follower).not.toHaveBeenCalled();
     expect(f.methods).not.toContain("turn/start");
-    expect(await f.send()).toMatchObject({ accepted: true });
-    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+    expect(await f.send()).toMatchObject({
+      accepted: false,
+      reason: "control-outcome-unconfirmed",
+    });
+    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(0);
+  });
+
+  it("keeps an attachment-only receipt pending when native input recovery is requested", async () => {
+    const f = fixture();
+    f.setFailure(new CodexAppServerTimeout());
+    const requestId = randomUUID();
+    expect(await f.send({ requestId })).toMatchObject({
+      accepted: false,
+      controlOutcome: "unknown",
+    });
+    const receipt = readControlReceipt(f.root, { requestId, deviceId: "fixture" });
+    if (!isPendingNativeReceipt(receipt)) throw new Error("expected the original pending receipt");
+    expect(acceptNativeControlReceipt(f.root, "fixture", receipt)).toMatchObject({
+      status: "unknown",
+    });
+    expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toEqual(receipt);
+    expect(f.methods.filter((method) => method === "thread/resume")).toHaveLength(1);
+    expect(f.methods).not.toContain("turn/start");
   });
 
   it("reconciles a legacy adoption with one read-only Codex probe and restores controls", async () => {
@@ -15369,15 +15826,42 @@ describe("a managed Codex turn that meets the usage limit", () => {
     },
   );
 
-  it("withdraws only the host item after the account changes at native add", async () => {
+  it.each([
+    "account-after-add",
+    "effort-after-add",
+    "tier-after-add",
+    "unconfirmed-delete",
+    "mode-after-add",
+    "unrelated-catalog-change",
+    "effort-after-settings",
+  ] as const)("revalidates the hosted queue at %s", async (change) => {
     const f = fixture();
     f.setServerUserAgent("agentkib/0.167.0");
     const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    const model = { ...listedCodexModel("model-a"), serviceTiers: [{ id: "priority" }] };
+    const other = { ...model, ...listedCodexModel("model-b", false) };
+    const withoutLow = (option: typeof model) => ({
+      ...option,
+      defaultReasoningEffort: "high",
+      supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }],
+    });
+    f.setModels([model, other]);
+    f.setPolicyReply({ reasoningEffort: "low", serviceTier: "priority" });
     expect(await f.send()).toMatchObject({ accepted: true });
+    if (change === "mode-after-add")
+      expect(await f.send({ operation: "settings", mode: "plan" })).toMatchObject({
+        accepted: true,
+      });
+    if (change === "effort-after-settings") {
+      f.servers.at(-1)!.complete();
+      expect(await f.send({ operation: "settings", model: other.id })).toMatchObject({
+        accepted: true,
+      });
+    }
     expect(await f.send({ operation: "queue-add", text: "Keep this task" })).toMatchObject({
       accepted: true,
     });
-    f.servers.at(-1)!.complete();
+    if (change !== "effort-after-settings") f.servers.at(-1)!.complete();
     const [row] = await provider.ownerWaitScheduleList();
     const next = row!.next!;
     const request = {
@@ -15393,10 +15877,23 @@ describe("a managed Codex turn that meets the usage limit", () => {
     const permit = await provider.ownerWaitSchedule({ ...request, operation: "schedule-prepare" });
     expect(permit).toMatchObject({ accepted: true });
     let switched = false;
-    f.intercept((method, params) => {
+    f.intercept((method, params, server) => {
       if (method === "account/read" && switched) return chatgptAccount("different-account");
+      if (method === "thread/settings/update") {
+        if (change === "effort-after-settings") f.setModels([model, withoutLow(other)]);
+        server.emit("notification", {
+          method: "thread/settings/updated",
+          params: { threadId: nativeId, threadSettings: params },
+        });
+        return {};
+      }
       if (method === "thread/queue/add") {
-        switched = true;
+        if (change === "account-after-add") switched = true;
+        if (change === "effort-after-add") f.setModels([withoutLow(model), other]);
+        if (change === "tier-after-add" || change === "unconfirmed-delete")
+          f.setModels([{ ...model, serviceTiers: [] }, other]);
+        if (change === "mode-after-add") f.setCollaborationModes({ data: [] });
+        if (change === "unrelated-catalog-change") f.setModels([model]);
         return {
           queuedSubmission: {
             id: "only-host-item",
@@ -15404,25 +15901,46 @@ describe("a managed Codex turn that meets the usage limit", () => {
           },
         };
       }
-      if (method === "thread/queue/delete") return { deleted: true };
+      if (method === "thread/queue/delete") return { deleted: change !== "unconfirmed-delete" };
+      if (method === "thread/queue/start")
+        return { turn: { id: "host-turn", status: "inProgress" } };
     });
     const before = f.requests.length;
+    const healthy = change === "unrelated-catalog-change";
+    const outcome = healthy
+      ? "accepted"
+      : change === "unconfirmed-delete"
+        ? "unknown"
+        : "not-dispatched";
     expect(
       await provider.ownerWaitSchedule({
         ...request,
         operation: "schedule-dispatch",
         permitId: permit.permitId,
       }),
-    ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    ).toMatchObject({ accepted: healthy, controlOutcome: outcome });
     const calls = f.requests.slice(before);
-    expect(calls.filter(({ method }) => method === "thread/queue/start")).toEqual([]);
+    const methods = calls.map(({ method }) => method);
+    const recheckAfter =
+      change === "effort-after-settings" ? "thread/settings/update" : "thread/queue/add";
+    expect(methods).toContain(recheckAfter);
+    if (change === "effort-after-settings") expect(methods).not.toContain("thread/queue/add");
+    expect(methods.filter((method) => method === "thread/queue/start")).toHaveLength(
+      healthy ? 1 : 0,
+    );
+    if (change !== "account-after-add")
+      expect(methods.slice(methods.indexOf(recheckAfter) + 1)).toContain("model/list");
     expect(calls.filter(({ method }) => method === "turn/start")).toEqual([]);
-    expect(calls.filter(({ method }) => method === "thread/queue/delete")).toEqual([
-      {
-        method: "thread/queue/delete",
-        params: { threadId: nativeId, queuedSubmissionId: "only-host-item" },
-      },
-    ]);
+    expect(calls.filter(({ method }) => method === "thread/queue/delete")).toEqual(
+      healthy || change === "effort-after-settings"
+        ? []
+        : [
+            {
+              method: "thread/queue/delete",
+              params: { threadId: nativeId, queuedSubmissionId: "only-host-item" },
+            },
+          ],
+    );
   });
 
   it.each(["native", "legacy"] as const)(

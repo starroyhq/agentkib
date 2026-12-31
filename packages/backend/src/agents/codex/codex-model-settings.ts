@@ -3,6 +3,9 @@ import type { managedControlSchema } from "../../sessions/control-admission";
 import { managedPolicyCatalog } from "./managed-policy";
 import type { ManagedModelOption } from "./codex-managed-models";
 import type { ManagedRecord } from "./managed-records";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import type { CodexAppServerSession } from "./codex-app-server";
+import { boundedText, normalizeManagedTier } from "./native-control-input";
 
 type SettingsControl = z.infer<typeof managedControlSchema>;
 
@@ -27,6 +30,22 @@ export function verifiedCollaborationModes(value: unknown): CollaborationModeOpt
     modes.push({ id: row.mode, name: row.name });
   }
   return modes.length === 2 ? modes : [];
+}
+
+export async function requireCodexTurnMode(
+  session: CodexAppServerSession,
+  mode: string,
+  continuation: boolean,
+) {
+  const response = await session.request("collaborationMode/list", {}).catch((error: unknown) => {
+    if (!continuation) throw error;
+  });
+  if (!verifiedCollaborationModes(response).some(({ id }) => id === mode))
+    throw new Error(
+      continuation
+        ? REMOTE_ERROR_CODES.nativeCollaborationModesUnavailable
+        : "unsupported-collaboration-mode",
+    );
 }
 
 export function codexSettingsMutation(
@@ -115,4 +134,90 @@ export function verifiedCodexAttachedMode(mode: unknown, model: string, effort: 
   )
     throw new Error("model-unverified");
   return mode;
+}
+
+function nativeModelSettings(value: unknown) {
+  if (!isObject(value)) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+  const model = boundedText(value.model, 256);
+  const effort = value.effort == null ? null : boundedText(value.effort, 64);
+  if (
+    !model ||
+    (Object.hasOwn(value, "effort") && value.effort !== null && !effort) ||
+    (value.serviceTier != null && !boundedText(value.serviceTier, 64))
+  )
+    throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+  const mode = verifiedCodexAttachedMode(value.collaborationMode, model, effort);
+  return {
+    model,
+    effort,
+    mode: boundedText(mode?.mode, 64),
+    service_tier: normalizeManagedTier(value.serviceTier),
+  };
+}
+
+function nativeModelKey(settings: ReturnType<typeof nativeModelSettings>) {
+  return JSON.stringify([
+    settings.model,
+    settings.effort,
+    settings.mode ?? "default",
+    settings.service_tier,
+  ]);
+}
+
+/** Observe changes synchronously, before the event bridge's asynchronous state update. */
+export class CodexNativeModelSettings {
+  #lastObserved?: string | null;
+  #pendingMalformed = false;
+  #revision = 0;
+  #known: Record<string, unknown> = {};
+
+  notification(threadId: string | null, event: unknown) {
+    if (
+      !threadId ||
+      !isObject(event) ||
+      event.method !== "thread/settings/updated" ||
+      !isObject(event.params) ||
+      event.params.threadId !== threadId
+    )
+      return;
+    const reported = event.params.threadSettings;
+    try {
+      if (!isObject(reported)) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+      const complete = Object.hasOwn(reported, "model") && Object.hasOwn(reported, "effort");
+      const next = complete ? reported : { ...this.#known, ...reported };
+      const observed = nativeModelKey(nativeModelSettings(next));
+      // A partial notification can incrementally change intact settings, but cannot confirm
+      // a model after the complete combination became contradictory.
+      if (this.#lastObserved === null && !complete) return;
+      if (this.#lastObserved !== observed) this.#revision++;
+      this.#lastObserved = observed;
+      this.#known = next;
+    } catch {
+      this.#revision++;
+      this.#lastObserved = null;
+      this.#pendingMalformed = true;
+    }
+  }
+
+  current() {
+    const settings = nativeModelSettings(this.#known);
+    const key = nativeModelKey(settings);
+    if (this.#lastObserved !== key) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+    const revision = this.#revision;
+    return {
+      settings,
+      recheck: () => {
+        if (revision !== this.#revision) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+      },
+    };
+  }
+
+  assertAttachment(value: unknown) {
+    if (this.#pendingMalformed) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+    const attachment = nativeModelKey(nativeModelSettings(value));
+    if (this.#lastObserved !== undefined && this.#lastObserved !== attachment)
+      throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+    if (isObject(value)) this.#known = value;
+    this.#lastObserved = attachment;
+  }
 }

@@ -137,7 +137,7 @@ export class QuitWork {
     }
   >();
   readonly #verifiedManual = new Map<string, "continue" | "open-session" | "verify-owner">();
-  readonly #manualChecks = new Map<string, Promise<QuitWorkResult>>();
+  readonly #manualChecks = new WeakMap<Checkpoint, Promise<QuitWorkResult>>();
   readonly #inFlight = new Set<Promise<unknown>>();
   readonly #dispatching = new Set<string>();
   readonly #lateReceipts = new Set<string>();
@@ -545,10 +545,12 @@ export class QuitWork {
   }
 
   #checkManual(entry: Checkpoint): Promise<QuitWorkResult> {
-    const pending = this.#manualChecks.get(entry.id);
+    // Deduplicate reads of this checkpoint version. A manual transition keeps the ID
+    // but must be able to verify the newly saved version before this read finishes.
+    const pending = this.#manualChecks.get(entry);
     if (pending) return pending;
-    const check = this.#readManual(entry).finally(() => this.#manualChecks.delete(entry.id));
-    this.#manualChecks.set(entry.id, check);
+    const check = this.#readManual(entry).finally(() => this.#manualChecks.delete(entry));
+    this.#manualChecks.set(entry, check);
     return check;
   }
 

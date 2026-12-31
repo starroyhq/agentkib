@@ -60,11 +60,8 @@ import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
 import { codexActivityEvidence } from "./activity-evidence";
 import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
-import {
-  codexControlReason,
-  codexControlRefusal,
-  isCodexAttachedModelMismatch,
-} from "./control-reasons";
+import { codexControlReason, codexControlRefusal } from "./control-reasons";
+import { CodexNativeAttachment, codexAttachedThread } from "./codex-native-attachment";
 import {
   CodexColdQueueReads,
   confirmManagedCodexQueueMutation,
@@ -134,8 +131,10 @@ import {
   codexSettingsMutation,
   validateManagedModelSelection,
   verifiedCollaborationModes,
+  requireCodexTurnMode,
   changesCodexModel,
   codexPolicyOnly,
+  CodexNativeModelSettings,
   hasStagedCodexModelSettings,
   verifiedCodexAttachedMode,
   type CollaborationModeOption,
@@ -483,6 +482,7 @@ type ManagedRunner = {
   written?: boolean;
   confirmedTurnPolicy?: { turnId: string; policyId: CodexPolicyId };
   modelTurns: CodexModelTurns;
+  nativeModelSettings: CodexNativeModelSettings;
 };
 
 type CodexExecutor = SessionProviders["codex"];
@@ -841,6 +841,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const guard = () => {
       blocked();
       const current = readCodexHostQueueRecord(this.host.dataDir, id);
+      runner.modelTurns.assertMaintenanceSettled();
       if (
         !current ||
         current.native_id !== nativeId ||
@@ -873,7 +874,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const permit = await this.#accountModels.prepareDispatch(
       session,
       { ...selected, home, cwd },
-      { kind: "next-turn" },
+      { kind: "next-turn", turnMode: managedTurnMode(selected) },
       { allowExternal: true },
     );
     const modelDispatch = this.#observeCodexModelTurn(id, permit);
@@ -927,11 +928,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   #observeCodexModelTurn(
     id: string,
     permit: Awaited<ReturnType<CodexAccountModelCatalog["prepareDispatch"]>>,
+    execution = true,
   ) {
     return new CodexModelTurnObservation(
       () => this.#blockCodexModel(id, permit.block),
-      permit.confirm,
-      permit.revoke,
+      execution ? permit.confirm : undefined,
+      execution ? permit.revoke : undefined,
     );
   }
 
@@ -3784,7 +3786,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     ticket?: WorkspaceResumeTicket,
     report?: LeadReportDispatch,
     workerAuth?: { startupProbe?: CodexAccountStartupProbe; recheck: () => void },
-    beforeImplicitAttach?: () => void,
+    attachment?: CodexNativeAttachment,
   ) {
     const lease = await this.#coldQueueReads.acquireWriterLease(this.host.dataDir, source.id);
     const release = lease.release;
@@ -3840,10 +3842,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         record.workspace,
         home,
         release,
-        resume?.beforeResume ?? beforeImplicitAttach,
+        resume?.beforeResume ??
+          (attachment &&
+            (() => attachment.dispatched(codexCommandEvidence(request, record.workspace_id)))),
         undefined,
         {
           onFailure: restore,
+          attachment,
           restrictNativePolicy,
           inheritNativePolicy,
           allowReselectedPolicy: request.operation === "send" && !resume,
@@ -4038,6 +4043,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       (item) => item.id === request.sessionId,
     );
     let prepared = false;
+    const attachment = new CodexNativeAttachment(this.host.dataDir, request.requestId);
     const claim = (workspaceId: string) =>
       claimManagedCommand(
         this.host.dataDir,
@@ -4240,6 +4246,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           claimed,
           waitAfterFollower,
           callerWait?.assertWaiting ?? beforeDecisionDispatch,
+          attachment.refused ? attachment : undefined,
         );
       };
       if (workerTurn) return rejectInactive("stale-or-disabled-control");
@@ -4302,7 +4309,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const prior = claim(inactive.workspace_id);
       if (prior) return prior;
       prepared = true;
-      let attaching = false;
       // Only resume is authoritative: the earlier focus probe can race another client.
       try {
         if (request.operation === "settings")
@@ -4359,24 +4365,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                 },
               }
             : undefined,
-          () => {
-            attaching = true;
-          },
+          attachment,
         );
         record = { ...(runner.state.record as ManagedRecord) };
         request.expectedRevision = runner.state.revision;
         if (request.operation === "send") resumedControlState = managedControlState(runner.state);
       } catch (error) {
+        if (attachment.unconfirmed)
+          return attachment.pendingReceipt(request, this.host.runtimeBootId);
         const busy = codexWriterBusy(error);
-        if (attaching && isCodexAttachedModelMismatch(error)) {
-          dispatchManagedCommand(this.host.dataDir, request.requestId);
-          return codexControlRefusal(
-            request,
-            this.host.runtimeBootId,
-            "control-outcome-unconfirmed",
-            "unknown",
-          );
-        }
         if (busy)
           this.#ownership.set(request.sessionId, {
             checkedAt: Date.now(),
@@ -4407,7 +4404,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     let snapshot: Record<string, unknown>;
     try {
       if (!runner.session.connected) throw new Error("session-runner-unavailable");
-      if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId))
+      if (attachment.unresolved(request.sessionId, false))
         throw new Error("control-outcome-unconfirmed");
       this.#assertManagedHome(record);
       if (!record.native_id || record.native_id !== runner.state.nativeId)
@@ -4455,11 +4452,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         const turnMode = managedTurnMode(record);
         if (turnMode) {
           if (!runner.planVerified) throw new Error("native-collaboration-modes-unavailable");
-          const modes = verifiedCollaborationModes(
-            await runner.session.request("collaborationMode/list", {}),
-          );
-          if (!modes.some((mode) => mode.id === turnMode))
-            throw new Error("unsupported-collaboration-mode");
+          await requireCodexTurnMode(runner.session, turnMode, !!quitResume);
           // The preset's settings name the turn's model, which the runner always confirms.
           if (!record.model) throw new Error("native-model-unconfirmed");
         }
@@ -4723,12 +4716,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         this.#assertManagedHome(latest);
         if (pathIdentity(this.#managedCwd(latest)) !== pathIdentity(cwd))
           throw new Error("codex-workspace-mismatch");
-        const unresolved = quitResume
-          ? readUnknownManagedCommands(this.host.dataDir, request.sessionId).some(
-              (entry) => entry.requestId !== request.requestId,
-            )
-          : managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId);
-        if (unresolved) throw new Error("control-outcome-unconfirmed");
+        if (attachment.unresolved(request.sessionId, !!quitResume))
+          throw new Error("control-outcome-unconfirmed");
         const currentSnapshot = dispatchRunner.state.snapshot(this.host.runtimeBootId, true);
         if (
           quitResume &&
@@ -4795,7 +4784,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         ownerWaitDispatch?.();
         if (report) this.#hostQueue.beforeReportDispatch(request, report);
         consumeModelPermission?.();
-        dispatchManagedCommand(this.host.dataDir, request.requestId);
+        attachment.businessDispatch(codexCommandEvidence(request, record.workspace_id));
         if (method === "turn/start" || method === "thread/compact/start")
           dispatchRunner.state.noteTurnDispatch(request.requestId, method);
       };
@@ -4835,6 +4824,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         return result;
       } else {
         const noteModelDispatch = () => dispatchRunner.modelTurns.start(modelDispatch);
+        let native: ReturnType<CodexNativeModelSettings["current"]> | undefined;
         try {
           const session = runner.session;
           const verify = (startupProbe?: CodexAccountStartupProbe) =>
@@ -4864,32 +4854,27 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
               (params.status === "active" ||
                 (!params.status && isObject(record.goal) && record.goal.status === "active")));
           if (opensTurn || usesNativeModel) {
-            const current = isObject(record.native_settings) ? record.native_settings : {};
-            const mode = isObject(current.collaborationMode)
-              ? current.collaborationMode.mode
-              : null;
-            const target = opensTurn
-              ? { ...record, cwd }
-              : {
-                  ...record,
-                  model: boundedText(current.model, 256),
-                  effort: boundedText(current.effort, 64),
-                  service_tier: normalizeManagedTier(current.serviceTier),
-                  mode: boundedText(mode, 64),
-                  cwd,
-                };
+            runner.modelTurns.assertMaintenanceSettled();
+            if (usesNativeModel) native = runner.nativeModelSettings.current();
+            const target = { ...record, ...native?.settings, cwd };
             modelPermit = await this.#accountModels.prepareDispatch(
               session,
               target,
-              { kind: opensTurn ? "next-turn" : "current-turn" },
+              opensTurn
+                ? { kind: "next-turn", turnMode: managedTurnMode(record) }
+                : { kind: "current-turn" },
               checkAuth && !quitResume && ["send", "steer", "queue-add"].includes(request.operation)
                 ? { allowExternal: Boolean(workerOwner || workerTurn) }
                 : undefined,
               opensTurn ? quitResume?.modelSource : undefined,
             );
-            if (opensTurn) modelDispatch = this.#observeCodexModelTurn(record.id, modelPermit);
+            if (opensTurn || request.operation === "compact")
+              modelDispatch = this.#observeCodexModelTurn(record.id, modelPermit, opensTurn);
           }
-          const consume = (step: string) => modelPermit?.consume(step);
+          const consume = (step: string) => {
+            native?.recheck();
+            modelPermit?.consume(step);
+          };
           response =
             quitResume && method === "turn/start" && isObject(params)
               ? await dispatchCodexQuitContinuation(
@@ -4914,7 +4899,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   params,
                   () => {
                     beforeDispatch(() => consume(method));
-                    if (method === "turn/start") noteModelDispatch();
+                    if (modelDispatch)
+                      dispatchRunner.modelTurns.start(
+                        modelDispatch,
+                        method === "thread/compact/start",
+                      );
                   },
                   workerRestart ? 4_000 : undefined,
                 );
@@ -4981,6 +4970,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         // thread/compact/start answers before its turn starts (0.163.0). Hold this operation,
         // which the host does not overlap with others, until that turn shows; no send can
         // then start in between. A later start is still followed as usual.
+        if (request.operation === "compact") runner.modelTurns.acceptMaintenance(modelDispatch);
         const until = Date.now() + 5_000;
         while (
           request.operation === "compact" &&
@@ -5121,12 +5111,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         finishManagedCommand(this.host.dataDir, request.requestId, result);
         return result;
       }
-      const uncertain = workerRestart
-        ? readUnknownManagedCommands(this.host.dataDir, request.sessionId).some(
-            (entry) => entry.requestId === request.requestId,
-          )
-        : managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId);
-      if (uncertain) {
+      if (attachment.unresolved(request.sessionId, false, !!workerRestart)) {
         if (!workerRestart || this.#managedRunners.get(request.sessionId) === runner) {
           try {
             this.#publishObservedRunnerChange(request.sessionId, () =>
@@ -5150,6 +5135,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (
         error instanceof Error &&
         (error.message === REMOTE_ERROR_CODES.accountRestricted ||
+          (quitResume &&
+            error.message === REMOTE_ERROR_CODES.nativeCollaborationModesUnavailable) ||
           error.message === "unsupported-model" ||
           error.message === "model-unverified")
       )
@@ -5452,14 +5439,17 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     prepared = false,
     onUnavailable?: () => false | Record<string, unknown> | undefined,
     beforeDecisionDispatch?: () => void,
+    refusedAttachment?: CodexNativeAttachment,
   ): Promise<Record<string, unknown>> {
     let dispatched = false;
     let claimedHere = false;
     try {
       if (!request.experimentalEnabled || request.runtimeBootId !== this.host.runtimeBootId)
         throw new Error("stale-or-disabled-control");
-      if (managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId))
-        throw new Error("control-outcome-unconfirmed");
+      const hasUnresolved = () =>
+        refusedAttachment?.unresolved(request.sessionId, false) ??
+        managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId);
+      if (hasUnresolved()) throw new Error("control-outcome-unconfirmed");
       const state = await follower.bridge.observeLive();
       if (state.revision !== request.expectedRevision) throw new Error("stale-or-disabled-control");
       const live = state.live(true);
@@ -5538,7 +5528,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         nativeRequestId: responseId,
         executionMode: "codex-follower",
       };
-      if (prepared) annotateManagedCommand(this.host.dataDir, request.requestId, evidence);
+      if (prepared && !refusedAttachment)
+        annotateManagedCommand(this.host.dataDir, request.requestId, evidence);
       const claimed = prepared
         ? null
         : claimManagedCommand(
@@ -5565,7 +5556,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           () => {
             this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
             beforeDecisionDispatch?.();
-            dispatchManagedCommand(this.host.dataDir, request.requestId);
+            if (refusedAttachment) refusedAttachment.businessDispatch(evidence);
+            else dispatchManagedCommand(this.host.dataDir, request.requestId);
             dispatched = true;
           },
         );
@@ -5586,7 +5578,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         release();
       }
     } catch (error) {
-      const unknown = managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId);
+      const unknown =
+        refusedAttachment?.unresolved(request.sessionId, false) ??
+        managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId);
       const result = unknown
         ? {
             accepted: false,
@@ -5918,6 +5912,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       quitResume,
       quitModelSource,
       workerAuth,
+      attachment,
       workspaceResume = false,
       leadAdoption,
     }: {
@@ -5932,6 +5927,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       quitResume?: CodexQuitEvidence;
       quitModelSource?: CodexQuitModelSource;
       workerAuth?: { startupProbe?: CodexAccountStartupProbe; recheck: () => void };
+      attachment?: CodexNativeAttachment;
       workspaceResume?: boolean;
       leadAdoption?: CodexLeadAdoption;
     } = {},
@@ -6049,6 +6045,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (leadAdoption && !verifiedLeadAdoption) return;
         if (this.#titleThreads.owns(value)) return;
         startingRunner?.modelTurns.notification(state.nativeId, value);
+        startingRunner?.nativeModelSettings.notification(state.nativeId, value);
         const turnId = ownTurns.observe(value);
         if (turnId) this.host.observeLane((observer) => observer.ownTurn?.(record.id, turnId));
         // A user message in the session's thread: one without a name gets a title once.
@@ -6190,6 +6187,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         bridge,
         persist,
         modelTurns: new CodexModelTurns(),
+        nativeModelSettings: new CodexNativeModelSettings(),
         release: release ?? (() => {}),
         planVerified: false,
         queueVerified: null,
@@ -6353,22 +6351,18 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const responseValue = await session
         .request(method, params, beforeDispatch)
         .catch((error: unknown) => {
-          if (!isCodexAccountModelRejection(error)) throw error;
+          const denied = isCodexAccountModelRejection(error);
+          attachment?.rejected(error, denied);
+          if (!denied) throw error;
           modelPermit.block();
           throw new Error(REMOTE_ERROR_CODES.accountRestricted);
         });
       if (startingRunner) startingRunner.written = Boolean(fork || nativeId);
-      if (!isObject(responseValue) || !isObject(responseValue.thread))
-        throw new Error("native-session-unconfirmed");
-      const response = responseValue;
-      const nativeThread = response.thread as Record<string, unknown>;
-      const attachedId = nativeThread.id;
-      if (
-        typeof attachedId !== "string" ||
-        attachedId.length === 0 ||
-        (nativeId && attachedId !== nativeId)
-      )
-        throw new Error("native-session-unconfirmed");
+      const {
+        response,
+        thread: nativeThread,
+        id: attachedId,
+      } = codexAttachedThread(responseValue, nativeId);
       if (
         leadAdoption &&
         (typeof nativeThread.path !== "string" ||
@@ -6426,7 +6420,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         stagedModelSettings && record.service_tier === null
           ? null
           : normalizeManagedTier(response.serviceTier);
-      mutableRecord.native_settings = {
+      const nativeSettings = {
         model,
         effort,
         serviceTier: response.serviceTier ?? null,
@@ -6436,6 +6430,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         // thread/resume reports the effective mode; start and fork apply one with the next turn.
         collaborationMode: collaboration,
       };
+      mutableRecord.native_settings = nativeSettings;
       mutableRecord.goal = goal;
       const defaultModel = models.find((entry) => entry.isDefault);
       mutableRecord.default_model = defaultModel?.id ?? null;
@@ -6515,7 +6510,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           record.id,
           this.#codexRolloutVersion(record, leadAdoption?.transcript),
         );
+      runner.nativeModelSettings.assertAttachment(nativeSettings);
       publishBinding();
+      attachment?.confirmed();
       runner.bridge.activity.enable();
       persist(state, hydrated.events);
       runner.idleSince = Date.now();

@@ -171,13 +171,23 @@ it("preserves a model observation refusal after a successful runner login read",
   const rejectObservation = vi.fn(() => {
     throw new Error("model-unverified");
   });
+  const observeFailure = vi.fn();
   // A populated login cache must not skip a check that has its own model evidence.
   await assertCodexRunnerAccount(runner, home);
   await expect(
-    assertCodexRunnerAccount(runner, home, { startupProbe: "quit-work" }, rejectObservation),
+    assertCodexRunnerAccount(
+      runner,
+      home,
+      { startupProbe: "quit-work" },
+      {
+        read: rejectObservation,
+        fail: observeFailure,
+      },
+    ),
   ).rejects.toThrow("model-unverified");
   expect(rows()).toEqual([]);
   await expect(assertCodexRunnerAccount(runner, home)).rejects.toThrow("account_unavailable");
   expect(runner.request).toHaveBeenCalledTimes(3);
   expect(rejectObservation).toHaveBeenCalledExactlyOnceWith(account);
+  expect(observeFailure).toHaveBeenCalledTimes(1);
 });

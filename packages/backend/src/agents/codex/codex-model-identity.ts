@@ -1,12 +1,21 @@
 import type { CodexAppServerSession } from "./codex-app-server";
 
+export type ModelAccountEvidence =
+  | "identified-chatgpt"
+  | "unscoped-chatgpt"
+  | "other-account"
+  | "invalid"
+  | "signed-out";
+
 export type ModelLogin = {
   readonly id: number;
   readonly fingerprint: string;
+  readonly evidence: ModelAccountEvidence;
   readonly denied: Set<string>;
   retired: boolean;
   transferable: boolean;
   transferEpoch: number;
+  latestVerifiedSample: number;
 };
 
 type Source = {
@@ -32,6 +41,7 @@ export class CodexModelIdentity {
   >();
   #residents = new Map<ModelLogin, Set<CodexAppServerSession>>();
   #epoch = 0;
+  #sampleSequence = 0;
 
   invalidate(session: CodexAppServerSession) {
     const binding = this.#bindings.get(session);
@@ -51,10 +61,15 @@ export class CodexModelIdentity {
     const source = this.#sources.get(home) ?? { revision: 0 };
     this.#sources.set(home, source);
     const revision = source.revision;
+    const sequence = ++this.#sampleSequence;
     const sample = { source, login: source.login };
     this.#sampling.set(session, sample);
-    return (fingerprint: string, verified: boolean, signedOut: boolean) => {
+    const canRevoke = (login: ModelLogin) => login.latestVerifiedSample <= sequence;
+    const finish = () => {
       if (this.#sampling.get(session) === sample) this.#sampling.delete(session);
+    };
+    const commit = (fingerprint: string, evidence: ModelAccountEvidence) => {
+      finish();
       const binding = this.#bindings.get(session);
       const prior = source.login;
       const sameBinding =
@@ -62,20 +77,31 @@ export class CodexModelIdentity {
         binding.source === source &&
         !binding.login.retired &&
         binding.login.fingerprint === fingerprint;
+      const oldLogin = binding?.login;
+      // Losing the subject or routing cannot prove the known ChatGPT account changed.
+      const losesIdentity = (login: ModelLogin | undefined) =>
+        !!login &&
+        login.fingerprint !== fingerprint &&
+        (login.evidence === "identified-chatgpt" || login.evidence === "unscoped-chatgpt");
+      const lostChatgptIdentity =
+        evidence === "unscoped-chatgpt" &&
+        (losesIdentity(oldLogin) || (!sameBinding && losesIdentity(prior)));
+      const verified = evidence !== "invalid" && evidence !== "signed-out" && !lostChatgptIdentity;
       if (
         source.revision !== revision &&
         (!prior || prior.retired || prior.fingerprint !== fingerprint || !verified) &&
         !(verified && sameBinding)
       )
         throw new Error("session-retiring");
-      const oldLogin = binding?.login;
       if (!verified) {
+        if (!resident && evidence !== "signed-out" && prior && !canRevoke(prior))
+          throw new Error("session-retiring");
         const alreadyUncertain = binding?.uncertain;
         this.invalidate(session);
         // A failed sample revokes cross-connection use; the last known login and its
         // denials remain the comparison point until a confirmed identity change.
         if (prior && (!oldLogin || oldLogin === prior)) {
-          if (signedOut && (oldLogin === prior || !this.#hasResident(prior))) {
+          if (evidence === "signed-out" && (oldLogin === prior || !this.#hasResident(prior))) {
             this.#retire(prior);
             source.login = undefined;
             source.revision++;
@@ -84,14 +110,17 @@ export class CodexModelIdentity {
         return {
           id: ++this.#epoch,
           fingerprint,
+          evidence,
           denied: new Set<string>(),
           retired: true,
           transferable: false,
           transferEpoch: 0,
+          latestVerifiedSample: 0,
         };
       }
       if (sameBinding) {
         binding.uncertain = false;
+        binding.login.latestVerifiedSample = Math.max(binding.login.latestVerifiedSample, sequence);
         if (binding.login === prior) prior.transferable = true;
         return binding.login;
       }
@@ -108,15 +137,18 @@ export class CodexModelIdentity {
         login = {
           id: ++this.#epoch,
           fingerprint,
+          evidence,
           denied: new Set(),
           retired: false,
           transferable: true,
           transferEpoch: 0,
+          latestVerifiedSample: sequence,
         };
         source.login = login;
         source.revision++;
       }
       login.transferable = true;
+      login.latestVerifiedSample = Math.max(login.latestVerifiedSample, sequence);
       this.#bindings.set(session, {
         source,
         login,
@@ -130,6 +162,25 @@ export class CodexModelIdentity {
         owners.add(session);
       }
       return login;
+    };
+    // A failed read from an older source must not invalidate a newer observation.
+    return {
+      commit,
+      finish,
+      confirmed: (login: ModelLogin) => {
+        finish();
+        if (this.current(session, login))
+          login.latestVerifiedSample = Math.max(login.latestVerifiedSample, sequence);
+      },
+      fail: () => {
+        if (this.#sampling.get(session) !== sample) return;
+        const binding = this.#bindings.get(session);
+        const login = binding?.login ?? sample.login;
+        finish();
+        if (binding?.resident) this.invalidate(session);
+        else if (source.revision === revision && login && canRevoke(login))
+          this.#suspendTransfers(login);
+      },
     };
   }
 

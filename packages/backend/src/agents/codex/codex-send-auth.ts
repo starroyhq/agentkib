@@ -256,7 +256,7 @@ export function assertCodexRunnerAccount(
   session: Pick<CodexAppServerSession, "request">,
   home: string,
   options: CodexStartupAccountCheck = {},
-  acceptObservation?: (value: unknown) => void,
+  observation?: { read: (value: unknown) => void; fail: () => void },
 ): Promise<void> {
   return verifyCodexSendAccount(
     session,
@@ -265,6 +265,9 @@ export function assertCodexRunnerAccount(
       session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, timeoutMs),
     options.startupProbe,
     options.allowExternal,
-    acceptObservation,
-  );
+    observation?.read,
+  ).catch((error: unknown) => {
+    observation?.fail();
+    throw error;
+  });
 }

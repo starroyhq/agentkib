@@ -421,7 +421,7 @@ export async function dispatchCodexQuitContinuation(
 ): Promise<unknown> {
   if (!queued) throw new CodexQuitQueueManual();
   await auth("quit-work");
-  if (witnessed) await recheckModel();
+  await recheckModel();
   if (!queued.length)
     return session.request("turn/start", params, () => {
       claimDispatch("turn/start");

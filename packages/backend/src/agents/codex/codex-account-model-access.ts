@@ -8,7 +8,7 @@ import {
 } from "./codex-app-server";
 import { codexAccountModelRejection } from "./codex-turn-error";
 import { projectManagedModels, type ManagedModelOption } from "./codex-managed-models";
-import { verifiedCollaborationModes } from "./codex-model-settings";
+import { requireCodexTurnMode } from "./codex-model-settings";
 import {
   codexQuitModelWitness,
   readCodexQuitBackend,
@@ -17,7 +17,11 @@ import {
   type CodexQuitModelSource,
   type CodexQuitModelTarget,
 } from "./codex-quit-model-source";
-import { CodexModelIdentity, type ModelLogin } from "./codex-model-identity";
+import {
+  CodexModelIdentity,
+  type ModelAccountEvidence,
+  type ModelLogin,
+} from "./codex-model-identity";
 import { decideCodexModelAdmission, type CodexModelAction } from "./codex-model-admission";
 import { observeReadDeliveryFile } from "../../sessions/read-delivery-executable";
 import { observeReadDeliveryDirectory } from "../../sessions/read-delivery-source";
@@ -49,38 +53,48 @@ function accountScope(value: unknown) {
   const workspace = identifier(routing?.chatgptAccountId);
   const backendOrigin = identifier(routing?.backendOrigin);
   const routingMode = routing?.accountRoutingOverride;
-  const routed = !!backendOrigin && ["NO_CONSTRAINT", "us", "us_cr"].includes(String(routingMode));
-  const signedIn =
-    account?.type === "chatgpt"
-      ? typeof account.planType === "string" &&
-        (typeof account.email === "string" || account.email === null)
-      : account?.type === "apiKey" || account?.type === "amazonBedrock" || account?.type === "gcp";
+  const routed =
+    !!workspace &&
+    !!backendOrigin &&
+    (routingMode === "NO_CONSTRAINT" || routingMode === "us" || routingMode === "us_cr");
+  const explicitlyUnrouted = response?.workspaceRouting === null;
+  const chatgpt = account?.type === "chatgpt";
+  const signedIn = chatgpt
+    ? !!identifier(account.planType) &&
+      (typeof account.email === "string" || account.email === null) &&
+      (!!user || response?.userId === null || response?.userId === undefined) &&
+      (routed || explicitlyUnrouted || response?.workspaceRouting === undefined)
+    : account?.type === "apiKey" || account?.type === "amazonBedrock" || account?.type === "gcp";
   const external = response?.account === null && response.requiresOpenaiAuth === false;
   const verified = typeof response?.requiresOpenaiAuth === "boolean" && (signedIn || external);
-  // Workspace names help detect a change, but only a routing ID proves which workspace it is.
-  const cacheable = verified && account?.type === "chatgpt" && !!user && !!workspace;
+  const identified = verified && chatgpt && !!user && (routed || explicitlyUnrouted);
+  const loggedOut = response?.account === null && response.requiresOpenaiAuth === true;
+  let evidence: ModelAccountEvidence = "invalid";
+  if (loggedOut) evidence = "signed-out";
+  else if (identified) evidence = "identified-chatgpt";
+  else if (verified) evidence = chatgpt ? "unscoped-chatgpt" : "other-account";
   const scopeKey = createHash("sha256")
     .update(
       JSON.stringify([
         account?.type,
         user,
         workspace,
-        response?.workspaceRouting === null ? "unrouted" : routing ? "routed" : "unknown-routing",
+        explicitlyUnrouted ? "unrouted" : routing ? "routed" : "unknown-routing",
         routing?.backendOrigin,
         routing?.accountRoutingOverride,
-        user ? null : [account?.planType, account?.email, account?.workspaceName],
+        null, // Preserve the fingerprint of persisted witnesses with a comparable subject.
         response?.requiresOpenaiAuth,
       ]),
     )
     .digest("hex");
   return {
     scopeKey,
+    evidence,
     verified,
-    cacheable,
-    comparable: cacheable && routed,
-    explicitlyUnrouted:
-      verified && !!user && account?.type === "chatgpt" && response.workspaceRouting === null,
-    loggedOut: response?.account === null && response.requiresOpenaiAuth === true,
+    cacheable: identified && routed,
+    comparable: identified && routed,
+    explicitlyUnrouted: identified && explicitlyUnrouted,
+    loggedOut,
   };
 }
 
@@ -127,7 +141,7 @@ export type CodexDispatchSource =
   | { kind: "reattach"; firstImport: boolean }
   | { kind: "fork"; firstImport: boolean }
   | { kind: "current-turn" }
-  | { kind: "next-turn" };
+  | { kind: "next-turn"; turnMode?: string | null };
 
 function continueComparableLogin(
   login: ModelLogin,
@@ -257,24 +271,38 @@ export class CodexAccountModelCatalog {
     const sequence = ++this.#catalogSequence;
     const sameAccount = captureCodexSendAccountGeneration(session);
     const credentials = codexCredentialVersion(home);
-    const commit = this.#identity.begin(home, session, resident);
+    const sample = this.#identity.begin(home, session, resident);
     const sameTransport = () => sameAccount() && codexCredentialVersion(home) === credentials;
-    const access = startup
-      ? accountScope(
-          await readFreshCodexRunnerAccount(session, home, startup, (value) => {
+    const sampled = await (
+      startup
+        ? readFreshCodexRunnerAccount(session, home, startup, (value) => {
             const result = accountScope(value);
             if (result.loggedOut && sameTransport())
-              commit(JSON.stringify([credentials, result.scopeKey]), false, true);
-          }),
-        )
-      : await readScope(session);
-    if (!session.connected || !sameTransport()) throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
-    const fingerprint = JSON.stringify([credentials, access.scopeKey]);
-    const generation = commit(
-      fingerprint,
-      access.verified && credentials !== undefined,
-      access.loggedOut,
-    );
+              sample.commit(JSON.stringify([credentials, result.scopeKey]), "signed-out");
+          }).then(accountScope)
+        : readScope(session)
+    ).catch((error: unknown) => {
+      if (sameTransport()) sample.fail();
+      else sample.finish();
+      throw error;
+    });
+    if (!session.connected || !sameTransport()) {
+      sample.finish();
+      throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+    }
+    const fingerprint = JSON.stringify([credentials, sampled.scopeKey]);
+    const evidence = (sample: AccountScope) =>
+      credentials === undefined && !sample.loggedOut ? "invalid" : sample.evidence;
+    const generation = sample.commit(fingerprint, evidence(sampled));
+    const access = generation.retired
+      ? {
+          ...sampled,
+          verified: false,
+          cacheable: false,
+          comparable: false,
+          explicitlyUnrouted: false,
+        }
+      : sampled;
     const transferEpoch = generation.transferEpoch;
     const connectionEpoch = this.#identity.connectionEpoch(session);
     const sameScope = () =>
@@ -323,18 +351,37 @@ export class CodexAccountModelCatalog {
         };
       });
     const sampleScope = () => {
-      const commit = this.#identity.begin(home, session, resident);
-      return (after: AccountScope) => {
-        assertCurrent();
-        if (after.scopeKey !== access.scopeKey) {
-          commit(JSON.stringify([credentials, after.scopeKey]), after.verified, after.loggedOut);
-          throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
+      const sample = this.#identity.begin(home, session, resident);
+      const accept = (after: AccountScope) => {
+        try {
+          assertCurrent();
+        } catch (error) {
+          sample.finish();
+          throw error;
         }
+        if (after.scopeKey === access.scopeKey && after.evidence === access.evidence) {
+          sample.confirmed(generation);
+          return;
+        }
+        const next = sample.commit(JSON.stringify([credentials, after.scopeKey]), evidence(after));
+        if (after.loggedOut) throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
+        if (next.retired) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+        throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
       };
+      const fail = () => {
+        if (sameTransport()) sample.fail();
+        else sample.finish();
+      };
+      return { accept, fail };
     };
     const recheck = async (timeout?: number) => {
-      const accept = sampleScope();
-      accept(await readScope(session, timeout));
+      const { accept, fail } = sampleScope();
+      accept(
+        await readScope(session, timeout).catch((error: unknown) => {
+          fail();
+          throw error;
+        }),
+      );
     };
     const readModels = async () => {
       try {
@@ -367,6 +414,7 @@ export class CodexAccountModelCatalog {
     return {
       access,
       catalogGeneration: generation.id,
+      canSaveSelection: () => resident || access.cacheable || access.explicitlyUnrouted,
       retainComparableContinuity: () =>
         access.comparable
           ? continueComparableLogin(generation, transferEpoch, home, credentials)
@@ -377,19 +425,19 @@ export class CodexAccountModelCatalog {
       assertCurrent,
       block,
       prepareAccountObservation: () => {
-        const accept = sampleScope();
-        return (value: unknown) => {
+        const { accept, fail } = sampleScope();
+        const read = (value: unknown) => {
           const after = accountScope(value);
           try {
             accept(after);
           } catch (error) {
-            if (after.loggedOut || !after.verified)
-              throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
+            if (after.loggedOut) throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
             if (error instanceof Error && error.message === REMOTE_ERROR_CODES.sessionRetiring)
               throw new Error(REMOTE_ERROR_CODES.modelUnverified);
             throw error;
           }
         };
+        return { read, fail };
       },
       denied: (model: string) => denied.has(model),
       origin: async (target: ModelTarget): Promise<CodexQuitModelOrigin | undefined> => {
@@ -703,6 +751,7 @@ export class CodexAccountModelCatalog {
     observation: ModelProofReader & {
       assertScope: () => void;
       isLatest?: () => boolean;
+      canSaveSelection: () => boolean;
       prove: (target: ModelTarget) => CodexModelExecutionProof | undefined;
     },
     snapshot: CatalogSnapshot,
@@ -724,6 +773,7 @@ export class CodexAccountModelCatalog {
           observation.isLatest?.() !== false,
       );
       if (reason) throw new Error(reason);
+      if (!observation.canSaveSelection()) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
     };
     validate();
     return {
@@ -747,6 +797,7 @@ export class CodexAccountModelCatalog {
   ) {
     const { id, model, home, cwd } = target;
     const catalog = await this.read(session, home, cwd, startup);
+    let deliveryCatalog = catalog;
     const action =
       source.kind === "create" ||
       ((source.kind === "fork" || source.kind === "reattach") && source.firstImport)
@@ -771,13 +822,19 @@ export class CodexAccountModelCatalog {
       if (reason) throw new Error(reason);
     }
     const trustedQuitBinding = !!quitSource && source.kind === "reattach";
+    const checkTurnMode = async (current: typeof catalog) => {
+      if (source.kind !== "next-turn" || !source.turnMode) return;
+      await requireCodexTurnMode(session, source.turnMode, true);
+      await current.recheck();
+    };
     const validate = () => {
       catalog.assertCurrent();
-      if (catalog.access.loggedOut && source.kind === "reattach")
+      deliveryCatalog.assertCurrent();
+      if (deliveryCatalog.access.loggedOut && source.kind === "reattach")
         throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
-      if (!catalog.access.verified) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+      if (!deliveryCatalog.access.verified) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
       if (
-        !catalog.isLatest() ||
+        !deliveryCatalog.isLatest() ||
         (quitSource && !checkedSource?.stillCurrent()) ||
         configurationStamp(home, cwd) !== config ||
         (action !== "current-turn" &&
@@ -797,8 +854,8 @@ export class CodexAccountModelCatalog {
         throw new Error(REMOTE_ERROR_CODES.modelUnverified);
       }
       const reason = this.#refusal(
-        catalog,
-        catalog.snapshot,
+        deliveryCatalog,
+        deliveryCatalog.snapshot,
         target,
         action,
         true,
@@ -812,6 +869,7 @@ export class CodexAccountModelCatalog {
             : reason,
         );
     };
+    if (source.kind === "next-turn" && source.turnMode) await checkTurnMode(catalog);
     validate();
     const consumed = new Set<string>();
     let confirmedExecution: CodexModelExecutionProof | undefined;
@@ -878,8 +936,11 @@ export class CodexAccountModelCatalog {
       },
       prepareAccountObservation: catalog.prepareAccountObservation,
       recheck: async () => {
+        const fresh = await this.read(session, home, cwd, startup);
+        catalog.assertCurrent();
+        if (fresh.catalogGeneration !== catalog.catalogGeneration)
+          throw new Error(REMOTE_ERROR_CODES.modelUnverified);
         if (quitSource) {
-          const fresh = await this.read(session, home, cwd, startup);
           const reason = this.#compareQuitSource(
             fresh,
             target,
@@ -887,15 +948,9 @@ export class CodexAccountModelCatalog {
             await fresh.origin(target),
           );
           if (reason) throw new Error(reason);
-          if (target.mode === "plan") {
-            const presets = await session
-              .request("collaborationMode/list", {})
-              .catch(() => undefined);
-            if (!verifiedCollaborationModes(presets).length)
-              throw new Error(REMOTE_ERROR_CODES.nativeCollaborationModesUnavailable);
-            await fresh.recheck();
-          }
-        } else await catalog.recheck();
+        }
+        await checkTurnMode(fresh);
+        deliveryCatalog = fresh;
         validate();
       },
       revoke: () => {

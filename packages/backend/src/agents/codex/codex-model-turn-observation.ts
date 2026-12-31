@@ -15,8 +15,8 @@ export class CodexModelTurnObservation {
 
   constructor(
     readonly block: () => void,
-    private readonly confirm: () => void,
-    private readonly revoke: () => void,
+    private readonly confirm?: () => void,
+    private readonly revoke?: () => void,
   ) {}
 
   accept(turnId: string) {
@@ -46,8 +46,8 @@ export class CodexModelTurnObservation {
     const current = mergeCompletion(prior, completion);
     this.#completion = current;
     if (current.rejected && !prior?.rejected) this.block();
-    if (current.succeeded && !prior && !this.#overflowed) this.confirm();
-    if (prior?.succeeded && !current.succeeded) this.revoke();
+    if (current.succeeded && !prior && !this.#overflowed) this.confirm?.();
+    if (prior?.succeeded && !current.succeeded) this.revoke?.();
   }
 }
 
@@ -65,32 +65,56 @@ export class CodexModelTurns {
   #pending?: CodexModelTurnObservation;
   #pendingStarted?: string | null;
   #accepted = new Map<string, CodexModelTurnObservation>();
+  #maintenance?: CodexModelTurnObservation;
+  #maintenanceAcknowledged = false;
+  #unconfirmedMaintenance = false;
 
-  start(observation: CodexModelTurnObservation | undefined) {
+  start(observation: CodexModelTurnObservation | undefined, maintenance = false) {
+    if (this.#maintenance) {
+      this.#unconfirmedMaintenance = true;
+      this.#maintenance = undefined;
+    }
     this.#pending = observation;
     this.#pendingStarted = undefined;
+    this.#maintenanceAcknowledged = false;
+    if (maintenance) this.#maintenance = observation;
+  }
+
+  assertMaintenanceSettled() {
+    if (this.#maintenance || this.#unconfirmedMaintenance) throw new Error("model-unverified");
+  }
+
+  acceptMaintenance(observation: CodexModelTurnObservation | undefined) {
+    if (!observation || this.#maintenance !== observation) return;
+    this.#maintenanceAcknowledged = true;
+    this.#bindMaintenance();
+  }
+
+  #bindMaintenance() {
+    if (!this.#maintenance || !this.#maintenanceAcknowledged) return;
+    const started = this.#pendingStarted;
+    if (started) this.accept(this.#maintenance, started);
+    else if (started === null) {
+      this.#unconfirmedMaintenance = true;
+      this.discard(this.#maintenance);
+    }
   }
 
   discard(observation: CodexModelTurnObservation | undefined) {
     if (!observation || this.#pending !== observation) return;
     const started = this.#pendingStarted;
+    this.#maintenance = undefined;
     this.start(undefined);
     if (!started) return;
     // A started turn can carry a denial after a lost RPC acknowledgement. It cannot confirm X.
-    this.#remember(
-      started,
-      new CodexModelTurnObservation(
-        observation.block,
-        () => {},
-        () => {},
-      ),
-    );
+    this.#remember(started, new CodexModelTurnObservation(observation.block));
     observation.rejectEarly(started);
   }
 
   accept(observation: CodexModelTurnObservation | undefined, turnId: string) {
     if (!observation || this.#pending !== observation) return;
     const started = this.#pendingStarted;
+    this.#maintenance = undefined;
     this.start(undefined);
     this.#remember(turnId, observation);
     if (started === undefined || started === turnId) observation.accept(turnId);
@@ -121,6 +145,7 @@ export class CodexModelTurns {
       if (this.#pending && turn.status === "inProgress" && !this.#accepted.has(turn.id)) {
         if (this.#pendingStarted === undefined) this.#pendingStarted = turn.id;
         else if (this.#pendingStarted !== turn.id) this.#pendingStarted = null;
+        this.#bindMaintenance();
       }
       return;
     }

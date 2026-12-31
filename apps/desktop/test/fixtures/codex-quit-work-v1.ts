@@ -40,6 +40,26 @@ const codexEvidenceV1 = z.strictObject({
 
 type Entry = z.infer<typeof checkpointV1>;
 
+// Captured from the v0.42.3 backend at 61a1590fa after creating and sending to the
+// offline Codex fixture, then calling quitWorkPrepare and shutdown with resume:false.
+export const legacyManualQuitWork = {
+  id: "bb7e5d3d-c37c-4791-928c-09d8cf805f6b",
+  sessionId: "ac5106c1062c8882fc0e734ca715f1c615c80d244ce6f81ec185c9fbf9629a5b",
+  title: "Quit fixture",
+  agent: "codex",
+  turnId: "test-turn-1",
+  evidence: {
+    turnId: "test-turn-1",
+    nativeId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    workspaceId: "workspace",
+    createdAt: "2026-12-31T14:47:53.465Z",
+    settings: "ec80882a24885c97f842a99739467027f1b9db65913ab00930b59b46193cd429",
+    history: "16777234:1090483673:876:1798728473564.659:1798728473564.659",
+  },
+  phase: "manual",
+  reported: false,
+} satisfies Entry;
+
 /** Old Codex reader and quit routing with a still-verifiable original record. */
 export function codexQuitActionV1(entry: Entry) {
   const evidence = codexEvidenceV1.parse(entry.evidence);

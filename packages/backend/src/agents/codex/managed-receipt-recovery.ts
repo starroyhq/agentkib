@@ -219,7 +219,7 @@ export function managedCommandReconciles(
   evidence: Record<string, unknown> | null,
   thread: Record<string, unknown>,
 ): boolean {
-  if (!evidence) return false;
+  if (!evidence || evidence.attachmentOnly === true) return false;
   if (["create", "adopt", "resume"].includes(String(evidence.operation)))
     return typeof thread.id === "string";
   const turns = Array.isArray(thread.turns) ? thread.turns.filter(isObject) : [];

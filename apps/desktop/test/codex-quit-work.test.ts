@@ -1675,6 +1675,52 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(f.nativeRuns).toEqual(["Original task"]);
   });
 
+  it.each([
+    ["after config", false],
+    ["after config", true],
+    ["after Plan presets", false],
+    ["after Plan presets", true],
+  ] as const)(
+    "checks witnessed login %s even when the account key did not change (missing plan type: %s)",
+    async (stage, missingPlanType) => {
+      const plan = stage === "after Plan presets";
+      const f = await fixture({ account: "account-a", routing: "routing-a", plan });
+      await f.before.update();
+      const [entry] = JSON.parse(readFileSync(join(f.data, "quit-work.json"), "utf8")).entries;
+      expect(entry.sourceWitness).toMatchObject({ version: 1 });
+      const before = f.requests.length;
+      const account = chatgptAccount("account-a", "routing-a");
+      let sampled = 0;
+      f.setAccountRead(() => {
+        const requests = f.requests.slice(before);
+        const afterQueueRead = requests.some(
+          ({ method, params }) => method === "thread/queue/list" && params.limit === 100,
+        );
+        const previous = requests.at(-2)?.method;
+        if (!afterQueueRead || previous !== (plan ? "collaborationMode/list" : "config/read"))
+          return account;
+        sampled++;
+        return missingPlanType
+          ? { ...account, account: { type: "chatgpt", email: account.account.email } }
+          : account;
+      });
+
+      const after = await f.boot();
+      after.backend.activateQuitWork();
+      expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(
+        missingPlanType ? openForModelConfirmation(f, entry.id) : [],
+      );
+      expect(sampled).toBe(1);
+      expect(nativeWrites(f.requests.slice(before)).map(({ method }) => method)).toEqual(
+        missingPlanType ? ["thread/resume"] : ["thread/resume", "turn/start"],
+      );
+      expect(readControlReceipt(f.data, { requestId: entry.id, deviceId })).toMatchObject(
+        missingPlanType ? { status: "not-dispatched" } : { status: "accepted" },
+      );
+      if (missingPlanType) expect(f.nativeRuns).toEqual(["Original task"]);
+    },
+  );
+
   it.each([false, true])(
     "blocks a witnessed continuation when its last login check sees another account (FIFO: %s)",
     async (withQueue) => {
@@ -1851,42 +1897,87 @@ describe("Codex quit continuation through the backend runtime", () => {
     },
   );
 
-  it("rechecks witnessed Plan support after opening the original thread and before starting a turn", async () => {
-    let attached = false;
-    let checking = false;
-    let narrowed = false;
-    const f = await fixture({
-      account: "account-a",
-      routing: "routing-a",
-      plan: true,
-      observeNativeRequest(method, params) {
-        if (!checking) return;
-        if (method === "thread/resume") attached = true;
-        if (attached && method === "thread/queue/list" && params.limit === 100) {
-          narrowed = true;
-          f.setPlanAvailability(false);
-        }
-      },
-    });
-    await f.before.update();
-    const [entry] = JSON.parse(readFileSync(join(f.data, "quit-work.json"), "utf8")).entries;
-    expect(entry.sourceWitness).toMatchObject({ version: 1 });
-    const before = f.requests.length;
-    checking = true;
-    const after = await f.boot();
-    after.backend.activateQuitWork();
-    expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(
-      openForModelConfirmation(f, entry.id),
-    );
-    expect(narrowed).toBe(true);
-    expect(nativeWrites(f.requests.slice(before)).map(({ method }) => method)).toEqual([
-      "thread/resume",
-    ]);
-    expect(readControlReceipt(f.data, { requestId: entry.id, deviceId })).toMatchObject({
-      status: "not-dispatched",
-    });
-    expect(f.nativeRuns).toEqual(["Original task"]);
-  });
+  it.each(["resume", "short-scan", "full-scan", "mode-read-error"] as const)(
+    "keeps the original witnessed Plan continuation when support disappears at %s",
+    async (stage) => {
+      let attached = false;
+      let checking = false;
+      let narrowed = false;
+      const f = await fixture({
+        account: "account-a",
+        routing: "routing-a",
+        plan: true,
+        observeNativeRequest(method, params) {
+          if (!checking) return;
+          if (method === "thread/resume") attached = true;
+          if (
+            (stage === "resume" && method === "thread/resume") ||
+            (attached &&
+              method === "thread/queue/list" &&
+              params.limit === (stage === "full-scan" ? 100 : 1))
+          ) {
+            narrowed = true;
+            if (stage === "mode-read-error") {
+              f.rejectQueueMethod("collaborationMode/list", "Fixture preset read failed");
+            } else {
+              f.setPlanAvailability(false);
+            }
+          }
+        },
+      });
+      await f.before.update();
+      const [entry] = JSON.parse(readFileSync(join(f.data, "quit-work.json"), "utf8")).entries;
+      expect(entry.sourceWitness).toMatchObject({ version: 1 });
+      const before = f.requests.length;
+      checking = true;
+      const after = await f.boot();
+      after.backend.activateQuitWork();
+      expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(
+        openForModelConfirmation(f, entry.id),
+      );
+      expect(narrowed).toBe(true);
+      expect(nativeWrites(f.requests.slice(before)).map(({ method }) => method)).toEqual([
+        "thread/resume",
+      ]);
+      expect(readControlReceipt(f.data, { requestId: entry.id, deviceId })).toMatchObject({
+        status: "not-dispatched",
+      });
+      expect(f.nativeRuns).toEqual(["Original task"]);
+      await after.backend.closeAsync();
+      const written = f.requests.length;
+      const reopened = await f.boot();
+      reopened.backend.activateQuitWork();
+      expect(await reopened.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(
+        openForModelConfirmation(f, entry.id),
+      );
+      expect(nativeWrites(f.requests.slice(written))).toEqual([]);
+    },
+  );
+
+  it.each([true, false])(
+    "revalidates a same-host continuation after reading the native queue (catalog narrowed: %s)",
+    async (narrowed) => {
+      let continuing = false;
+      const f = await fixture({
+        observeNativeRequest(method, params) {
+          if (!continuing || method !== "thread/queue/list" || params.limit !== 100) return;
+          if (narrowed) f.narrowModelCatalog("effort");
+        },
+      });
+      const recovery = await f.interruptWithinHost();
+      const from = f.requests.length;
+      continuing = true;
+      const reasons: string[] = [];
+      expect(await recovery.resume((reason) => reasons.push(reason))).toBe(
+        narrowed ? "manual-required" : "continued",
+      );
+      expect(reasons).toEqual(narrowed ? ["model-unverified"] : []);
+      expect(nativeWrites(f.requests.slice(from)).map(({ method }) => method)).toEqual(
+        narrowed ? ["thread/resume"] : ["thread/resume", "turn/start"],
+      );
+      expect(f.nativeRuns).toHaveLength(narrowed ? 1 : 2);
+    },
+  );
 
   it("keeps the original witnessed claim after a lost native add reply across a second restart", async () => {
     const f = await fixture({
@@ -2374,9 +2465,9 @@ describe("Codex quit continuation through the backend runtime", () => {
       { timeout: 2_500, writes: 0 },
       { timeout: 4_000, writes: 0 },
       // Fence the model catalog on each side of both cold attach and final dispatch.
-      ...Array.from({ length: 3 }, () => ({ timeout: undefined, writes: 0 })),
-      { timeout: undefined, writes: 1 },
-      { timeout: undefined, writes: 1 },
+      ...Array.from({ length: 5 }, () => ({ timeout: undefined, writes: 0 })),
+      // Bind each new directory sample to the surrounding account reads after add and reorder.
+      ...Array.from({ length: 4 }, () => ({ timeout: undefined, writes: 1 })),
     ]);
     expect(writes().map(({ method }) => method)).toEqual(["thread/queue/add"]);
     expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toHaveLength(1);
@@ -2454,7 +2545,7 @@ describe("Codex quit continuation through the backend runtime", () => {
       expect(f.nativeRuns).toEqual(["Original task"]);
       const methods = f.requests.slice(before).map(({ method }) => method);
       expect(methods.filter((method) => method === "account/read")).toHaveLength(
-        when === "before enqueue" ? 1 : 6,
+        when === "before enqueue" ? 1 : 9,
       );
       expect(methods).not.toContain("turn/start");
       expect(methods.filter((method) => method === "thread/queue/add")).toHaveLength(

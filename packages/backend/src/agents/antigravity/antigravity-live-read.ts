@@ -1,3 +1,4 @@
+import { bindWorkerQuotaAuthority } from "../../sessions/lane-observer";
 import type { AcpPromptAttachmentSupport } from "../../acp-prompt-attachments";
 import type { AntigravitySessionHost } from "./session-host";
 import { antigravityLiveState } from "./control-capabilities";
@@ -19,6 +20,7 @@ export async function antigravityLiveRead(
   supervision: boolean,
   withAttachments = false,
   onTarget?: (target: AntigravityTarget) => void,
+  verifyQuotaSource?: (target: AntigravityTarget, library: string | null | undefined) => boolean,
 ): Promise<Record<string, unknown> & { promptAttachments?: AcpPromptAttachmentSupport }> {
   try {
     return await targets.read(sessionId, true, async (target) => {
@@ -35,15 +37,13 @@ export async function antigravityLiveRead(
         unknown,
         currentLaunch: cached?.launchRevision === host.launchRevision?.(),
       });
-      const live = projectAntigravityQuota(
-        host.dataDir,
-        sessionId,
-        target,
-        target.attachmentVersion?.cliDatabaseIdentity ?? cached?.idleCliVersion.cliDatabaseIdentity,
-        snapshot,
-        !current,
-        supervision,
-      );
+      const library =
+        target.attachmentVersion?.cliDatabaseIdentity ?? cached?.idleCliVersion.cliDatabaseIdentity;
+      const live = projectAntigravityQuota(host.dataDir, sessionId, target, library, snapshot, {
+        cold: !current,
+        verifySource: () => verifyQuotaSource?.(target, library) === true,
+        ...(supervision && { worker: cached?.quotaWorkerAuthority ?? null }),
+      });
       let promptAttachments: AcpPromptAttachmentSupport | undefined;
       if (withAttachments && canAttach && !live.usageLimit && live.usageLimitPending !== true) {
         if (current) promptAttachments = current.client.compatibility?.promptAttachments;
@@ -53,13 +53,16 @@ export async function antigravityLiveRead(
             Boolean(target.binding?.slotId),
           );
       }
-      return {
+      const result = {
         ...live,
         ...(promptAttachments && { promptAttachments }),
         sessionId,
         runtimeBootId: host.runtimeBootId,
         workspaceId: target.workspaceId,
       };
+      if (supervision && live.usageLimit && cached?.quotaWorkerAuthority)
+        bindWorkerQuotaAuthority(result, cached.quotaWorkerAuthority.current);
+      return result;
     });
   } catch (error) {
     const reason = error instanceof Error ? error.message : "open-in-original-client";

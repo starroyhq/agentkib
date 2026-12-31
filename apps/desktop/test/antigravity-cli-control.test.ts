@@ -1426,7 +1426,14 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
     }
   });
 
-  it("ends a turn Antigravity could not run as failed and keeps the session usable", async () => {
+  it.each([
+    {
+      problem: "a quota reply without an ownership witness",
+      message: "RESOURCE_EXHAUSTED: quota exceeded",
+      quota: true,
+    },
+    { problem: "an ordinary provider error", message: "model crashed", quota: false },
+  ])("keeps the CLI connected after $problem", async ({ message, quota }) => {
     const cli = fakeCli();
     const ended = vi.fn();
     const runner = await AntigravityManagedRunner.connect(
@@ -1439,32 +1446,50 @@ describe("Antigravity CLI control (agy acp 1.5.14)", () => {
       0,
       { ended, waiting: vi.fn() },
     );
-    cli.prompt((frame) =>
-      cli.send({
-        id: frame.id,
-        error: { code: -32603, message: "RESOURCE_EXHAUSTED: quota exceeded" },
-      }),
-    );
-    await runner.send("Hello", Number(runner.snapshot().revision), undefined, {
-      requestId: "confirmed-request",
-      accepted: Promise.resolve(true),
-    });
-    await settle(() => runner.snapshot().status === "idle" && runner.snapshot().turnId === null);
-    expect(runner.snapshot()).toMatchObject({
-      reason: "antigravity-usage-limited",
-      sendEnabled: true,
-    });
-    expect(ended).toHaveBeenCalledExactlyOnceWith(
-      "confirmed-request",
-      "usage-limit",
-      expect.any(Number),
-      null,
-      expect.any(Number),
-    );
-    expect(runner.connected).toBe(true);
-    expect(antigravityTurnFailure("Please sign in to continue")).toBe("antigravity-login-required");
-    expect(antigravityTurnFailure("model crashed")).toBe("antigravity-run-failed");
-    runner.close();
+    try {
+      cli.prompt((frame) => cli.send({ id: frame.id, error: { code: -32603, message } }));
+      await runner.send("Hello", Number(runner.snapshot().revision), undefined, {
+        requestId: "confirmed-request",
+        accepted: Promise.resolve(true),
+      });
+      await settle(() => runner.snapshot().status === "idle" && runner.snapshot().turnId === null);
+      expect(runner.connected).toBe(true);
+      if (quota) {
+        expect(runner.snapshot()).toMatchObject({
+          reason: "control-outcome-unconfirmed",
+          sendEnabled: false,
+          usageLimitPending: true,
+        });
+        expect(runner.snapshot().usageLimit).toBeUndefined();
+        await expect(runner.send("No retry", Number(runner.snapshot().revision))).rejects.toThrow(
+          "control-outcome-unconfirmed",
+        );
+        expect(ended).not.toHaveBeenCalled();
+        expect(cli.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+      } else {
+        expect(runner.snapshot()).toMatchObject({
+          reason: "antigravity-run-failed",
+          sendEnabled: true,
+        });
+        expect(runner.snapshot().usageLimitPending).not.toBe(true);
+        await settle(() => ended.mock.calls.length === 1);
+        expect(ended).toHaveBeenCalledExactlyOnceWith(
+          "confirmed-request",
+          "failed",
+          expect.any(Number),
+          null,
+          expect.any(Number),
+        );
+        cli.prompt((frame) => cli.send({ id: frame.id, result: { stopReason: "end_turn" } }));
+        await runner.send("Another message", Number(runner.snapshot().revision));
+        expect(cli.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
+      }
+      expect(antigravityTurnFailure("Please sign in to continue")).toBe(
+        "antigravity-login-required",
+      );
+    } finally {
+      runner.close();
+    }
   });
 });
 

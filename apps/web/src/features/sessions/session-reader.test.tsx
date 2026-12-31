@@ -298,7 +298,7 @@ it("shows the current Antigravity attachment refusal ahead of earlier quota feed
     },
   };
   render(<SessionReader />);
-  expect(screen.queryByText("额度可用后发消息继续")).not.toBeInTheDocument();
+  expect(screen.queryByText(/人工恢复尚未开放/)).not.toBeInTheDocument();
   expect(
     screen.getByText(sessionReason("zh-CN", "invalid_attachment_image", "web").text),
   ).toBeVisible();

@@ -1285,8 +1285,7 @@ export class SerialSessionQueue {
           sendRequest,
           claimed.registered,
         );
-        if (dispatchedAt !== undefined)
-          observeScheduledQueueTerminal(permit.item.requestId, permit.item, dispatchedAt);
+        observeScheduledQueueTerminal(permit, dispatchedAt);
       } catch (error) {
         heldByLead ||=
           error instanceof Error && error.message === REMOTE_ERROR_CODES.delegationPaused;

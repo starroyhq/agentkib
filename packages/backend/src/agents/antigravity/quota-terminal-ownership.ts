@@ -1,3 +1,5 @@
+import { withManagedLedgerReader } from "../../managed-ledger";
+import { captureLeadReadAuthority } from "../../orchestration/role-changes";
 import type { DatabaseSync } from "node:sqlite";
 import { readRecordedWorkerDispatch } from "../../orchestration/worker-dispatch-ledger";
 import { hasAgyQueuedReport } from "../../orchestration/agy-report-custody";
@@ -26,6 +28,8 @@ function quotaAssignments(db: DatabaseSync, sessionId: string) {
         .prepare(
           `SELECT lead.session_id AS leadId, json_extract(lead.record,'$.deviceId') AS deviceId,
       json_extract(lead.record,'$.reason') AS pauseReason,
+      json_extract(lead.record,'$.createdAt') AS leadGeneration,
+      json_extract(lead.record,'$.scope') AS leadScope,
       json_extract(lane.value,'$.id') AS laneId, json_extract(lane.value,'$.workspaceId') AS workspaceId
       FROM orchestration_leads lead, json_each(lead.record,'$.lanes') lane
       WHERE lane.type='object' AND json_extract(lane.value,'$.sessionId')=? LIMIT 2`,
@@ -66,64 +70,125 @@ function recordedQuotaDispatch(
   );
 }
 
-/** A quota hold on the physical binding is not a report for a replacement assignment. */
-export function antigravityQuotaWorkerCurrent(
+export type AntigravityQuotaSendSource = "personal" | "worker" | "report";
+
+type DispatchTarget = Pick<OriginalClaim, "requestId" | "sessionId" | "deviceId"> & {
+  workspaceId: string;
+};
+type Operator = { kind: "personal" } | { kind: "worker"; leadId: string; identity: string };
+
+export type AntigravityQuotaAuthority = {
+  requestId: string;
+  kind: Operator["kind"];
+  current(snapshot?: DatabaseSync): boolean;
+};
+
+function quotaOperator(
   db: DatabaseSync,
   dataDir: string,
-  sessionId: string,
-  workspaceId: string,
-  deviceId: string,
-  dispatchId: string,
-): boolean {
+  target: DispatchTarget,
+  source: AntigravityQuotaSendSource | undefined,
+  queue?: ScheduledQueueTerminalSource,
+): Operator | undefined {
+  const { requestId, sessionId, deviceId, workspaceId } = target;
+  const origin = queue?.originRequestId ?? requestId;
+  if (
+    (!queue && source !== "personal" && source !== "worker") ||
+    (queue && !queue.originRequestId) ||
+    hasWorkerReportRequest(db, sessionId, origin) ||
+    (queue && hasAgyQueuedReport(db, sessionId, queue.id, origin))
+  )
+    return;
+  const assignments = quotaAssignments(db, sessionId);
+  const workerDispatch =
+    hasTable(db, "worker_dispatches") &&
+    db.prepare("SELECT 1 FROM worker_dispatches WHERE request_id=?").get(origin);
+  if (!workerDispatch)
+    return assignments.length === 0 &&
+      !queue?.workerTaskRequestId &&
+      (queue || source === "personal")
+      ? { kind: "personal" }
+      : undefined;
+  if (
+    (!queue && source !== "worker") ||
+    (queue?.workerTaskRequestId && queue.workerTaskRequestId !== origin)
+  )
+    return;
+  const [assignment] = assignments;
+  if (typeof assignment?.leadId !== "string" || typeof assignment.leadGeneration !== "string")
+    return;
   const recorded = recordedQuotaDispatch(
     db,
     dataDir,
     sessionId,
     workspaceId,
     deviceId,
-    dispatchId,
-    quotaAssignments(db, sessionId),
-  );
-  return recorded?.operation === "send" || recorded?.operation === "queue-add";
-}
-
-function quotaDispatchOwner(
-  db: DatabaseSync,
-  claim: OriginalClaim,
-  workspaceId: string,
-  dataDir: string,
-  item?: Facts,
-): boolean {
-  const origin = item?.originRequestId ?? claim.requestId;
-  if (
-    typeof origin !== "string" ||
-    hasWorkerReportRequest(db, claim.sessionId, origin) ||
-    (item &&
-      (typeof item.id !== "string" || hasAgyQueuedReport(db, claim.sessionId, item.id, origin)))
-  )
-    return false;
-  const workerDispatch =
-    hasTable(db, "worker_dispatches") &&
-    db.prepare("SELECT 1 FROM worker_dispatches WHERE request_id=?").get(origin);
-  const assignments = quotaAssignments(db, claim.sessionId);
-  if (!workerDispatch) return assignments.length === 0;
-  const recorded = recordedQuotaDispatch(
-    db,
-    dataDir,
-    claim.sessionId,
-    workspaceId,
-    claim.deviceId,
     origin,
     assignments,
   );
-  return (
-    !!recorded &&
-    (item
-      ? recorded.operation === "queue-add" &&
-        recorded.item?.id === item.id &&
-        recorded.item?.sessionId === claim.sessionId
-      : recorded.operation === "send")
-  );
+  if (
+    !recorded ||
+    (queue
+      ? recorded.operation !== "queue-add" ||
+        recorded.item?.id !== queue.id ||
+        recorded.item.sessionId !== sessionId
+      : recorded.operation !== "send")
+  )
+    return;
+  return {
+    kind: "worker",
+    leadId: assignment.leadId,
+    identity: JSON.stringify([
+      assignment.leadId,
+      assignment.leadGeneration,
+      assignment.laneId,
+      assignment.deviceId,
+      assignment.workspaceId,
+      assignment.leadScope,
+      origin,
+    ]),
+  };
+}
+
+/** Capture the route while the actual native write still owns the dispatch and queue edition. */
+export function captureAntigravityQuotaAuthority(
+  dataDir: string,
+  target: DispatchTarget,
+  source: AntigravityQuotaSendSource | undefined,
+  verifySource: () => boolean,
+  queue?: ScheduledQueueTerminalSource,
+): AntigravityQuotaAuthority | undefined {
+  try {
+    const read = (db: DatabaseSync) => quotaOperator(db, dataDir, target, source, queue);
+    const original = withManagedLedgerReader(dataDir, read, "no-wait");
+    if (!original || !verifySource()) return;
+    const authorized =
+      original.kind === "worker" && captureLeadReadAuthority(dataDir, original.leadId);
+    return {
+      requestId: target.requestId,
+      kind: original.kind,
+      current(snapshot) {
+        try {
+          const current = snapshot
+            ? read(snapshot)
+            : withManagedLedgerReader(dataDir, read, "no-wait");
+          return (
+            current?.kind === original.kind &&
+            (original.kind === "personal" ||
+              (current.kind === "worker" &&
+                current.identity === original.identity &&
+                !!authorized &&
+                authorized())) &&
+            verifySource()
+          );
+        } catch {
+          return false;
+        }
+      },
+    };
+  } catch {
+    return;
+  }
 }
 
 export function isOwnedAntigravityQuotaTerminal(
@@ -134,7 +199,7 @@ export function isOwnedAntigravityQuotaTerminal(
   snapshot: unknown,
   result: Facts,
   runtimeBootId: string | undefined,
-  dataDir: string,
+  authority?: AntigravityQuotaAuthority,
   queuedTerminal?: ScheduledQueueTerminalSource,
 ): boolean {
   const { binding, runner, workspaceId, nativeId, idleCliVersion } = target;
@@ -224,12 +289,9 @@ export function isOwnedAntigravityQuotaTerminal(
     leaseGeneration.leaseEpoch !== lease.leaseEpoch
   )
     return false;
+  if (authority?.requestId !== claim.requestId || !authority.current(db)) return false;
   if (evidence.serialQueueBound !== true)
-    return (
-      evidence.queueProofV1 === undefined &&
-      result.completed !== true &&
-      quotaDispatchOwner(db, claim, workspaceId, dataDir)
-    );
+    return evidence.queueProofV1 === undefined && result.completed !== true;
   // The serial queue key uses the catalog ID, while the prompt proof above
   // uses the provider's native ID.
   const queueScope = {
@@ -277,7 +339,6 @@ export function isOwnedAntigravityQuotaTerminal(
   return (
     result.completed !== true &&
     chain.status === "verified" &&
-    chain.latestAttempt === claim.requestId &&
-    quotaDispatchOwner(db, claim, workspaceId, dataDir, item)
+    chain.latestAttempt === claim.requestId
   );
 }

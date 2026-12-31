@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { useState } from "react";
-import { act, cleanup, fireEvent, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deferred } from "@/test/deferred";
@@ -196,12 +196,99 @@ describe("Antigravity composer shortcuts", () => {
     expect(screen.queryByText(/Not sent/)).toBeNull();
   });
 
-  it("shows a single compact usage notice for a writable session", () => {
-    state.session.live = { ...state.session.live!, reason: "antigravity-usage-limited" };
-    render(<SessionReader />);
-    const notice = screen.getByText("Send a message once quota is available");
-    expect(notice.closest('[data-session-status-slot="B"]')).not.toBeNull();
-    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  it.each(
+    (
+      [
+        ["zh-CN", "上次结果待核。请先查看原会话记录。人工恢复尚未开放。"],
+        ["zh-Hant", "上次結果尚待確認。請先查看原對話記錄。暫不提供手動復原。"],
+        [
+          "ja-JP",
+          "前回の結果は未確認です。元の会話履歴を確認してください。手動での再開はできません。",
+        ],
+        [
+          "en-US",
+          "Previous result unconfirmed. Check the original conversation. Manual recovery is unavailable.",
+        ],
+      ] as const
+    ).flatMap(([locale, label]) => [false, true].map((backlog) => ({ locale, label, backlog }))),
+  )(
+    "explains the quota hold in $locale with backlog=$backlog",
+    async ({ locale, label, backlog }) => {
+      const sessionQueue = vi.fn().mockResolvedValue({
+        sessionId: "s",
+        data: backlog ? [{ id: "queued", status: "pending", text: "Preserved draft" }] : [],
+      });
+      const heldLive = {
+        ...state.session.live!,
+        reason: "antigravity-usage-limited",
+        sendEnabled: false,
+        explicitNewIntentAvailable: false,
+        usageLimit: {
+          agent: "antigravity",
+          kind: "quota",
+          scope: null,
+          resetsAt: null,
+          continueAt: null,
+          manual: "reset-unknown",
+          message: "Antigravity reported a usage limit.",
+          autoContinues: 0,
+        },
+      } satisfies NonNullable<SessionController["live"]> & { explicitNewIntentAvailable: false };
+      state.session = {
+        ...state.session,
+        locale,
+        client: { sessionQueue } as unknown as SessionController["client"],
+        canSend: false,
+        access: {
+          ...state.session.access!,
+          device: { ...state.session.access!.device!, advancedControl: true },
+        },
+        live: heldLive,
+        capabilities: {
+          ...state.session.capabilities!,
+          executionMode: "acp-managed",
+          features: {
+            send: { available: false, reason: "antigravity-usage-limited" },
+            "queue-list": { available: true },
+            "queue-add": { available: true },
+          },
+        },
+      };
+      render(<SessionReader onContinueInNewSession={vi.fn()} />);
+      await waitFor(() =>
+        expect(sessionQueue).toHaveBeenCalledWith("s", "antigravity", expect.any(AbortSignal)),
+      );
+      if (backlog) expect(await screen.findByText("Preserved draft")).toBeVisible();
+      else expect(screen.queryByText("Preserved draft")).toBeNull();
+      const notice = screen.getByText(label);
+      const slot = notice.closest('[data-session-status-slot="B"]');
+      expect(slot).not.toBeNull();
+      expect(notice).toBeVisible();
+      expect(slot?.querySelector("button")).toBeNull();
+      expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("first line");
+    },
+  );
+
+  it("shows the manual recovery limit for a legacy live reason and clears it on writable state", () => {
+    const writable = state.session;
+    state.session = {
+      ...writable,
+      canSend: false,
+      live: { ...writable.live!, reason: "antigravity-usage-limited", sendEnabled: false },
+      capabilities: {
+        ...writable.capabilities!,
+        features: { send: { available: false, reason: "antigravity-usage-limited" } },
+      },
+    };
+    const { rerender } = render(<SessionReader />);
+    const label =
+      "Previous result unconfirmed. Check the original conversation. Manual recovery is unavailable.";
+    expect(screen.getByText(label)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    state.session = writable;
+    rerender(<SessionReader />);
+    expect(screen.queryByText(label)).toBeNull();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
   });
 
   it("keeps an older usage failure out of a statically blocked composer", () => {
@@ -215,7 +302,7 @@ describe("Antigravity composer shortcuts", () => {
     expect(
       screen.getByText("Can't confirm the last task stopped · Paused in this session"),
     ).toBeVisible();
-    expect(screen.queryByText("Send a message once quota is available")).toBeNull();
+    expect(screen.queryByText(/Manual recovery is unavailable/)).toBeNull();
     expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
   });
 

@@ -19,7 +19,10 @@ import {
   isProvenAgySendCompletion,
 } from "../../managed/submitted-intent-replay";
 
-import { isOwnedAntigravityQuotaTerminal } from "./quota-terminal-ownership";
+import {
+  isOwnedAntigravityQuotaTerminal,
+  type AntigravityQuotaAuthority,
+} from "./quota-terminal-ownership";
 import { recordAntigravityQuota } from "./usage-limit-state";
 import type { AntigravityQuotaKind } from "./antigravity-turn-failure";
 
@@ -29,6 +32,10 @@ export type AntigravityPromptTerminal = {
   at: number;
   quota?: { kind: AntigravityQuotaKind; attachmentGeneration: number };
 };
+
+function unverifiedTerminal({ rpcId, at }: AntigravityPromptTerminal): AntigravityPromptTerminal {
+  return { rpcId, at, outcome: "failed" };
+}
 
 const COMPLETED_TERMINAL_OUTCOMES = new Set(["completed", "max_tokens", "max_turn_requests"]);
 
@@ -247,6 +254,7 @@ export function recordAntigravityPromptTerminal(
   currentRuntimeBootId?: string,
   verifyQuotaSource?: () => boolean,
   queuedTerminal?: ScheduledQueueTerminalSource,
+  quotaAuthority?: AntigravityQuotaAuthority,
 ): boolean | void {
   const { binding, runner, idleCliVersion, nativeId } = record;
   const runtimeBootId = claimRuntimeBootId(claim);
@@ -254,7 +262,7 @@ export function recordAntigravityPromptTerminal(
     recordLateTerminalAudit(
       dataDir,
       claim,
-      terminal.quota ? { rpcId: terminal.rpcId, outcome: "failed", at: terminal.at } : terminal,
+      terminal.quota ? unverifiedTerminal(terminal) : terminal,
     );
     notifyD4ReceiptObserver({
       source: "prompt-terminal",
@@ -270,7 +278,7 @@ export function recordAntigravityPromptTerminal(
   const lease = runner.sharedLease;
   const originalDatabase = idleCliVersion.cliDatabaseIdentity;
   if (binding?.storageScope !== "shared-slot") {
-    if (terminal.quota) terminal = { rpcId: terminal.rpcId, outcome: "failed", at: terminal.at };
+    if (terminal.quota) terminal = unverifiedTerminal(terminal);
     let evidence: Record<string, unknown>;
     try {
       evidence = JSON.parse(claim.evidence) as Record<string, unknown>;
@@ -428,11 +436,11 @@ export function recordAntigravityPromptTerminal(
           submittedIntentSnapshot,
           previousResult,
           currentRuntimeBootId,
-          dataDir,
+          quotaAuthority,
           queuedTerminal,
         )
       )
-        terminal = { rpcId: terminal.rpcId, outcome: "failed", at: terminal.at };
+        terminal = unverifiedTerminal(terminal);
     }
     const terminalIdentity = {
       requestId: claim.requestId,

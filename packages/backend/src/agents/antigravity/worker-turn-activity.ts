@@ -1,3 +1,4 @@
+import type { AcpLaneTurnObserver, WorkerQuotaAuthority } from "../../sessions/lane-observer";
 import { activityIdentifier, type AntigravityActivityHistory } from "./activity-evidence";
 import { textUpdate } from "./antigravity-frame-value";
 import type {
@@ -13,7 +14,7 @@ export type ReportableSend = {
   requestId: string;
   accepted: Promise<boolean>;
   onNativeUserMessage?: (id: string) => void;
-  quotaAssignmentCurrent?: () => boolean;
+  quotaReportCurrent?: WorkerQuotaAuthority;
   onNativeTerminal?: (terminal: AntigravityPromptTerminal) => boolean | void;
 };
 export type ReportableTurn = ReportableSend & {
@@ -23,12 +24,7 @@ export type ReportableTurn = ReportableSend & {
   prompt?: ReturnType<typeof trackAcpWorkerReportPrompt>;
   activity?: ReturnType<typeof watchAntigravityTurnActivity>;
 };
-export type AntigravityTurnObserver = {
-  watchActivity?(attemptId: string): (() => void) | undefined;
-  started?(requestId: string): void;
-  waiting(turnId: string): void;
-  ended(id: string, outcome: string, duration: number, reply: string | null, endedAt: number): void;
-};
+export type AntigravityTurnObserver = AcpLaneTurnObserver;
 
 export function fitsCompleteHistory(items: ReadonlyMap<string, Record<string, unknown>>): boolean {
   if (items.size > 4096) return false;

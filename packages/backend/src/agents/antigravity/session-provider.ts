@@ -1,3 +1,4 @@
+import type { AntigravityQuotaSendSource } from "./quota-terminal-ownership";
 import {
   antigravityNativePublisher,
   type AntigravityControl,
@@ -237,6 +238,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     beforeNativeDispatch?: () => void,
     restrictNativePolicy = false,
     queued?: QueuedAcpDispatch,
+    source?: AntigravityQuotaSendSource,
   ) {
     const admit = () =>
       this.host.admitControl(value, (request, fingerprint) =>
@@ -246,6 +248,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           beforeNativeDispatch,
           restrictNativePolicy,
           queued,
+          source,
         ),
       );
     const { requestId } = value;
@@ -466,8 +469,15 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               requestId: request.requestId,
               accepted: firstSend,
               onNativeTerminal: (terminal) =>
-                claim.terminal(record!, terminal, () =>
-                  this.#dispatchStore.quotaSourceCurrent(record!),
+                claim.terminal(
+                  record!,
+                  terminal,
+                  () =>
+                    this.host.launchRevision?.() === launchRevision &&
+                    this.#dispatchStore.quotaSourceCurrent(
+                      record!,
+                      record!.idleCliVersion.cliDatabaseIdentity,
+                    ),
                 ),
             }
           : undefined,
@@ -649,6 +659,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       supervision,
       attachments,
       onTarget,
+      (target, library) => this.#dispatchStore.quotaSourceCurrent(target, library),
     );
   }
   async #checkWritable(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
@@ -1103,6 +1114,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     beforeNativeDispatch: (() => void) | undefined,
     restrictNativePolicy: boolean,
     queued?: QueuedAcpDispatch,
+    source?: AntigravityQuotaSendSource,
   ) {
     return executeControl(
       this.#controlContext(),
@@ -1111,6 +1123,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       beforeNativeDispatch,
       restrictNativePolicy,
       queued,
+      source,
     );
   }
   continuation = <T extends { id: string }>(session: T): T =>

@@ -29,20 +29,21 @@ export type ScheduledQueueTerminalSource = Readonly<
   Pick<ClaudeHostWork, "id" | "originRequestId" | "input" | "requiresAttachments"> & {
     key: string;
     dispatchedAt: number;
+    workerTaskRequestId?: string;
   }
 >;
 
 /** Preserve the last write-authorized edition across the queue delivery acknowledgement. */
 export function observeScheduledQueueTerminal(
-  requestId: string,
-  item: ClaudeHostWork,
-  dispatchedAt: number,
+  { item, workerTaskRequestId }: { item: ClaudeHostWork; workerTaskRequestId?: string },
+  dispatchedAt: number | undefined,
 ) {
   const current = claimObservation.getStore();
   const dispatch = current?.dispatch;
   if (
+    dispatchedAt === undefined ||
     !current ||
-    current.requestId !== requestId ||
+    current.requestId !== item.requestId ||
     dispatch?.itemId !== item.id ||
     dispatch.executionMode !== "antigravity-acp-managed"
   )
@@ -54,6 +55,7 @@ export function observeScheduledQueueTerminal(
     input: structuredClone(item.input),
     requiresAttachments: item.requiresAttachments,
     dispatchedAt,
+    workerTaskRequestId,
   };
 }
 

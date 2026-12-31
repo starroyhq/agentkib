@@ -4,7 +4,7 @@ import { z } from "zod";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import type { UsageLimitView } from "../../usage-limit";
 import { AcpUndispatchedError } from "./antigravity-acp";
-import { antigravityQuotaWorkerCurrent } from "./quota-terminal-ownership";
+import type { AntigravityQuotaAuthority } from "./quota-terminal-ownership";
 import type { AntigravityTarget } from "./session-target";
 
 const usageLimitRecord = z.object({
@@ -47,7 +47,7 @@ function readQuota(
   sessionId: string,
   target: AntigravityTarget,
   physicalLibrary: string | null | undefined,
-  supervision = false,
+  projection?: { verifySource(): boolean; worker?: AntigravityQuotaAuthority | null },
 ): State {
   try {
     return withManagedLedgerReader(
@@ -68,8 +68,7 @@ function readQuota(
           return "unverified";
         const { requestId, rpcId, attachmentGeneration, kind } = parsed.data;
         const original = db
-          .prepare(`SELECT device_id, COALESCE(json_extract(evidence,'$.queueProofV1.editionRequestId'),request_id) AS dispatch_id
-        FROM managed_commands WHERE request_id=?
+          .prepare(`SELECT 1 FROM managed_commands WHERE request_id=?
         AND (session_id=? OR json_extract(evidence,'$.agyCreateSessionId')=?)
         AND json_extract(evidence,'$.nativeId')=?
         AND json_extract(evidence,'$.cliDatabaseIdentity')=?
@@ -86,19 +85,10 @@ function readQuota(
             attachmentGeneration,
             kind,
           );
-        if (!original) return "unverified";
+        if (!original || (projection && !projection.verifySource())) return "unverified";
         if (
-          supervision &&
-          (typeof original.device_id !== "string" ||
-            typeof original.dispatch_id !== "string" ||
-            !antigravityQuotaWorkerCurrent(
-              db,
-              dataDir,
-              sessionId,
-              target.workspaceId,
-              original.device_id,
-              original.dispatch_id,
-            ))
+          projection?.worker !== undefined &&
+          (projection.worker?.requestId !== requestId || !projection.worker.current(db))
         )
           return "unverified";
         return parsed.data;
@@ -195,16 +185,17 @@ export function projectAntigravityQuota(
   target: AntigravityTarget,
   physicalLibrary: string | null | undefined,
   snapshot: Record<string, unknown>,
-  cold: boolean,
-  supervision: boolean,
+  projection: { cold: boolean; verifySource(): boolean; worker?: AntigravityQuotaAuthority | null },
 ) {
-  const quota = readQuota(dataDir, sessionId, target, physicalLibrary, supervision);
+  const quota = readQuota(dataDir, sessionId, target, physicalLibrary, projection);
   if (
     quota === "unverified" ||
     (!quota &&
       (snapshot.usageLimitPending === true ||
         snapshot.usageLimit != null ||
-        (cold && snapshot.sendEnabled === true && coldPromptUnsettled(dataDir, sessionId, target))))
+        (projection.cold &&
+          snapshot.sendEnabled === true &&
+          coldPromptUnsettled(dataDir, sessionId, target))))
   )
     return {
       ...snapshot,

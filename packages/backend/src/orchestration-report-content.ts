@@ -1,3 +1,4 @@
+import type { WorkerQuotaAuthority } from "./sessions/lane-observer";
 import { workerTurnReportId } from "./orchestration-turn-sources";
 import { REMOTE_ERROR_CODES, type WorkerReportPart } from "@agentkib/runtime-protocol";
 import type { Lane, LaneAgent } from "./orchestration-registry";
@@ -39,6 +40,7 @@ export type LaneReport = {
   reviewLimit?: true;
   quotaEnd?: true;
   quotaKey?: string;
+  quotaAuthority?: WorkerQuotaAuthority;
   meta?: WorkerReportPart;
   residentTerminal?: true;
 };

@@ -1,3 +1,8 @@
+import {
+  captureAntigravityQuotaAuthority,
+  type AntigravityQuotaAuthority,
+  type AntigravityQuotaSendSource,
+} from "./quota-terminal-ownership";
 import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import {
   REMOTE_ERROR_CODES,
@@ -166,6 +171,7 @@ export async function executeControl(
   beforeNativeDispatch: (() => void) | undefined,
   restrictNativePolicy: boolean,
   queued?: QueuedAcpDispatch,
+  source?: AntigravityQuotaSendSource,
 ) {
   const runtimeBootId = context.host.runtimeBootId;
   const started = performance.now();
@@ -316,6 +322,21 @@ export async function executeControl(
         laneId,
       );
       let queueTerminal: ScheduledQueueTerminalSource | undefined;
+      let quotaAuthority: AntigravityQuotaAuthority | undefined;
+      const verifyQuotaSource = () =>
+        context.attachments.get(request.sessionId) === record &&
+        context.host.launchRevision?.() === record.launchRevision &&
+        context.host.store.sessions.get(request.sessionId)?.workspace_id === record.workspaceId &&
+        context.dispatchStore.quotaSourceCurrent(record, version.cliDatabaseIdentity);
+      const terminal = historyObserver.antigravityPromptTerminalHandler(
+        context.host.dataDir,
+        identity,
+        record,
+        context.host.runtimeBootId,
+        verifyQuotaSource,
+        () => queueTerminal,
+        () => quotaAuthority,
+      );
       await record.runner.send(
         prompt,
         writeRevision(),
@@ -323,23 +344,28 @@ export async function executeControl(
           if (restrictNativePolicy) requireInteractiveMode(record.runner);
           beforeDispatch(verify);
           queueTerminal = scheduledQueueTerminalSource(request.requestId);
+          if (record.binding?.storageScope === "shared-slot")
+            quotaAuthority = captureAntigravityQuotaAuthority(
+              context.host.dataDir,
+              { ...identity, workspaceId: record.workspaceId },
+              source,
+              verifyQuotaSource,
+              queueTerminal,
+            );
           context.dispatchStore.observePromptSource(request.requestId, record);
         },
         {
           requestId: request.requestId,
           accepted: sendAccepted,
           queued,
-          quotaAssignmentCurrent: () =>
-            observedHistory.currentAssignmentLaneId(context.host.dataDir, request.sessionId) ===
-            laneId,
-          onNativeTerminal: historyObserver.antigravityPromptTerminalHandler(
-            context.host.dataDir,
-            identity,
-            record,
-            context.host.runtimeBootId,
-            () => context.dispatchStore.quotaSourceCurrent(record),
-            () => queueTerminal,
-          ),
+          quotaReportCurrent: (database) =>
+            quotaAuthority?.kind === "worker" && quotaAuthority.current(database),
+          onNativeTerminal: (event) => {
+            const recorded = terminal(event);
+            if (recorded && quotaAuthority?.kind === "worker")
+              record.quotaWorkerAuthority = quotaAuthority;
+            return recorded;
+          },
           onNativeUserMessage: historyObserver.antigravityNativeMessageHandler(
             context.host.dataDir,
             request.sessionId,

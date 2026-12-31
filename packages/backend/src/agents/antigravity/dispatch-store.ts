@@ -66,13 +66,16 @@ export class AntigravityDispatchStore {
     return version;
   }
 
-  quotaSourceCurrent(record: AntigravityRunnerRecord): boolean {
+  quotaSourceCurrent(
+    target: Pick<AntigravityRunnerRecord, "nativeId" | "workspace" | "binding">,
+    library: string | null | undefined,
+  ): boolean {
     try {
-      const library = record.idleCliVersion.cliDatabaseIdentity;
+      if (!library || target.binding?.storageScope !== "shared-slot") return false;
+      const source = this.shared(target.binding);
       return (
-        !!library &&
-        this.version(record.nativeId, false, record.binding, "dispatch-check")
-          .cliDatabaseIdentity === library
+        source?.proveSharedWorkspace(target.nativeId, target.workspace).cliDatabaseIdentity ===
+        library
       );
     } catch {
       return false;

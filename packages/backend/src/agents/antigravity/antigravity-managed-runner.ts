@@ -1210,13 +1210,14 @@ export class AntigravityManagedRunner {
               };
             // A Lead can dispatch as soon as this report arrives.
             await recovery;
-            if (quotaHit && (!terminalRecorded || !turn.quotaAssignmentCurrent?.())) return;
+            if (quotaHit && (!terminalRecorded || !turn.quotaReportCurrent?.())) return;
             observer?.ended(
               turn.requestId,
               quota && terminalRecorded ? "usage-limit" : terminalOutcome,
               durationMs,
               replyText,
               endedAt,
+              ...(quotaHit && turn.quotaReportCurrent ? [turn.quotaReportCurrent] : []),
             );
           });
         } else if (previousStatus !== "waiting-approval" && this.#status === "waiting-approval") {

@@ -1,3 +1,4 @@
+import * as quotaWrite from "../../../packages/backend/src/agents/antigravity/usage-limit-state";
 import { persistScheduledClaimFixture } from "./fixtures/persist-scheduled-claim";
 // @vitest-environment node
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -97,6 +98,8 @@ import {
   rememberWorkerReport,
 } from "../../../packages/backend/src/worker-report-ledger";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
+import { workerQuotaTurnKey } from "../../../packages/backend/src/orchestration-report-keys";
 import { workerCatalogSession } from "../../../packages/backend/src/orchestration/lane-host";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
@@ -13510,9 +13513,10 @@ async function originalWorkerTurn(
     antigravity: (...args) => f.web.antigravitySessionProvider().workerReadSnapshot(...args),
   };
   const first = f.writes.length;
-  expect(await worker.send()).toMatchObject({ accepted: true, operation: "send" });
+  const sent = await worker.send();
+  expect(sent).toMatchObject({ accepted: true, operation: "send", requestId: expect.any(String) });
   expect(f.writes.slice(first).map(({ method }) => method)).toEqual(["session/prompt"]);
-  if (!queue) return { worker };
+  if (!queue) return { worker, attemptId: sent.requestId as string };
 
   const queued = await worker.send();
   expect(queued).toMatchObject({ accepted: true, operation: "queue-add" });
@@ -13542,7 +13546,7 @@ async function originalWorkerTurn(
   expect(f.writes.slice(start)).toMatchObject([
     { method: "session/prompt", params: { sessionId: f.nativeId(sessionId) } },
   ]);
-  return { worker, queued, dispatch: fields };
+  return { worker, queued, dispatch: fields, attemptId: fields.requestId };
 }
 
 async function originalControlRequest(
@@ -16410,6 +16414,22 @@ it("holds the original AGY quota terminal before idle, preserves FIFO and sends 
     expect(await restarted.web.serialScheduleList()).toEqual([
       expect.objectContaining({ sessionId: target.sessionId, pending: true, next: null }),
     ]);
+    await expect(
+      restarted.web.managedControl({
+        operation: "send",
+        sessionId: target.sessionId,
+        deviceId,
+        requestId: randomUUID(),
+        text: "Cold personal attempt",
+        runtimeBootId: cold.runtimeBootId,
+        expectedRevision: cold.revision,
+        experimentalEnabled: true,
+      }),
+    ).resolves.toMatchObject({
+      accepted: false,
+      reason: "antigravity-usage-limited",
+      controlOutcome: "not-dispatched",
+    });
     expect(f.writes).toHaveLength(framesBeforeRestartRead);
   } finally {
     await restarted.web.closeAsync();
@@ -16421,6 +16441,7 @@ it("holds the original AGY quota terminal before idle, preserves FIFO and sends 
 it.each([
   ["quota exceeded; unauthenticated", -32603n, "antigravity-login-required"],
   ["RESOURCE_EXHAUSTED", -32603n, "antigravity-run-failed"],
+  ["Not out of credits", -32603n, "antigravity-run-failed"],
   ["quota exceeded", 429n, "antigravity-run-failed"],
 ])("does not persist an AGY quota hold from %s (%s)", async (message, code, reason) => {
   const f = fixture();
@@ -16729,4 +16750,459 @@ it("projects the AGY quota to the original Worker assignment only", async () => 
     sendEnabled: false,
     usageLimit: { agent: "antigravity", kind: "quota" },
   });
+});
+
+function observeQuotaTerminal(
+  requestId: string,
+  afterCommit?: (event: D4ReceiptObservation) => unknown | Promise<unknown>,
+) {
+  const terminal = Promise.withResolvers<D4ReceiptObservation>();
+  const restore = installD4ReceiptObserver((event) => {
+    if (event.source !== "prompt-terminal" || event.requestId !== requestId) return;
+    // Production emits this observation after closing its settlement transaction.
+    // A microtask changes authority before the runner can continue its awaited delivery.
+    void Promise.resolve()
+      .then(async () => {
+        await afterCommit?.(event);
+        terminal.resolve(event);
+      })
+      .catch(terminal.reject);
+  });
+  onTestFinished(restore);
+  return terminal.promise;
+}
+
+function observeQuotaWorker(
+  f: ReturnType<typeof fixture>,
+  service: OrchestrationService,
+  beforeWorkerDelivery?: (requestId: string) => void,
+) {
+  const provider = f.web.antigravitySessionProvider();
+  service.lanes.workerReads = {
+    antigravity: (...args) => provider.workerReadSnapshot(...args),
+  };
+  service.lanes.observe = (sessionId) => provider.workerLive(sessionId);
+  const observer = workerObserver(() => service);
+  const turnEnded = vi.fn<typeof observer.turnEnded>((...args) => {
+    beforeWorkerDelivery?.(args[1]);
+    observer.turnEnded(...args);
+  });
+  f.web.observeLanes({ ...observer, turnEnded });
+  onTestFinished(() => f.web.observeLanes(undefined));
+  return (requestId: string) =>
+    turnEnded.mock.calls.filter((call) => call[1] === requestId).map((call) => call[2]);
+}
+
+function persistedQuota(
+  f: ReturnType<typeof fixture>,
+  sessionId: string,
+  origin?: string,
+): { kind: unknown; owner: unknown } {
+  const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
+  try {
+    const hasLimits = db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_usage_limits'")
+      .get();
+    const limit =
+      hasLimits &&
+      db
+        .prepare(
+          "SELECT json_extract(record,'$.kind') AS kind FROM managed_usage_limits WHERE session_id=?",
+        )
+        .get(sessionId);
+    const owner =
+      origin && db.prepare("SELECT status FROM worker_dispatches WHERE request_id=?").get(origin);
+    return { kind: limit?.kind ?? null, owner: owner ? owner.status : null };
+  } finally {
+    db.close();
+  }
+}
+
+function hasQuotaTurnKey(
+  service: OrchestrationService,
+  sessionId: string,
+  requestId: string,
+): boolean {
+  const owner =
+    service.registry.observeWorkerAssignment(sessionId) ?? service.registry.leadOfLane(sessionId);
+  const key = workerQuotaTurnKey(requestId);
+  return !!owner && service.registry.reportedKeys(owner.lead, owner.lane, [key]).has(key);
+}
+
+async function readQuotaWorker(service: OrchestrationService, leadId: string, worker: string) {
+  const read = JSON.parse((await service.call(leadId, "worker_read", { worker })).text);
+  const list = JSON.parse((await service.call(leadId, "worker_list", {})).text);
+  return [read, list.workers.find((entry: { worker: string }) => entry.worker === worker)];
+}
+
+it.each(
+  [false, true].flatMap((queue) =>
+    (["delete", "release", "replace", "revoke"] as const).map((change) => ({ queue, change })),
+  ),
+)(
+  "keeps an AGY Worker quota pending if its dispatch authority changes (queued=$queue, $change)",
+  async ({ queue, change }) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const { worker, queued, attemptId } = await originalWorkerTurn(f, sessionId, queue);
+    const service = worker.service;
+    const owner = service.registry.observeWorkerAssignment(sessionId)!;
+    expect(owner).toBeTruthy();
+    const origin = queued?.requestId ?? attemptId;
+    expect(persistedQuota(f, sessionId, origin).owner).toEqual(expect.any(String));
+    const ended = observeQuotaWorker(f, service);
+    if (change === "delete") await service.sessionGone(owner.lead.sessionId);
+    else if (change === "revoke") service.invalidateDevice(deviceId);
+    else await service.release(owner.lead.sessionId);
+    if (change === "replace") {
+      await service.assignWorkers({
+        sessionId: owner.lead.sessionId,
+        deviceId,
+        workspaceId,
+        workers: [sessionId],
+      });
+      expect(service.registry.observeWorkerAssignment(sessionId)?.lane.id).not.toBe(owner.lane.id);
+    } else expect(service.registry.observeWorkerAssignment(sessionId)).toBeNull();
+    expect(persistedQuota(f, sessionId, origin).owner).toEqual(
+      change === "delete" ? null : expect.any(String),
+    );
+    const terminal = observeQuotaTerminal(attemptId);
+    const frames = f.writes.length;
+    await f.failPrompt(sessionId, "quota exceeded");
+    const outcome = await terminal;
+    await service.catchUp();
+    expect.soft(persistedQuota(f, sessionId).kind).toBeNull();
+    expect.soft(outcome.outcome).toBe("failed");
+    expect.soft(ended(attemptId)).toEqual([]);
+    expect(f.receipt(attemptId)).toMatchObject({ status: "unknown", completionObserved: false });
+    expect(f.writes).toHaveLength(frames);
+  },
+);
+
+it.each(["create", "worker", "append"] as const)(
+  "checks the native workspace at the AGY quota terminal without requiring an unchanged file (%s)",
+  async (scenario) => {
+    const f = fixture();
+    const original = randomUUID();
+    const { sessionId } = await f.create(original);
+    const nativeId = f.nativeId(sessionId);
+    const assigned =
+      scenario === "worker" ? await originalWorkerTurn(f, sessionId, false) : undefined;
+    const ended = assigned && observeQuotaWorker(f, assigned.worker.service);
+    const attemptId = assigned?.attemptId ?? original;
+    const file = f.trajectoryFile(nativeId);
+    const inode = statSync(file).ino;
+    if (scenario === "append") f.appendTrajectory(nativeId);
+    else f.moveSummary(nativeId);
+    expect(statSync(file).ino).toBe(inode);
+    const terminal = observeQuotaTerminal(attemptId);
+    await f.failPrompt(sessionId, "quota exceeded");
+    const evidence = await terminal;
+    if (assigned) {
+      const service = assigned.worker.service;
+      await service.catchUp();
+      await service.catchUp();
+      expect.soft(ended!(attemptId)).toEqual([]);
+      expect.soft(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(false);
+      const owner = service.registry.observeWorkerAssignment(sessionId)!;
+      expect.soft(owner.lane.lastReport?.preview ?? "").not.toMatch(/usage limit/i);
+    }
+    expect.soft(persistedQuota(f, sessionId).kind).toBe(scenario === "append" ? "quota" : null);
+    expect(evidence.outcome).toBe(scenario === "append" ? "usage-limit" : "failed");
+  },
+);
+
+it.each(["same Lead", "other Lead", "queued"] as const)(
+  "keeps the old AGY quota out of production Worker read and list after reassignment (%s)",
+  async (scenario) => {
+    const f = fixture();
+    let service: OrchestrationService;
+    let sessionId: string;
+    let attemptId: string;
+    let nextLead: string;
+    if (scenario === "queued") {
+      ({ sessionId } = await f.create());
+      const queued = await originalWorkerTurn(f, sessionId, true);
+      service = queued.worker.service;
+      attemptId = queued.attemptId;
+      nextLead = service.registry.observeWorkerAssignment(sessionId)!.lead.sessionId;
+    } else {
+      const fleet = await admissionFleet(f, [1, 1]);
+      service = fleet.orchestration;
+      const { lead, workers } = fleet.groups[0]!;
+      sessionId = workers[0]!;
+      nextLead = scenario === "same Lead" ? lead : fleet.groups[1]!.lead;
+      const send = JSON.parse(
+        (
+          await service.call(lead, "worker_send", {
+            worker: "worker-1",
+            text: "Task from the original assignment",
+          })
+        ).text,
+      );
+      expect(send).toMatchObject({ accepted: true, requestId: expect.any(String) });
+      attemptId = send.requestId;
+    }
+    const original = service.registry.observeWorkerAssignment(sessionId)!;
+    const ended = observeQuotaWorker(f, service);
+    const terminal = observeQuotaTerminal(attemptId);
+    await f.failPrompt(sessionId, "quota exceeded");
+    expect(await terminal).toMatchObject({ status: "recorded", outcome: "usage-limit" });
+    // A real positive reads both tools and the immediate observation before any catch-up.
+    expect(ended(attemptId)).toEqual(["usage-limit"]);
+    expect(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(true);
+    for (const view of await readQuotaWorker(service, original.lead.sessionId, original.lane.name))
+      expect(view).toMatchObject({ usageLimit: { kind: "quota" } });
+
+    await service.release(original.lead.sessionId);
+    await service.assignWorkers({
+      sessionId: nextLead,
+      deviceId,
+      workspaceId,
+      workers: [sessionId],
+    });
+    const current = service.registry.observeWorkerAssignment(sessionId)!;
+    expect(current.lead.sessionId).toBe(nextLead);
+    expect(current.lane.id).not.toBe(original.lane.id);
+    for (const view of await readQuotaWorker(service, nextLead, current.lane.name)) {
+      expect(view).toBeDefined();
+      expect.soft(view).not.toHaveProperty("usageLimit");
+      expect.soft(view.reason).not.toBe("antigravity-usage-limited");
+    }
+    await service.catchUp();
+    await service.catchUp();
+    expect(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(false);
+    expect(await f.live(sessionId)).toMatchObject({ usageLimit: { kind: "quota" } });
+  },
+);
+
+it.each([
+  "stable",
+  "revoke",
+  "reauthorize same device",
+  "replace device",
+  "move native workspace",
+  "remove lane",
+] as const)(
+  "revalidates the original AGY Worker quota at post-commit report delivery (%s)",
+  async (scenario) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const { worker, attemptId } = await originalWorkerTurn(f, sessionId, false);
+    const service = worker.service;
+    const original = service.registry.observeWorkerAssignment(sessionId)!;
+    const ended = observeQuotaWorker(f, service);
+    const terminal = observeQuotaTerminal(attemptId, async () => {
+      expect(persistedQuota(f, sessionId).kind).toBe("quota");
+      expect(f.receipt(attemptId)).toMatchObject({ status: "unknown", completionObserved: false });
+      expect(ended(attemptId)).toEqual([]);
+      expect(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(false);
+      if (scenario === "remove lane") {
+        service.removeWorker(original.lead.sessionId, sessionId);
+        return;
+      }
+      if (scenario === "move native workspace") {
+        f.moveSummary(f.nativeId(sessionId));
+        return;
+      }
+      if (scenario !== "stable") {
+        service.invalidateDevice(deviceId);
+        if (scenario === "replace device" || scenario === "reauthorize same device") {
+          const resumedDevice = scenario === "replace device" ? "replacement-device" : deviceId;
+          const resumed = service.resume(original.lead.sessionId, resumedDevice, [workspaceId]);
+          expect(resumed.deviceId).toBe(resumedDevice);
+          expect(resumed.lanes[0]?.id).toBe(original.lane.id);
+        }
+      }
+    });
+    await f.failPrompt(sessionId, "quota exceeded");
+    expect(await terminal).toMatchObject({ status: "recorded", outcome: "usage-limit" });
+    expect.soft(ended(attemptId)).toEqual(scenario === "stable" ? ["usage-limit"] : []);
+    expect.soft(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(scenario === "stable");
+    await service.catchUp();
+    await service.catchUp();
+    const owner = service.registry.leadOfLane(sessionId);
+    if (scenario === "stable") expect(owner?.lane.lastReport?.preview).toMatch(/usage limit/i);
+    else expect(owner?.lane.lastReport?.preview ?? "").not.toMatch(/usage limit/i);
+  },
+);
+
+it("rechecks AGY quota authority inside the real report consumer after runner delivery", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const { worker, attemptId } = await originalWorkerTurn(f, sessionId, false);
+  const service = worker.service;
+  const original = service.registry.observeWorkerAssignment(sessionId)!;
+  const ended = observeQuotaWorker(f, service, (id) => {
+    if (id !== attemptId) return;
+    service.invalidateDevice(deviceId);
+    const resumed = service.resume(original.lead.sessionId, "replacement-device", [workspaceId]);
+    expect(resumed.lanes[0]?.id).toBe(original.lane.id);
+  });
+  const terminal = observeQuotaTerminal(attemptId);
+  await f.failPrompt(sessionId, "quota exceeded");
+  expect(await terminal).toMatchObject({ status: "recorded", outcome: "usage-limit" });
+  expect(ended(attemptId)).toEqual(["usage-limit"]);
+  expect(service.registry.observeWorkerAssignment(sessionId)?.lead.deviceId).toBe(
+    "replacement-device",
+  );
+  expect(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(false);
+  await service.catchUp();
+  await service.catchUp();
+  expect(service.registry.leadOfLane(sessionId)?.lane.lastReport?.preview ?? "").not.toMatch(
+    /usage limit/i,
+  );
+});
+
+it.each(["empty", "busy on terminal"])(
+  "returns the AGY quota early refusal after a cold start (%s)",
+  async (mode) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    const lock = mode === "busy on terminal" ? openManagedLedger(f.data)! : undefined;
+    lock?.exec("BEGIN IMMEDIATE");
+    try {
+      const terminal = Promise.withResolvers<void>();
+      const stop = installD4ReceiptObserver((event) => {
+        if (event.source === "prompt-terminal") terminal.resolve();
+      });
+      try {
+        await f.failPrompt(sessionId, "quota exceeded");
+        await terminal.promise;
+      } finally {
+        stop();
+      }
+    } finally {
+      lock?.exec("ROLLBACK");
+      lock?.close();
+    }
+    await f.web.closeAsync();
+    const restarted = f.restartProcess();
+    try {
+      const live = await restarted.web.request({ operation: "live", sessionId });
+      const frames = f.writes.length;
+      await expect(
+        restarted.web.managedControl({
+          operation: "send",
+          sessionId,
+          deviceId,
+          requestId: randomUUID(),
+          text: "No new native frame",
+          runtimeBootId: live.runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+        }),
+      ).resolves.toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: mode === "empty" ? "antigravity-usage-limited" : "control-outcome-unconfirmed",
+      });
+      expect(f.writes).toHaveLength(frames);
+    } finally {
+      await restarted.web.closeAsync();
+      restarted.readers.close();
+      restarted.commands.close();
+    }
+  },
+);
+
+it.each(["stable", "late unreadable evidence"])(
+  "rechecks AGY quota inside ACP after a real queue permit (%s)",
+  async (mode) => {
+    const { f, permit } = await preparedSharedQueue();
+    const { sessionId } = permit;
+    const native = f.nativeId(sessionId);
+    const prompt = AntigravityAcp.prototype.prompt;
+    const verify = quotaWrite.assertAntigravityQuotaAllowsSend;
+    let insidePrompt = false;
+    const seen: string[] = [];
+    const scopeCheck = vi
+      .spyOn(quotaWrite, "assertAntigravityQuotaAllowsSend")
+      .mockImplementation((...args) => {
+        if (insidePrompt && args[1] === sessionId) seen.push("quota");
+        verify(...args);
+      });
+    const promptSpy = vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementation(function (
+      this: AntigravityAcp,
+      ...args
+    ) {
+      if (args[0] !== native) return prompt.apply(this, args);
+      seen.push("prompt");
+      if (mode === "late unreadable evidence") {
+        // Simulate a protection row becoming unreadable after preflight. This
+        // injects counterevidence only. No valid hold, receipt or role is manufactured.
+        const db = openManagedLedger(f.data)!;
+        try {
+          db.exec(`CREATE TABLE IF NOT EXISTS managed_usage_limits(
+              session_id TEXT PRIMARY KEY, record TEXT NOT NULL, saved_at INTEGER NOT NULL
+            )`);
+          db.prepare("INSERT INTO managed_usage_limits VALUES(?,?,?)").run(
+            sessionId,
+            "unreadable",
+            Date.now(),
+          );
+        } finally {
+          db.close();
+        }
+      }
+      insidePrompt = true;
+      return prompt.apply(this, args).finally(() => {
+        insidePrompt = false;
+      });
+    });
+    const initial = f.writes.length;
+    try {
+      const reply = await permit.submit();
+      expect.soft(seen).toEqual(["prompt", "quota"]);
+      if (mode === "stable") {
+        expect(reply).toMatchObject({ accepted: true });
+        expect(f.writes.slice(initial).map(({ method }) => method)).toEqual(["session/prompt"]);
+        await f.finishTurn(sessionId);
+      } else {
+        expect.soft(reply).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "control-outcome-unconfirmed",
+        });
+        expect(f.writes.slice(initial)).toEqual([]);
+      }
+    } finally {
+      promptSpy.mockRestore();
+      scopeCheck.mockRestore();
+    }
+  },
+);
+
+it("drops the sampled AGY quota before a catch-up report commits if authorization changes", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  const { worker, attemptId } = await originalWorkerTurn(f, sessionId, false);
+  const service = worker.service;
+  const original = service.registry.observeWorkerAssignment(sessionId)!;
+  observeQuotaWorker(f, service);
+  const terminal = observeQuotaTerminal(attemptId);
+  await f.failPrompt(sessionId, "quota exceeded");
+  expect(await terminal).toMatchObject({ status: "recorded", outcome: "usage-limit" });
+  expect(hasQuotaTurnKey(service, sessionId, attemptId)).toBe(true);
+
+  const update = service.registry.updateReports.bind(service.registry);
+  let changed = false;
+  const write = vi.spyOn(service.registry, "updateReports").mockImplementation((id, apply) => {
+    if (id === original.lead.sessionId && !changed) {
+      changed = true;
+      service.invalidateDevice(deviceId);
+      const resumed = service.resume(id, "replacement-device", [workspaceId]);
+      expect(resumed.lanes[0]?.id).toBe(original.lane.id);
+    }
+    return update(id, apply);
+  });
+  try {
+    await service.catchUp();
+    expect(changed).toBe(true);
+    expect(service.registry.leadOfLane(sessionId)?.lane.lastReport?.preview ?? "").not.toMatch(
+      /usage limit/i,
+    );
+  } finally {
+    write.mockRestore();
+  }
 });

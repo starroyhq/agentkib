@@ -4315,6 +4315,127 @@ it.each(["session-busy", "stale-or-disabled-control"] as const)(
   },
 );
 
+it("proves the M5 strict-private chain through assignment, worker_send and managedControl", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  const assignment = fleet.orchestration.registry.leadOfLane(sessionId);
+  expect(assignment?.lane).toMatchObject({
+    sessionId,
+    workspaceId,
+  });
+  const writesBeforeSend = f.writes.length;
+  const managedControl = vi.spyOn(f.web, "managedControl");
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Strict-private production chain",
+  });
+  const receipt = JSON.parse(dispatch.text) as {
+    accepted?: boolean;
+    requestId?: string;
+    controlOutcome?: string;
+  };
+  expect(receipt).toMatchObject({ accepted: true, requestId: expect.any(String) });
+  const requestId = receipt.requestId!;
+  expect(managedControl).toHaveBeenCalledTimes(1);
+  const promptFrames = f.writes
+    .slice(writesBeforeSend)
+    .filter(({ method }) => method === "session/prompt");
+  expect(promptFrames).toHaveLength(1);
+  const expectNonEmpty = (value: unknown, label: string): asserts value is string => {
+    expect(typeof value, `${label} type`).toBe("string");
+    expect((value as string).length, `${label} non-empty`).toBeGreaterThan(0);
+  };
+
+  const database = openManagedLedger(f.data, false)!;
+  try {
+    const dispatchRow = database
+      .prepare(
+        `SELECT request_id,lead_id,lane_id,worker_id,workspace_id,device_id,operation,status
+         FROM worker_dispatches WHERE request_id=?`,
+      )
+      .get(requestId) as
+      | {
+          request_id: string;
+          lead_id: string;
+          lane_id: string;
+          worker_id: string;
+          workspace_id: string;
+          device_id: string;
+          operation: string;
+          status: string;
+        }
+      | undefined;
+    expect(dispatchRow).toMatchObject({
+      request_id: requestId,
+      lead_id: lead,
+      lane_id: expect.any(String),
+      worker_id: sessionId,
+      workspace_id: workspaceId,
+      device_id: deviceId,
+      operation: "send",
+      status: expect.any(String),
+    });
+    for (const field of [
+      "request_id",
+      "lead_id",
+      "lane_id",
+      "worker_id",
+      "workspace_id",
+      "device_id",
+    ] as const)
+      expectNonEmpty(dispatchRow?.[field], `dispatch ${field}`);
+
+    const command = database
+      .prepare(
+        `SELECT request_id,session_id,device_id,fingerprint,phase,evidence
+         FROM managed_commands WHERE request_id=?`,
+      )
+      .get(requestId) as
+      | {
+          request_id: string;
+          session_id: string;
+          device_id: string;
+          fingerprint: string;
+          phase: string;
+          evidence: string;
+        }
+      | undefined;
+    expect(command).toMatchObject({
+      request_id: requestId,
+      session_id: sessionId,
+      device_id: deviceId,
+      fingerprint: expect.any(String),
+      phase: expect.any(String),
+      evidence: expect.any(String),
+    });
+    const evidence = JSON.parse(command!.evidence) as Record<string, unknown>;
+    for (const [field, value] of Object.entries({
+      requestId,
+      sessionId,
+      deviceId,
+      workspaceId,
+      runtimeBootId: evidence.runtimeBootId,
+      operation: "send",
+    })) {
+      expectNonEmpty(value, field);
+      expectNonEmpty(evidence[field], `evidence ${field}`);
+      expect(evidence[field], `evidence ${field}`).toEqual(value);
+    }
+    expectNonEmpty(command!.fingerprint, "command fingerprint");
+  } finally {
+    database.close();
+  }
+
+  const storedReceipt = f.receipt(requestId) as Record<string, unknown> | null;
+  expect(storedReceipt).toMatchObject({ found: true, requestId, sessionId });
+  expect(storedReceipt?.requestId).toBe(requestId);
+  expect(receipt.controlOutcome).toBe("accepted");
+});
+
 it("fails closed when the real Worker dispatch request is removed", async () => {
   const f = fixture();
   const fleet = await admissionFleet(f, [1]);

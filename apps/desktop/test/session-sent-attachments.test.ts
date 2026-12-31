@@ -158,7 +158,7 @@ describe("sent message attachment projection", () => {
         mediaId: attachment!.mediaId,
         range: "bytes=0-1,3-4",
       }),
-    ).toThrow("session-media-invalid");
+    ).toThrow("session-media-range-invalid");
   });
 
   it("preserves a video media reference through the upload manifest projection chain", async () => {

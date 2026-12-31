@@ -155,6 +155,7 @@ const mediaErrors = new Map<unknown, Parameters<typeof HttpError.fromContract>[0
   [REMOTE_ERROR_CODES.sessionMediaUnavailable, REMOTE_ERROR_CONTRACT.sessionMediaUnavailable],
   [REMOTE_ERROR_CODES.sessionMediaChanged, REMOTE_ERROR_CONTRACT.sessionMediaChanged],
   [REMOTE_ERROR_CODES.sessionMediaInvalid, REMOTE_ERROR_CONTRACT.sessionMediaInvalid],
+  [REMOTE_ERROR_CODES.sessionMediaRangeInvalid, REMOTE_ERROR_CONTRACT.sessionMediaRangeInvalid],
   [REMOTE_ERROR_CODES.sessionMediaUnsupported, REMOTE_ERROR_CONTRACT.sessionMediaUnsupported],
 ]);
 

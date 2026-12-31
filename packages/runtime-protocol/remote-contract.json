@@ -8312,9 +8312,9 @@
         "status": 409
       },
       "ipc": {
-        "kind": "result",
-        "field": "reason",
-        "reason": "session-media-changed"
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-changed"
       }
     },
     "sessionMediaInvalid": {
@@ -8324,9 +8324,21 @@
         "status": 400
       },
       "ipc": {
-        "kind": "result",
-        "field": "reason",
-        "reason": "session-media-invalid"
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-invalid"
+      }
+    },
+    "sessionMediaRangeInvalid": {
+      "code": "session-media-range-invalid",
+      "retry": "never",
+      "http": {
+        "status": 416
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-range-invalid"
       }
     },
     "sessionMediaUnavailable": {
@@ -8336,9 +8348,9 @@
         "status": 404
       },
       "ipc": {
-        "kind": "result",
-        "field": "reason",
-        "reason": "session-media-unavailable"
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-unavailable"
       }
     },
     "sessionMediaUnsupported": {
@@ -8348,9 +8360,9 @@
         "status": 415
       },
       "ipc": {
-        "kind": "result",
-        "field": "reason",
-        "reason": "session-media-unsupported"
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-unsupported"
       }
     },
     "sessionIndexStale": {

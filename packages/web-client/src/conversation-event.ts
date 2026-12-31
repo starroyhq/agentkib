@@ -21,10 +21,7 @@ export interface ConversationImageData {
 }
 export interface ConversationMediaData {
   mimeType: string;
-  base64: string;
-  start: number;
-  end: number;
-  total: number;
+  bytes: ArrayBuffer;
 }
 export interface ConversationEvent {
   id: string;

@@ -4865,6 +4865,7 @@ abstract final class AgentKibRemoteContract {
     "sessionImageUnsupported": "session-image-unsupported",
     "sessionMediaChanged": "session-media-changed",
     "sessionMediaInvalid": "session-media-invalid",
+    "sessionMediaRangeInvalid": "session-media-range-invalid",
     "sessionMediaUnavailable": "session-media-unavailable",
     "sessionMediaUnsupported": "session-media-unsupported",
     "sessionIndexStale": "session_index_stale",
@@ -9511,9 +9512,9 @@ abstract final class AgentKibRemoteContract {
         "status": 409,
       },
       "ipc": {
-        "kind": "result",
-        "field": "reason",
-        "reason": "session-media-changed",
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-changed",
       },
     },
     "sessionMediaInvalid": {
@@ -9523,9 +9524,21 @@ abstract final class AgentKibRemoteContract {
         "status": 400,
       },
       "ipc": {
-        "kind": "result",
-        "field": "reason",
-        "reason": "session-media-invalid",
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-invalid",
+      },
+    },
+    "sessionMediaRangeInvalid": {
+      "code": "session-media-range-invalid",
+      "retry": "never",
+      "http": {
+        "status": 416,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-range-invalid",
       },
     },
     "sessionMediaUnavailable": {
@@ -9535,9 +9548,9 @@ abstract final class AgentKibRemoteContract {
         "status": 404,
       },
       "ipc": {
-        "kind": "result",
-        "field": "reason",
-        "reason": "session-media-unavailable",
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-unavailable",
       },
     },
     "sessionMediaUnsupported": {
@@ -9547,9 +9560,9 @@ abstract final class AgentKibRemoteContract {
         "status": 415,
       },
       "ipc": {
-        "kind": "result",
-        "field": "reason",
-        "reason": "session-media-unsupported",
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-unsupported",
       },
     },
     "sessionIndexStale": {

@@ -20,6 +20,7 @@ import {
   readSentAttachmentImage,
   readSentAttachmentMediaRange,
   sentAttachmentFileAvailable,
+  sentAttachmentMediaIdentity,
   type SentAttachmentFile,
 } from "./session-sent-attachment-files";
 import { projectWorkerDispatches } from "./orchestration/worker-dispatch-projection";
@@ -61,7 +62,7 @@ type IndexItem = z.infer<typeof indexItem>;
 type Location = "host" | "terminal";
 type Match = { root: string; item: IndexItem; location: Location; file: SentAttachmentFile };
 type ImageReference = { match: Match; expiresAt: number };
-type MediaReference = { match: Match; expiresAt: number };
+type MediaReference = ImageReference & { identity: string };
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 
@@ -211,16 +212,23 @@ export class SessionSentAttachments {
     return token;
   }
 
-  #mediaId(match: Match): string {
+  #mediaId(match: Match, identity: string): string {
     const token =
       "sent-media-v1-" +
       createHmac("sha256", this.#key)
         .update(
-          JSON.stringify(["media", match.item.sessionId, match.root, match.item.id, match.file]),
+          JSON.stringify([
+            "media",
+            match.item.sessionId,
+            match.root,
+            match.item.id,
+            match.file,
+            identity,
+          ]),
         )
         .digest("base64url");
     this.#mediaReferences.delete(token);
-    this.#mediaReferences.set(token, { match, expiresAt: Date.now() + REFERENCE_TTL });
+    this.#mediaReferences.set(token, { match, identity, expiresAt: Date.now() + REFERENCE_TTL });
     if (this.#mediaReferences.size > MAX_REFERENCES)
       this.#mediaReferences.delete(this.#mediaReferences.keys().next().value!);
     return token;
@@ -271,17 +279,19 @@ export class SessionSentAttachments {
       throw new Error(REMOTE_ERROR_CODES.sessionMediaChanged);
     if (!SESSION_ATTACHMENT_VIDEO_TYPES.includes(file.mimeType))
       throw new Error(REMOTE_ERROR_CODES.sessionMediaInvalid);
-    const range = typeof params.range === "string" ? params.range : undefined;
+    if (params.range !== undefined && typeof params.range !== "string")
+      throw new Error(REMOTE_ERROR_CODES.sessionMediaRangeInvalid);
+    const range = params.range;
     let start = typeof params.start === "number" ? params.start : 0;
     let end = typeof params.end === "number" ? params.end : file.size - 1;
     if (range !== undefined) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);
       if (!match || (match[1] === "" && match[2] === ""))
-        throw new Error(REMOTE_ERROR_CODES.sessionMediaInvalid);
+        throw new Error(REMOTE_ERROR_CODES.sessionMediaRangeInvalid);
       if (match[1] === "") {
         const suffix = Number(match[2]);
         if (!Number.isSafeInteger(suffix) || suffix <= 0)
-          throw new Error(REMOTE_ERROR_CODES.sessionMediaInvalid);
+          throw new Error(REMOTE_ERROR_CODES.sessionMediaRangeInvalid);
         start = Math.max(0, file.size - suffix);
         end = file.size - 1;
       } else {
@@ -289,7 +299,7 @@ export class SessionSentAttachments {
         end = match[2] === "" ? file.size - 1 : Number(match[2]);
       }
     }
-    return readSentAttachmentMediaRange(file, start, end);
+    return readSentAttachmentMediaRange(file, start, end, reference.identity);
   }
 
   project<T>(sessionId: unknown, value: T): T {
@@ -318,9 +328,11 @@ export class SessionSentAttachments {
         if (!found) return true;
         const { file, item: source } = found;
         const image = SESSION_ATTACHMENT_RASTER_TYPES.includes(file.mimeType);
-        const available =
-          (!image || file.size <= MAX_SESSION_IMAGE_BYTES) && sentAttachmentFileAvailable(file);
         const video = SESSION_ATTACHMENT_VIDEO_TYPES.includes(file.mimeType);
+        const mediaIdentity = video ? sentAttachmentMediaIdentity(file) : undefined;
+        const available = video
+          ? mediaIdentity !== undefined
+          : (!image || file.size <= MAX_SESSION_IMAGE_BYTES) && sentAttachmentFileAvailable(file);
         attachments.push({
           name: source.name,
           kind: image ? "image" : "file",
@@ -328,7 +340,7 @@ export class SessionSentAttachments {
           size: file.size,
           available,
           ...(image && available && { imageId: this.#imageId(found) }),
-          ...(video && available && { mediaId: this.#mediaId(found) }),
+          ...(mediaIdentity && { mediaId: this.#mediaId(found, mediaIdentity) }),
         });
         return false;
       });
@@ -370,4 +382,16 @@ export class SessionSentAttachments {
           : response,
       );
   }
+}
+
+export function readSentAttachment(
+  source: SessionSentAttachments | undefined,
+  params: Record<string, unknown>,
+) {
+  if (params.operation === "session-media") {
+    const media = source?.media(params);
+    if (media) return media;
+    throw new Error(REMOTE_ERROR_CODES.sessionMediaUnavailable);
+  }
+  return source?.image(params);
 }

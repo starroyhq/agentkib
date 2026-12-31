@@ -75,13 +75,6 @@ export type MessageMediaLoader = (
   signal: AbortSignal,
 ) => Promise<ConversationMediaData>;
 
-function decodeBase64(value: string): Uint8Array {
-  const binary = atob(value);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-  return bytes;
-}
-
 function SentFileCardBody({
   attachment,
   muted = false,
@@ -359,7 +352,8 @@ function SentVideoAttachmentCard({
   load: MessageMediaLoader;
   locale: string;
 }) {
-  const [source, setSource] = useState<string>();
+  const [preview, setPreview] = useState<{ load: MessageMediaLoader; url: string }>();
+  const source = preview?.load === load ? preview.url : undefined;
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
   const copy = sentAttachmentCopy(locale);
@@ -373,16 +367,13 @@ function SentVideoAttachmentCard({
     if (!attachment.mediaId || !attachment.available) return;
     const controller = new AbortController();
     let url: string | undefined;
-    setSource(undefined);
+    setPreview(undefined);
     setFailed(false);
     void load(attachment.mediaId, attachment.size, controller.signal)
       .then((media) => {
         if (controller.signal.aborted) return;
-        const bytes = decodeBase64(media.base64);
-        url = URL.createObjectURL(
-          new Blob([bytes.buffer as ArrayBuffer], { type: media.mimeType }),
-        );
-        setSource(url);
+        url = URL.createObjectURL(new Blob([media.bytes], { type: media.mimeType }));
+        setPreview({ load, url });
       })
       .catch(() => {
         if (!controller.signal.aborted) setFailed(true);
@@ -408,7 +399,7 @@ function SentVideoAttachmentCard({
             onError={() => {
               if (source) URL.revokeObjectURL(source);
               setFailed(true);
-              setSource(undefined);
+              setPreview(undefined);
             }}
           />
           <div className="flex h-6 shrink-0 items-center gap-1 border-t border-border/60 bg-background px-1.5">
@@ -483,7 +474,7 @@ export function SentAttachmentStrip({
       }`}
     >
       {attachments.map((attachment, index) => {
-        const key = `${attachment.imageId ?? attachment.name}:${index}`;
+        const key = `${attachment.imageId ?? attachment.mediaId ?? attachment.name}:${index}`;
         if (attachment.kind === "image" && attachment.available && attachment.imageId && load) {
           return (
             <SentImageAttachmentCard

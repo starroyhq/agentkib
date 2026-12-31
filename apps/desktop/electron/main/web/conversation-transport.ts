@@ -224,6 +224,7 @@ export function isReadDeliveryPath(path: string): boolean {
   return (
     name === REMOTE_ROUTE.managedCapabilities ||
     name === REMOTE_ROUTE.codexCapabilities ||
+    name === REMOTE_ROUTE.sessionMedia ||
     name === REMOTE_ROUTE.managedQueue ||
     name === REMOTE_ROUTE.codexQueue
   );
@@ -328,6 +329,14 @@ export class LocalConversationResponse extends EventEmitter implements Conversat
   }
   end(data?: string | Buffer) {
     this.body = data ? JSON.parse(data.toString()) : undefined;
+    this.finish();
+  }
+  endMedia(status: number, mimeType: string, bytes: ArrayBuffer) {
+    this.writeHead(status);
+    this.body = { mimeType, bytes };
+    this.finish();
+  }
+  private finish() {
     this.writableEnded = true;
     this.emit("finish");
   }
@@ -503,6 +512,7 @@ export function isConversationPath(path: string, post: boolean) {
         REMOTE_ROUTE.events,
         REMOTE_ROUTE.subagentEvents,
         REMOTE_ROUTE.sessionImages,
+        REMOTE_ROUTE.sessionMedia,
         REMOTE_ROUTE.live,
         REMOTE_ROUTE.attachments,
         REMOTE_ROUTE.codexCapabilities,

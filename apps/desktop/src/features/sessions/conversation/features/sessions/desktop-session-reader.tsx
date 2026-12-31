@@ -53,10 +53,13 @@ export function SessionReader({
     scopeKey: desktopRead.key,
     getScope: currentDesktopReadScope,
   });
+  const mediaScope = imageLoader?.cacheScope;
   const mediaLoader = useCallback(
-    (mediaId: string, size: number, signal: AbortSignal) =>
-      client.sessionMedia(selected, mediaId, size, signal),
-    [client, selected],
+    async (mediaId: string, size: number, signal: AbortSignal) => {
+      if (!mediaScope) throw new DOMException("Media read scope unavailable", "AbortError");
+      return client.sessionMedia(selected, mediaId, size, signal);
+    },
+    [client, selected, mediaScope],
   );
   const banner = sessionConnectionBanner(session);
   return (
@@ -79,7 +82,7 @@ export function SessionReader({
           applyDesktopReadState(desktopRead.key, sessionId, state, catalogVersionAtDispatch),
       }}
       imageLoader={imageLoader}
-      mediaLoader={mediaLoader}
+      mediaLoader={mediaScope ? mediaLoader : undefined}
       queue={queue}
       agentMark={(workerAgent) => <AgentMark agent={workerAgent} size={16} />}
       onOpenSession={onOpenSession}

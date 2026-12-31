@@ -367,10 +367,7 @@ describe("sent message attachments", () => {
   it("renders readable video attachments with a native player and retries failed media reads", async () => {
     const mediaLoader = vi.fn().mockResolvedValue({
       mimeType: "video/mp4",
-      base64: btoa("video-fixture"),
-      start: 0,
-      end: 13,
-      total: 14,
+      bytes: new ArrayBuffer(14),
     });
     const event: ConversationEvent = {
       id: "video-attachment",

@@ -6,6 +6,7 @@ import {
 } from "../../managed/submitted-intent-replay";
 import {
   readManagedBindingFrom,
+  hasOriginRequestId,
   type ManagedBinding,
   type ManagedBindingIdentity,
 } from "../../sessions/managed-bindings";
@@ -16,6 +17,11 @@ import { isRecord } from "./antigravity-frame-value";
 import { readCreateOriginSql, readOriginBindingFrom } from "./create-origin-binding";
 import { verifiedCreateWithoutPrompt } from "./upgrade-command-candidates";
 import { exactBindingLease } from "./upgrade-command-proof";
+import {
+  provesReleasedCreateIndependent,
+  releasedPendingCreate,
+  type ReleasedCreateContext,
+} from "./released-create-proof";
 
 type Target = { sessionId: string; nativeId?: string; workspaceId?: string };
 type Action =
@@ -30,6 +36,7 @@ type Action =
       target: Target;
       physicalIdentity: () => string | null;
       privateFacility: boolean;
+      released: ReleasedCreateContext;
     }
   | {
       kind: "bound";
@@ -333,6 +340,24 @@ function hasSettledNeighborOrigin(
   return origin?.createRequestId === requestId && origin.claimFailureFields.length === 0;
 }
 
+function hasCreateRegistration(database: DatabaseSync, row: Command, nativeId?: string) {
+  if (
+    hasTable(database, "managed_session_origins") &&
+    database
+      .prepare(`SELECT 1 FROM managed_session_origins
+      WHERE create_request_id=? OR claim_id=? OR native_id=? COLLATE NOCASE LIMIT 1`)
+      .get(row.request_id, row.session_id, nativeId ?? null)
+  )
+    return true;
+  if (!hasTable(database, "managed_bindings")) return false;
+  // The optional origin column uses the same presence check as the binding reader.
+  const origin = hasOriginRequestId(database) ? "origin_request_id" : "NULL";
+  return !!database
+    .prepare(`SELECT 1 FROM managed_bindings
+    WHERE ${origin}=? OR (provider='antigravity' AND native_id=? COLLATE NOCASE) LIMIT 1`)
+    .get(row.request_id, nativeId ?? null);
+}
+
 function classifyHistory(
   database: DatabaseSync,
   action: Action,
@@ -492,6 +517,32 @@ function classifyHistory(
     }
 
     if (unresolvedTarget) continue;
+    if (
+      action.kind === "unbound" &&
+      !action.privateFacility &&
+      target.nativeId &&
+      target.workspaceId &&
+      sessionKey(target.nativeId) === target.sessionId
+    ) {
+      const candidate = releasedPendingCreate(
+        row,
+        evidence,
+        readRecord(row.intent),
+        action.released.runtimeBootId,
+      );
+      if (candidate) {
+        if (hasCreateRegistration(database, row, candidate.nativeId)) return "refused";
+        if (
+          provesReleasedCreateIndependent(
+            candidate,
+            { nativeId: target.nativeId, workspaceId: target.workspaceId },
+            physical(),
+            action.released,
+          )
+        )
+          continue;
+      }
+    }
     // Compatibility: An unlocated older create cannot authorize another target.
     // A unique settled origin only permits its own non-private continuation.
     if (
@@ -545,6 +596,7 @@ export function assertNoUnboundPrivateCreate(
   privateFacility: boolean,
   trajectory: (native: string) => string | null,
   sessionKey: (native: string) => string,
+  released: ReleasedCreateContext,
 ) {
   const decision = readActionProof(
     dataDir,
@@ -552,6 +604,7 @@ export function assertNoUnboundPrivateCreate(
       kind: "unbound",
       target,
       privateFacility,
+      released,
       physicalIdentity: () => (target.nativeId ? trajectory(target.nativeId) : null),
     },
     sessionKey,

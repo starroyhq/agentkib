@@ -10,6 +10,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   chmod,
   copyFile,
+  link,
   mkdir,
   mkdtemp,
   readFile,
@@ -340,7 +341,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     // The configuration must select the private path even on shared-capable hosts.
     vi.spyOn(AntigravitySharedBindings.prototype, "supportsCreate", "get").mockReturnValue(true);
     const privateRoot = join(root, "private");
-    if (!restart) await mkdir(privateRoot, { mode: 0o700 });
+    if (!restart) await mkdir(privateRoot, { mode: 0o700, recursive: true });
     workspace = join(privateRoot, "workspace");
     if (!restart) {
       await mkdir(workspace);
@@ -1090,15 +1091,16 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     session: string,
     support?: "shallow",
     keepDevice = false,
+    target = { workspaceId: "workspace", cwd: workspace },
   ) {
     const originalBoot = keepDevice ? (await live(session)).body.runtimeBootId : host.bootId;
     vi.mocked(SessionReaders.prototype.list).mockRestore();
     vi.mocked(SessionReaders.prototype.antigravityControlExecutable).mockRestore();
     await writeFile(join(root, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    acp.listSessions([{ sessionId: native, cwd: workspace }]);
+    acp.listSessions([{ sessionId: native, cwd: target.cwd }]);
     await openPrivateBackend(true, support, keepDevice);
     const indexed = await backend.rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
-      workspaceId: "workspace",
+      workspaceId: target.workspaceId,
       force: true,
     });
     expect(indexed).toEqual(expect.arrayContaining([expect.objectContaining({ id: session })]));
@@ -2247,15 +2249,202 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   );
 
   async function openReleasedLedger(shape: string) {
-    await openPrivateBackend(false, "shallow");
-    await backend.close();
-    const fixture = new URL(`./fixtures/agy-v0.42.3-${shape}-create.sqlite`, import.meta.url);
     const data = join(root, "private", "backend");
     const managed = join(data, "codex-managed");
+    // Install before starting the backend. Replacing an initialized database
+    // would leave its WAL and retained readers attached to a different image.
     await mkdir(managed, { recursive: true });
-    await copyFile(fixture, join(managed, "executions.sqlite"));
+    const fixture = new URL(`./fixtures/agy-v0.42.3-${shape}-create.sqlite`, import.meta.url);
+    const destination = join(managed, "executions.sqlite");
+    await copyFile(fixture, destination);
+    await openPrivateBackend(false, "shallow");
     return data;
   }
+
+  it.skipIf(process.platform === "win32").each([
+    ["prepared", "independent", true],
+    ["prepared", "unlocated target", false],
+    ["prepared", "conflicting fingerprint", false],
+    ["prepared", "conflicting draft", false],
+    ["prepared", "cached workspace disagrees", false],
+    ["prepared", "overlapping workspaces", false],
+    ["prepared", "linked origin", false],
+    ["prepared", "isolated marker", false],
+    ["pending", "independent", true],
+    ["pending", "same native", false],
+    ["pending", "unlocated neighbor", false],
+    ["pending", "same physical file", false],
+    ["pending", "conflicting fingerprint", false],
+  ] as const)("checks released %s create history against %s", async (shape, variant, allowed) => {
+    const data = await openReleasedLedger(shape);
+    const db = privateLedger(false);
+    let requestId: string;
+    let native: string;
+    const sameWorkspace = variant === "unlocated target" || variant === "same native";
+    const neighborWorkspace =
+      variant === "overlapping workspaces"
+        ? join(workspace, "nested")
+        : join(root, "private", "other-workspace");
+    await mkdir(neighborWorkspace);
+    try {
+      const original = db.prepare("SELECT * FROM managed_commands").get()!;
+      requestId = String(original.request_id);
+      const evidence = JSON.parse(String(original.evidence));
+      const previous = typeof evidence.nativeId === "string" ? evidence.nativeId : undefined;
+      expect(original).toMatchObject({
+        phase: shape === "prepared" ? "prepared" : "dispatched",
+        claim_version: 1,
+        settlement_state: "pending",
+        result: null,
+      });
+      expect(evidence).not.toHaveProperty("agyCreateSessionId");
+      expect(evidence).not.toHaveProperty("cliDatabaseIdentity");
+      expect(JSON.parse(String(original.submitted_intent_snapshot)).fingerprint).toBe(
+        original.fingerprint,
+      );
+
+      native = variant === "same native" ? previous! : randomUUID();
+      expect(native).toBeTruthy();
+      newPrivateNativeSession(
+        native,
+        sameWorkspace || variant === "cached workspace disagrees" ? workspace : neighborWorkspace,
+      );
+      if (previous && previous !== native && variant !== "unlocated neighbor") {
+        if (variant === "same physical file") {
+          await link(privateTrajectory(native), privateTrajectory(previous));
+          const summary = new DatabaseSync(
+            join(
+              root,
+              "private",
+              "home",
+              ".gemini",
+              "antigravity-cli",
+              "conversation_summaries.db",
+            ),
+          );
+          try {
+            summary
+              .prepare("INSERT INTO conversation_summaries VALUES(?,?)")
+              .run(previous, JSON.stringify([pathToFileURL(workspace).href]));
+          } finally {
+            summary.close();
+          }
+        } else newPrivateNativeSession(previous);
+      }
+      if (variant === "conflicting fingerprint") {
+        expect(
+          db
+            .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.fingerprint',?)
+            WHERE request_id=?`)
+            .run("f".repeat(64), requestId).changes,
+        ).toBe(1);
+      }
+      if (variant === "conflicting draft") {
+        db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
+        expect(
+          db
+            .prepare(`UPDATE managed_commands SET submitted_intent_snapshot=
+          json_set(submitted_intent_snapshot,'$.text','different draft') WHERE request_id=?`)
+            .run(requestId).changes,
+        ).toBe(1);
+      }
+      if (variant === "linked origin") {
+        expect(
+          db
+            .prepare(`INSERT INTO managed_session_origins(
+          session_id,create_request_id,native_id,device_id,workspace_id,runtime_boot_id,
+          cli_database_identity,request_fingerprint,claim_id,created_at,origin_state
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,'accepted-completed')`)
+            .run(
+              "separate-origin",
+              requestId,
+              randomUUID(),
+              original.device_id,
+              "workspace",
+              evidence.runtimeBootId,
+              "1:1",
+              original.fingerprint,
+              original.session_id,
+              evidence.claimedAt,
+            ).changes,
+        ).toBe(1);
+      }
+      if (variant === "isolated marker") {
+        const synthetic = randomUUID();
+        expect(
+          db
+            .prepare(`INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,evidence)
+          VALUES(?,?,?,'resolved',?)`)
+            .run(
+              synthetic,
+              `antigravity-create:${synthetic}`,
+              "f".repeat(64),
+              JSON.stringify({ operation: "create", agyCreateSessionId: "f".repeat(64) }),
+            ).changes,
+        ).toBe(1);
+      }
+    } finally {
+      db.close();
+    }
+    const store = new BackendStore(join(data, "agentkib.db"));
+    const session = store.sessions.id("antigravity", native);
+    if (!sameWorkspace) {
+      store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+        "target-workspace",
+        neighborWorkspace,
+        "Independent workspace",
+        "healthy",
+        new Date().toISOString(),
+      );
+    }
+    store.close();
+    const before = privateClaimRow(requestId);
+    await rediscoverPrivateSession(
+      native,
+      session,
+      "shallow",
+      false,
+      sameWorkspace ? undefined : { workspaceId: "target-workspace", cwd: neighborWorkspace },
+    );
+    const sendId = randomUUID();
+    const state = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+      operation: "live",
+      sessionId: session,
+      experimentalEnabled: true,
+    })) as SessionProviderResponse<"live">;
+    const sent = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+      operation: "send",
+      sessionId: session,
+      deviceId: host.deviceId,
+      requestId: sendId,
+      runtimeBootId: state.result.runtimeBootId,
+      expectedRevision: state.result.revision,
+      text: "Continue the established CLI session",
+      experimentalEnabled: true,
+    })) as SessionProviderResponse<"send">;
+
+    console.info("released create upgrade", {
+      shape,
+      variant,
+      frames: promptFrames().length,
+      reason: sent.result.reason,
+    });
+    expect(privateClaimRow(requestId)).toEqual(before);
+    if (allowed) {
+      expect(promptFrames().map(({ params }) => params)).toMatchObject([{ sessionId: native }]);
+      expect(sent.result).toMatchObject({ accepted: true, requestId: sendId });
+      await acp.finish(promptFrames()[0]!);
+    } else {
+      expect(promptFrames()).toHaveLength(0);
+      expect(sent.result).toMatchObject({
+        accepted: false,
+        reason: "control-outcome-unconfirmed",
+        controlOutcome: "not-dispatched",
+      });
+      expect(privateClaimRow(sendId)?.phase).toBe("resolved");
+    }
+  });
 
   it.skipIf(process.platform === "win32").each(
     (["late file", "same file", "replaced file"] as const).flatMap((physical) =>

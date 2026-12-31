@@ -21,7 +21,9 @@ export type AssignWorkersInput = {
   mayDelegateApprovals?: boolean;
   admission?: AbortSignal;
   beforeRegistration?: () => void;
-  prepareLead?: (register: () => { designated: boolean }) => Promise<{ designated: boolean }>;
+  prepareLead?: (
+    register: () => Promise<{ designated: boolean }>,
+  ) => Promise<{ designated: boolean }>;
 };
 
 /** Recheck just the selected conversations with the same worktree grouping as the directory. */

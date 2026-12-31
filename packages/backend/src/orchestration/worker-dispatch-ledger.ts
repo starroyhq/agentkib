@@ -627,8 +627,8 @@ export class WorkerDispatchLedger {
     );
   }
 
-  hasUnknown(leadId: string, workerId: string): boolean {
-    return hasUnknownWorkerDispatch(this.registry.dataDir, leadId, workerId);
+  hasUnknown(leadId: string, workerId: string, laneId?: string): boolean {
+    return hasUnknownWorkerDispatch(this.registry.dataDir, leadId, workerId, laneId);
   }
 
   started(workerId: string, requestId: string, workId?: string): void {

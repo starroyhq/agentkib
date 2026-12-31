@@ -27,6 +27,10 @@ import { eligibleAntigravityBinding } from "./binding-catalog";
 import type { AntigravitySharedBindings } from "./shared-binding";
 import { AntigravityHistoryBusy } from "./shared-process";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
+import {
+  qualifyAntigravityAssignment,
+  type AntigravityWorkerQualification,
+} from "./worker-qualification";
 
 export type AntigravityTarget = {
   nativeId: string;
@@ -84,6 +88,12 @@ export type LookupTarget = AntigravityTarget & {
   activeRead?: true;
 };
 
+type WorkerAssignmentProbe = (capture: (target: AntigravityTarget) => void) => Promise<{
+  reason: string | null;
+  live?: Record<string, unknown>;
+  writerRefused?: string | null;
+}>;
+
 const workerEligibilityReasons = new Set([
   codes.sessionWorkspaceMismatch,
   codes.sessionOpenElsewhere,
@@ -94,6 +104,21 @@ const workerEligibilityReasons = new Set([
   "session-read-only",
   codes.antigravityAcpDisabled,
 ]);
+
+function failureFieldsForReason(reason: string | null | undefined): string[] {
+  switch (reason) {
+    case codes.sessionWorkspaceMismatch:
+      return ["workspaceRoot"];
+    case codes.sessionOpenElsewhere:
+      return ["writerOwnership"];
+    case codes.controlOutcomeUnconfirmed:
+      return ["controlState"];
+    case codes.sessionUnavailable:
+      return ["bindingEvidence"];
+    default:
+      return ["target"];
+  }
+}
 
 function workerEligibilityRefusal(error: unknown): string {
   const reason = error instanceof Error ? error.message : undefined;
@@ -127,6 +152,7 @@ export class AntigravityTargets {
   constructor(
     private readonly host: {
       dataDir: string;
+      runtimeBootId: string;
       store: BackendStore;
       sessions: SessionReaders;
       launchRevision?(): number | undefined;
@@ -294,35 +320,117 @@ export class AntigravityTargets {
     return ANTIGRAVITY_ACP_DISABLED;
   }
 
-  async workerAssignment(
-    sessionId: string,
-    probe: (capture: (target: AntigravityTarget) => void) => Promise<string | null>,
-  ) {
+  async workerAssignment(sessionId: string, probe: WorkerAssignmentProbe) {
     if (this.isViewOnly(sessionId)) return { reason: this.#readOnlyWorker() };
-    let target: AntigravityTarget | undefined;
-    const reason = await probe((value) => (target = value));
-    return reason ? { reason } : this.#assignmentCheck(target);
+    let currentTarget: AntigravityTarget | undefined;
+    let currentEvidence: {
+      reason: string | null;
+      live?: Record<string, unknown>;
+      writerRefused?: string | null;
+    };
+    const runProbe = async () => {
+      currentTarget = undefined;
+      currentEvidence = await probe((value) => (currentTarget = value));
+      return this.#assignmentCheck(currentTarget, currentEvidence);
+    };
+    let result = await runProbe();
+    return {
+      ...result,
+      verifyAssignment: async () => {
+        result = await runProbe();
+        if (result.reason) throw new Error(result.reason);
+        return result.identityFacts;
+      },
+      bindAssignment: (deviceId: string, laneId: string) =>
+        result.identityFacts && deviceId && laneId
+          ? {
+              ...result.identityFacts,
+              deviceId,
+              laneId,
+              assignmentGeneration: laneId,
+            }
+          : undefined,
+    };
   }
 
-  #assignmentCheck(target: AntigravityTarget | undefined) {
-    if (!target) return { reason: "worker-probe-failed" };
+  #assignmentCheck(
+    target: AntigravityTarget | undefined,
+    evidence: {
+      reason: string | null;
+      live?: Record<string, unknown>;
+      writerRefused?: string | null;
+    },
+  ) {
+    if (!target)
+      return {
+        reason: evidence.reason ?? "worker-probe-failed",
+        failureFields: failureFieldsForReason(evidence.reason),
+        identityFacts: undefined,
+        verifyAssignment: () => {
+          throw new Error("worker-probe-failed");
+        },
+      };
 
     // Keep the identity resolved by this probe even on a cold catalog. A resident
     // runner may remain readable while the files that permit writes have changed.
     const { nativeId, binding } = target;
+    let identityFacts: AntigravityWorkerQualification["facts"];
+    let failureFields: string[] = [];
     const refusal = () => {
-      if (!this.checks.enabled()) return ANTIGRAVITY_ACP_DISABLED;
+      if (!this.checks.enabled()) {
+        failureFields = ["acpEnabled"];
+        return ANTIGRAVITY_ACP_DISABLED;
+      }
       try {
-        this.checks.checkTrajectory(nativeId, binding, "eligibility");
-        return null;
+        const trajectory = this.checks.checkTrajectory(nativeId, binding, "eligibility");
+        const qualified = qualifyAntigravityAssignment(
+          target,
+          trajectory,
+          evidence.live,
+          evidence.writerRefused,
+          this.host,
+        );
+        identityFacts = qualified.facts;
+        failureFields = qualified.failureFields;
+        if (qualified.facts && evidence.reason) {
+          const reasonField =
+            evidence.reason === codes.sessionWorkspaceMismatch
+              ? "workspaceRoot"
+              : evidence.reason === codes.sessionOpenElsewhere
+                ? "writerOwnership"
+                : "bindingEvidence";
+          identityFacts = undefined;
+          failureFields = [reasonField];
+          traceAntigravityAdmission(
+            { stage: "eligibility", result: "refused", failureFields },
+            performance.now(),
+          );
+          return evidence.reason;
+        }
+        if (!qualified.facts) {
+          traceAntigravityAdmission(
+            { stage: "eligibility", result: "refused", failureFields: qualified.failureFields },
+            performance.now(),
+          );
+          return evidence.reason ?? "session-unavailable";
+        }
+        return evidence.reason;
       } catch (error) {
+        failureFields = failureFieldsForReason(error instanceof Error ? error.message : undefined);
+        traceAntigravityAdmission(
+          { stage: "eligibility", result: "refused", failureFields },
+          performance.now(),
+        );
         return error instanceof AcpUndispatchedError && error.reason === "session-read-only"
           ? this.#readOnlyWorker()
           : workerEligibilityRefusal(error);
       }
     };
+    const reason = refusal();
     return {
-      reason: refusal(),
+      reason,
+      ...(identityFacts && { identityFacts }),
+      ...(failureFields.length && { failureFields }),
       verifyAssignment: () => {
         const blocked = refusal();
         if (blocked) throw new Error(blocked);

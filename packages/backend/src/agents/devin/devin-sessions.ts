@@ -849,7 +849,11 @@ export class DevinSessions {
     const owned = ownedSession(source, ref, workspace);
     // A subagent's messages are another chain of the same session's tree.
     const session = head === undefined ? owned : { ...owned, head };
-    if (session.head === null) throw new Error("Devin session has no readable history");
+    if (session.head === null)
+      throw new SourceError(
+        REMOTE_ERROR_CODES.devinSourceUnavailable,
+        "Devin session has no readable history",
+      );
     return session;
   }
   #cachedHistory(source: Source, session: Session): History {

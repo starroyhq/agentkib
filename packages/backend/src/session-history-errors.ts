@@ -5,6 +5,107 @@ import {
 } from "@agentkib/runtime-protocol";
 import { RpcFault } from "./rpc";
 
+export const HISTORY_READ_CLASSES = [
+  "retryable-transient",
+  "source-changed",
+  "source-missing-or-unreadable",
+  "scope-revoked",
+  "limit-or-cursor",
+  "fenced-unproven",
+] as const;
+export type HistoryReadClass = (typeof HISTORY_READ_CLASSES)[number];
+
+export type HistoryReadClassification = {
+  category: HistoryReadClass;
+  retryable: boolean;
+  action: "after-backoff" | "refresh-source" | "check-access" | "fix-input" | "manual-review";
+  reason?: string;
+};
+
+const RETRYABLE_TRANSIENT = new Set([
+  REMOTE_ERROR_CODES.historyReadFailed,
+  REMOTE_ERROR_CODES.operationBusy,
+  REMOTE_ERROR_CODES.sessionBusy,
+  REMOTE_ERROR_CODES.dshHistoryTimeout,
+  REMOTE_ERROR_CODES.dshHistoryUnavailable,
+  REMOTE_ERROR_CODES.historyReadTimeout,
+]);
+const SOURCE_CHANGED = new Set([
+  REMOTE_ERROR_CODES.historySourceChanged,
+  REMOTE_ERROR_CODES.historySourceOwnerChanged,
+  REMOTE_ERROR_CODES.historySourceStale,
+  REMOTE_ERROR_CODES.historyOwnerChanged,
+]);
+const SOURCE_MISSING = new Set([
+  REMOTE_ERROR_CODES.historyReadMissing,
+  REMOTE_ERROR_CODES.transcriptUnreadable,
+  REMOTE_ERROR_CODES.historySourceUnavailable,
+]);
+const SCOPE_REVOKED = new Set([
+  REMOTE_ERROR_CODES.workspaceNotAuthorized,
+  REMOTE_ERROR_CODES.accessEnded,
+  REMOTE_ERROR_CODES.accessChanged,
+  REMOTE_ERROR_CODES.staleBoot,
+]);
+const LIMIT_OR_CURSOR = new Set([
+  REMOTE_ERROR_CODES.transcriptCursorStale,
+  REMOTE_ERROR_CODES.transcriptCursorInvalid,
+  REMOTE_ERROR_CODES.transcriptScanStateLimit,
+  REMOTE_ERROR_CODES.historySearchCursorStale,
+  REMOTE_ERROR_CODES.historySearchCursorInvalid,
+  REMOTE_ERROR_CODES.historySearchInputInvalid,
+  REMOTE_ERROR_CODES.historyReferencesTooLarge,
+]);
+
+function errorReason(error: unknown): string | undefined {
+  if (error instanceof RpcFault && error.data && typeof error.data === "object") {
+    const data = error.data as Record<string, unknown>;
+    if (typeof data.reason === "string") return data.reason;
+    if (typeof data.detail === "string") return data.detail;
+  }
+  if (error instanceof Error) {
+    if (typeof error.message === "string" && error.message) return error.message;
+    if (error.cause) return errorReason(error.cause);
+  }
+  return typeof error === "string" ? error : undefined;
+}
+
+export function classifySessionHistoryError(error: unknown): HistoryReadClassification {
+  const reason = errorReason(error);
+  if (reason && RETRYABLE_TRANSIENT.has(reason as never))
+    return { category: "retryable-transient", retryable: true, action: "after-backoff", reason };
+  if (reason && SOURCE_CHANGED.has(reason as never))
+    return { category: "source-changed", retryable: false, action: "refresh-source", reason };
+  if (reason && SOURCE_MISSING.has(reason as never))
+    return {
+      category: "source-missing-or-unreadable",
+      retryable: false,
+      action: "refresh-source",
+      reason,
+    };
+  if (reason && SCOPE_REVOKED.has(reason as never))
+    return { category: "scope-revoked", retryable: false, action: "check-access", reason };
+  if (reason && LIMIT_OR_CURSOR.has(reason as never))
+    return { category: "limit-or-cursor", retryable: false, action: "fix-input", reason };
+  return {
+    category: "fenced-unproven",
+    retryable: false,
+    action: "manual-review",
+    ...(reason && { reason }),
+  };
+}
+
+export type HistoryReadAttempt = HistoryReadClassification & { attempt: number };
+export type ReadSessionHistoryOptions = {
+  maxTransparentRetries?: number;
+  retryDelayMs?: number | ((attempt: number, classification: HistoryReadClassification) => number);
+  sleep?: (milliseconds: number) => Promise<void>;
+  onAttempt?: (attempt: HistoryReadAttempt) => void;
+};
+
+const sleep = (milliseconds: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+
 export class TranscriptPathChangedError extends Error {
   readonly reason = REMOTE_ERROR_CODES.transcriptCursorStale;
 
@@ -40,18 +141,42 @@ export function sessionHistoryError(error: unknown): Error {
   );
 }
 
-export async function readSessionHistory<T>(read: () => T | Promise<T>): Promise<T> {
-  try {
-    return await read();
-  } catch (error) {
-    if (error instanceof TranscriptPathChangedError) {
-      const { ipc } = REMOTE_ERROR_CONTRACT.transcriptCursorInvalid;
-      throw new RpcFault(ipc.rpcCode, "AgentKib command failed", {
-        detail: ipc.detail,
-        reason: error.reason,
+export async function readSessionHistory<T>(
+  read: () => T | Promise<T>,
+  options: ReadSessionHistoryOptions = {},
+): Promise<T> {
+  const maxTransparentRetries = Math.max(0, Math.min(options.maxTransparentRetries ?? 1, 1));
+  const wait = options.sleep ?? sleep;
+  let attempt = 0;
+  while (true) {
+    try {
+      return await read();
+    } catch (error) {
+      attempt += 1;
+      const classification = classifySessionHistoryError(error);
+      options.onAttempt?.({ attempt, ...classification });
+      if (classification.retryable && attempt <= maxTransparentRetries) {
+        const delay =
+          typeof options.retryDelayMs === "function"
+            ? options.retryDelayMs(attempt, classification)
+            : (options.retryDelayMs ?? 50);
+        if (delay > 0) await wait(delay);
+        continue;
+      }
+      let failure: Error;
+      if (error instanceof TranscriptPathChangedError) {
+        const { ipc } = REMOTE_ERROR_CONTRACT.transcriptCursorInvalid;
+        failure = new RpcFault(ipc.rpcCode, "AgentKib command failed", {
+          detail: ipc.detail,
+          reason: error.reason,
+        });
+      } else failure = sessionHistoryError(error);
+      Object.assign(failure, {
+        historyReadClass: classification.category,
+        historyReadAttempts: attempt,
       });
+      throw failure;
     }
-    throw sessionHistoryError(error);
   }
 }
 

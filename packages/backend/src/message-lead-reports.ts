@@ -955,7 +955,11 @@ export class MessageLeadReports {
       ? [...new Set(canSend.queueRouting.sourceLaneIds)]
       : undefined;
     const expectedReportLanes =
-      verifyAgy || canSend?.queueRouting?.sourceLaneIds ? (reportLaneIds ?? null) : undefined;
+      verifyAgy && options?.independent
+        ? undefined
+        : verifyAgy || canSend?.queueRouting?.sourceLaneIds
+          ? (reportLaneIds ?? null)
+          : undefined;
     const preControlFailure = (reason: string, cause?: unknown) =>
       appendAfter
         ? new LeadReportNotDispatched(reason, { cause })
@@ -981,7 +985,7 @@ export class MessageLeadReports {
       const dataDir = this.controls.dataDir?.();
       if (verifyAgy && !dataDir) throw new Error("report-receipt-unavailable");
       const scope =
-        verifyAgy && batch && dataDir
+        verifyAgy && batch && dataDir && !options?.independent
           ? {
               operation: String(value.operation),
               runtimeBootId: live.runtimeBootId,
@@ -1229,7 +1233,7 @@ export class MessageLeadReports {
       }
     }
     if (verifyAgy && canSend && !canSend()) throw preControlFailure("report-authorization-changed");
-    if (dataDir && reportId) {
+    if (dataDir && reportId && !options?.independent) {
       const bound = bindWorkerReportMessage(
         dataDir,
         sessionId,

@@ -21,6 +21,8 @@ export class HttpError extends Error {
     readonly code: RemoteErrorCode,
     readonly retryAfter?: number,
     readonly reason?: RemoteErrorCode,
+    readonly historyClass?: string,
+    readonly retryAction?: string,
   ) {
     super(code);
   }
@@ -28,8 +30,15 @@ export class HttpError extends Error {
   responseBody(): {
     error: RemoteErrorCode | ReadRefusalCode;
     reason?: RemoteErrorCode | ReadRefusalCode;
+    historyClass?: string;
+    retryAction?: string;
   } {
-    return { error: this.code, ...(this.reason && { reason: this.reason }) };
+    return {
+      error: this.code,
+      ...(this.reason && { reason: this.reason }),
+      ...(this.historyClass && { historyClass: this.historyClass }),
+      ...(this.retryAction && { retryAction: this.retryAction }),
+    };
   }
 }
 

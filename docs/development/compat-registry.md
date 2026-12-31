@@ -6,6 +6,8 @@
 
 ## Tracked branches
 
+| `packages/backend/src/agents/codex/codex-account-model-access.ts` | `Compatibility: Some App Server releases carry the catalog marker only in the failure text.` | 在响应或轮次错误缺结构化 `subreason` 时，识别固定的目录限制标记。向客户端和账本只投影稳定拒因。 | 仍支持将限制标记放在错误正文的 Codex App Server 版本。 | 所有受支持版本都在同步拒绝、终态通知和历史中提供结构化 `subreason` 后，删除文本分支并复跑实际 RPC 回执测试。 |
+
 | `apps/desktop/test/agy-legacy-queue-hold.test.ts` | `legacy` | v0.40.5 AGY queue fixtures are upgraded to the current private ledger column shape while retaining their queue-proof semantics. | v0.40.5 fixture data. | Remove after legacy fixture migration is retired. |
 | `packages/backend/src/managed/submitted-intent-replay.ts` | `legacyTerminalEvidence` | Legacy AGY terminal evidence is accepted only as a read-only completion witness and never grants write or replay authority without the remaining binding facts. | Supported older AGY ledgers with terminal observation evidence. | Remove after all supported ledgers carry submitted intent snapshots and terminal witness fields. |
 | `apps/desktop/src/features/sessions/SessionRowMenu.test.tsx` | `A static Worker declaration and a null legacy reason are not live proof.` | The M1 live eligibility projection is authoritative. The test keeps the legacy candidate shape to prove that a missing live candidate projection remains disabled during the mixed-version window. | 0.42.3 mixed desktop/host responses while Worker eligibility is being rolled out. | Remove after every supported host response includes per-candidate `eligibility` and the legacy candidate shape is no longer accepted. |

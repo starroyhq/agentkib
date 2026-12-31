@@ -296,7 +296,8 @@ export function isModelRefusalReason(reason: string | undefined): boolean {
   return (
     reason === "unsupported-model" ||
     reason === "unsupported-effort" ||
-    reason === "account-restricted"
+    reason === "account-restricted" ||
+    reason === "model-unverified"
   );
 }
 

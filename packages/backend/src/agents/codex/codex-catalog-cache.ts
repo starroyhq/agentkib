@@ -29,6 +29,10 @@ export class CodexCatalogCache<T> {
     readonly now: () => number = Date.now,
   ) {}
 
+  coalesce(key: string, load: () => Promise<T>): Promise<T> {
+    return this.#load(key, load, () => undefined);
+  }
+
   has(key: string): boolean {
     return this.#entries.has(key);
   }

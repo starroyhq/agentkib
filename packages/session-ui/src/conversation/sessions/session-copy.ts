@@ -435,6 +435,7 @@ const reasons: Record<Locale, Record<string, string>> = {
   "zh-CN": {
     "unsupported-model": "当前模型不在这台电脑已验证的模型列表中",
     "account-restricted": "当前账号无权使用此模型，请选择其他模型",
+    "model-unverified": "暂时无法核实当前账号的模型，请刷新列表后重新选择",
     "native-model-unconfirmed": "无法确认源会话的模型",
     "native-effort-unconfirmed": "无法确认源会话的思考强度",
     "unsupported-effort": "当前模型不支持所选思考强度",
@@ -593,6 +594,7 @@ const reasons: Record<Locale, Record<string, string>> = {
   "zh-Hant": {
     "unsupported-model": "目前模型不在這台電腦已驗證的模型清單中",
     "account-restricted": "目前帳號無權使用此模型，請選擇其他模型",
+    "model-unverified": "暫時無法核實目前帳號的模型，請重新整理清單後再選擇",
     "native-model-unconfirmed": "無法確認來源對話的模型",
     "native-effort-unconfirmed": "無法確認來源對話的思考強度",
     "unsupported-effort": "目前模型不支援所選思考強度",
@@ -751,6 +753,7 @@ const reasons: Record<Locale, Record<string, string>> = {
   "en-US": {
     "unsupported-model": "The current model is not in the model list verified on this computer",
     "account-restricted": "This account cannot use this model. Choose another model",
+    "model-unverified": "Model access could not be verified. Refresh the list and choose a model",
     "native-model-unconfirmed": "Could not confirm the source session's model",
     "native-effort-unconfirmed": "Could not confirm the source session's reasoning effort",
     "unsupported-effort": "The current model does not support the selected reasoning effort",
@@ -938,6 +941,7 @@ const reasons: Record<Locale, Record<string, string>> = {
       "このアカウントではこのモデルを利用できません。別のモデルを選択してください",
     "native-model-unconfirmed": "元の会話のモデルを確認できません",
     "native-effort-unconfirmed": "元の会話の思考強度を確認できません",
+    "model-unverified": "モデルへのアクセスを確認できません。一覧を更新して選び直してください",
     "unsupported-effort": "現在のモデルは選択した思考強度に対応していません",
     "codex-session-directory-unsafe":
       "会話のディレクトリがルートまたはホームディレクトリのため閲覧のみです",

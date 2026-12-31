@@ -4048,6 +4048,18 @@
         "kind": "transport"
       }
     },
+    "accountRestricted": {
+      "code": "account-restricted",
+      "retry": "after-user-action",
+      "http": { "status": 409 },
+      "ipc": { "kind": "result", "field": "reason", "reason": "account-restricted" }
+    },
+    "modelUnverified": {
+      "code": "model-unverified",
+      "retry": "after-user-action",
+      "http": { "status": 409 },
+      "ipc": { "kind": "result", "field": "reason", "reason": "model-unverified" }
+    },
     "agentkibUnavailable": {
       "code": "agentkib-unavailable",
       "retry": "after-backoff",

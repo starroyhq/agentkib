@@ -38,10 +38,7 @@ export function projectCodexControlAck(
   const hasError = Object.hasOwn(ack, "error");
   const registeredError = parseRemoteErrorCode(ack.error);
   const reason =
-    (ack.reason === "account-restricted" &&
-    ack.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched
-      ? ack.reason
-      : parseRemoteErrorCode(ack.reason)) ??
+    parseRemoteErrorCode(ack.reason) ??
     registeredError ??
     (ack.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown
       ? REMOTE_ERROR_CODES.controlOutcomeUnconfirmed

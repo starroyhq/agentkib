@@ -135,6 +135,7 @@ import { DEVIN_TURN_REASONS } from "./devin-terminal";
 type ModelRefusal = "unsupported-model" | "unsupported-effort" | "account-restricted";
 type CodexSettingsRecoveryReason =
   | ModelRefusal
+  | "model-unverified"
   | "native-model-unconfirmed"
   | "native-effort-unconfirmed"
   | "codex-desktop-ipc-unavailable";
@@ -218,6 +219,7 @@ export function sessionControlRefusalReason(
     (reason): reason is CodexSettingsRecoveryReason =>
       reason === "unsupported-model" ||
       reason === "account-restricted" ||
+      reason === "model-unverified" ||
       reason === "unsupported-effort" ||
       reason === "native-model-unconfirmed" ||
       reason === "native-effort-unconfirmed" ||

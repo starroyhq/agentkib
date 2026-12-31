@@ -4,6 +4,10 @@
  * `task_complete.error {message}`; both become the same conversation row.
  */
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  codexAccountModelRejectionDetails,
+  codexAccountModelRejectionText,
+} from "./codex-account-model-access";
 
 type JsonObject = Record<string, unknown>;
 export const CODEX_TURN_START_REJECTED = REMOTE_ERROR_CODES.codexTurnStartRejected;
@@ -16,6 +20,12 @@ export function codexErrorText(error: unknown): string | null {
   const message = typeof error.message === "string" ? error.message.trim() : "";
   const raw = error.additionalDetails ?? error.additional_details;
   const detail = typeof raw === "string" ? raw.trim() : "";
+  if (
+    codexAccountModelRejectionDetails(error) ||
+    codexAccountModelRejectionText(message) ||
+    codexAccountModelRejectionText(detail)
+  )
+    return REMOTE_ERROR_CODES.accountRestricted;
   const text =
     detail && detail !== message ? (message ? `${message}\n${detail}` : detail) : message;
   return text || null;

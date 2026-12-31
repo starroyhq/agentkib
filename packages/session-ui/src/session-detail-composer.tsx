@@ -123,6 +123,7 @@ export function noticeHandledExternally({
   const modelRejected =
     noticeReason === "unsupported-model" ||
     noticeReason === "account-restricted" ||
+    noticeReason === "model-unverified" ||
     noticeReason === "unsupported-effort";
   const handledBySettings =
     notice === "notDispatched" &&

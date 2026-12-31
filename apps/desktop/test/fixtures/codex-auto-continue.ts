@@ -18,6 +18,7 @@ import { CodexSessions } from "../../../../packages/backend/src/agents/codex/cod
 import { Commands } from "../../../../packages/backend/src/commands";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../../packages/backend/src/web-read";
+import { chatgptAccount } from "./codex-account-protocol";
 
 export const nativeId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 export const forkId = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
@@ -199,8 +200,7 @@ export function fixture(
         return collaborationModes;
       }
       if (method === "thread/goal/get") return { goal: null };
-      if (method === "account/read")
-        return { account: { type: "chatgpt", email: "catalog-fixture@example.invalid" } };
+      if (method === "account/read") return chatgptAccount("fixture-user");
       if (method === "account/rateLimits/read") {
         if (rateLimits instanceof Error) throw rateLimits;
         return rateLimits;

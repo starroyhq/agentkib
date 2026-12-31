@@ -16,6 +16,7 @@ import { replayQueuedAttachments } from "./session-attachments";
 import {
   queueActionRefusal,
   refusedReceiptReason,
+  sendModelReceiptRefusal,
   settingsActionRefusal,
 } from "./session-control-reasons";
 import { codexScope, replayHistoryRequest } from "./session-history";
@@ -120,6 +121,8 @@ export async function readSessionActionReceipt(
     }
     const settingsRefusal = settingsActionRefusal(operation, reason);
     if (settingsRefusal) throw settingsRefusal;
+    const modelRefusal = sendModelReceiptRefusal(operation, reason);
+    if (modelRefusal) throw modelRefusal;
     throw new HttpError(
       409,
       control.priorUncertain

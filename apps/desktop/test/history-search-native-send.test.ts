@@ -64,8 +64,8 @@ input.on('line', (line) => {
   let result;
   switch (request.method) {
     case 'initialize': result = {}; break;
-    case 'account/read': result = { account: { type: 'apiKey' } }; break;
-    case 'model/list': result = { data: [{ model: 'offline-model', isDefault: true, supportedReasoningEfforts: [] }] }; break;
+    case 'account/read': result = { account: { type: 'apiKey' }, requiresOpenaiAuth: true }; break;
+    case 'model/list': result = { data: [{ id: 'offline-model', model: 'offline-model', displayName: 'Offline model', description: 'Fixture model', hidden: false, isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [] }], nextCursor: null }; break;
     case 'thread/start':
     case 'thread/resume': result = { thread: thread(), cwd, model: 'offline-model', reasoningEffort: null, serviceTier: null,
       approvalPolicy: 'on-request', approvalsReviewer: 'user',
@@ -75,7 +75,13 @@ input.on('line', (line) => {
     case 'thread/goal/get': result = { goal: null }; break;
     case 'turn/start':
       // Close after recording the actual received native frame, before any ack.
-      if (fs.readFileSync(process.env.FIXTURE_MODE, 'utf8') === 'disconnect') process.exit(0);
+      const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
+      if (mode === 'disconnect') process.exit(0);
+      if (mode === 'restrict' || mode === 'restrict-after-start') {
+        if (mode === 'restrict-after-start') frame({ method: 'turn/started', params: { threadId: id, turn: { id: '01900000-0000-7000-8000-000000000001', status: 'inProgress', items: [] } } });
+        frame({ id: request.id, error: { code: 400, message: 'private-fixture@example.invalid', data: { error: { code: 'model_not_found', subreason: 'model_not_in_accessible_catalog' } } } });
+        return;
+      }
       result = { turn: { id: 'offline-turn', status: 'inProgress' } }; break;
     case 'turn/steer': result = { turnId: p.expectedTurnId }; break;
     case 'thread/queue/add': result = { queuedSubmission: { id: 'offline-queued', clientUserMessageId: p.clientUserMessageId, input: p.input } }; break;
@@ -135,7 +141,10 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
       message: { role: "assistant", content: sourceBody },
     };
   const title = { type: "custom-title", sessionId: sourceNative, customTitle: "Source decision" };
-  await fs.writeFile(sourceFile, [source, title].map((row) => JSON.stringify(row)).join("\n") + "\n");
+  await fs.writeFile(
+    sourceFile,
+    [source, title].map((row) => JSON.stringify(row)).join("\n") + "\n",
+  );
   const store = new BackendStore(path.join(dataDir, "agentkib.db"));
   store.sql.run(
     "INSERT INTO workspaces(id,canonical_path,name,manifest_workspace_id,status,last_discovered_at) VALUES(?,?,?,?,?,?)",
@@ -330,7 +339,10 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
   const rewriteSource = async () => {
     source.message.content = "rewritten source must never replace frozen accepted input";
     const title = { type: "custom-title", sessionId: sourceNative, customTitle: "Source decision" };
-  await fs.writeFile(sourceFile, [source, title].map((row) => JSON.stringify(row)).join("\n") + "\n");
+    await fs.writeFile(
+      sourceFile,
+      [source, title].map((row) => JSON.stringify(row)).join("\n") + "\n",
+    );
   };
   return {
     root,
@@ -349,6 +361,8 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
     exitFile,
     claude: (value: unknown) => service.localClaude(value),
     disconnect: () => fs.writeFile(modeFile, "disconnect"),
+    restrictModel: (afterStart: boolean) =>
+      fs.writeFile(modeFile, afterStart ? "restrict-after-start" : "restrict"),
     restart: async () => {
       await router.stop();
       await start();
@@ -357,6 +371,29 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
 }
 
 describe("history references through the real Backend and native protocol", () => {
+  it.each([false, true])(
+    "preserves the public account refusal phase after native start=%s",
+    async (afterStart) => {
+      const f = await fixture();
+      await f.restrictModel(afterStart);
+      const request = await f.input("Keep this draft");
+      const first = await f.local("/send", request);
+      const replay = await f.local("/send", request);
+      const receipt = await f.receipt(request.requestId);
+      expect(
+        (await f.mutationFrames()).filter(({ method }) => method === "turn/start"),
+      ).toHaveLength(1);
+      expect(receipt.body).toMatchObject({ status: afterStart ? "unknown" : "not-dispatched" });
+      if (!afterStart) {
+        expect(first).toMatchObject({ status: 409, body: { error: "account-restricted" } });
+        expect(replay).toMatchObject({ status: 409, body: { error: "account-restricted" } });
+        expect(receipt.body).toMatchObject({ ack: { reason: "account-restricted" } });
+      }
+      expect(JSON.stringify({ first, replay, receipt })).not.toContain(
+        "private-fixture@example.invalid",
+      );
+    },
+  );
   it("waits for the managed native process to close before Runtime shutdown completes", async () => {
     const f = await fixture("codex", true);
     expect(await f.local("/send", await f.input())).toMatchObject({

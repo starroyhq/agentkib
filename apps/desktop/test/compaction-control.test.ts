@@ -25,6 +25,7 @@ import { acquirePortableFileLease } from "../../../packages/backend/src/managed-
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { apiKeyAccount } from "./fixtures/codex-account-protocol";
 
 type Json = Record<string, unknown>;
 const nativeId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -109,6 +110,7 @@ function fixture() {
       onDispatch?.();
       this.sent.push(method);
       this.afterWrite?.(method);
+      if (method === "account/read") return apiKeyAccount;
       if (method === "model/list")
         return { data: [{ model: "model-a", isDefault: true, supportedReasoningEfforts: [] }] };
       if (method === "thread/goal/get") return { goal: null };
@@ -313,6 +315,8 @@ function sendRequest(created: { sessionId: string; runtimeBootId: string; live: 
   };
 }
 
+const modelPreflight = ["account/read", "model/list", "account/read"];
+
 describe("Web managed control compaction barriers", () => {
   it("rejects an idle manual compaction before claiming or dispatching send", async () => {
     const f = fixture(),
@@ -349,7 +353,7 @@ describe("Web managed control compaction barriers", () => {
       controlOutcome: "not-dispatched",
       error: "session-compacting",
     });
-    expect(f.app.sent).toEqual(["skills/list"]);
+    expect(f.app.sent).toEqual(["skills/list", ...modelPreflight]);
     expect(readUnknownManagedCommands(f.root, created.sessionId)).toEqual([]);
     expect(f.command).not.toHaveBeenCalled();
   });
@@ -371,7 +375,7 @@ describe("Web managed control compaction barriers", () => {
       error: "session-compacting",
       requestId: request.requestId,
     });
-    expect(f.app.sent).toEqual([]);
+    expect(f.app.sent).toEqual(modelPreflight);
     expect(readUnknownManagedCommands(f.root, created.sessionId)).toEqual([]);
     // A retry reads the same receipt and must not send once compaction finishes.
     f.app.emit("notification", {
@@ -387,7 +391,7 @@ describe("Web managed control compaction barriers", () => {
       sendEnabled: true,
     });
     expect(await f.web.managedControl(request)).toEqual(result);
-    expect(f.app.sent).toEqual([]);
+    expect(f.app.sent).toEqual(modelPreflight);
     expect(f.command).not.toHaveBeenCalled();
   });
 
@@ -407,7 +411,7 @@ describe("Web managed control compaction barriers", () => {
       controlOutcome: "not-dispatched",
       error: "stale-or-disabled-control",
     });
-    expect(f.app.sent).toEqual([]);
+    expect(f.app.sent).toEqual(modelPreflight);
     expect(readUnknownManagedCommands(f.root, created.sessionId)).toEqual([]);
   });
 
@@ -431,7 +435,7 @@ describe("Web managed control compaction barriers", () => {
       controlOutcome: "not-dispatched",
       error: "session-compacting",
     });
-    expect(f.app.sent).toEqual(["model/list"]);
+    expect(f.app.sent).toEqual(modelPreflight);
     expect(readManagedRecord(f.root, created.sessionId)?.snapshot.revision).toBe(
       Number(revision) + 1,
     );
@@ -444,9 +448,9 @@ describe("Web managed control compaction barriers", () => {
     const request = sendRequest(created);
     const result = await f.web.managedControl(request);
     expect(result).toMatchObject({ accepted: true, requestId: request.requestId });
-    expect(f.app.sent).toEqual(["turn/start"]);
+    expect(f.app.sent).toEqual([...modelPreflight, "turn/start"]);
     expect(await f.web.managedControl(request)).toEqual(result);
-    expect(f.app.sent).toEqual(["turn/start"]);
+    expect(f.app.sent).toEqual([...modelPreflight, "turn/start"]);
     expect(readUnknownManagedCommands(f.root, created.sessionId)).toEqual([]);
   });
 
@@ -463,7 +467,7 @@ describe("Web managed control compaction barriers", () => {
       controlOutcome: "unknown",
       reason: "control-outcome-unconfirmed",
     });
-    expect(f.app.sent).toEqual(["turn/start"]);
+    expect(f.app.sent).toEqual([...modelPreflight, "turn/start"]);
     expect(readUnknownManagedCommands(f.root, created.sessionId)).toMatchObject([
       { requestId: request.requestId },
     ]);
@@ -471,7 +475,7 @@ describe("Web managed control compaction barriers", () => {
       controlOutcome: "unknown",
       reason: "control-outcome-unconfirmed",
     });
-    expect(f.app.sent).toEqual(["turn/start"]);
+    expect(f.app.sent).toEqual([...modelPreflight, "turn/start"]);
   });
 
   it("keeps native stop available for a confirmed turn during compaction", async () => {
@@ -506,7 +510,12 @@ describe("Codex writer lock replaces Desktop ownership observations", () => {
     "thread/resume",
   ];
   // The fixture also covers a CLI without the optional preset and queue reads.
-  const firstSendRequests = [...resumeRequests, "thread/queue/list", "turn/start"];
+  const firstSendRequests = [
+    ...resumeRequests,
+    "thread/queue/list",
+    ...modelPreflight,
+    "turn/start",
+  ];
 
   it.each(existingSessions)(
     "sends the first message to an %s without confirmation when the native writer is free",

@@ -32,7 +32,10 @@ import {
   LeadRegistry,
   type Lead,
 } from "../../../packages/backend/src/orchestration-registry";
-import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
+import {
+  OrchestrationService,
+  type LaneHost,
+} from "../../../packages/backend/src/orchestration-service";
 import { leadReportTransferAdapter } from "../../../packages/backend/src/agents/lead-report-transfer-adapter";
 import { LeadReportTransfers } from "../../../packages/backend/src/orchestration/lead-report-transfer";
 import { countLeadAutoTurn } from "../../../packages/backend/src/orchestration/lead-auto-turns";
@@ -113,6 +116,155 @@ function addFixtureAgyLane(
     ];
   });
 }
+
+function productionAgyReportHarness(root: string, report?: ReportDelivery) {
+  const leadId = "production-report-lead";
+  const workerSession = "fixture-worker-session";
+  const deviceId = "fixture-device";
+  const boot = "production-report-boot";
+  const createdAt = "2026-12-01T00:00:00.000Z";
+  const live = async (sessionId: string) => ({
+    sessionId,
+    workspaceId: "ws",
+    status: "idle",
+    revision: 4,
+    runtimeBootId: boot,
+  });
+  const control = vi.fn(async (request: Record<string, unknown>, dispatch?: LeadReportDispatch) => {
+    dispatch?.beforeDispatch();
+    const requestId = String(request.requestId);
+    const text = String(request.text ?? "");
+    claimManagedCommand(
+      root,
+      requestId,
+      leadId,
+      reportCommandFingerprint(leadId, requestId, deviceId, text, "send", {
+        ...reportCommandProof,
+        runtimeBootId: boot,
+      }),
+      deviceId,
+      {
+        operation: "send",
+        executionMode: "antigravity-acp-managed",
+        expectedRevision: 4,
+        runtimeBootId: boot,
+        workspaceId: "ws",
+        projectAgentLeadCreatedAt: createdAt,
+      },
+    );
+    const reply = {
+      requestId,
+      sessionId: leadId,
+      runtimeBootId: boot,
+      accepted: true,
+      controlOutcome: "accepted",
+      completed: true,
+      completionObserved: true,
+    };
+    finishManagedCommand(root, requestId, reply);
+    return reply;
+  });
+  const reports = new MessageLeadReports({
+    dataDir: () => root,
+    live,
+    queue: async () => ({ data: [] }),
+    control,
+    receipt: leadReportReceiptReader(() => root),
+  });
+  const lanes: LaneHost = {
+    projectAgentPlatform: "darwin",
+    antigravityAcpEnabled: true,
+    session: (sessionId) =>
+      sessionId === workerSession
+        ? { agent: "antigravity", workspaceId: "ws", title: "Fixture Worker" }
+        : sessionId === leadId
+          ? { agent: "claude-code", workspaceId: "ws", title: "Fixture Lead" }
+          : null,
+    live,
+    events: async () => [],
+    workspaces: () => [{ id: "ws", name: "Fixture Workspace" }],
+    control: async () => ({ accepted: true, controlOutcome: "accepted" }),
+  };
+  const sendReport: OrchestrationService["sendReport"] = (
+    sessionId,
+    device,
+    text,
+    canSend,
+    reportId,
+    _timing,
+    options,
+  ) => reports.send(sessionId, device, text, canSend, reportId, options, true);
+  const service = new OrchestrationService(
+    root,
+    boot,
+    lanes,
+    (sessionId) => sessionId === leadId,
+    sendReport,
+  );
+  createLeadWithStoredReports(service.registry, {
+    sessionId: leadId,
+    deviceId,
+    createdAt,
+    paused: false,
+    reason: null,
+    scope: defaultLeadScope(["ws"]),
+    reportDeliveries: report ? [report] : [],
+  });
+  addFixtureAgyLane(service.registry, leadId, createdAt);
+  return { service, control, leadId, workerSession };
+}
+
+it("locks AGY lane provenance at the real orchestration report entry", async () => {
+  const root = dataDir();
+  const harness = productionAgyReportHarness(root);
+  try {
+    await harness.service.laneTurnEnded(
+      harness.workerSession,
+      "production-turn",
+      "completed",
+      null,
+      undefined,
+      "Worker reply",
+    );
+    await harness.service.catchUp();
+
+    expect(harness.control).toHaveBeenCalledOnce();
+    expect(harness.service.registry.get(harness.leadId)?.reportDeliveries).toEqual([]);
+    const database = openManagedLedger(root, true)!;
+    try {
+      expect(
+        database
+          .prepare(
+            "SELECT lane_id FROM worker_report_lane_bindings WHERE session_id=? ORDER BY report_id",
+          )
+          .all(harness.leadId),
+      ).toEqual([{ lane_id: fixtureLaneId }]);
+    } finally {
+      database.close();
+    }
+  } finally {
+    await harness.service.close();
+  }
+});
+
+it("rejects a missing lane at the real AGY report delivery entry", async () => {
+  const root = dataDir();
+  const report = { reportId: randomUUID(), text: "Missing lane report", attempted: true };
+  const harness = productionAgyReportHarness(root, report);
+  try {
+    await harness.service.catchUp();
+
+    expect(harness.control).not.toHaveBeenCalled();
+    expect(harness.service.registry.get(harness.leadId)?.reportDeliveries).toMatchObject([
+      {
+        reportId: report.reportId,
+        failure: { code: "control-outcome-unconfirmed" },
+      },
+    ]);
+  } finally {
+    await harness.service.close();
+  }
+});
 
 function createLeadWithStoredReports(
   registry: LeadRegistry,

@@ -60,7 +60,7 @@ import {
   LeadReportUsageLimit,
   leadReportUsageHold,
 } from "./message-lead-reports";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   REMOTE_ERROR_CODES,
   PROJECT_AGENT_ASSIGN_BATCH_MAX,
@@ -132,7 +132,8 @@ import { rememberWorkerReport } from "./worker-report-ledger";
 import { createLiveReportDetailsAppender } from "./orchestration/lead-report-live-details";
 import { findDeferredCodexAssignment } from "./orchestration/deferred-codex-assignment";
 import { readyReportKeysByLane, type reportKeyWriter } from "./orchestration-report-keys";
-import { observeWorkerQuota, WorkerQuotaReports } from "./orchestration/worker-quota-reports";
+import { WorkerQuotaReports } from "./orchestration/worker-quota-reports";
+import { superviseWorker } from "./orchestration/worker-supervision-state";
 import {
   attributeTurnReport,
   MAX_REPLY,
@@ -236,16 +237,12 @@ import {
 import {
   awakeMs,
   codexExternalTurn,
-  dateField,
-  elapsed,
   stringField,
   isObject,
   progressSignal,
   reasonCode,
   ACCESS_REASONS,
   offlineState,
-  observeWorkerOutage,
-  recordedWorkerOutage,
   observedTurn,
   visibleWorkerLimit,
   workerCommands,
@@ -256,7 +253,6 @@ import {
   workerMessageOperation,
   workerReason,
   workerStatus,
-  type WorkerProgress,
   type WorkerWatch,
 } from "./orchestration-worker-state";
 
@@ -1353,120 +1349,15 @@ export class OrchestrationService {
     now: number,
     current: boolean,
   ): { watch: WorkerWatch; reports: LaneReport[] } {
-    const before = this.#workerWatch.get(lane.id);
-    const watch: WorkerWatch = {
-      terminal:
-        typeof live?.executionMode === "string"
-          ? live.executionMode === "claude-follower"
-          : before?.terminal === true,
-    };
-    const reports: LaneReport[] = [];
-    const add = (key: string, event: string | null, details?: WorkerReportDetails) => {
-      if (!lane.reportedTurns.includes(key))
-        reports.push({
-          laneId: lane.id,
-          occurredAt: now,
-          key,
-          text: event === null ? null : workerReport(lane, event),
-          reply: null,
-          ...(details && { meta: workerReportPart(lane, now, details) }),
-        });
-    };
-
-    const lastOffline = before ? before.offline : recordedWorkerOutage(lane.reportedTurns);
-    const offline = observeWorkerOutage(live, lastOffline, now, watch.terminal);
-    if (offline) {
-      const { since } = offline;
-      const offlineFor = awakeMs(now, since);
-      watch.offline = offline;
-      if (offline.reported && !lastOffline?.reported)
-        add(
-          `offline:${since}`,
-          `offline for ${elapsed(offlineFor)} (${offline.reason}).${
-            watch.offline.userOnly ? " Requires user action to reconnect or restore access." : ""
-          }`,
-          {
-            kind: "offline",
-            durationMs: offlineFor,
-            requiresUser: watch.offline.userOnly,
-            reasonCode: offline.reason,
-          },
-        );
-    } else if (lastOffline?.reported) {
-      add(`online:${lastOffline.since}`, "connection recovered.", { kind: "recovered" });
-    }
-
-    const limit = workerLimit(live);
-    observeWorkerQuota(lane, live, now, before, watch, add);
-
-    if (before?.longCommands)
-      watch.longCommands = before.longCommands.filter(
-        (notice) => !lane.reportedTurns.includes(notice.key),
-      );
-    const turnId = observedTurn(live);
-    const commands = workerCommands(live);
-    if (!current || offline || limit || !live || !turnId || !commands) return { watch, reports };
-
-    const threshold = stallMinutes * 60_000;
-    if (commands.length > 0) {
-      const started = new Map<string, number>();
-      const prior = before?.commands?.turnId === turnId ? before.commands.started : undefined;
-      const longCommands = watch.longCommands ?? [];
-      for (const { id, startedAt } of commands) {
-        // An outstanding tool can block the model before its execution is confirmed.
-        const observedStart = dateField(startedAt);
-        if (observedStart === null) continue;
-        const since = prior?.get(id) ?? Math.min(now, observedStart);
-        started.set(id, since);
-        const ran = awakeMs(now, since);
-        if (ran <= LONG_COMMAND_FACTOR * threshold) continue;
-        const signature = createHash("sha256")
-          .update(JSON.stringify([id, since]))
-          .digest("hex")
-          .slice(0, 16);
-        const key = `long-command:${signature}`;
-        if (lane.reportedTurns.includes(key) || longCommands.some((notice) => notice.key === key))
-          continue;
-        longCommands.push({
-          laneId: lane.id,
-          occurredAt: now,
-          key,
-          text: workerReport(lane, `a command ran for at least ${elapsed(ran)}.`),
-          reply: null,
-          meta: workerReportPart(lane, now, { kind: "long-command", durationMs: ran }),
-        });
-      }
-      watch.commands = { turnId, started };
-      watch.longCommands = longCommands.slice(-10);
-      return { watch, reports };
-    }
-
-    const signal = progressSignal(live, turnId);
-    if (signal === null) return { watch, reports };
-    const previousProgress = before?.progress;
-    const since =
-      previousProgress?.turnId === turnId && previousProgress.signal === signal
-        ? previousProgress.since
-        : now;
-    const progress: WorkerProgress = { turnId, signal, since };
-    watch.progress = progress;
-    // Time the computer slept is not time without progress.
-    const duration = awakeMs(now, since);
-    if (duration <= threshold) return { watch, reports };
-    const signature = createHash("sha256").update(signal).digest("hex").slice(0, 16);
-    const key = `stall:${turnId}:${signature}`;
-    const event = `may be stalled (no command or model progress observed for ${elapsed(duration)}). Use worker_read to check.`;
-    if (duration > 2 * threshold) add(key, event, { kind: "stalled", durationMs: duration });
-    else if (!lane.reportedTurns.includes(key))
-      progress.notice = {
-        laneId: lane.id,
-        occurredAt: now,
-        key,
-        text: workerReport(lane, event),
-        reply: null,
-        meta: workerReportPart(lane, now, { kind: "stalled", durationMs: duration }),
-      };
-    return { watch, reports };
+    return superviseWorker(
+      lane,
+      live,
+      this.#workerWatch.get(lane.id),
+      stallMinutes,
+      now,
+      current,
+      LONG_COMMAND_FACTOR,
+    );
   }
 
   #clearStall(laneId: string, turnId: string | null, historyTurnId?: string): void {

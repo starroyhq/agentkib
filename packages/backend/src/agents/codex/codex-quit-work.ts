@@ -26,6 +26,163 @@ export const codexQuitEvidence = z.strictObject({
 });
 export type CodexQuitEvidence = z.infer<typeof codexQuitEvidence>;
 
+function verifiedCodexQuitHistory(
+  evidence: CodexQuitEvidence,
+  upgrade: boolean,
+  read: (requireUnmatchedAbort: boolean) => string | null | undefined,
+) {
+  const recoverOlderHistory = upgrade && evidence.history === null;
+  if (!recoverOlderHistory && evidence.history === null) return;
+  const history = read(recoverOlderHistory);
+  if (history && (recoverOlderHistory || history === evidence.history)) return history;
+}
+
+type QuitRunner = {
+  session: Pick<CodexAppServerSession, "connected">;
+  retiring?: boolean;
+  state: { nativeId: string | null; status: string; turnsStarted: number };
+};
+
+export class CodexQuitRecovery {
+  constructor(
+    private readonly dependencies: {
+      read: (id: string) => ManagedRecord | null;
+      blocked: (id: string) => boolean;
+      cwd: (record: ManagedRecord) => string;
+      history: (
+        record: ManagedRecord,
+        evidence: CodexQuitEvidence,
+        recoverOlderHistory: boolean,
+      ) => string | null | undefined;
+      runner: (id: string) => QuitRunner | undefined;
+      writer: (record: ManagedRecord) => string | null;
+      model: (record: ManagedRecord, cwd: string, turn: string) => boolean;
+    },
+  ) {}
+
+  #record(id: string, evidence: CodexQuitEvidence) {
+    const record = this.dependencies.read(id);
+    if (
+      !record ||
+      record.released ||
+      record.archived ||
+      record.created_at !== evidence.createdAt ||
+      record.native_id !== evidence.nativeId ||
+      record.workspace_id !== evidence.workspaceId ||
+      this.dependencies.blocked(id)
+    )
+      return;
+    this.dependencies.cwd(record);
+    return record;
+  }
+
+  history(record: ManagedRecord, evidence: CodexQuitEvidence, recoverOlderHistory = false) {
+    return this.dependencies.history(record, evidence, recoverOlderHistory);
+  }
+
+  ready(id: string, evidence: CodexQuitEvidence, upgrade = false, note?: NoteQuitWorkReason) {
+    const record = this.#record(id, evidence);
+    if (!record)
+      return quitWorkBlocked(undefined, note, REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
+    const busy = this.dependencies.runner(id)
+      ? REMOTE_ERROR_CODES.codexOwnerBusy
+      : this.dependencies.writer(record);
+    if (busy)
+      return quitWorkBlocked(
+        undefined,
+        note,
+        quitWorkReason(busy) ?? REMOTE_ERROR_CODES.codexOwnerCheckUnavailable,
+      );
+    const history = verifiedCodexQuitHistory(evidence, upgrade, (recoverOlderHistory) =>
+      this.history(record, evidence, recoverOlderHistory),
+    );
+    if (history) return { record, evidence: { ...evidence, history } };
+    return quitWorkBlocked(undefined, note, REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
+  }
+
+  canReopen(id: string, evidence: CodexQuitEvidence) {
+    const record = this.#record(id, evidence);
+    return (
+      !!record && this.dependencies.model(record, this.dependencies.cwd(record), evidence.turnId)
+    );
+  }
+
+  preflight = (
+    id: string,
+    value: Record<string, unknown>,
+    upgrade: boolean,
+    note: NoteQuitWorkReason,
+  ) => {
+    try {
+      const evidence = codexQuitEvidence.safeParse(value).data;
+      if (!evidence)
+        return quitWorkBlocked(
+          "skipped" as const,
+          note,
+          REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
+        );
+      if (!this.ready(id, evidence, upgrade, note)) return "skipped" as const;
+      if (!this.canReopen(id, evidence))
+        return quitWorkBlocked(
+          "manual-required" as const,
+          note,
+          REMOTE_ERROR_CODES.modelUnverified,
+        );
+    } catch (error) {
+      return quitWorkBlocked(
+        "skipped" as const,
+        note,
+        quitWorkReason(error) ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
+      );
+    }
+  };
+
+  check = async (
+    id: string,
+    value: Record<string, unknown>,
+    note?: NoteQuitWorkReason,
+    upgrade = false,
+  ) => {
+    try {
+      const evidence = codexQuitEvidence.safeParse(value).data;
+      if (!evidence) return false;
+      if (!evidence.manualOnly) {
+        const result = this.preflight(id, evidence, upgrade, (reason) => note?.(reason));
+        return result === "manual-required" ? ("open-session" as const) : result === undefined;
+      }
+      const record = this.#record(id, evidence);
+      const runner = this.dependencies.runner(id);
+      const owner = record && !runner && this.dependencies.writer(record);
+      if (
+        record &&
+        (runner
+          ? runner.session.connected &&
+            !runner.retiring &&
+            runner.state.nativeId === record.native_id &&
+            runner.state.status === "idle" &&
+            runner.state.turnsStarted === 0
+          : owner === null) &&
+        verifiedCodexQuitHistory(evidence, upgrade, (recoverOlderHistory) =>
+          this.history(record, evidence, recoverOlderHistory),
+        )
+      )
+        return "open-session" as const;
+      return quitWorkBlocked(
+        false,
+        note,
+        (runner ? REMOTE_ERROR_CODES.codexOwnerBusy : quitWorkReason(owner)) ??
+          REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
+      );
+    } catch (error) {
+      return quitWorkBlocked(
+        false,
+        note,
+        quitWorkReason(error) ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
+      );
+    }
+  };
+}
+
 export function codexQuitQueue(
   runner: { session: CodexAppServerSession; queueVerified: boolean | null },
   record: ManagedRecord,
@@ -61,7 +218,8 @@ export function codexQuitSettingsProof(
 export function codexQuitSendOutcome(result: unknown, note?: NoteQuitWorkReason) {
   if (isObject(result) && result.accepted === true) return "continued" as const;
   const reason = quitWorkReason(isObject(result) && (result.reason ?? result.error));
-  if (reason === CODEX_AUTH_UNAVAILABLE)
+  if (isObject(result) && result.controlOutcome === "unknown") return "unknown" as const;
+  if (reason === CODEX_AUTH_UNAVAILABLE || reason === REMOTE_ERROR_CODES.modelUnverified)
     return quitWorkBlocked("manual-required" as const, note, reason);
   if (reason === REMOTE_ERROR_CODES.quitWorkManualRequired)
     return quitWorkBlocked(
@@ -69,7 +227,6 @@ export function codexQuitSendOutcome(result: unknown, note?: NoteQuitWorkReason)
       note,
       REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed,
     );
-  if (isObject(result) && result.controlOutcome === "unknown") return "unknown" as const;
   return quitWorkBlocked(
     "skipped" as const,
     note,
@@ -96,6 +253,7 @@ export async function dispatchCodexQuitContinuation(
   assertDispatchable: () => void,
   assertSameTarget: () => void,
   auth: (startupProbe?: CodexAccountStartupProbe) => Promise<void>,
+  recheckModel: () => Promise<void>,
   consumeModelPermission: (step: string) => void,
   beforeTurnStart: () => void,
   noteQueueWrite: () => void,
@@ -174,6 +332,7 @@ export async function dispatchCodexQuitContinuation(
     throw new CodexQuitQueueManual(reason);
   };
   if (!(await matches([...queued, id]))) return abandon();
+  await recheckModel();
   try {
     await session.request(
       "thread/queue/reorder",
@@ -194,6 +353,7 @@ export async function dispatchCodexQuitContinuation(
   } catch {
     return abandon(CODEX_AUTH_UNAVAILABLE);
   }
+  await recheckModel();
   try {
     return await session.request("thread/queue/start", { threadId, queuedSubmissionId: id }, () => {
       assertDispatchable();

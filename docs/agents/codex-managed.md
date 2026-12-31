@@ -80,6 +80,10 @@ Web 的模型、服务档位、策略和资源能力取自当前 app-server 的�
 
 没有本机活动 runner 时，发送自动准备并续接同一原生 thread ID；源索引与 rollout 元数据共同验证 ID 和工作区。专用 app-server 在同一 canonical CODEX_HOME 上调用官方 thread/resume，由 Codex 自己原子获取每线程 writer lock。原 writer 未退出时，若 Codex 桌面端报告了这条会话的 owner，打开页面即改为跟随（见上文）；若桌面端仍运行且明确没有窗口应答，发送时尝试连接。暂时无法跟随时返回 `codex-owner-busy`，输入框保留草稿并继续检查写锁。需要分支时可从会话操作菜单发起。AgentKib 不停止共享 daemon、不删除 native lock、不复制 CODEX_HOME，也不默认 fork。原生 active goal 等恢复风险及未知结果仍按内部规则阻断，不因省去用户确认而放行。
 
+同一宿主回收 runner 后，两次标准账户响应都明确没有工作区路由时，只在同一用户、连续登录代、原线程、工作目录和配置均可核实的情况下承接原绑定。新连接重新核对模型、推理强度、服务档和模式。已有选择缺少来源时，可打开原会话，核对当前账号并手动选择模型。
+
+AgentKib 后端重启后，缺少原轮账户来源的退出和升级中断项会显示「打开会话」。原请求号、暂停状态和两类待发队列保留。核对账户并确认模型后，由用户明确发起新操作。已进入待核的续接仍按原请求号查证回执。
+
 Codex 应用或 CLI 正在执行的轮次只用于显示。目录只看 `thread-writer-locks/` 里有锁文件的线程：锁被持有，并且 rollout 里最后开始的一轮还没有 `task_complete` 或 `turn_aborted`，才给会话加 `externalTurn: { status: "running", startedAt }`。只看最后开始的一轮，是因为分支和子代理线程的 rollout 开头带着父线程没有结束的轮次。锁未被持有，说明打开线程的客户端已经退出；锁文件比这一轮新，说明这一轮属于先前退出的客户端（Codex 释放时删除锁文件，新进程第一次取锁时清掉无人持有的旧文件）；rollout 超过 6 小时没有写入也不算运行。每条 rollout 第一次只读末尾 8 MiB，之后只读新增部分；末尾没有轮次事件时，用新版 Codex 自己的 `thread_history_*.sqlite` 轮次记录补齐，读不到就不显示。AgentKib 自己的 runner 在场时不显示这个字段；live 状态在 `codex-owner-busy` 时带同一字段。它不改变 `continuation`、发送、分支和占用裁决。
 
 项目 Agent 会按已核验的原生线程读取 Worker 的结束事件，包括 AgentKib 从未接手的索引线程。对这样的线程，仅补报已证明在加入后开始、并已过汇报宽限期的轮次。实时汇报和补报共用轮次去重记录。

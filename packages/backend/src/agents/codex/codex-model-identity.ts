@@ -6,6 +6,7 @@ export type ModelLogin = {
   readonly denied: Set<string>;
   retired: boolean;
   transferable: boolean;
+  transferEpoch: number;
 };
 
 type Source = {
@@ -24,7 +25,10 @@ export class CodexModelIdentity {
 
   invalidate(session: CodexAppServerSession) {
     const binding = this.#bindings.get(session);
-    if (binding) binding.uncertain = true;
+    if (binding && !binding.uncertain) {
+      binding.uncertain = true;
+      binding.login.transferEpoch++;
+    }
   }
 
   begin(home: string, session: CodexAppServerSession, resident: boolean) {
@@ -70,6 +74,7 @@ export class CodexModelIdentity {
           denied: new Set<string>(),
           retired: true,
           transferable: false,
+          transferEpoch: 0,
         };
       }
 
@@ -91,6 +96,7 @@ export class CodexModelIdentity {
           denied: new Set(),
           retired: false,
           transferable: true,
+          transferEpoch: 0,
         };
         source.login = login;
         source.revision++;

@@ -380,6 +380,7 @@ export class CodexHostQueue {
     hasNativeQueue,
     guard,
     consumeModelPermission,
+    recheckModel,
     attempt,
     flush,
     currentRecord,
@@ -399,6 +400,7 @@ export class CodexHostQueue {
     hasNativeQueue: boolean;
     guard: () => void;
     consumeModelPermission: (step: string) => void;
+    recheckModel: () => Promise<void>;
     attempt: ReturnType<CodexUsageLimits["hostQueueAttempt"]>;
     flush: () => Promise<void>;
     currentRecord: () => ManagedRecord;
@@ -429,7 +431,6 @@ export class CodexHostQueue {
           args[1],
           () => {
             beforeWrite?.();
-            consumeModelPermission(method);
             if (method === "turn/start" || method === "thread/queue/start") beforeTurnStart?.();
             written = true;
           },
@@ -454,6 +455,7 @@ export class CodexHostQueue {
           () => {
             guard();
             if (!idle()) throw new Error("session-busy");
+            consumeModelPermission("turn/start");
             begin();
           },
         );
@@ -483,6 +485,7 @@ export class CodexHostQueue {
       onModelRejection,
     );
     await flush();
+    await recheckModel();
     const checkSettings = () => {
       guard();
       if (!codexHostQueueSettingsMatch(currentRecord(), cwd))
@@ -500,10 +503,15 @@ export class CodexHostQueue {
     const result = await dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
       beforeAdd: () => {
         checkSettings();
+        consumeModelPermission("thread/queue/add");
         begin();
         this.#nativeAddAttempts.set(session, requestId);
       },
-      beforeStart: checkSettings,
+      recheckBeforeStart: recheckModel,
+      beforeStart: () => {
+        checkSettings();
+        consumeModelPermission("thread/queue/start");
+      },
     });
     if (result.outcome === "accepted") return started(result.turnId, result.turn);
     if (result.outcome === "not-dispatched") {

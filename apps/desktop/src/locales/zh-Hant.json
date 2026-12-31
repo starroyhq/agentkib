@@ -947,6 +947,7 @@
   "home.quitWork.runtimeOffline": "執行器無法使用",
   "home.quitWork.verificationUnavailable": "對話暫時無法核驗",
   "home.quitWork.continuationUnavailable": "暫不可續跑",
+  "home.quitWork.accountModelUnverified": "無法確認中斷前使用的帳戶。請開啟原對話，核對目前的帳戶與模型後再決定是否繼續。",
   "home.quitWork.evidenceChanged": "對話狀態已變更",
   "home.quitWork.listUnavailable": "任務清單讀取失敗",
   "home.quitWork.refresh": "重新整理",

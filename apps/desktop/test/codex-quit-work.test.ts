@@ -31,6 +31,7 @@ import {
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
+import type { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
@@ -45,6 +46,7 @@ import { MessageLeadReports } from "../../../packages/backend/src/message-lead-r
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { chatgptAccount, listedCodexModel } from "./fixtures/codex-account-protocol";
 import { ConversationHub } from "../electron/main/conversation-hub";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
@@ -73,6 +75,7 @@ async function fixture({
   finishContinuationImmediately = false,
   signOutOnReorder = false,
   notify,
+  account = "quit-fixture",
 }: {
   cannotReorder?: boolean;
   incompleteQueue?: boolean;
@@ -80,6 +83,7 @@ async function fixture({
   finishContinuationImmediately?: boolean;
   signOutOnReorder?: boolean;
   notify?: (method: string, params: unknown) => void;
+  account?: string;
 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ak-codex-quit-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -315,7 +319,7 @@ async function fixture({
           return accountRead
             ? accountRead(timeoutMs)
             : signedIn
-              ? chatgptAccount("quit-fixture")
+              ? chatgptAccount(account)
               : { account: null, requiresOpenaiAuth: true };
         case "thread/start":
         case "thread/resume": {
@@ -508,6 +512,7 @@ async function fixture({
     };
   };
 
+  const providerCalls = vi.spyOn(WebReadRequests.prototype, "codexSessionProvider");
   const before = await boot();
   const created = await before.session({
     operation: "provider-create",
@@ -530,8 +535,32 @@ async function fixture({
     await before.session({ operation: "live", sessionId, experimentalEnabled: true }),
   ).toMatchObject({ status: "running", turnId: firstTurn, executionMode: "codex-managed" });
 
+  const provider = providerCalls.mock.results.at(-1)!.value as CodexSessionProvider;
+  providerCalls.mockRestore();
+
+  const interruptWithinHost = async () => {
+    const [item] = (await before.preview()).work;
+    expect(item).toMatchObject({ resumable: true });
+    const evidence = await provider.interruptForQuit(sessionId, firstTurn);
+    expect(evidence).toMatchObject({ history: expect.any(String) });
+    return {
+      id: item!.id,
+      evidence: evidence!,
+      resume: (note?: (reason: string) => void) =>
+        provider.resumeAfterQuit(
+          sessionId,
+          evidence!,
+          item!.id,
+          "The previous turn was interrupted by an AgentKib upgrade. Please continue. If it was waiting for approval or an answer, ask again and wait for the user. Do not assume a decision.",
+          true,
+          note,
+        ),
+    };
+  };
+
   return {
     boot,
+    interruptWithinHost,
     setAccountRead: (read: typeof accountRead) => {
       accountRead = read;
     },
@@ -677,6 +706,29 @@ async function fixture({
   };
 }
 
+function nativeWrites(requests: { method: string }[]) {
+  return requests.filter(({ method }) =>
+    /^(thread\/(start|resume|fork|queue\/(add|reorder|start|delete))|turn\/start)$/.test(method),
+  );
+}
+
+function openForModelConfirmation(
+  f: Awaited<ReturnType<typeof fixture>>,
+  id: string = expect.any(String),
+) {
+  return [
+    expect.objectContaining({
+      id,
+      agent: "codex",
+      sessionId: f.sessionId,
+      status: "interrupted",
+      openSession: true,
+      resumable: false,
+      reason: "model-unverified",
+    }),
+  ];
+}
+
 async function recoverQuitReport(f: Awaited<ReturnType<typeof fixture>>) {
   await f.before.quit((await f.before.preview()).ticket);
   const journalPath = join(f.data, "quit-work.json");
@@ -696,7 +748,7 @@ async function recoverQuitReport(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe("Codex quit continuation through the backend runtime", () => {
-  it("continues a Worker after an update with resume after ordinary quit disabled", async () => {
+  it("reports a Worker awaiting confirmation after an update with ordinary quit resume disabled", async () => {
     const f = await fixture();
     const lead = await f.assignLead();
     await f.before.rpc(RUNTIME_METHODS.setQuitResumePreference, { value: false });
@@ -704,14 +756,15 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(f.requests.filter(({ method }) => method === "turn/interrupt")).toEqual([
       { method: "turn/interrupt", params: { threadId, turnId: f.firstTurn } },
     ]);
-    expect(f.nativeRuns).toEqual(["Original task"]);
     expect(lead.report).not.toHaveBeenCalled();
-
+    const beforeOpen = f.requests.length;
     const after = await f.boot();
     after.backend.activateQuitWork();
-    await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([]);
-    expect(f.nativeRuns).toEqual(["Original task", expect.stringContaining("continue")]);
-    expect(f.runSettings[1]).toEqual(f.runSettings[0]);
+    await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual(
+      openForModelConfirmation(f),
+    );
+    expect(nativeWrites(f.requests.slice(beforeOpen))).toEqual([]);
+    expect(f.nativeRuns).toEqual(["Original task"]);
     expect(
       await after.session(
         { operation: "lead-status", sessionId: lead.lead, deviceId: lead.leadDevice },
@@ -719,31 +772,32 @@ describe("Codex quit continuation through the backend runtime", () => {
       ),
     ).toMatchObject({ lead: { paused: false } });
 
-    f.finish();
-    await vi.waitFor(() => {
-      const reports = lead.report.mock.calls.map(([, , text]) => text);
-      expect(reports).toEqual([
-        expect.stringMatching(/interrupted by an AgentKib upgrade.*started a continuation/),
-        expect.stringContaining("turn ended: completed"),
-      ]);
-    });
+    const reports = () => lead.report.mock.calls.map(([, , text]) => text);
+    await vi.waitFor(() =>
+      expect(reports()).toEqual([
+        expect.stringMatching(/interrupted by an AgentKib upgrade.*did not start a continuation/),
+      ]),
+    );
+    await after.backend.closeAsync();
+    const reopened = await f.boot();
+    reopened.backend.activateQuitWork();
+    await reopened.rpc(RUNTIME_METHODS.quitWorkList);
+    expect(reports()).toHaveLength(1);
+    expect(nativeWrites(f.requests.slice(beforeOpen))).toEqual([]);
   });
 
-  it("reports an immediate upgrade continuation before its completion and the original queue", async () => {
+  it("settles an immediate continuation before running the original native FIFO", async () => {
     const f = await fixture({ finishContinuationImmediately: true });
-    const lead = await f.assignLead();
     await f.enqueueNativeBeforeUpgrade("Original queued task");
     const queuedId = f.queued[0]!.id;
-    await f.before.update();
-    expect(f.nativeRuns).toEqual(["Original task"]);
-    lead.report.mockClear();
-
-    const after = await f.boot();
-    after.backend.activateQuitWork();
-    await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([]);
+    const recovery = await f.interruptWithinHost();
+    await expect(recovery.resume()).resolves.toBe("continued");
+    expect(readControlReceipt(f.data, { requestId: recovery.id, deviceId })).toMatchObject({
+      status: "accepted",
+    });
     expect(f.nativeRuns).toEqual([
       "Original task",
-      expect.stringMatching(/interrupted by an AgentKib upgrade.*Please continue/),
+      expect.stringContaining("Please continue"),
       "Original queued task",
     ]);
     expect(f.requests.filter(({ method }) => method === "thread/queue/reorder")).toEqual([
@@ -756,29 +810,13 @@ describe("Codex quit continuation through the backend runtime", () => {
       { method: "thread/queue/start", params: { threadId, queuedSubmissionId: "queued-2" } },
     ]);
     expect(f.queued).toEqual([]);
-
-    const expected = [
-      expect.stringContaining("AgentKib has started a continuation in the same session."),
-      expect.stringMatching(/turn ended: completed[\s\S]*Continuation reply/),
-      expect.stringMatching(/turn ended: completed[\s\S]*Queued task reply/),
-    ];
-    const reports = () =>
-      lead.report.mock.calls.flatMap(([, , text]) => text.split("[AgentKib report]").slice(1));
-    await vi.waitFor(() => expect(reports()).toEqual(expected));
-
-    await after.backend.closeAsync();
-    const reopened = await f.boot();
-    reopened.backend.activateQuitWork();
-    await reopened.rpc(RUNTIME_METHODS.quitWorkList);
-    expect(reports()).toEqual(expected);
-    expect(f.nativeRuns).toHaveLength(3);
   });
 
   it.each([
     ["awaiting-approval", "approvals", "approveRequest"],
     ["waiting-input", "questions", "questionRequest"],
   ] as const)(
-    "keeps a managed Codex turn %s when the continuation reopens the native request",
+    "keeps a managed Codex turn %s when a verified continuation reopens the request",
     async (status, field, request) => {
       const f = await fixture();
       const live = { operation: "live", sessionId: f.sessionId, experimentalEnabled: true };
@@ -789,22 +827,18 @@ describe("Codex quit continuation through the backend runtime", () => {
           status,
           [field]: [{ requestId: 41, turnId: f.firstTurn }],
         });
-      await f.before.update();
-
-      const after = await f.boot();
-      after.backend.activateQuitWork();
-      await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([]);
-      const resumed = await after.session(live);
+      const recovery = await f.interruptWithinHost();
+      await expect(recovery.resume()).resolves.toBe("continued");
+      const resumed = await f.before.session(live);
       expect(resumed).toMatchObject({ status: "running", turnId: expect.any(String) });
       expect(resumed.turnId).not.toBe(f.firstTurn);
       expect(f.nativeRuns[1]).toContain(
         "If it was waiting for approval or an answer, ask again and wait for the user.",
       );
       expect(f.nativeRuns[1]).toContain("Do not assume a decision.");
-      // The new app-server issues a request bound to the continuation's own turn.
       f[request](42);
       await expect
-        .poll(() => after.session(live))
+        .poll(() => f.before.session(live))
         .toMatchObject({
           status,
           [field]: [{ requestId: 42, turnId: resumed.turnId, supported: true }],
@@ -1144,18 +1178,17 @@ describe("Codex quit continuation through the backend runtime", () => {
   });
 
   it.each([
-    "quit",
-    "upgrade during a long turn",
-    "upgrade from 0.36.1 during a long turn",
+    ["quit", "account-a"],
+    ["upgrade during a long turn", "account-b"],
+    ["upgrade from 0.36.1 during a long turn", "account-a"],
   ] as const)(
-    "resumes the same thread once after %s and puts the existing FIFO behind the continuation",
-    async (exit) => {
-      const f = await fixture();
+    "keeps the original task and native FIFO after %s without previous account evidence (%s)",
+    async (exit, oldAccount) => {
+      const f = await fixture({ account: oldAccount });
       if (exit !== "quit") f.appendLongTurnOutput();
-      for (const text of ["First queued", "Second queued"])
-        await f.enqueueNativeBeforeUpgrade(text);
-      const lead = await f.assignLead();
-      const originalIds = f.queued.map((item) => item.id);
+      await f.enqueueNativeBeforeUpgrade("First queued");
+      await f.enqueueNativeBeforeUpgrade("Second queued");
+      const originalQueue = structuredClone(f.queued);
       const preview = await f.before.preview();
       expect(preview.work).toContainEqual(
         expect.objectContaining({ agent: "codex", resumable: true }),
@@ -1170,97 +1203,100 @@ describe("Codex quit continuation through the backend runtime", () => {
       expect(journal.entries).toMatchObject([{ evidence: { history: expect.any(String) } }]);
       if (exit === "upgrade from 0.36.1 during a long turn") {
         expect(journal.entries[0]?.upgrade).toBe(true);
-        // Match the previous release's pending checkpoint at the upgrade boundary.
+        // Previous releases wrote an unmatched abort with no history digest.
         journal.entries[0]!.evidence.history = null;
         writeFileSync(journalFile, JSON.stringify(journal));
       }
       expect(f.requests.filter((call) => call.method === "turn/interrupt")).toEqual([
         { method: "turn/interrupt", params: { threadId, turnId: f.firstTurn } },
       ]);
-      expect(f.queued).toHaveLength(2);
-      expect(f.nativeRuns).toEqual(["Original task"]);
       const beforeOpen = f.requests.length;
-
-      const after = await f.boot();
-      after.backend.activateQuitWork();
-      await vi.waitFor(() =>
-        expect(readControlReceipt(f.data, { requestId: id, deviceId })).toMatchObject({
-          found: true,
-          status: "accepted",
-          sessionId: f.sessionId,
-          executionMode: "codex-managed",
-        }),
-      );
-      const queueWrites = f.requests
-        .slice(beforeOpen)
-        .filter(({ method }) =>
-          ["thread/queue/add", "thread/queue/reorder", "thread/queue/start", "turn/start"].includes(
-            method,
-          ),
+      const readAccount = vi.fn(() => chatgptAccount("account-b", "routing-b"));
+      f.setAccountRead(readAccount);
+      for (let boot = 0; boot < 2; boot++) {
+        const after = await f.boot();
+        after.backend.activateQuitWork();
+        await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual(
+          openForModelConfirmation(f, id),
         );
-      expect(queueWrites).toEqual([
-        {
-          method: "thread/queue/add",
-          params: {
-            threadId,
-            clientUserMessageId: id,
-            input: [
-              expect.objectContaining({
-                type: "text",
-                text: expect.stringContaining("interrupted"),
-              }),
-            ],
-          },
-        },
-        {
-          method: "thread/queue/reorder",
-          params: { threadId, queuedSubmissionIds: ["queued-3", ...originalIds] },
-        },
-        { method: "thread/queue/start", params: { threadId, queuedSubmissionId: "queued-3" } },
-      ]);
-      expect(f.runSettings[1]).toMatchObject({
-        model,
-        effort,
-        serviceTier: "fast",
-        approvalPolicy: "on-request",
-        approvalsReviewer: "user",
-        sandboxPolicy: { type: "workspaceWrite", networkAccess: false },
-      });
-      expect(f.runSettings[1]).toMatchObject(f.runSettings[0]!);
-      expect(f.nativeRuns).toHaveLength(2);
-      expect(f.queued.map((item) => item.id)).toEqual(originalIds);
-      expect(f.follower).not.toHaveBeenCalled();
-      await vi.waitFor(() =>
-        expect(lead.report).toHaveBeenCalledExactlyOnceWith(
-          lead.lead,
-          lead.leadDevice,
-          expect.stringMatching(
-            /\[AgentKib report\][\s\S]*interrupted (when AgentKib quit|by an AgentKib upgrade)\. AgentKib has started a continuation/,
-          ),
-          expect.any(Function),
-          expect.stringMatching(/^[a-f0-9-]{36}$/),
-          undefined,
-          false,
-        ),
-      );
-      const continuation = f.nativeRuns[1];
-      f.finish();
-      f.finish();
-      f.finish();
-      expect(f.nativeRuns).toEqual([
-        "Original task",
-        continuation,
-        "First queued",
-        "Second queued",
-      ]);
-      await after.backend.closeAsync();
-      const reopened = await f.boot();
-      reopened.backend.activateQuitWork();
-      await reopened.rpc(RUNTIME_METHODS.quitWorkList);
-      expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toHaveLength(1);
-      expect(f.starts).toHaveLength(1);
+        await expect(after.rpc(RUNTIME_METHODS.quitWorkResume, { id })).resolves.toEqual({
+          outcome: "manual-required",
+          reason: "model-unverified",
+        });
+        expect(readControlReceipt(f.data, { requestId: id, deviceId })).toMatchObject({
+          found: false,
+        });
+        expect(JSON.parse(readFileSync(journalFile, "utf8")).entries).toMatchObject([
+          { id, phase: "manual", evidence: { manualOnly: true }, reason: "model-unverified" },
+        ]);
+        expect(nativeWrites(f.requests.slice(beforeOpen))).toEqual([]);
+        expect(f.queued).toEqual(originalQueue);
+        expect(f.nativeRuns).toEqual(["Original task"]);
+        expect(f.follower).not.toHaveBeenCalled();
+        await after.backend.closeAsync();
+      }
+      expect(readAccount).not.toHaveBeenCalled();
     },
   );
+
+  it("puts a verified continuation ahead of both original native queue entries", async () => {
+    const f = await fixture();
+    await f.enqueueNativeBeforeUpgrade("First queued");
+    await f.enqueueNativeBeforeUpgrade("Second queued");
+    const originalQueue = structuredClone(f.queued);
+    const recovery = await f.interruptWithinHost();
+    const before = f.requests.length;
+
+    await expect(recovery.resume()).resolves.toBe("continued");
+    const queueWrites = nativeWrites(f.requests.slice(before)).filter(({ method }) =>
+      method.startsWith("thread/queue/"),
+    );
+    expect(queueWrites).toEqual([
+      {
+        method: "thread/queue/add",
+        params: {
+          threadId,
+          clientUserMessageId: recovery.id,
+          input: [
+            expect.objectContaining({ type: "text", text: expect.stringContaining("interrupted") }),
+          ],
+        },
+      },
+      {
+        method: "thread/queue/reorder",
+        params: {
+          threadId,
+          queuedSubmissionIds: ["queued-3", ...originalQueue.map(({ id }) => id)],
+        },
+      },
+      { method: "thread/queue/start", params: { threadId, queuedSubmissionId: "queued-3" } },
+    ]);
+    expect(f.runSettings[1]).toMatchObject({
+      model,
+      effort,
+      serviceTier: "fast",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "user",
+      sandboxPolicy: { type: "workspaceWrite", networkAccess: false },
+    });
+    expect(f.runSettings[1]).toEqual(f.runSettings[0]);
+    expect(f.queued).toEqual(originalQueue);
+    expect(readControlReceipt(f.data, { requestId: recovery.id, deviceId })).toMatchObject({
+      found: true,
+      status: "accepted",
+      sessionId: f.sessionId,
+      executionMode: "codex-managed",
+    });
+    f.finish();
+    f.finish();
+    f.finish();
+    expect(f.nativeRuns).toEqual([
+      "Original task",
+      expect.stringContaining("Please continue"),
+      "First queued",
+      "Second queued",
+    ]);
+  });
 
   it.each([
     ["quit", false],
@@ -1268,7 +1304,7 @@ describe("Codex quit continuation through the backend runtime", () => {
     ["quit", true],
     ["update", true],
   ] as const)(
-    "keeps the hosted FIFO behind the %s continuation and requires resume (already paused: %s)",
+    "keeps the hosted FIFO after %s until explicit confirmation and resume (already paused: %s)",
     async (exit, manualPause) => {
       const f = await fixture();
       const messages = ["First host task", "Second host task"];
@@ -1332,12 +1368,26 @@ describe("Codex quit continuation through the backend runtime", () => {
       expect(durableQueue()).toEqual(beforeRead);
       expect(await schedule()).toMatchObject({ paused: true, next: null });
 
+      const beforeOpen = f.requests.length;
       after.backend.activateQuitWork();
-      await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([]);
-      expect(f.nativeRuns).toEqual(["Original task", expect.stringContaining("Please continue")]);
+      await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual(
+        openForModelConfirmation(f),
+      );
+      expect(nativeWrites(f.requests.slice(beforeOpen))).toEqual([]);
       expect(await queue()).toMatchObject(paused);
       expect(f.requests.filter(({ method }) => method === "thread/queue/add")).toEqual([]);
 
+      await expect(
+        after.control(f.sessionId, "settings", { model, effort }),
+      ).resolves.toMatchObject({
+        accepted: true,
+      });
+      expect(f.nativeRuns).toEqual(["Original task"]);
+      await expect(
+        after.control(f.sessionId, "send", { text: "Please continue after confirmation" }),
+      ).resolves.toMatchObject({
+        accepted: true,
+      });
       f.finish();
       expect(await schedule()).toMatchObject({ paused: true, next: null });
       expect(await after.control(f.sessionId, "queue-resume")).toMatchObject({ accepted: true });
@@ -1438,41 +1488,34 @@ describe("Codex quit continuation through the backend runtime", () => {
     },
   );
 
-  it("leaves an unchecked Codex turn available for one explicit continuation", async () => {
+  it("offers the original session without allowing an unchecked item to send", async () => {
     const f = await fixture();
     const preview = await f.before.preview();
     const work = preview.work.find((item) => item.agent === "codex");
     expect(work).toMatchObject({ id: expect.any(String), resumable: true });
     const id = work!.id;
     await f.before.quit(preview.ticket, false);
+    const before = f.requests.length;
 
     const after = await f.boot();
     after.backend.activateQuitWork();
-    await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([
-      expect.objectContaining({
-        id,
-        sessionId: f.sessionId,
-        status: "interrupted",
-        resumable: true,
-      }),
-    ]);
+    await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual(
+      openForModelConfirmation(f, id),
+    );
+    for (let click = 0; click < 2; click++)
+      await expect(after.rpc(RUNTIME_METHODS.quitWorkResume, { id })).resolves.toEqual({
+        outcome: "manual-required",
+        reason: "model-unverified",
+      });
+    expect(nativeWrites(f.requests.slice(before))).toEqual([]);
     expect(f.starts).toHaveLength(1);
-    await expect(after.rpc(RUNTIME_METHODS.quitWorkResume, { id })).resolves.toEqual({
-      outcome: "continued",
-    });
-    await expect(after.rpc(RUNTIME_METHODS.quitWorkResume, { id })).resolves.toEqual({
-      outcome: "skipped",
-    });
-    expect(f.starts).toHaveLength(2);
-    expect(f.starts[1]).toMatchObject({ threadId, clientUserMessageId: id });
-    expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toEqual([]);
   });
 
   it("rechecks a timed-out cold account read before issuing one upgrade continuation", async () => {
     const f = await fixture();
     await f.enqueueNativeBeforeUpgrade("First queued");
     const queuedId = f.queued[0]!.id;
-    await f.before.update();
+    const recovery = await f.interruptWithinHost();
     const before = f.requests.length;
     const writes = () =>
       f.requests
@@ -1485,14 +1528,14 @@ describe("Codex quit continuation through the backend runtime", () => {
       return chatgptAccount("quit-fixture");
     });
 
-    const after = await f.boot();
-    after.backend.activateQuitWork();
-    await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([]);
+    await expect(recovery.resume()).resolves.toBe("continued");
     expect(probeState).toEqual([
       { timeout: 2_500, writes: 0 },
       { timeout: 4_000, writes: 0 },
       // Fence the model catalog on each side of both cold attach and final dispatch.
-      ...Array.from({ length: 4 }, () => ({ timeout: undefined, writes: 0 })),
+      ...Array.from({ length: 3 }, () => ({ timeout: undefined, writes: 0 })),
+      { timeout: undefined, writes: 1 },
+      { timeout: undefined, writes: 1 },
     ]);
     expect(writes().map(({ method }) => method)).toEqual(["thread/queue/add"]);
     expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toHaveLength(1);
@@ -1510,7 +1553,7 @@ describe("Codex quit continuation through the backend runtime", () => {
     const f = await fixture();
     await f.enqueueNativeBeforeUpgrade("First queued");
     const originalQueue = f.queued.slice();
-    await f.before.update();
+    const recovery = await f.interruptWithinHost();
     if (scenario === "the credential file metadata cannot be read") f.breakCredentialStat();
     const before = f.requests.length;
     const read = vi.fn((timeout?: number) => {
@@ -1531,16 +1574,9 @@ describe("Codex quit continuation through the backend runtime", () => {
     });
     f.setAccountRead(read);
 
-    const after = await f.boot();
-    after.backend.activateQuitWork();
-    await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([
-      expect.objectContaining({
-        sessionId: f.sessionId,
-        status: "interrupted",
-        openSession: true,
-        reason: "account_unavailable",
-      }),
-    ]);
+    const reason = vi.fn();
+    expect(await recovery.resume(reason)).toBe("manual-required");
+    expect(reason).toHaveBeenCalledWith("account_unavailable");
     expect(read.mock.calls).toEqual(expectedProbes === 1 ? [[2_500]] : [[2_500], [4_000]]);
     expect(f.queued).toEqual(originalQueue);
     expect(f.nativeRuns).toEqual(["Original task"]);
@@ -1561,7 +1597,7 @@ describe("Codex quit continuation through the backend runtime", () => {
       const f = await fixture({ signOutOnReorder: when !== "before enqueue" });
       await f.enqueueNativeBeforeUpgrade("First queued");
       const originalQueue = f.queued.slice();
-      await f.before.update();
+      const recovery = await f.interruptWithinHost();
       if (when === "before enqueue") f.signOut();
       const before = f.requests.length;
       if (when === "timeout after reorder")
@@ -1570,18 +1606,9 @@ describe("Codex quit continuation through the backend runtime", () => {
             throw new CodexAppServerTimeout();
           return chatgptAccount("quit-fixture");
         });
-      const after = await f.boot();
-      after.backend.activateQuitWork();
-      await vi.waitFor(async () =>
-        expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual([
-          expect.objectContaining({
-            sessionId: f.sessionId,
-            status: "interrupted",
-            openSession: true,
-            reason: "account_unavailable",
-          }),
-        ]),
-      );
+      const reasons: string[] = [];
+      const outcome = await recovery.resume((reason) => reasons.push(reason));
+      expect([outcome, reasons]).toEqual(["manual-required", ["account_unavailable"]]);
       expect(f.queued).toEqual(originalQueue);
       expect(f.nativeRuns).toEqual(["Original task"]);
       const methods = f.requests.slice(before).map(({ method }) => method);
@@ -1599,51 +1626,41 @@ describe("Codex quit continuation through the backend runtime", () => {
     },
   );
 
-  it.each(["unsafe queue at quit", "unsupported reorder at restart"] as const)(
-    "leaves a manual session link after %s without changing the user's pending messages",
-    async (scenario) => {
-      const incompleteQueue = scenario === "unsafe queue at quit";
-      const f = await fixture({ incompleteQueue, cannotReorder: !incompleteQueue });
-      await f.enqueueNativeBeforeUpgrade("First queued");
-      const originalQueue = f.queued.slice();
-      const preview = await f.before.preview();
-      expect(preview.work).toContainEqual(
-        expect.objectContaining({
-          agent: "codex",
-          resumable: !incompleteQueue,
-        }),
-      );
-      const id = preview.work.find((item) => item.agent === "codex")!.id;
-      await f.before.quit(preview.ticket);
+  it("leaves an unsafe native queue untouched and opens the original session", async () => {
+    const f = await fixture({ incompleteQueue: true });
+    await f.enqueueNativeBeforeUpgrade("First queued");
+    const originalQueue = structuredClone(f.queued);
+    const preview = await f.before.preview();
+    const [item] = preview.work;
+    expect(item).toMatchObject({ agent: "codex", resumable: false });
+    await f.before.quit(preview.ticket);
+    const before = f.requests.length;
+    const after = await f.boot();
+    after.backend.activateQuitWork();
+    await expect(after.rpc(RUNTIME_METHODS.quitWorkList)).resolves.toEqual([
+      expect.objectContaining({ id: item!.id, resumable: false, openSession: true }),
+    ]);
+    expect(nativeWrites(f.requests.slice(before))).toEqual([]);
+    expect(f.queued).toEqual(originalQueue);
+  });
 
-      const after = await f.boot();
-      after.backend.activateQuitWork();
-      await vi.waitFor(async () =>
-        expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual([
-          expect.objectContaining({
-            id,
-            sessionId: f.sessionId,
-            resumable: false,
-            status: "interrupted",
-            openSession: true,
-          }),
-        ]),
-      );
-      expect(f.queued).toEqual(originalQueue);
-      expect(f.nativeRuns).toEqual(["Original task"]);
-      expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toEqual([]);
-      expect(f.requests.filter(({ method }) => method === "thread/queue/delete")).toEqual(
-        incompleteQueue
-          ? []
-          : [
-              {
-                method: "thread/queue/delete",
-                params: { threadId, queuedSubmissionId: "queued-2" },
-              },
-            ],
-      );
-    },
-  );
+  it("removes only the verified continuation when native reorder is unsupported", async () => {
+    const f = await fixture({ cannotReorder: true });
+    await f.enqueueNativeBeforeUpgrade("First queued");
+    await f.enqueueNativeBeforeUpgrade("Second queued");
+    const originalQueue = structuredClone(f.queued);
+    const recovery = await f.interruptWithinHost();
+    const reason = vi.fn();
+
+    expect(await recovery.resume(reason)).toBe("manual-required");
+    expect(reason).toHaveBeenCalledWith("quit-work-queue-unconfirmed");
+    expect(f.queued).toEqual(originalQueue);
+    expect(f.nativeRuns).toEqual(["Original task"]);
+    expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toEqual([]);
+    expect(f.requests.filter(({ method }) => method === "thread/queue/delete")).toEqual([
+      { method: "thread/queue/delete", params: { threadId, queuedSubmissionId: "queued-3" } },
+    ]);
+  });
 
   it.each([
     ["lost native reply", undefined, undefined],
@@ -1655,10 +1672,33 @@ describe("Codex quit continuation through the backend runtime", () => {
     async (_label, method, message) => {
       const f = await fixture({ lostContinuationAdd: method === undefined });
       await f.enqueueNativeBeforeUpgrade("First queued");
-      const preview = await f.before.preview();
-      const id = preview.work.find((item) => item.agent === "codex")!.id;
-      await f.before.quit(preview.ticket);
+      await f.enqueueNativeBeforeUpgrade("Second queued");
+      const originalQueue = structuredClone(f.queued);
+      const recovery = await f.interruptWithinHost();
+      const { id } = recovery;
       if (method && message) f.rejectQueueMethod(method, message);
+      // Model a process terminating after the original claim hit disk. The
+      // receipt and the queue still come from the real provider and native server.
+      writeFileSync(
+        join(f.data, "quit-work.json"),
+        JSON.stringify({
+          version: 1,
+          entries: [
+            {
+              id,
+              sessionId: f.sessionId,
+              title: "Quit fixture",
+              agent: "codex",
+              turnId: f.firstTurn,
+              evidence: recovery.evidence,
+              phase: "claimed",
+              reported: false,
+            },
+          ],
+        }),
+      );
+      await expect(recovery.resume()).resolves.toBe("unknown");
+      await f.before.backend.closeAsync();
 
       const after = await f.boot();
       after.backend.activateQuitWork();
@@ -1673,7 +1713,7 @@ describe("Codex quit continuation through the backend runtime", () => {
       await vi.waitFor(async () =>
         expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(unconfirmed),
       );
-      expect(f.queued.map((item) => item.id).toSorted()).toEqual(["queued-1", "queued-2"]);
+      expect(f.queued.filter((item) => item.clientUserMessageId !== id)).toEqual(originalQueue);
       expect(f.queued.filter((item) => item.clientUserMessageId === id)).toHaveLength(1);
       expect(readControlReceipt(f.data, { requestId: id, deviceId })).toMatchObject({
         status: "unknown",

@@ -947,6 +947,7 @@
   "home.quitWork.runtimeOffline": "Runner unavailable",
   "home.quitWork.verificationUnavailable": "Session verification unavailable",
   "home.quitWork.continuationUnavailable": "Continuation unavailable",
+  "home.quitWork.accountModelUnverified": "The account used before the interruption could not be verified. Open the original session and check the current account and model before continuing.",
   "home.quitWork.evidenceChanged": "Session changed",
   "home.quitWork.listUnavailable": "Tasks unavailable",
   "home.quitWork.refresh": "Refresh",

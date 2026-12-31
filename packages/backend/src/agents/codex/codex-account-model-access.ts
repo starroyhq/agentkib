@@ -1,14 +1,19 @@
 import { createHash } from "node:crypto";
+import { join } from "node:path";
 import { REMOTE_ERROR_CODES, type ModelAvailability } from "@agentkib/runtime-protocol";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
 import { projectManagedModels, type ManagedModelOption } from "./codex-managed-models";
 import { CodexModelIdentity, type ModelLogin } from "./codex-model-identity";
 import { decideCodexModelAdmission, type CodexModelAction } from "./codex-model-admission";
+import { observeReadDeliveryFile } from "../../sessions/read-delivery-executable";
+import { observeReadDeliveryDirectory } from "../../sessions/read-delivery-source";
 import {
   captureCodexSendAccountGeneration,
   CODEX_ACCOUNT_READ,
   CODEX_ACCOUNT_READ_PARAMS,
   codexCredentialVersion,
+  readFreshCodexRunnerAccount,
+  type CodexStartupAccountCheck,
 } from "./codex-send-auth";
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -41,6 +46,7 @@ function accountScope(value: unknown) {
         account?.type,
         user,
         workspace,
+        response?.workspaceRouting === null ? "unrouted" : routing ? "routed" : "unknown-routing",
         routing?.backendOrigin,
         routing?.accountRoutingOverride,
         user ? null : [account?.planType, account?.email, account?.workspaceName],
@@ -52,7 +58,8 @@ function accountScope(value: unknown) {
     scopeKey,
     verified,
     cacheable,
-    identified: !!user && account?.type === "chatgpt",
+    explicitlyUnrouted:
+      verified && !!user && account?.type === "chatgpt" && response.workspaceRouting === null,
     loggedOut: response?.account === null && response.requiresOpenaiAuth === true,
   };
 }
@@ -95,6 +102,7 @@ type ModelProofReader = {
     basis?: boolean,
   ) => boolean;
   carries: (proof: CodexModelExecutionProof | undefined, target: ModelTarget) => boolean;
+  carriesBinding: (proof: CodexModelExecutionProof | undefined, target: ModelTarget) => boolean;
   denied: (model: string) => boolean;
   local: (proof: CodexModelExecutionProof | undefined, target: ModelTarget) => boolean;
 };
@@ -111,7 +119,7 @@ function sameCombination(a: DesiredModel, b: DesiredModel) {
     a.model === b.model &&
     (a.effort ?? null) === (b.effort ?? null) &&
     (a.service_tier ?? null) === (b.service_tier ?? null) &&
-    (a.mode ?? null) === (b.mode ?? null)
+    (a.mode ?? "default") === (b.mode ?? "default")
   );
 }
 
@@ -123,6 +131,19 @@ function instance(target: ModelTarget) {
     target.workspace_id,
     target.cwd,
   ]);
+}
+
+function configurationStamp(home: string, cwd: string) {
+  try {
+    const inputs = [join(home, "config.toml"), join(cwd, ".codex", "config.toml")];
+    const configs = inputs.map(observeReadDeliveryFile);
+    if (configs.some(({ absent, stat }) => !absent && !stat?.isFile())) return;
+    const directory = observeReadDeliveryDirectory("execution-directory", cwd);
+    if (!directory) return;
+    return JSON.stringify([directory, ...configs.map(({ proof }) => proof)]);
+  } catch {
+    return undefined;
+  }
 }
 
 function readCatalogSnapshot(response: unknown): CatalogSnapshot {
@@ -196,11 +217,15 @@ export class CodexModelTurnObservation {
 export class CodexAccountModelCatalog {
   #identity = new CodexModelIdentity();
   #choices = new Map<string, CodexModelExecutionProof>();
+  #modeIntents = new Map<string, { previous: ModelTarget; next: ModelTarget }>();
+  #firstImport = new Map<string, ModelTarget>();
   #bindings = new Map<string, CodexModelExecutionProof>();
   #executions = new Map<string, CodexModelExecutionProof>();
   #catalogVersions = new Map<string, { fingerprint: string; sequence: number }>();
   #catalogSequence = 0;
   #settingsRevisions = new Map<string, object>();
+  #acceptedTurns = new Map<string, { turnId: string; proof: CodexModelExecutionProof }>();
+  #quitBindings = new Map<string, { turnId: string; proof: CodexModelExecutionProof }>();
 
   settingsChanged(id: string) {
     this.#settingsRevisions.set(id, {});
@@ -235,13 +260,26 @@ export class CodexAccountModelCatalog {
     this.#identity.disconnect(session);
   }
 
-  async observe(session: CodexAppServerSession, home: string, resident = false) {
+  async observe(
+    session: CodexAppServerSession,
+    home: string,
+    resident = false,
+    startup?: CodexStartupAccountCheck,
+  ) {
     const sequence = ++this.#catalogSequence;
     const sameAccount = captureCodexSendAccountGeneration(session);
     const credentials = codexCredentialVersion(home);
     const commit = this.#identity.begin(home, session, resident);
-    const access = await readScope(session);
     const sameTransport = () => sameAccount() && codexCredentialVersion(home) === credentials;
+    const access = startup
+      ? accountScope(
+          await readFreshCodexRunnerAccount(session, home, startup, (value) => {
+            const result = accountScope(value);
+            if (result.loggedOut && sameTransport())
+              commit(JSON.stringify([credentials, result.scopeKey]), false, true);
+          }),
+        )
+      : await readScope(session);
     if (!session.connected || !sameTransport()) throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
     const fingerprint = JSON.stringify([credentials, access.scopeKey]);
     const generation = commit(
@@ -249,8 +287,10 @@ export class CodexAccountModelCatalog {
       access.verified && credentials !== undefined,
       access.loggedOut,
     );
+    const transferEpoch = generation.transferEpoch;
     const sameScope = () =>
       sameTransport() &&
+      generation.transferEpoch === transferEpoch &&
       (!access.verified ||
         (this.#identity.current(session, generation) && (resident || generation.transferable)));
     const isCurrentGeneration = () => access.verified && sameScope();
@@ -315,7 +355,12 @@ export class CodexAccountModelCatalog {
         proof.target.native_id === target.native_id) &&
       (basis ? proof.target.model === target.model : sameCombination(proof.target, target)) &&
       proof.generation === generation &&
+      proof.transferEpoch === transferEpoch &&
       isCurrentGeneration();
+    const transferable = (proof: CodexModelExecutionProof | undefined, target: ModelTarget) =>
+      generation.transferable &&
+      proof?.config !== undefined &&
+      proof.config === configurationStamp(target.home, target.cwd);
     return {
       access,
       catalogGeneration: generation.id,
@@ -330,21 +375,40 @@ export class CodexAccountModelCatalog {
       recheck,
       prove: (target: ModelTarget): CodexModelExecutionProof | undefined =>
         isCurrentGeneration()
-          ? { target: { ...target }, session: new WeakRef(session), generation }
+          ? {
+              target: { ...target },
+              session: new WeakRef(session),
+              generation,
+              transferEpoch,
+              config: configurationStamp(target.home, target.cwd),
+            }
           : undefined,
       matches: (proof: CodexModelExecutionProof | undefined, target: ModelTarget, basis = false) =>
         matches(proof, target, basis) &&
-        (proof?.session.deref() === session || (access.identified && generation.transferable)),
+        (proof?.session.deref() === session ||
+          ((access.cacheable || access.explicitlyUnrouted) && transferable(proof, target))),
       carries: (proof: CodexModelExecutionProof | undefined, target: ModelTarget) =>
         matches(proof, target) &&
-        (proof?.session.deref() === session || (access.cacheable && generation.transferable)),
+        (proof?.session.deref() === session || (access.cacheable && transferable(proof, target))),
+      carriesBinding: (proof: CodexModelExecutionProof | undefined, target: ModelTarget) =>
+        matches(proof, target) &&
+        (proof?.session.deref() === session ||
+          ((access.cacheable || access.explicitlyUnrouted) &&
+            !!proof?.target.native_id &&
+            proof.target.native_id === target.native_id &&
+            transferable(proof, target))),
       local: (proof: CodexModelExecutionProof | undefined, target: ModelTarget) =>
         matches(proof, target) && proof?.session.deref() === session,
     };
   }
 
-  async read(session: CodexAppServerSession, home: string, cwd: string) {
-    const observation = await this.observe(session, home, true);
+  async read(
+    session: CodexAppServerSession,
+    home: string,
+    cwd: string,
+    startup?: CodexStartupAccountCheck,
+  ) {
+    const observation = await this.observe(session, home, true, startup);
     const snapshot: CatalogSnapshot = await observation
       .readModels()
       .catch(() => ({ models: [], complete: false }));
@@ -363,7 +427,21 @@ export class CodexAccountModelCatalog {
     const binding = this.#bindings.get(id);
     const execution = this.#executions.get(id);
     const basis = action === "correct-combination";
-    const selection = observation.matches(choice, target, basis);
+    const modeIntent = this.#modeIntents.get(id);
+    const previousMode =
+      modeIntent &&
+      instance(modeIntent.next) === instance(target) &&
+      modeIntent.next.native_id === target.native_id &&
+      sameCombination(modeIntent.next, target)
+        ? modeIntent.previous
+        : undefined;
+    const selection =
+      observation.matches(choice, target, basis) ||
+      (!!previousMode &&
+        action !== "current-turn" &&
+        (observation.matches(choice, previousMode) ||
+          (observation.matches(choice, target, true) &&
+            observation.carriesBinding(binding, previousMode))));
     const requiresChoice = choice && action !== "current-turn" && !selection;
     return {
       selection,
@@ -373,7 +451,8 @@ export class CodexAccountModelCatalog {
           ? observation.matches(binding, target, true)
           : action === "current-turn"
             ? observation.local(binding, target)
-            : observation.carries(binding, target)),
+            : observation.carriesBinding(binding, target) ||
+              (!!previousMode && observation.carriesBinding(binding, previousMode))),
       execution: !requiresChoice && observation.carries(execution, target),
     };
   }
@@ -433,6 +512,60 @@ export class CodexAccountModelCatalog {
     }
   }
 
+  stageFirstImport(target: ModelTarget) {
+    this.#firstImport.set(target.id, target);
+  }
+
+  hasStagedFirstImport(target: ModelTarget) {
+    const source = this.#firstImport.get(target.id);
+    return (
+      !!source && instance(source) === instance(target) && source.native_id === target.native_id
+    );
+  }
+
+  stageMode(previous: ModelTarget, next: ModelTarget) {
+    const prior = this.#modeIntents.get(previous.id);
+    const origin =
+      prior &&
+      instance(prior.next) === instance(previous) &&
+      prior.next.native_id === previous.native_id &&
+      sameCombination(prior.next, previous)
+        ? prior.previous
+        : previous;
+    this.#modeIntents.set(previous.id, { previous: origin, next });
+  }
+
+  retainQuitBinding(target: ModelTarget, turnId: string) {
+    this.#quitBindings.delete(target.id);
+    const saved = this.#acceptedTurns.get(target.id);
+    if (saved?.turnId === turnId && this.#validQuitBinding(saved.proof, target))
+      this.#quitBindings.set(target.id, saved);
+    this.#acceptedTurns.delete(target.id);
+  }
+
+  canReopenQuitBinding(target: ModelTarget, turnId: string) {
+    const saved = this.#quitBindings.get(target.id);
+    return (
+      saved?.turnId === turnId &&
+      this.#bindings.get(target.id) === saved.proof &&
+      this.#validQuitBinding(saved.proof, target)
+    );
+  }
+
+  #validQuitBinding(proof: CodexModelExecutionProof, target: ModelTarget) {
+    return (
+      instance(proof.target) === instance(target) &&
+      !!target.native_id &&
+      proof.target.native_id === target.native_id &&
+      sameCombination(proof.target, target) &&
+      !proof.generation.retired &&
+      proof.generation.transferable &&
+      proof.transferEpoch === proof.generation.transferEpoch &&
+      proof.config !== undefined &&
+      proof.config === configurationStamp(target.home, target.cwd)
+    );
+  }
+
   availability(
     observation: ModelProofReader,
     snapshot: CatalogSnapshot,
@@ -481,7 +614,10 @@ export class CodexAccountModelCatalog {
       validate,
       commit: () => {
         const proof = observation.prove(target);
-        if (proof) this.#choices.set(target.id, proof);
+        if (proof) {
+          this.#choices.set(target.id, proof);
+          this.#modeIntents.delete(target.id);
+        }
       },
     };
   }
@@ -490,9 +626,10 @@ export class CodexAccountModelCatalog {
     session: CodexAppServerSession,
     target: ModelTarget,
     source: CodexDispatchSource,
+    startup?: CodexStartupAccountCheck,
   ) {
     const { id, model, home, cwd } = target;
-    const catalog = await this.read(session, home, cwd);
+    const catalog = await this.read(session, home, cwd, startup);
     const action =
       source.kind === "create" ||
       ((source.kind === "fork" || source.kind === "reattach") && source.firstImport)
@@ -501,7 +638,9 @@ export class CodexAccountModelCatalog {
           ? "reattach"
           : source.kind;
     const choice = this.#choices.get(id);
+    let acceptedChoice = choice;
     const binding = this.#bindings.get(id);
+    const config = configurationStamp(home, cwd);
     const revision = this.#settingsRevisions.get(id);
     const validate = () => {
       catalog.assertCurrent();
@@ -510,6 +649,7 @@ export class CodexAccountModelCatalog {
       if (!catalog.access.verified) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
       if (
         !catalog.isLatest() ||
+        configurationStamp(home, cwd) !== config ||
         (action !== "current-turn" &&
           (this.#choices.get(id) !== choice || this.#settingsRevisions.get(id) !== revision)) ||
         this.#bindings.get(id) !== binding
@@ -527,7 +667,12 @@ export class CodexAccountModelCatalog {
         throw new Error(REMOTE_ERROR_CODES.modelUnverified);
       }
       const reason = this.#refusal(catalog, catalog.snapshot, target, action);
-      if (reason) throw new Error(reason);
+      if (reason)
+        throw new Error(
+          source.kind === "fork" && reason === "unsupported-model"
+            ? REMOTE_ERROR_CODES.modelUnverified
+            : reason,
+        );
     };
     validate();
     const consumed = new Set<string>();
@@ -539,25 +684,69 @@ export class CodexAccountModelCatalog {
         consumed.add(step);
       },
       block: () => !!model && consumed.size > 0 && catalog.block(model),
-      acceptTurn: () => {
+      acceptTurn: (turnId: string) => {
         if (!model || !consumed.size) return;
         const proof = catalog.prove(target);
-        if (proof) this.#bindings.set(id, proof);
-      },
-      bind: (bound: ModelTarget) => {
-        const proof = catalog.prove(bound);
-        if (!proof) return;
-        this.#bindings.set(bound.id, proof);
-        if (source.kind === "create" && source.request.model) {
-          this.#choices.set(bound.id, proof);
+        if (proof) {
+          if (this.#settingsRevisions.get(id) === revision && this.#choices.get(id) === choice) {
+            if (choice && this.#applicable(catalog, target, action).selection) {
+              this.#choices.set(id, proof);
+              acceptedChoice = proof;
+            }
+            this.#modeIntents.delete(id);
+          }
+          this.#bindings.set(id, proof);
+          this.#acceptedTurns.set(id, { turnId, proof });
+          this.#quitBindings.delete(id);
         }
+      },
+      prepareBinding: (bound: ModelTarget, staged: boolean, pendingMode?: string | null) => {
+        validate();
+        if (bound.model && catalog.denied(bound.model))
+          throw new Error(REMOTE_ERROR_CODES.accountRestricted);
+        if (model && !staged && source.kind === "reattach" && !sameCombination(target, bound))
+          throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+        const delegated = !model && (source.kind === "create" || source.kind === "reattach");
+        if (delegated) {
+          const reason = this.#refusal(catalog, catalog.snapshot, bound, "selection");
+          if (reason)
+            throw new Error(
+              source.kind === "reattach" && reason === "unsupported-model"
+                ? REMOTE_ERROR_CODES.modelUnverified
+                : reason,
+            );
+        }
+        const proof = catalog.prove(bound);
+        const selected =
+          (source.kind === "create" && source.request.model) ||
+          (bound.id === target.id && choice && this.#applicable(catalog, target, action).selection)
+            ? source.kind === "create" || !staged
+              ? proof
+              : catalog.prove({ ...target, native_id: bound.native_id })
+            : undefined;
+        return () => {
+          validate();
+          if (!proof) return;
+          this.#bindings.set(bound.id, proof);
+          this.#firstImport.delete(id);
+          if (delegated && pendingMode !== undefined && pendingMode !== bound.mode)
+            this.stageMode(bound, { ...bound, mode: pendingMode });
+          if (selected) {
+            this.#choices.set(bound.id, selected);
+            this.#modeIntents.delete(id);
+          }
+        };
+      },
+      recheck: async () => {
+        await catalog.recheck();
+        validate();
       },
       confirm: () => {
         if (
           !model ||
           !consumed.size ||
           catalog.denied(model) ||
-          this.#choices.get(id) !== choice ||
+          this.#choices.get(id) !== acceptedChoice ||
           this.#settingsRevisions.get(id) !== revision
         )
           return;
@@ -572,6 +761,8 @@ type CodexModelExecutionProof = {
   target: ModelTarget;
   session: WeakRef<CodexAppServerSession>;
   generation: ModelLogin;
+  transferEpoch: number;
+  config?: string;
 };
 
 export function codexAccountModelRejectionDetails(value: unknown): boolean {

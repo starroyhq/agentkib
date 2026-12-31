@@ -89,6 +89,10 @@ interface QuitWorkDependencies {
   assignment: (sessionId: string) => Assignment | undefined;
   interrupt: (session: Candidate, turnId: string) => Promise<Record<string, unknown> | undefined>;
   check: (entry: Checkpoint, note: NoteQuitWorkReason) => Promise<boolean | "open-session">;
+  beforeDispatch?: (
+    entry: Checkpoint,
+    note: NoteQuitWorkReason,
+  ) => Promise<"skipped" | "manual-required" | undefined>;
   dispatch: (entry: Checkpoint, text: string, note: NoteQuitWorkReason) => Promise<QuitWorkOutcome>;
   receipt: (entry: Checkpoint, note: NoteQuitWorkReason) => QuitWorkOutcome;
   report: (entry: Checkpoint, assignment: Assignment, outcome: QuitWorkReportOutcome) => void;
@@ -482,7 +486,11 @@ export class QuitWork {
   async #verifyManual(): Promise<void> {
     for (const entry of this.#entries) {
       if (this.#stopping) return;
-      if (entry.phase !== "manual") continue;
+      if (
+        entry.phase !== "manual" ||
+        (entry.reason === codes.modelUnverified && this.#verifiedManual.has(entry.id))
+      )
+        continue;
       try {
         await this.#checkManual(entry);
       } catch {
@@ -510,10 +518,23 @@ export class QuitWork {
         outcome: "failed",
         reason,
       });
+      if (entry.reason === codes.modelUnverified) {
+        this.#verifiedManual.set(entry.id, "open-session");
+        reason = entry.reason;
+      }
       return { outcome: "manual-required", reason };
     }
     if (!check) {
       const refused = reason ?? codes.quitWorkEvidenceChanged;
+      if (
+        entry.reason === codes.modelUnverified &&
+        (refused === codes.quitWorkCandidateUnavailable ||
+          refused === codes.codexOwnerBusy ||
+          refused === codes.codexOwnerCheckUnavailable)
+      ) {
+        this.#verifiedManual.set(entry.id, "open-session");
+        return { outcome: "manual-required", reason: entry.reason };
+      }
       recordQuitWorkTrace(RUNTIME_METHODS.quitWorkResume, started, {
         stage: "quit-work-check",
         outcome: "refused",
@@ -521,6 +542,8 @@ export class QuitWork {
       });
       return this.#finish(entry, "skipped", refused);
     }
+    if (check === "open-session" && reason === codes.modelUnverified && entry.reason !== reason)
+      return this.#requireManual(entry, reason);
     this.#report(entry, "not-continued");
     this.#verifiedManual.set(
       entry.id,
@@ -579,6 +602,16 @@ export class QuitWork {
     if (this.#stopping) return { outcome: "skipped", reason: codes.quitWorkPlanUnavailable };
     if (entry.evidence.manualOnly === true) return this.#requireManual(entry);
     const started = performance.now();
+    if (this.dependencies.beforeDispatch) {
+      let reason: RemoteErrorCode | undefined;
+      const preflight = await this.dependencies.beforeDispatch(entry, (code) => {
+        reason = code;
+      });
+      if (this.#stopping || this.#entries.find(({ id }) => id === entry.id) !== entry)
+        return { outcome: "skipped", reason: codes.quitWorkPlanUnavailable };
+      if (preflight === "manual-required") return this.#requireManual(entry, reason);
+      if (preflight === "skipped") return this.#finish(entry, preflight, reason);
+    }
     // The claim must hit disk before dispatch. Across a crash, only a receipt can
     // establish whether this request was accepted; never submit the request again.
     let claimed: Checkpoint;

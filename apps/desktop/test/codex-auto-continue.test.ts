@@ -233,6 +233,23 @@ function dispatchLegacyAdoption(f: ReturnType<typeof fixture>) {
   return requestId;
 }
 
+async function confirmCodexModel(web: WebReadRequests, sessionId: string, model = "model-a") {
+  const current = () => web.request({ operation: "live", sessionId, experimentalEnabled: true });
+  const live = await current();
+  const receipt = await web.managedControl({
+    operation: "settings",
+    sessionId,
+    requestId: randomUUID(),
+    deviceId: "fixture",
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    model,
+  });
+  expect(receipt, JSON.stringify(receipt)).toMatchObject({ accepted: true });
+  return current();
+}
+
 describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
   const deviceId = "agentkib-local-owner";
   const input = { worker: "worker-1", text: "Synthetic task", title: "Task" };
@@ -556,7 +573,7 @@ describe("cold Codex Worker dispatch account preflight", () => {
         ...(!accepted && { reason: "account_unavailable" }),
       });
       expect(f.methods.filter((method) => method === "account/read")).toHaveLength(
-        accepted ? 3 : 1,
+        accepted ? 4 : 1,
       );
       expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(accepted ? 1 : 0);
       expect(readControlReceipt(f.root, { requestId: reply.requestId, deviceId })).toMatchObject({
@@ -593,6 +610,7 @@ describe("cold Codex Worker dispatch account preflight", () => {
     "checks the hot Worker's account before a delegated send with %s",
     async (kind, account, reason) => {
       const { f, service, leadId, deviceId } = await leadWithColdWorker();
+      if (!reason) f.intercept((method) => (method === "account/read" ? account : undefined));
       expect(await f.send()).toMatchObject({ accepted: true });
       const runner = f.servers.at(-1)!;
       runner.complete();
@@ -610,7 +628,7 @@ describe("cold Codex Worker dispatch account preflight", () => {
       const { client } = await connectLead(service, leadId);
       const reply = JSON.parse((await client.callTool(sendTask)).content[0].text);
       const reads = read.mock.calls.filter(([method]) => method === "account/read");
-      expect(reads).toHaveLength(reason ? 1 : 3);
+      expect(reads).toHaveLength(reason ? 1 : 2);
       const starts = f.methods.filter((method) => method === "turn/start").length;
       const diagnostics = trace.mock.calls
         .map(([event]) => parseLocalRuntimeTraceRow({ v: 1, at: 1, ...event }))
@@ -892,7 +910,7 @@ describe("cold Codex Worker dispatch account preflight", () => {
     });
     expect(result.isError).toBeFalsy();
     await service.catchUp();
-    expect(reads).toBe(4);
+    expect(reads).toBe(5);
     expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
   });
 
@@ -942,22 +960,24 @@ describe("cold Codex Worker dispatch account preflight", () => {
     expect(requests).toHaveLength(
       outcome === "logged out" || outcome === "no caller"
         ? 1
-        : outcome === "timed out again"
-          ? 2
-          : 4,
+        : outcome === "verified"
+          ? 5
+          : outcome === "assignment revoked"
+            ? 3
+            : 2,
     );
     expect(new Set(requests).size).toBe(1);
-    expect(f.methods).toContain("thread/resume");
-    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(
-      outcome === "verified" ? 1 : 0,
+    const nativeWrites = f.methods.filter((method) =>
+      ["thread/resume", "turn/start"].includes(method),
     );
+    expect(nativeWrites).toEqual(outcome === "verified" ? ["thread/resume", "turn/start"] : []);
     expect(f.methods).not.toContain("thread/queue/add");
     if (outcome === "verified") expect(result).toMatchObject({ accepted: true, requestId });
     else {
       expect(result).toMatchObject({
         accepted: false,
         controlOutcome: "not-dispatched",
-        error:
+        reason:
           outcome === "assignment revoked"
             ? REMOTE_ERROR_CODES.accessChanged
             : "account_unavailable",
@@ -2168,11 +2188,11 @@ describe("a Codex Project Agent's thread", () => {
     ["steer", "steer", "turn/steer"],
     ["queue", "queue-add", "thread/queue/add"],
   ] as const)("Project Agent %s of a native queued turn", (mode, operation, nativeMethod) => {
-    it("refuses a logged-out follow-up before writing and rechecks on a new attempt", async () => {
+    it("refuses a logged-out follow-up and preserves the old turn after login", async () => {
       const { f, lead } = await queuedWorker(workerUsage);
       let verified = false;
       const readAccount = vi.fn(() =>
-        verified ? apiKeyAccount : { account: null, requiresOpenaiAuth: true },
+        verified ? chatgptAccount("fixture-user") : { account: null, requiresOpenaiAuth: true },
       );
       f.intercept((method, params) => {
         if (method === "account/read") return readAccount();
@@ -2202,9 +2222,13 @@ describe("a Codex Project Agent's thread", () => {
         experimentalEnabled: true,
         text: request.text,
       });
-      expect(accepted, JSON.stringify(accepted)).toMatchObject({ accepted: true });
-      expect(readAccount).toHaveBeenCalledTimes(4);
-      expect(sent()).toBe(before + 1);
+      expect(accepted, JSON.stringify(accepted)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "model-unverified",
+      });
+      expect(readAccount).toHaveBeenCalledTimes(3);
+      expect(sent()).toBe(before);
     });
 
     it("accepts same-turn usage and streamed output updates across admission and dispatch", async () => {
@@ -2224,7 +2248,6 @@ describe("a Codex Project Agent's thread", () => {
         return f.live().then(() => undefined);
       });
       f.intercept((method, params) => {
-        if (method === "model/list") return new Error("model list unavailable");
         if (method === "turn/steer") return { turnId: params.expectedTurnId };
       });
       const priorCalls = f.methods.filter((method) => method === nativeMethod).length;
@@ -2574,7 +2597,7 @@ describe("a Codex Project Agent's thread", () => {
           worker: "worker-1",
           text: "Do the first task.",
         });
-      if (retirement === "account replacement") {
+      if (retirement !== "idle retirement") {
         expect(JSON.parse((await sendTask()).text)).toMatchObject({
           accepted: false,
           reason: "model-unverified",
@@ -2707,6 +2730,17 @@ describe("a Codex Project Agent's thread", () => {
     expect(await lead("lead-assign-workers", { workers: [workerId] })).toMatchObject({
       lead: { workers: [{ sessionId: workerId }], autoTurns: 0 },
     });
+    const beforeSelection = (await codex({ operation: "live" })) as Record<string, unknown>;
+    expect(
+      await codex({
+        operation: "settings",
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: beforeSelection.runtimeBootId,
+        expectedRevision: beforeSelection.revision,
+        model: "model-a",
+      }),
+    ).toMatchObject({ accepted: true });
     const state = (await codex({ operation: "live" })) as Record<string, unknown>;
     expect(
       await codex({
@@ -2816,6 +2850,17 @@ describe("a Codex Project Agent's thread", () => {
       lead: { workers: [{ sessionId: workerId }] },
     });
     const orchestration = assign.mock.contexts.at(-1) as OrchestrationService;
+    const settingsLive = (await codex({ operation: "live" })) as Record<string, unknown>;
+    expect(
+      await codex({
+        operation: "settings",
+        model: "model-a",
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: settingsLive.runtimeBootId,
+        expectedRevision: settingsLive.revision,
+      }),
+    ).toMatchObject({ accepted: true });
     const state = (await codex({ operation: "live" })) as Record<string, unknown>;
     expect(
       await codex({
@@ -3276,6 +3321,19 @@ describe("a Codex Project Agent's thread", () => {
     });
     cleanups.push(() => web.closeAsync());
     const live = () => web.request({ operation: "live", sessionId: id, experimentalEnabled: true });
+    const selection = await live();
+    expect(
+      await web.managedControl({
+        operation: "settings",
+        sessionId: id,
+        requestId: randomUUID(),
+        deviceId: device,
+        runtimeBootId: selection.runtimeBootId,
+        expectedRevision: selection.revision,
+        experimentalEnabled: true,
+        model: "model-a",
+      }),
+    ).toMatchObject({ accepted: true });
     const delivered = Promise.withResolvers<void>();
     const reports = reportControls({ ...f, web, live });
     const service = new OrchestrationService(
@@ -3906,6 +3964,34 @@ describe("a Codex Project Agent's thread", () => {
     return { call, deviceId, lead, leadId };
   }
 
+  it("keeps the first cold account change when the catalog fence sees the original account again", async () => {
+    const f = fixture();
+    const original = chatgptAccount("account-a");
+    f.intercept((method) => (method === "account/read" ? original : undefined));
+    expect(await f.send()).toMatchObject({ accepted: true });
+    f.servers.at(-1)!.complete();
+    await f.live();
+    const { call } = await workerSettingsFixture(f, true);
+    await f.web.managedLifecycle({
+      operation: "release",
+      sessionId: f.summary.id,
+      deviceId: "fixture",
+      requestId: randomUUID(),
+    });
+    const accounts = [chatgptAccount("account-b"), original];
+    f.intercept((method) =>
+      method === "account/read" ? (accounts.shift() ?? original) : undefined,
+    );
+    const begin = f.methods.length;
+    for (let attempt = 0; attempt < 2; attempt++)
+      expect(await call("worker_send", { text: "Keep the original draft" })).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+      });
+    expect(f.methods.slice(begin)).not.toContain("thread/resume");
+    expect(f.methods.slice(begin)).not.toContain("turn/start");
+  });
+
   it("checks the current standard catalog before a Project Agent can send with a saved model", async () => {
     const f = fixture();
     expect(await f.send()).toMatchObject({ accepted: true });
@@ -3922,7 +4008,7 @@ describe("a Codex Project Agent's thread", () => {
     expect(await call("worker_settings")).toMatchObject({
       settings: {
         model: { id: "model-a" },
-        nextTurnModelAvailability: { available: false, reason: "model-not-offered" },
+        nextTurnModelAvailability: { available: false, reason: "model-unverified" },
       },
       options: { models: [{ id: "model-b" }] },
     });
@@ -4266,6 +4352,10 @@ describe("Codex queued messages", () => {
     "settles an edited hosted Worker dispatch card from %s (%s)",
     async (evidence, accountMode) => {
       const f = fixture();
+      if (accountMode === "external")
+        f.intercept((method) =>
+          method === "account/read" ? { account: null, requiresOpenaiAuth: false } : undefined,
+        );
       f.setServerUserAgent("agentkib/0.167.0");
       const provider = f.web.codexSessionProvider() as CodexSessionProvider;
       const workerId = f.summary.id;
@@ -4669,7 +4759,24 @@ describe("Codex queued messages", () => {
       });
       expect(f.methods.filter((method) => method === "thread/queue/add")).toHaveLength(0);
 
-      const live = await web.request({ operation: "live", sessionId, experimentalEnabled: true });
+      const current = () =>
+        web.request({ operation: "live", sessionId, experimentalEnabled: true });
+      if (transition === "host restart") {
+        const persisted = await current();
+        expect(
+          await web.managedControl({
+            operation: "settings",
+            sessionId,
+            requestId: randomUUID(),
+            deviceId: "fixture",
+            runtimeBootId: persisted.runtimeBootId,
+            expectedRevision: persisted.revision,
+            experimentalEnabled: true,
+            model: "model-a",
+          }),
+        ).toMatchObject({ accepted: true });
+      }
+      const live = await current();
       expect(
         await web.managedControl({
           operation: "queue-resume",
@@ -5665,6 +5772,7 @@ describe("Codex indexed native execution policy", () => {
           }),
         ).toMatchObject({ settings: { current: { policyId: null } } });
       }
+      if (scenario === "unchanged") await confirmCodexModel(web, f.summary.id);
       const sent = await lead.call("project-agent", "worker_send", {
         worker: "worker-1",
         text: "Continue",
@@ -6342,6 +6450,95 @@ describe("Codex Plan mode", () => {
     expect(f.methods.filter((name) => name === method)).toHaveLength(1);
   });
 
+  it.each([
+    "same login",
+    "unlisted",
+    "notification then release",
+    "malformed routing",
+    "changed configuration",
+    "effort removed from catalog",
+    "different tier in the attach reply",
+    "different mode in the attach reply",
+  ] as const)(
+    "checks the original binding with a fresh no-routing catalog on cold resume (%s)",
+    async (scenario) => {
+      const f = fixture();
+      const account = chatgptAccount("account-a");
+      let current: unknown = account;
+      const combination = { ...listedCodexModel("model-a"), serviceTiers: [{ id: "priority" }] };
+      f.setModels([combination]);
+      f.setPolicyReply({ reasoningEffort: "low", serviceTier: "priority" });
+      f.intercept((method) => (method === "account/read" ? current : undefined));
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const resident = f.servers.at(-1)!;
+      resident.emit("notification", {
+        method: "turn/completed",
+        params: { threadId: nativeId, turn: { id: "new-turn", status: "failed" } },
+      });
+      await expect.poll(f.live).toMatchObject({ status: "idle" });
+      if (scenario === "notification then release")
+        resident.emit("notification", { method: "account/updated", params: { reason: "unknown" } });
+      await f.web.managedLifecycle({
+        operation: "release",
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+      });
+      if (scenario === "unlisted") f.setModels([listedCodexModel("model-b")]);
+      if (scenario === "malformed routing") current = { ...account, workspaceRouting: {} };
+      if (scenario === "changed configuration")
+        writeFileSync(path.join(f.home, "config.toml"), 'model_provider = "other"');
+      if (scenario === "effort removed from catalog")
+        f.setModels([{ ...combination, supportedReasoningEfforts: [{ reasoningEffort: "high" }] }]);
+      if (scenario === "different tier in the attach reply")
+        f.setPolicyReply({ reasoningEffort: "low", serviceTier: null });
+      if (scenario === "different mode in the attach reply")
+        f.setPolicyReply({
+          reasoningEffort: "low",
+          serviceTier: "priority",
+          collaborationMode: {
+            mode: "plan",
+            settings: { model: "model-a", reasoning_effort: "low" },
+          },
+        });
+      const live = await f.live();
+      const from = f.requests.length;
+      const response = await f.web.managedResume({
+        operation: "resume",
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+      });
+      const observed = f.requests.slice(from);
+      expect(observed.filter(({ method }) => method === "model/list")).toHaveLength(1);
+      if (scenario === "same login") {
+        expect(response).toMatchObject({ accepted: true });
+        expect(observed.filter(({ method }) => method === "thread/resume")).toEqual([
+          expect.objectContaining({
+            params: expect.objectContaining({ threadId: nativeId, model: "model-a" }),
+          }),
+        ]);
+      } else if (
+        scenario === "different tier in the attach reply" ||
+        scenario === "different mode in the attach reply"
+      ) {
+        expect(response).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+        expect(observed.filter(({ method }) => method === "thread/resume")).toHaveLength(1);
+        expect(observed.some(({ method }) => method === "turn/start")).toBe(false);
+        expect(readManagedRecord(f.root, f.summary.id)).toMatchObject({
+          effort: "low",
+          service_tier: "priority",
+        });
+      } else {
+        expect(response).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        expect(observed.some(({ method }) => method === "thread/resume")).toBe(false);
+      }
+    },
+  );
+
   it.each(["settings", "options"] as const)(
     "retires successful evidence when the first cold %s read already belongs to B",
     async (entry) => {
@@ -6701,7 +6898,9 @@ describe("Codex Plan mode", () => {
       expect(await f.sendWithState(state, { operation: "queue-add", requestId })).toMatchObject({
         accepted: false,
         controlOutcome: "not-dispatched",
-        error: "account_unavailable",
+        ...(when === "before native write"
+          ? { error: "account_unavailable" }
+          : { reason: "model-unverified" }),
       });
       expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
         status: "not-dispatched",
@@ -7275,18 +7474,45 @@ describe("Codex Plan mode", () => {
       sessionId: f.summary.id,
       experimentalEnabled: true,
     });
+    const send = async (revision: unknown) =>
+      restarted.managedControl({
+        operation: "send",
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: state.runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "Continue after clear",
+      });
+    const before = f.methods.length;
+    expect(await send(state.revision)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "model-unverified",
+    });
+    expect(f.methods.slice(before)).not.toContain("thread/resume");
+    expect(f.methods.slice(before)).not.toContain("turn/start");
     expect(
       await restarted.managedControl({
-        operation: "send",
+        operation: "settings",
         sessionId: f.summary.id,
         requestId: randomUUID(),
         deviceId: "fixture",
         runtimeBootId: state.runtimeBootId,
         expectedRevision: state.revision,
         experimentalEnabled: true,
-        text: "Continue after clear",
+        model: "model-a",
+        effort: null,
+        serviceTier: null,
       }),
     ).toMatchObject({ accepted: true });
+    const selected = await restarted.request({
+      operation: "live",
+      sessionId: f.summary.id,
+      experimentalEnabled: true,
+    });
+    expect(await send(selected.revision)).toMatchObject({ accepted: true });
     expect(
       f.requests.filter((item) => item.method === "thread/resume").at(-1)?.params,
     ).toMatchObject({ serviceTier: null });
@@ -7622,6 +7848,9 @@ describe("Codex fork model recovery", () => {
       const f = fixture();
       f.setModels(catalog);
       f.setSourceSettings("model-a", "low");
+      expect(
+        await action(f, f.summary.id, "settings", { model: "model-a", effort: "low" }),
+      ).toMatchObject({ accepted: true });
       expect(await f.send()).toMatchObject({ accepted: true });
       f.servers.at(-1)!.complete();
       await f.live();
@@ -7767,6 +7996,7 @@ describe("Codex fork model recovery", () => {
 
   it("uses matching effective native settings when neither the current read nor selected effort is available", async () => {
     const f = fixture();
+    f.setPolicyReply({ reasoningEffort: "low" });
     expect(await f.send()).toMatchObject({ accepted: true });
     f.servers[0]!.complete();
     await f.web.managedLifecycle({
@@ -8318,6 +8548,7 @@ describe("Codex automatic CLI continuation", () => {
         policy_id: "workspace-write-on-request",
         snapshot: { revision: 15 },
       });
+      await confirmCodexModel(f.web, f.summary.id);
       notifyDuringSend(f, (server, id) => {
         server.emit("notification", {
           method:
@@ -8647,6 +8878,7 @@ describe("Codex automatic CLI continuation", () => {
       policy_id: "workspace-write-on-request",
       snapshot: { revision: 0 },
     });
+    await confirmCodexModel(f.web, f.summary.id);
     expect(await f.send()).toMatchObject({ accepted: true });
     expect(f.requests.find(({ method }) => method === "thread/resume")?.params).toMatchObject({
       cwd,
@@ -8685,13 +8917,14 @@ describe("Codex automatic CLI continuation", () => {
         sendEnabled: proof,
         reason: proof ? null : "codex-session-directory-unverified",
       });
+      const selected = proof ? await confirmCodexModel(restarted, f.summary.id) : live;
       const result = await restarted.managedControl({
         operation: "send",
         sessionId: f.summary.id,
         requestId: randomUUID(),
         deviceId: "fixture",
-        runtimeBootId: live.runtimeBootId,
-        expectedRevision: live.revision,
+        runtimeBootId: selected.runtimeBootId,
+        expectedRevision: selected.revision,
         experimentalEnabled: true,
         text: "Continue after restart",
       });
@@ -10825,14 +11058,15 @@ describe("Codex automatic CLI continuation", () => {
     expect(f.requests).toEqual(calls);
     const controls = await provider.workerLive(f.summary.id, true, "send");
     expect(controls.sendEnabled).toBe(true);
+    const selected = await confirmCodexModel(restarted, f.summary.id);
     const nextId = randomUUID();
     expect(
       await restarted.managedControl({
         ...request,
         text: "Next delegation",
         requestId: nextId,
-        runtimeBootId: controls.runtimeBootId,
-        expectedRevision: controls.revision,
+        runtimeBootId: selected.runtimeBootId,
+        expectedRevision: selected.revision,
       }),
     ).toMatchObject({ accepted: true, requestId: nextId });
     expect(
@@ -14307,27 +14541,19 @@ describe("a managed Codex turn that meets the usage limit", () => {
       expect(await enqueue()).toMatchObject({ accepted: true });
       replacement = true;
       writeFileSync(auth, "synthetic replacement login");
-      const refused = scenario !== "same account";
-      expect(await enqueue()).toMatchObject(
-        refused
-          ? { accepted: false, controlOutcome: "not-dispatched", error: "account_unavailable" }
-          : { accepted: true },
-      );
+      const changed = await enqueue();
+      expect(changed, JSON.stringify(changed)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "model-unverified",
+      });
       expect(checked).toBe(1);
-      if (scenario === "same account") {
-        expect(await enqueue()).toMatchObject({ accepted: true });
-        expect(checked).toBe(1);
-      }
+
       expect(
         f.methods.filter(
           (method) => method.startsWith("thread/queue/") && method !== "thread/queue/list",
         ),
-      ).toEqual(
-        Array.from(
-          { length: refused ? 1 : scenario === "same account" ? 3 : 2 },
-          () => "thread/queue/add",
-        ),
-      );
+      ).toEqual(["thread/queue/add"]);
     },
   );
 
@@ -14569,6 +14795,62 @@ describe("a managed Codex turn that meets the usage limit", () => {
       );
     },
   );
+
+  it("withdraws only the host item after the account changes at native add", async () => {
+    const f = fixture();
+    f.setServerUserAgent("agentkib/0.167.0");
+    const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+    expect(await f.send()).toMatchObject({ accepted: true });
+    expect(await f.send({ operation: "queue-add", text: "Keep this task" })).toMatchObject({
+      accepted: true,
+    });
+    f.servers.at(-1)!.complete();
+    const [row] = await provider.ownerWaitScheduleList();
+    const next = row!.next!;
+    const request = {
+      agent: "codex",
+      hostQueue: true,
+      sessionId: row!.sessionId,
+      runtimeBootId: row!.runtimeBootId,
+      expectedRevision: row!.revision,
+      itemId: next.itemId,
+      deviceId: next.deviceId,
+      requestId: next.requestId,
+    };
+    const permit = await provider.ownerWaitSchedule({ ...request, operation: "schedule-prepare" });
+    expect(permit).toMatchObject({ accepted: true });
+    let switched = false;
+    f.intercept((method, params) => {
+      if (method === "account/read" && switched) return chatgptAccount("different-account");
+      if (method === "thread/queue/add") {
+        switched = true;
+        return {
+          queuedSubmission: {
+            id: "only-host-item",
+            clientUserMessageId: params.clientUserMessageId,
+          },
+        };
+      }
+      if (method === "thread/queue/delete") return { deleted: true };
+    });
+    const before = f.requests.length;
+    expect(
+      await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+      }),
+    ).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    const calls = f.requests.slice(before);
+    expect(calls.filter(({ method }) => method === "thread/queue/start")).toEqual([]);
+    expect(calls.filter(({ method }) => method === "turn/start")).toEqual([]);
+    expect(calls.filter(({ method }) => method === "thread/queue/delete")).toEqual([
+      {
+        method: "thread/queue/delete",
+        params: { threadId: nativeId, queuedSubmissionId: "only-host-item" },
+      },
+    ]);
+  });
 
   it.each(["native", "legacy"] as const)(
     "keeps a hosted %s queue item out of native dispatch after the account catalog changes",
@@ -15274,6 +15556,17 @@ describe("a managed Codex turn that meets the usage limit", () => {
       }
       expect(oldRunner.connected).toBe(false);
       expect(await f.live()).toMatchObject({ usageLimit: null });
+      if (scenario === "switched account") {
+        const beforeSelection = f.methods.length;
+        expect(await f.send({ text: "Dispatch on the available account" })).toMatchObject({
+          accepted: false,
+          controlOutcome: "not-dispatched",
+          reason: "model-unverified",
+        });
+        expect(f.methods.slice(beforeSelection)).not.toContain("thread/resume");
+        expect(f.methods.slice(beforeSelection)).not.toContain("turn/start");
+        await confirmCodexModel(f.web, f.summary.id);
+      }
       expect(await f.send({ text: "Dispatch on the available account" })).toMatchObject({
         accepted: true,
       });

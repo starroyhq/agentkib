@@ -8,6 +8,7 @@ type Session = Pick<CodexAppServerSession, "request">;
 type Guards = {
   beforeAdd(): void;
   beforeStart(): void;
+  recheckBeforeStart(): Promise<void>;
 };
 type WithdrawalProof = "immediate" | "history" | "none";
 
@@ -115,7 +116,7 @@ export async function dispatchCodexHostQueue(
   threadId: string,
   requestId: string,
   input: unknown,
-  { beforeAdd, beforeStart }: Guards,
+  { beforeAdd, beforeStart, recheckBeforeStart }: Guards,
 ): Promise<CodexHostQueueOutcome> {
   let addDispatched = false;
   let added: unknown;
@@ -146,6 +147,12 @@ export async function dispatchCodexHostQueue(
   let startDispatched = false;
   let guardReason: string | undefined;
   try {
+    try {
+      await recheckBeforeStart();
+    } catch (error) {
+      guardReason = error instanceof Error ? error.message : undefined;
+      throw error;
+    }
     const result = await session.request(
       "thread/queue/start",
       { threadId, queuedSubmissionId },

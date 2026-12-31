@@ -209,6 +209,7 @@ import {
   CodexQuitQueueManual,
   codexQuitSendOutcome,
   codexQuitSettingsProof,
+  CodexQuitRecovery,
   dispatchCodexQuitContinuation,
   readManagedQueue,
   type CodexQuitEvidence,
@@ -868,11 +869,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
     const input = await this.#managedInput(request, selected, runner);
     const session = runner.session;
-    await assertCodexRunnerAccount(session, home, { allowExternal: true });
     const permit = await this.#accountModels.prepareDispatch(
       session,
       { ...selected, home, cwd },
       { kind: "next-turn" },
+      { allowExternal: true },
     );
     const modelDispatch = this.#observeCodexModelTurn(id, permit);
     await runner.bridge.flush();
@@ -889,13 +890,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       hasNativeQueue: hostQueueMode(runner) === "native-atomic",
       guard,
       consumeModelPermission: permit.consume,
+      recheckModel: permit.recheck,
       attempt: this.#usageLimits.hostQueueAttempt(request, restricted, beforeAdd),
       flush: () => runner.bridge.flush(),
       currentRecord: () => runner.state.record as ManagedRecord,
       beforeTurnStart: () => (runner.modelDispatch = modelDispatch),
       onModelRejection: modelDispatch.block,
       onTurn: (turn) => {
-        permit.acceptTurn();
+        permit.acceptTurn(turn.id);
         this.#acceptCodexModelTurn(runner, modelDispatch, turn.id);
         const activity = runner.bridge.acceptStartedTurn(turn);
         this.#hostQueue.serial.observeTaskStart(id, request.requestId, (origin, itemId) =>
@@ -1316,15 +1318,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           if (ticket) this.#workspaceResume.verify(ticket, verified, version);
           if (remote) requireFullAccessForNativePolicy(policy);
           // A native owner may have changed model, effort, tier or mode after the last release.
-          const record = {
-            ...verified,
-            released: false,
-            model: null,
-            effort: null,
-            service_tier: null,
-            mode: null,
-            native_settings: null,
-          };
+          const record = { ...verified, released: false };
           runner = await this.#attachManagedRunner(
             record,
             record.workspace,
@@ -1333,6 +1327,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             undefined,
             undefined,
             {
+              firstImport: !previous,
               inheritNativePolicy: true,
               workspaceResume: narrowed,
               restrictNativePolicy: remote,
@@ -1573,6 +1568,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         // The native interruption settled. Keep the worker report even when the
         // process or rollout cannot prove that a continuation would be safe.
       }
+      if (history)
+        this.#accountModels.retainQuitBinding({ ...record, cwd: this.#managedCwd(record) }, turnId);
       return {
         turnId,
         nativeId: record.native_id!,
@@ -1590,98 +1587,33 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
   }
 
-  #quitRecord(sessionId: string, evidence: CodexQuitEvidence): ManagedRecord | undefined {
-    const row = readManagedRecord(this.host.dataDir, sessionId);
-    const record = row && managedRecordSchema.parse(row);
-    if (
-      !record ||
-      record.released ||
-      record.archived ||
-      record.created_at !== evidence.createdAt ||
-      record.native_id !== evidence.nativeId ||
-      record.workspace_id !== evidence.workspaceId ||
-      this.#ownerWait.read(sessionId) ||
-      this.#usageLimits.isLimited(sessionId) ||
-      managedSessionHasUnknownCommands(this.host.dataDir, sessionId)
-    )
-      return;
-    this.#assertManagedHome(record);
-    this.#managedCwd(record);
-    return record;
-  }
+  #quitRecovery = new CodexQuitRecovery({
+    read: (id) => {
+      const row = readManagedRecord(this.host.dataDir, id);
+      return row && managedRecordSchema.parse(row);
+    },
+    blocked: (id) =>
+      !!this.#ownerWait.read(id) ||
+      this.#usageLimits.isLimited(id) ||
+      managedSessionHasUnknownCommands(this.host.dataDir, id),
+    cwd: (record) => {
+      this.#assertManagedHome(record);
+      return this.#managedCwd(record);
+    },
+    history: (record, evidence, recoverOlderHistory) =>
+      codexQuitHistoryProof(
+        this.host.sessions.verifiedCodexReadTranscript(evidence.nativeId, record.workspace),
+        evidence.turnId,
+        recoverOlderHistory,
+      ),
+    runner: (id) => this.#managedRunners.get(id),
+    writer: (record) => this.#codexWriterOwnership(record, true),
+    model: (record, cwd, turn) =>
+      this.#accountModels.canReopenQuitBinding({ ...record, cwd }, turn),
+  });
 
-  #quitHistory(record: ManagedRecord, evidence: CodexQuitEvidence, requireUnmatchedAbort = false) {
-    const transcript = this.host.sessions.verifiedCodexReadTranscript(
-      evidence.nativeId,
-      record.workspace,
-    );
-    return codexQuitHistoryProof(transcript, evidence.turnId, requireUnmatchedAbort);
-  }
-
-  #readyAfterQuit(
-    sessionId: string,
-    evidence: CodexQuitEvidence,
-    upgrade = false,
-    note?: NoteQuitWorkReason,
-  ) {
-    const record = this.#quitRecord(sessionId, evidence);
-    if (record) {
-      const busy = this.#managedRunners.has(sessionId)
-        ? REMOTE_ERROR_CODES.codexOwnerBusy
-        : this.#codexWriterOwnership(record, true);
-      if (busy)
-        return quitWorkBlocked(
-          undefined,
-          note,
-          quitWorkReason(busy) ?? REMOTE_ERROR_CODES.codexOwnerCheckUnavailable,
-        );
-      const legacyUpgradeProof = upgrade && evidence.history === null;
-      const history =
-        (legacyUpgradeProof || evidence.history !== null) &&
-        this.#quitHistory(record, evidence, legacyUpgradeProof);
-      if (history && (legacyUpgradeProof || history === evidence.history))
-        return { record, evidence: { ...evidence, history } };
-    }
-    return quitWorkBlocked(undefined, note, REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
-  }
-
-  async checkAfterQuit(
-    sessionId: string,
-    value: Record<string, unknown>,
-    note?: NoteQuitWorkReason,
-  ): Promise<boolean | "open-session"> {
-    try {
-      const evidence = codexQuitEvidence.safeParse(value).data;
-      if (!evidence) return false;
-      if (!evidence.manualOnly) return !!this.#readyAfterQuit(sessionId, evidence, false, note);
-      const record = this.#quitRecord(sessionId, evidence);
-      const runner = this.#managedRunners.get(sessionId);
-      const owner = record && !runner && this.#codexWriterOwnership(record, true);
-      if (
-        record &&
-        (runner
-          ? runner.session.connected &&
-            !runner.retiring &&
-            runner.state.nativeId === record.native_id &&
-            runner.state.status === "idle" &&
-            runner.state.turnsStarted === 0
-          : owner === null) &&
-        this.#quitHistory(record, evidence)
-      )
-        return "open-session";
-      return quitWorkBlocked(
-        false,
-        note,
-        quitWorkReason(owner) ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
-      );
-    } catch (error) {
-      return quitWorkBlocked(
-        false,
-        note,
-        quitWorkReason(error) ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
-      );
-    }
-  }
+  quitModelPreflight = this.#quitRecovery.preflight;
+  checkAfterQuit = this.#quitRecovery.check;
 
   async resumeAfterQuit(
     sessionId: string,
@@ -1696,9 +1628,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     if (interruption.manualOnly)
       return quitWorkBlocked("manual-required", note, REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed);
     try {
-      const ready = this.#readyAfterQuit(sessionId, interruption, upgrade, note);
+      const ready = this.#quitRecovery.ready(sessionId, interruption, upgrade, note);
       if (!ready) return "skipped";
       const { record, evidence } = ready;
+      if (!this.#quitRecovery.canReopen(sessionId, evidence))
+        return quitWorkBlocked("manual-required", note, REMOTE_ERROR_CODES.modelUnverified);
       const request = {
         operation: "send" as const,
         sessionId,
@@ -1714,7 +1648,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           const runner = await this.#connectCodexForControl(record, control, false, false, {
             evidence,
             beforeResume: () => {
-              if (!this.#readyAfterQuit(sessionId, evidence, false, note))
+              if (!this.#quitRecovery.ready(sessionId, evidence, false, note))
                 throw new Error("quit-continuation-stale");
             },
           });
@@ -1730,7 +1664,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (managedSessionHasUnknownCommands(this.host.dataDir, sessionId)) return "unknown";
       const reason = quitWorkReason(error);
       return quitWorkBlocked(
-        reason === CODEX_AUTH_UNAVAILABLE ? "manual-required" : "skipped",
+        reason === CODEX_AUTH_UNAVAILABLE || reason === REMOTE_ERROR_CODES.modelUnverified
+          ? "manual-required"
+          : "skipped",
         note,
         reason ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
       );
@@ -3255,11 +3191,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       throw new Error("session-workspace-mismatch");
     this.#assertManagedHome(record);
     this.#managedCwd(record);
-    const account = await this.#accountModels.read(
-      runner.session,
-      record.home,
-      this.#managedCwd(record),
-    );
+    const readCatalog = () =>
+      this.#accountModels.read(runner.session, record.home, this.#managedCwd(record));
+    const account = await readCatalog().catch((error: unknown) => {
+      if (!(error instanceof Error) || error.message !== REMOTE_ERROR_CODES.modelUnverified)
+        throw error;
+      if (this.#managedRunners.get(record.id) !== runner || runner.retiring) throw error;
+      return readCatalog();
+    });
     const { models, assertCurrent } = account;
     let collaborationModes: CollaborationModeOption[] = [];
     if (runner.planVerified) {
@@ -3854,6 +3793,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     resume?: { beforeResume: () => void; evidence?: CodexQuitEvidence; requestId?: string },
     ticket?: WorkspaceResumeTicket,
     report?: LeadReportDispatch,
+    workerAuth?: { startupProbe?: CodexAccountStartupProbe; recheck: () => void },
   ) {
     const lease = await this.#coldQueueReads.acquireWriterLease(this.host.dataDir, source.id);
     const release = lease.release;
@@ -3898,6 +3838,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         released: false,
         snapshot: { ...record.snapshot, status: "starting", reason: null },
       };
+      const firstImport = !readManagedRecord(this.host.dataDir, source.id);
+      if (firstImport) this.#accountModels.stageFirstImport({ ...record, cwd });
       if (!proof) {
         saveManagedRecord(this.host.dataDir, starting);
         prior = record;
@@ -3915,6 +3857,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inheritNativePolicy,
           allowReselectedPolicy: request.operation === "send" && !resume,
           quitResume: resume?.evidence,
+          workerAuth,
+          firstImport: firstImport || this.#accountModels.hasStagedFirstImport({ ...record, cwd }),
+          unwrittenPredecessor: startNewThread ? record.native_id : undefined,
           workspaceResume: !!proof,
           ...(proof && {
             leadAdoption: {
@@ -3956,6 +3901,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const release = acquireManagedSessionLease(this.host.dataDir, source.id);
     try {
       const record = await this.#inactiveCodexControlRecord(source, request.expectedRevision);
+      const firstImport = !readManagedRecord(this.host.dataDir, source.id);
       const cwd = this.#managedCwd(record);
       const home = this.#assertManagedHome(record);
       const credentials = new CodexRunnerCredentials(home);
@@ -4047,6 +3993,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       modelChoice?.validate();
       saveManagedSettingsReceipt(this.host.dataDir, staged, request.requestId, result);
       modelChoice?.commit();
+      if (firstImport) this.#accountModels.stageFirstImport({ ...staged, cwd });
+      if (modeOnly) this.#accountModels.stageMode({ ...record, cwd }, { ...staged, cwd });
       this.#accountModels.settingsChanged(record.id);
       this.host.publishConversationEvent?.(source.id, "invalidate", {
         domains: ["settings", "ownership", "receipts"],
@@ -4401,6 +4349,16 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           undefined,
           ticket,
           report,
+          workerOwner && request.operation === "send"
+            ? {
+                startupProbe: callerWait ? "worker-send" : undefined,
+                recheck: () => {
+                  callerWait?.assertWaiting();
+                  if (this.host.checkDeferredCodexSend?.(workerOwner) !== "ready")
+                    throw new Error(REMOTE_ERROR_CODES.accessChanged);
+                },
+              }
+            : undefined,
         );
         record = { ...(runner.state.record as ManagedRecord) };
         request.expectedRevision = runner.state.revision;
@@ -4656,7 +4614,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             },
             models,
           );
-          if (changesCodexModel(request) || request.mode !== undefined)
+          if (changesCodexModel(request))
             modelChoice = this.#accountModels.prepareSelection(
               account,
               account.snapshot,
@@ -4764,7 +4722,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           quitResume &&
           (dispatchRunner.state.turnsStarted !== 0 ||
             this.#quitSettings(dispatchRunner, latest) !== quitResume.evidence.settings ||
-            !this.#quitHistory(latest, quitResume.evidence))
+            !this.#quitRecovery.history(latest, quitResume.evidence))
         )
           throw new Error("quit-continuation-stale");
         if (
@@ -4815,8 +4773,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       const coldWorker = resumedControlState === undefined ? undefined : workerOwner;
       const beforeDispatch = (consumeModelPermission?: () => void) => {
         this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
-        assertDispatchable();
         assertQueueAccount?.();
+        assertDispatchable();
         if (coldWorker && this.host.checkDeferredCodexSend?.(coldWorker) !== "ready")
           throw new Error(REMOTE_ERROR_CODES.accessChanged);
         callerWait?.assertWaiting();
@@ -4858,6 +4816,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           runner.persist(runner.state, undefined, { requestId: request.requestId, result }),
         );
         modelChoice?.commit();
+        if (request.mode !== undefined && !changesCodexModel(request))
+          this.#accountModels.stageMode({ ...record, cwd }, { ...record, ...localMutation, cwd });
         this.#accountModels.settingsChanged(record.id);
         return result;
       } else {
@@ -4871,12 +4831,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
               startupProbe,
               allowExternal: Boolean(workerOwner || workerTurn),
             });
-          if (
-            checkAuth &&
-            !quitResume &&
-            ["send", "steer", "queue-add"].includes(request.operation)
-          )
-            await verify(coldWorker && callerWait ? "worker-send" : undefined);
           if (report && request.operation === "send" && runner.queueVerified) {
             const queue = await readManagedQueue(session, record.native_id!, 1);
             if (!queue.complete || queue.data.length)
@@ -4908,9 +4862,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   mode: boundedText(mode, 64),
                   cwd,
                 };
-            modelPermit = await this.#accountModels.prepareDispatch(session, target, {
-              kind: opensTurn ? "next-turn" : "current-turn",
-            });
+            modelPermit = await this.#accountModels.prepareDispatch(
+              session,
+              target,
+              { kind: opensTurn ? "next-turn" : "current-turn" },
+              checkAuth && !quitResume && ["send", "steer", "queue-add"].includes(request.operation)
+                ? { allowExternal: Boolean(workerOwner || workerTurn) }
+                : undefined,
+            );
             if (opensTurn) modelDispatch = this.#observeCodexModelTurn(record.id, modelPermit);
           }
           const consume = (step: string) => modelPermit?.consume(step);
@@ -4925,6 +4884,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   assertDispatchable,
                   assertSameTarget,
                   verify,
+                  () => modelPermit!.recheck(),
                   consume,
                   noteModelDispatch,
                   () => {
@@ -5107,7 +5067,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           response.turn.status !== "inProgress"
         )
           throw new Error("unconfirmed-turn");
-        modelPermit?.acceptTurn();
+        modelPermit?.acceptTurn(response.turn.id);
         this.#acceptCodexModelTurn(runner, modelDispatch, response.turn.id);
         const activity = runner.bridge.acceptStartedTurn(response.turn, request.expectedRevision);
         const selectedPolicy = record.policy_id ?? "workspace-write-on-request";
@@ -5837,7 +5797,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           dispatched = true;
         },
         { nativeId, lastTurnId: last.id },
-        { onFailure: finalizeFailure, forkFirstImport: !source.native_settings && !source.model },
+        {
+          onFailure: finalizeFailure,
+          forkSource: source,
+          firstImport: !readManagedRecord(this.host.dataDir, source.id),
+        },
       );
       release = undefined;
       this.#setManagedRunner(childId, runner);
@@ -5931,8 +5895,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       inheritNativePolicy = false,
       allowReselectedPolicy = false,
       createIntent,
-      forkFirstImport = false,
+      forkSource,
+      firstImport = false,
+      unwrittenPredecessor,
       quitResume,
+      workerAuth,
       workspaceResume = false,
       leadAdoption,
     }: {
@@ -5941,8 +5908,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       inheritNativePolicy?: boolean;
       allowReselectedPolicy?: boolean;
       createIntent?: { model: string | null; effort: string | null; service_tier: string | null };
-      forkFirstImport?: boolean;
+      forkSource?: ManagedRecord;
+      firstImport?: boolean;
+      unwrittenPredecessor?: string;
       quitResume?: CodexQuitEvidence;
+      workerAuth?: { startupProbe?: CodexAccountStartupProbe; recheck: () => void };
       workspaceResume?: boolean;
       leadAdoption?: CodexLeadAdoption;
     } = {},
@@ -6259,25 +6229,32 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       this.host.assertOpen();
       const requestedModel = record.model ?? null;
       const stagedModelSettings = hasStagedCodexModelSettings(record);
-      if (quitResume) await assertCodexRunnerAccount(session, home, { startupProbe: "quit-work" });
       const modelPermit = await this.#accountModels.prepareDispatch(
         session,
         {
           ...record,
-          id: (fork && record.source_session_id) || record.id,
+          ...(unwrittenPredecessor && { native_id: unwrittenPredecessor }),
+          ...(forkSource && {
+            id: forkSource.id,
+            created_at: forkSource.created_at,
+            native_id: forkSource.native_id,
+          }),
           cwd,
           home,
-          ...(fork ? { native_id: fork.nativeId } : {}),
         },
         createIntent
           ? { kind: "create", request: createIntent }
           : fork
-            ? { kind: "fork", firstImport: forkFirstImport }
-            : {
-                kind: "reattach",
-                firstImport: !requestedModel && !record.native_settings,
-              },
+            ? { kind: "fork", firstImport }
+            : { kind: "reattach", firstImport },
+        quitResume || workerAuth
+          ? {
+              startupProbe: quitResume ? "quit-work" : workerAuth?.startupProbe,
+              allowExternal: !!workerAuth,
+            }
+          : undefined,
       );
+      workerAuth?.recheck();
       const models = modelPermit.models;
       // Plan uses the native presets. Their turn/start mapping and the confirming
       // thread/settings/updated were checked with CLI 0.163.0; a CLI without them keeps
@@ -6356,6 +6333,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
               current?.policyId === null ? current.reason : unconfirmedCodexNativePolicy.reason,
             );
         }
+        workerAuth?.recheck();
         modelPermit.consume(method);
         dispatch?.();
       };
@@ -6423,7 +6401,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           : undefined;
       if (effort === undefined) throw new Error("native-effort-unconfirmed");
       if (requestedModel && model !== requestedModel) throw new Error("native-model-unconfirmed");
-      if ((stagedModelSettings || createIntent) && requestedEffort && effort !== requestedEffort)
+      if (requestedEffort && effort !== requestedEffort)
         throw new Error("native-effort-unconfirmed");
 
       const mutableRecord = state.record as ManagedRecord;
@@ -6445,7 +6423,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         // thread/resume reports the effective mode; start and fork apply one with the next turn.
         collaborationMode: isObject(response.collaborationMode) ? response.collaborationMode : null,
       };
-      modelPermit.bind({ ...mutableRecord, cwd });
       mutableRecord.goal = goal;
       const defaultModel = models.find((entry) => entry.isDefault);
       mutableRecord.default_model = defaultModel?.id ?? null;
@@ -6493,7 +6470,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           latest.status !== "interrupted" ||
           state.turnsStarted !== 0 ||
           this.#quitSettings(runner, mutableRecord) !== quitResume.settings ||
-          !this.#quitHistory(mutableRecord, quitResume)
+          !this.#quitRecovery.history(mutableRecord, quitResume)
         )
           throw new Error("quit-continuation-stale");
       }
@@ -6509,13 +6486,27 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         leadAdoption.beforePersist?.(mutableRecord);
         verifiedLeadAdoption = true;
       }
-      runner.bridge.activity.enable();
-      persist(state, hydrated.events);
+      const publishBinding = modelPermit.prepareBinding(
+        {
+          ...mutableRecord,
+          cwd,
+          effort,
+          service_tier: normalizeManagedTier(response.serviceTier),
+          mode: isObject(response.collaborationMode)
+            ? boundedText(response.collaborationMode.mode, 64)
+            : null,
+        },
+        stagedModelSettings,
+        record.mode,
+      );
       if (workspaceResume)
         await this.#workspaceResume.attached(
           record.id,
           this.#codexRolloutVersion(record, leadAdoption?.transcript),
         );
+      publishBinding();
+      runner.bridge.activity.enable();
+      persist(state, hydrated.events);
       runner.idleSince = Date.now();
       runner.observed =
         observedAtStart ||

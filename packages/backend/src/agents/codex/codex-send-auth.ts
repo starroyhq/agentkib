@@ -124,17 +124,23 @@ async function readCodexAccount(
     return { reason: "invalid-response" };
 }
 
-/** Only successful official reads are reusable. Keychain changes may have no file watermark. */
-export async function assertCodexSendAccount(
+async function verifyCodexSendAccount(
   scope: object,
   home: string,
   read: (timeoutMs?: number) => Promise<unknown>,
   startupProbe?: CodexAccountStartupProbe,
   allowExternal = false,
+  acceptObservation?: (value: unknown) => void,
 ): Promise<void> {
   const version = codexCredentialVersion(home);
   const cached = verified.get(scope);
-  if (cached && cached.version === version && cached.until > performance.now()) return;
+  if (
+    !acceptObservation &&
+    cached &&
+    cached.version === version &&
+    cached.until > performance.now()
+  )
+    return;
   verified.delete(scope);
   const currentGeneration = captureCodexSendAccountGeneration(scope);
   const sameCredentials = () => version === codexCredentialVersion(home) && currentGeneration();
@@ -142,8 +148,13 @@ export async function assertCodexSendAccount(
     (!account || account === "external") && !sameCredentials()
       ? { reason: "credentials-changed" }
       : account;
+  const readWithObservation = async (timeout?: number) => {
+    const value = await read(timeout);
+    if (sameCredentials()) acceptObservation?.(value);
+    return value;
+  };
   const started = performance.now();
-  let account = await readCodexAccount(read, allowExternal);
+  let account = await readCodexAccount(readWithObservation, allowExternal);
   const trace = { kind: "codex-account-read" as const, startupProbe };
   // Only a cold read timeout is retryable. Keep the original credential
   // evidence until the retry completes so an account switch cannot authorize it.
@@ -163,7 +174,9 @@ export async function assertCodexSendAccount(
       reason: "timeout",
     });
     const retriedAt = performance.now();
-    account = checkCredentials(await readCodexAccount(() => read(4_000), allowExternal));
+    account = checkCredentials(
+      await readCodexAccount(() => readWithObservation(4_000), allowExternal),
+    );
     recordLocalRuntimeTrace({
       ...trace,
       durationMs: performance.now() - retriedAt,
@@ -192,10 +205,48 @@ export async function assertCodexSendAccount(
     verified.set(scope, { version, until: performance.now() + 2_000 });
 }
 
+/** Only successful official reads are reusable. Keychain changes may have no file watermark. */
+export async function assertCodexSendAccount(
+  scope: object,
+  home: string,
+  read: (timeoutMs?: number) => Promise<unknown>,
+  startupProbe?: CodexAccountStartupProbe,
+  allowExternal = false,
+): Promise<void> {
+  return verifyCodexSendAccount(scope, home, read, startupProbe, allowExternal);
+}
+
+export type CodexStartupAccountCheck = {
+  startupProbe?: CodexAccountStartupProbe;
+  allowExternal?: boolean;
+};
+
+export async function readFreshCodexRunnerAccount(
+  session: Pick<CodexAppServerSession, "request">,
+  home: string,
+  options: CodexStartupAccountCheck,
+  note: (value: unknown) => void,
+): Promise<unknown> {
+  let observation: unknown;
+  await verifyCodexSendAccount(
+    session,
+    home,
+    (timeout = 2_500) =>
+      session.request(CODEX_ACCOUNT_READ, CODEX_ACCOUNT_READ_PARAMS, undefined, timeout),
+    options.startupProbe,
+    options.allowExternal,
+    (value) => {
+      observation = value;
+      note(value);
+    },
+  );
+  return observation;
+}
+
 export function assertCodexRunnerAccount(
   session: Pick<CodexAppServerSession, "request">,
   home: string,
-  options: { startupProbe?: CodexAccountStartupProbe; allowExternal?: boolean } = {},
+  options: CodexStartupAccountCheck = {},
 ): Promise<void> {
   return assertCodexSendAccount(
     session,

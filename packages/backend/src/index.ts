@@ -1301,10 +1301,16 @@ export class TypeScriptBackend {
           },
           interrupt: ({ sessionId, agent }, turnId) =>
             withQuitProvider(agent, (provider) => provider.interruptForQuit(sessionId, turnId)),
-          check: async ({ sessionId, agent, evidence }, note) =>
+          check: async ({ sessionId, agent, evidence, upgrade }, note) =>
             (await withQuitProvider(agent, (provider) =>
-              provider.checkAfterQuit(sessionId, evidence, note),
+              provider.checkAfterQuit(sessionId, evidence, note, upgrade),
             )) ?? false,
+          beforeDispatch: ({ sessionId, agent, evidence, upgrade }, note) =>
+            withQuitProvider(agent, (provider) =>
+              "quitModelPreflight" in provider
+                ? provider.quitModelPreflight(sessionId, evidence, upgrade === true, note)
+                : undefined,
+            ),
           dispatch: async ({ sessionId, agent, evidence, id, upgrade }, text, note) =>
             (await withQuitProvider(agent, (provider) =>
               provider.resumeAfterQuit(sessionId, evidence, id, text, upgrade, note),

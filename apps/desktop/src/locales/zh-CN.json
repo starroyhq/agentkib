@@ -947,6 +947,7 @@
   "home.quitWork.runtimeOffline": "运行器不可用",
   "home.quitWork.verificationUnavailable": "会话暂无法核验",
   "home.quitWork.continuationUnavailable": "暂不可续跑",
+  "home.quitWork.accountModelUnverified": "无法确认中断前使用的账户。请打开原会话，核对当前账户和模型后再决定是否继续。",
   "home.quitWork.evidenceChanged": "会话状态已变化",
   "home.quitWork.listUnavailable": "任务列表读取失败",
   "home.quitWork.refresh": "刷新",

@@ -399,3 +399,5 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 ## V1 interrupted-work records
 
 AgentKib 0.37.6 can write an optional `nativeQueueCount` to `quit-work.json` for DSH work interrupted during an update. It is a manual entry that opens the session. The entry contains a count and no native turn proof or message body. Older versions ignore the count and cannot resume the entry. If 0.37.5 rewrites it, it becomes an ordinary manual entry with no matching turn in the native log after upgrading again.
+
+Codex 退出续接沿用 V1 检查点和已有的 `manualOnly`。重建后端后，旧检查点没有原轮账户来源时转为打开原会话，保留原请求号和队列。当前账户读只能核对当前登录。已认领或待核的旧项仍查询原号回执。该路径沿用既有 `model-unverified` 错误码标记需确认账户和模型。

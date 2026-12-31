@@ -25,7 +25,7 @@ import { acquirePortableFileLease } from "../../../packages/backend/src/managed-
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
-import { apiKeyAccount } from "./fixtures/codex-account-protocol";
+import { chatgptAccount } from "./fixtures/codex-account-protocol";
 
 type Json = Record<string, unknown>;
 const nativeId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -39,10 +39,6 @@ afterEach(async () => {
 });
 
 function fixture() {
-  vi.spyOn(CodexRuntimePreflight.prototype, "check").mockResolvedValue({
-    executable: "/fixture/codex",
-    reason: null,
-  });
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "agentkib-compaction-control-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, "home"),
@@ -53,6 +49,10 @@ function fixture() {
   const executable = path.join(bin, process.platform === "win32" ? "codex.exe" : "codex");
   writeFileSync(executable, "offline fixture must not execute\n");
   chmodSync(executable, 0o700);
+  vi.spyOn(CodexRuntimePreflight.prototype, "check").mockResolvedValue({
+    executable,
+    reason: null,
+  });
   const skillPath = path.join(workspace, "fixture-skill.md");
   writeFileSync(skillPath, "fixture");
   const skillId = createHash("sha256").update(Buffer.from(skillPath)).digest("hex");
@@ -110,7 +110,7 @@ function fixture() {
       onDispatch?.();
       this.sent.push(method);
       this.afterWrite?.(method);
-      if (method === "account/read") return apiKeyAccount;
+      if (method === "account/read") return chatgptAccount("fixture-user");
       if (method === "model/list")
         return { data: [{ model: "model-a", isDefault: true, supportedReasoningEfforts: [] }] };
       if (method === "thread/goal/get") return { goal: null };
@@ -246,7 +246,31 @@ function fixture() {
       executionLocation: null,
       revision: source === "released session" ? 1 : 0,
     });
-    return sendRequest({ sessionId: indexedId, runtimeBootId: live.runtimeBootId, live });
+    if (source !== "released session")
+      return sendRequest({ sessionId: indexedId, runtimeBootId: live.runtimeBootId, live });
+    expect(
+      await web.managedControl({
+        operation: "settings",
+        sessionId: indexedId,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        model: "model-a",
+      }),
+    ).toMatchObject({ accepted: true });
+    expect(app.sent).not.toContain("thread/resume");
+    expect(app.sent).not.toContain("turn/start");
+    app.connected = true;
+    app.sent.length = 0;
+    start.mockClear();
+    const selected = await web.request({
+      operation: "live",
+      sessionId: indexedId,
+      experimentalEnabled: true,
+    });
+    return sendRequest({ sessionId: indexedId, runtimeBootId: live.runtimeBootId, live: selected });
   }
 
   function releasedRecord(savedSnapshot: Json) {
@@ -518,7 +542,7 @@ describe("Codex writer lock replaces Desktop ownership observations", () => {
   ];
 
   it.each(existingSessions)(
-    "sends the first message to an %s without confirmation when the native writer is free",
+    "sends the first message to an %s with valid model intent when the native writer is free",
     async (source) => {
       const f = fixture();
       const request = await f.firstSend(source);

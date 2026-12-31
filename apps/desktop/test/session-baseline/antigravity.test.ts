@@ -3,7 +3,7 @@ import { AntigravitySharedBindings } from "../../../../packages/backend/src/agen
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { renameSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1342,6 +1342,19 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       ]);
       expect(acp.spawn).toHaveBeenCalledOnce();
       await acp.finish(promptFrames()[1]!);
+      const db = new DatabaseSync(join(root, "backend", "codex-managed", "executions.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        expect(db.prepare("SELECT count(*) AS count FROM managed_commands").get()).toEqual({
+          count: 2,
+        });
+        expect(
+          db.prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_bindings'").get(),
+        ).toBeUndefined();
+      } finally {
+        db.close();
+      }
     },
   );
 
@@ -1393,27 +1406,49 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
-  it.skipIf(process.platform === "win32")(
-    "refuses ordinary send when the rediscovered unbound private session has an unsettled native claim",
-    async () => {
+  it
+    .skipIf(process.platform === "win32")
+    .each(["intact", "native only", "session only", "unreadable", "not an object", "empty object"])(
+    "refuses ordinary send for a rediscovered unsettled private create with %s evidence",
+    async (state) => {
       await openPrivateBackend();
       const { native, session, requestId } = await leaveUnsettledPrivateCreate();
-      const db = privateLedger(false);
-      try {
-        const row = db
-          .prepare(`
-          UPDATE managed_commands SET evidence=json_remove(evidence,'$.agyCreateSessionId')
-          WHERE request_id=? RETURNING evidence
-        `)
-          .get(requestId);
-        const evidence = JSON.parse(String(row?.evidence));
-        expect(evidence.agyCreateSessionId).toBeUndefined();
-        expect(evidence).toMatchObject({ nativeId: native, agyPrivateCreate: true });
-      } finally {
-        db.close();
+      const sqliteIdentity = () =>
+        stat(privateTrajectory(native), { bigint: true }).then(({ dev, ino }) => `${dev}:${ino}`);
+      const physicalIdentity = await sqliteIdentity();
+      const settledBefore = privateClaimRow(requestId)!;
+      const evidence = JSON.parse(String(settledBefore.evidence));
+      const remove =
+        state === "native only"
+          ? "agyCreateSessionId"
+          : state === "session only"
+            ? "nativeId"
+            : undefined;
+      if (remove) delete evidence[remove];
+      if (state !== "intact") {
+        const db = privateLedger(false);
+        try {
+          const value =
+            state === "unreadable"
+              ? "{"
+              : state === "not an object"
+                ? "[]"
+                : state === "empty object"
+                  ? "{}"
+                  : JSON.stringify(evidence);
+          expect(
+            db
+              .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=?")
+              .run(value, requestId).changes,
+          ).toBe(1);
+          expect(privateClaimRow(requestId)).toEqual({ ...settledBefore, evidence: value });
+        } finally {
+          db.close();
+        }
       }
       const original = privateClaimRow(requestId);
       await rediscoverPrivateSession(native, session);
+      expect(await sqliteIdentity()).toBe(physicalIdentity);
       const before = await live(session);
       const reply = await host.http("/send", {
         sessionId: session,
@@ -1423,6 +1458,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         text: "Must not reach the original native session",
       });
       expect(promptFrames()).toHaveLength(1);
+      expect(promptFrames()[0]?.params).toMatchObject({ sessionId: native });
       expect(before).toMatchObject({
         body: { reason: "control-outcome-unconfirmed", sendEnabled: false },
       });
@@ -1617,6 +1653,94 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         ledger_row_state: "resolved",
         settlement_state: "rejected",
       });
+    },
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["present", "lost before preflight", "lost before dispatch"])(
+    "checks private binding storage %s before the first prompt",
+    async (state) => {
+      await openPrivateBackend();
+      const request = privateRequest();
+      const native = randomUUID();
+      let injected = false;
+      const bindingTable = () => {
+        const db = privateLedger();
+        try {
+          return db
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_bindings'")
+            .get();
+        } finally {
+          db.close();
+        }
+      };
+      const loseBindingTable = () => {
+        expect(bindingTable()).toBeDefined();
+        const db = privateLedger(false);
+        try {
+          db.exec("DROP TABLE managed_bindings");
+          injected = true;
+        } finally {
+          db.close();
+        }
+      };
+      let writerChecksAfterNew = 0;
+      let startedNew = false;
+      vi.mocked(AntigravityWriter.prototype.refusal).mockImplementation(async () => {
+        if (startedNew && ++writerChecksAfterNew === 2 && state === "lost before dispatch")
+          loseBindingTable();
+        return null;
+      });
+      acp.onCreate(() => {
+        expect(bindingTable()).toBeDefined();
+        if (state === "lost before preflight") loseBindingTable();
+        startedNew = true;
+        return newPrivateNativeSession(native);
+      });
+      const result = await host.http("/managed/create", request);
+      expect(acp.frames.filter(({ method }) => method === "session/new")).toHaveLength(1);
+      const row = privateClaimRow(request.requestId);
+      if (state === "present") {
+        expect(injected).toBe(false);
+        expect(result).toMatchObject({ status: 200, body: { completed: true } });
+        expect(promptFrames()).toHaveLength(1);
+        expect(row).toMatchObject({ phase: "resolved", settlement_state: "completed" });
+        const db = privateLedger();
+        try {
+          expect(
+            db
+              .prepare("SELECT origin_request_id FROM managed_bindings WHERE native_id=?")
+              .get(native),
+          ).toEqual({ origin_request_id: request.requestId });
+          expect(
+            db
+              .prepare("SELECT create_request_id FROM managed_session_origins WHERE native_id=?")
+              .get(native),
+          ).toEqual({ create_request_id: request.requestId });
+        } finally {
+          db.close();
+        }
+      } else {
+        expect(injected).toBe(true);
+        expect(promptFrames()).toHaveLength(0);
+        expect(result).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
+        expect(writerChecksAfterNew).toBe(state === "lost before preflight" ? 1 : 2);
+        expect(bindingTable()).toBeUndefined();
+        expect(row).toMatchObject({
+          phase: "resolved",
+          ledger_row_state: "resolved",
+          settlement_state: "rejected",
+        });
+        const db = privateLedger();
+        try {
+          expect(db.prepare("SELECT count(*) AS count FROM managed_session_origins").get()).toEqual(
+            { count: 0 },
+          );
+        } finally {
+          db.close();
+        }
+      }
     },
   );
 

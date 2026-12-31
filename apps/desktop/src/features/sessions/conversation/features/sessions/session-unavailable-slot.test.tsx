@@ -248,7 +248,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
-  it("keeps unresolved input and unavailable resume out of the composer slot", async () => {
+  it("rechecks unresolved input without offering resume or dispatching a write", async () => {
     const managedAction = vi.fn(async () => ({ reconciled: true }));
     const refresh = vi.fn(async () => undefined);
     const runSessionAction = vi.fn(async () => ({ resumed: true }));
@@ -286,9 +286,11 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
     expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "核对" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: "刷新状态" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "继续" })).not.toBeInTheDocument();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "核对" })));
+    expect(refresh).toHaveBeenCalledOnce();
     expect(managedAction).not.toHaveBeenCalled();
 
     view.rerender(
@@ -316,7 +318,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(runSessionAction).not.toHaveBeenCalled();
     expect(screen.queryByText("结果未确认")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "核对" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "核对" })).toBeEnabled();
   });
 
   it("shows no queue action while automatic reconciliation is required", () => {
@@ -350,7 +352,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
 
   it.each([
     ["usage-limit", "等待额度恢复", undefined],
-    ["authorization-changed", "需要重新授权", "重新授权"],
+    ["authorization-changed", "需要重新授权", "重新核验授权"],
     ["scheduled-input-unconfirmed", "需要核对未确认操作", "核对"],
     ["control-outcome-unconfirmed", "需要核对未确认操作", "核对"],
   ] as const)("shows an honest %s pause without ordinary resume", (reason, label, action) => {
@@ -934,7 +936,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     const runSessionAction = vi.fn(async () => ({ resumed: true }));
     const schedule = {
       paused: true,
-      reason: "scheduled-outcome-unknown",
+      reason: "user-paused",
       revision: 3,
     };
 
@@ -971,6 +973,7 @@ describe("SessionUnavailableSlot (Slot B)", () => {
     { reason: "usage-limit", scheduled: true, requiresReconcile: true },
     { reason: "scheduled-outcome-unknown", scheduled: true, requiresReconcile: true },
     { reason: "scheduled-outcome-unknown", scheduled: true, requiresReconcile: false },
+    { reason: "user-paused", scheduled: true, requiresReconcile: false },
     { reason: "usage-limit", scheduled: false, requiresReconcile: false },
   ])(
     "shows queue recovery when needed during a quota wait ($reason, $scheduled, $requiresReconcile)",
@@ -1010,13 +1013,12 @@ describe("SessionUnavailableSlot (Slot B)", () => {
           refresh={async () => undefined}
         />,
       );
-      if (reason === "usage-limit") {
-        expect(screen.getByText(/等待额度恢复/)).toBeVisible();
+      if (reason !== "user-paused") {
+        const label =
+          reason === "usage-limit" && !requiresReconcile ? /等待额度恢复/ : "需要核对未确认操作";
+        expect(screen.getByText(label)).toBeVisible();
         expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
-        return;
-      }
-      if (requiresReconcile) {
-        expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
+        expect(runSessionAction).not.toHaveBeenCalled();
         return;
       }
       expect(screen.getByText("会话队列已暂停")).toBeVisible();

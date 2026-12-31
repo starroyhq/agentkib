@@ -58,16 +58,14 @@ export function SessionHeaderSchedulingStatus({
   orchestration,
   recheckQuota,
 }: SchedulingStatusProps) {
-  const delegation = orchestration?.role === "lead" && orchestration.paused ? orchestration : null;
+  const lead = orchestration?.role === "lead" ? orchestration : undefined;
+  const delegation = lead?.paused ? lead : undefined;
   const quotaDelegation = delegation?.reason === "usage-limit";
   const quotaQueue = schedule?.paused === true && schedule.reason === "usage-limit";
   const continueAt = usageLimitContinueAt(live?.usageLimit);
-  // A quota hold with an armed continuation can coexist with a separately stopped queue.
-  const independentResume = schedule?.workerQueueRequiresResume === true && continueAt !== null;
-  const queuePaused =
-    schedule?.paused === true &&
-    schedule.reason !== "released" &&
-    (!quotaQueue || independentResume);
+  const queuePaused = schedule?.paused === true && schedule.reason !== "released";
+  const workerDispatchPaused =
+    orchestration?.role === "worker" && schedule?.workerQueueRequiresResume === true;
   const mayContinue =
     (!schedule?.paused || (quotaQueue && !schedule.requiresReconcile)) &&
     (!delegation || quotaDelegation);
@@ -95,7 +93,7 @@ export function SessionHeaderSchedulingStatus({
     arm(deadline);
     return () => clearTimeout(timer);
   }, [deadline, sessionId]);
-  const delegationLabel = sessionAgentCopy[locale].projectAgentDelegationPaused;
+  const copy = sessionAgentCopy[locale];
   const turnLabel = sessionTurnStatusLabel(locale, live, { mayContinue });
   const quotaDuringTurn = live?.status !== "idle" && hasUsageLimitHold(live?.usageLimit);
   // The host can still require a resume when the expired reservation left no queued work.
@@ -109,7 +107,18 @@ export function SessionHeaderSchedulingStatus({
     (quotaDelegation || quotaQueue || quotaDuringTurn || staleQuotaHold
       ? composerTerm(locale, "usageLimited")
       : null);
-  const label = quotaDelegation ? `${delegationLabel} · ${quotaLabel}` : quotaLabel;
+  const delegationLabel = quotaDelegation
+    ? `${copy.projectAgentDelegationPaused} · ${quotaLabel}`
+    : copy.projectAgentDelegationPaused;
+  const queueLabel =
+    quotaQueue && !quotaDelegation
+      ? `${copy.sessionQueuePaused} · ${quotaLabel}`
+      : copy.sessionQueuePaused;
+  const reportsLabel = lead?.reportsUnavailable
+    ? copy.reportsUnavailable
+    : lead?.reports !== undefined && lead.reports > 0
+      ? copy.pendingReports(lead.reports)
+      : undefined;
   const style = "min-w-0 truncate text-xs text-muted-foreground";
   return (
     <>
@@ -118,24 +127,29 @@ export function SessionHeaderSchedulingStatus({
           {turnLabel}
         </span>
       )}
-      {label && (
+      {!quotaQueue && !quotaDelegation && quotaLabel && (
         <span role="status" className={style}>
-          {label}
+          {quotaLabel}
         </span>
       )}
       {queuePaused && (
         <span role="status" className={style}>
-          {sessionAgentCopy[locale].sessionQueuePaused}
+          {queueLabel}
         </span>
       )}
-      {delegation && !quotaDelegation && (
+      {delegation && (
         <span role="status" className={style}>
           {delegationLabel}
         </span>
       )}
-      {delegation?.reports && delegation.reports > 0 && (
+      {workerDispatchPaused && (
         <span role="status" className={style}>
-          {sessionAgentCopy[locale].pendingReports(delegation.reports)}
+          {copy.workerDispatchPaused}
+        </span>
+      )}
+      {reportsLabel && (
+        <span role="status" className={style}>
+          {reportsLabel}
         </span>
       )}
     </>

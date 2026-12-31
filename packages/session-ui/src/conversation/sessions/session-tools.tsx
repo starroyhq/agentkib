@@ -54,13 +54,20 @@ import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import { nativeAppControlsSession } from "../../agents/codex/settings-ownership";
 import { composerSettingsStatus } from "./composer-layout-copy";
-import { OperationDisclosure, OperationGroup, OperationRow } from "./operation-layout";
+import {
+  OperationCopy,
+  OperationDisclosure,
+  OperationGroup,
+  OperationRow,
+} from "./operation-layout";
+import { sessionQueueRecoveryCopy } from "./session-unavailable-slot";
 import { blockedWhileCompacting } from "./session-activity";
 import {
   latestSessionSchedule,
   sessionStopPausesQueue,
   nextInlineQueueReadVersion,
 } from "./inline-queue-state";
+import { canResumeManualPause, queuePauseReason, queueResumeRefusal } from "./queue-pause-recovery";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { archiveQueueCopy } from "./archive-queue-copy";
 import {
@@ -113,6 +120,9 @@ type SessionToolsSession = {
   access?: Access | null;
   live?: Live;
   refresh(manual: boolean): Promise<unknown>;
+  notice?: string;
+  noticeSource?: string;
+  noticeReason?: string;
   settingsNotice?: {
     status: "writing" | "uncertain" | "notDispatched";
     reason?: string;
@@ -472,12 +482,18 @@ export function SessionTools({
       : undefined;
   const activeModelSettings = activeSettingsEvidence(live, capabilities, observedSettings);
   const effectiveOperation = operation || archiveSubmitting;
+  const schedule = latestSessionSchedule(selected, live, capabilities);
+  const resumeRefusal =
+    session.notice === "notDispatched" && session.noticeSource === "queue-resume"
+      ? queueResumeRefusal(session.noticeReason)
+      : undefined;
   function enabled(action: SessionAction, fields?: ActionFields) {
     return !!(
       access?.experimentalEnabled &&
       !busy &&
       !effectiveOperation &&
       !session.blocksOutcome?.(action) &&
+      (action !== "queue-resume" || canResumeManualPause(schedule)) &&
       (action === "settings"
         ? !turnActive ||
           (fields
@@ -636,14 +652,17 @@ export function SessionTools({
     }
     return loadQueueRef.current ? loadQueueRef.current() : Promise.resolve({ status: "failed" });
   };
-  const queuePaused = queue?.requiresResume === true || queue?.paused === true;
-  const schedule = latestSessionSchedule(selected, live, capabilities);
-  const honestPause =
-    schedule?.paused === true &&
-    (schedule.reason === "usage-limit" ||
-      schedule.reason === "authorization-changed" ||
-      schedule.reason === "control-outcome-unconfirmed" ||
-      schedule.reason === "scheduled-input-unconfirmed");
+  const queuePaused =
+    schedule?.paused === true || queue?.requiresResume === true || queue?.paused === true;
+  const pauseReason = queuePauseReason(schedule, queuePaused);
+  const recoveryReason = resumeRefusal ?? (pauseReason === "manual" ? undefined : pauseReason);
+  const queueRecovery =
+    recoveryReason &&
+    sessionQueueRecoveryCopy(
+      locale,
+      recoveryReason,
+      live?.sessionId === selected ? live : undefined,
+    );
   const queuePauseAction = queuePaused ? "resume" : "pause";
   // A follower write requires a fresh privileged settings read from the current owner.
   const followerModelReadOnly = nativeAppControlsSession(live, selected);
@@ -875,10 +894,10 @@ export function SessionTools({
                       role="status"
                       className="rounded-full bg-muted px-2 py-1 text-xs text-muted-foreground"
                     >
-                      {agentCopy.workerDispatchPaused}
+                      {agentCopy.sessionQueuePaused}
                     </span>
                   )}
-                  {!honestPause &&
+                  {(!queuePaused || canResumeManualPause(schedule)) &&
                     !queueReleased &&
                     !stopPausesQueue &&
                     actionButton(
@@ -892,6 +911,29 @@ export function SessionTools({
                           : !queuePaused && activeQueueItems.length > 0),
                       "sm",
                     )}
+                </OperationRow>
+              )}
+              {queueRecovery && !queueBlocked && !queueReleased && (
+                <OperationRow className="flex-wrap gap-2">
+                  <OperationCopy title={queueRecovery.label}>{queueRecovery.hint}</OperationCopy>
+                  {queueRecovery.check && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!online || busy || operation}
+                      onClick={async () => {
+                        setOperation(true);
+                        try {
+                          await refresh(true);
+                          await refreshDialogQueueReadOnly();
+                        } finally {
+                          setOperation(false);
+                        }
+                      }}
+                    >
+                      {queueRecovery.check}
+                    </Button>
+                  )}
                 </OperationRow>
               )}
               {queueError && (

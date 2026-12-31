@@ -1,5 +1,8 @@
 import type { ControlEvidenceCheck } from "./session-send-admission";
-import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
+import {
+  publishSessionInvalidation,
+  subscribeSessionInvalidation,
+} from "@agentkib/conversation-state";
 import { nextQueueObservationOrder } from "./queue-read-order";
 import type { SessionQueue } from "@agentkib/web-client";
 import { sessionMessageLimit } from "@agentkib/web-client";
@@ -85,11 +88,9 @@ import {
 } from "../../agents/claude-code/session-reconcile";
 import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
-import {
-  quotaDelegationResumeUnavailable,
-  resolveSessionProvider,
-  providerHandlesQuotaRecovery,
-} from "../../session-provider";
+import { resolveSessionProvider } from "../../session-provider";
+import { canResumeManualPause } from "./queue-pause-recovery";
+import { projectAgentCopy } from "../../project-agent-copy";
 import type { SessionTranscriptProps } from "../../session-transcript";
 import { WorkerDisplayNameProvider, type WorkerDisplaySession } from "../../worker-display-name";
 import type { MessageReceiptPhase } from "../../message-actions";
@@ -491,13 +492,18 @@ function SessionReaderContent({
     probeQueue?.readBindingRefusals,
   );
   const [queueEpoch, setQueueEpoch] = useState(0);
+  const [inlineQueueSnapshot, setInlineQueueSnapshot] = useState<InlineQueueSnapshot>();
+  const p31 = sessionStopPausesQueue(session.capabilities, selected);
+  const composerSurface = access ? sessionComposerSurface(current, access) : "history";
+  const inlineReadsQueue = p31 && composerSurface === "managed";
   const queueProbeKey =
     online &&
     !queueBlocked &&
     access?.status === "approved" &&
     access?.device?.advancedControl &&
     queueAgent &&
-    (probeAcceptedQueue || showsPausedSessionQueue(queueSchedule, selectedLive))
+    (probeAcceptedQueue ||
+      (!inlineReadsQueue && showsPausedSessionQueue(queueSchedule, selectedLive)))
       ? JSON.stringify([queueSchedule?.revision, probeAcceptedQueue, queueEpoch])
       : undefined;
   const queueProbe = useMemo(
@@ -516,7 +522,6 @@ function SessionReaderContent({
     error?: boolean;
   }>();
   const [inlineQueueRecovery, setInlineQueueRecovery] = useState<string>();
-  const [inlineQueueSnapshot, setInlineQueueSnapshot] = useState<InlineQueueSnapshot>();
   const [compactionSubmitReport, setCompactionSubmitReport] =
     useState<CompactionComposerSubmitReport>();
   const reportCompactionSubmit = useCallback((next: CompactionComposerSubmitReport | undefined) => {
@@ -551,7 +556,6 @@ function SessionReaderContent({
   }, [client, selected, probingQueue, queueScope, queueGeneration]);
   const currentQueueEvidence =
     queueProbe && queueEvidence?.probe === queueProbe ? queueEvidence : undefined;
-  const p31 = sessionStopPausesQueue(session.capabilities, selected);
   useLayoutEffect(() => {
     if (!queueProbe || !queueAgent || !queueScope.readCurrent(queueGeneration)) return;
     const abort = (activeQueueProbe.current = new AbortController());
@@ -702,10 +706,9 @@ function SessionReaderContent({
   );
   if (!access || !selected) return null;
   const orchestration = current?.id === selected ? current.orchestration : undefined;
-  const hideDelegationResume =
-    online &&
-    orchestration?.role === "lead" &&
-    quotaDelegationResumeUnavailable(orchestration, providerHandlesQuotaRecovery(selectedLive));
+  const leadPause =
+    orchestration?.role === "lead" && orchestration.paused ? orchestration : undefined;
+  const hideDelegationResume = !canResumeManualPause(leadPause);
   // The host also checks all delegation workspaces and the Lead's approval scope.
   const device = access.device;
   const mayResumeDelegation =
@@ -716,7 +719,7 @@ function SessionReaderContent({
   const delegationClient = projectAgentClient ?? client;
   const resumeDelegation = () => {
     const target = selected;
-    if (delegationStates[target]?.busy) return;
+    if (!mayResumeDelegation || delegationStates[target]?.busy) return;
     const update = (next: { busy: boolean; failure?: string }) =>
       setDelegationStates((states) => ({ ...states, [target]: next }));
     update({ busy: true });
@@ -735,7 +738,6 @@ function SessionReaderContent({
   );
   const delegationPaused =
     sessionProvider?.projectAgent?.lead === true && isDelegationPaused(current);
-  const composerSurface = sessionComposerSurface(current, access);
   const sendOutcomes = session.selectedOutcomes?.filter(
     (outcome) => outcome.sessionId === selected && isSessionInputControl(outcome.kind),
   );
@@ -950,7 +952,7 @@ function SessionReaderContent({
           ? t.notDispatched
           : undefined;
   const retryNotDispatched =
-    slotNotDispatched && slotNotDispatchedIsQueueResume && inlineQueueOwnsRecovery
+    slotNotDispatched && slotNotDispatchedIsQueueResume
       ? undefined
       : slotNotDispatched && session.canRetryNotDispatchedAction && session.retryNotDispatchedAction
         ? async () => {
@@ -1015,6 +1017,11 @@ function SessionReaderContent({
       notice={notice}
       noticeReason={noticeReason}
       actionUnavailableReason={session.actionUnavailableReason}
+      queueResumeFeedback={
+        slotNotDispatchedIsQueueResume && (notice === "accepted" || notice === "notDispatched")
+          ? notice
+          : undefined
+      }
       notDispatchedText={slotNotDispatchedText}
       notDispatchedActionKind={
         slotNotDispatchedIsQueueResume
@@ -1036,6 +1043,10 @@ function SessionReaderContent({
           : session.forkContinuation
       }
       refresh={() => session.refresh(true, true)}
+      recheckQueue={async () => {
+        await session.refresh(true, true);
+        publishSessionInvalidation(client, selected, ["queue"]);
+      }}
       runSessionAction={session.runSessionAction}
     />
   );
@@ -1171,7 +1182,10 @@ function SessionReaderContent({
                   onResume: mayResumeDelegation ? resumeDelegation : undefined,
                   hideResume: hideDelegationResume,
                   busy: delegationState.busy,
-                  failure: hideDelegationResume ? undefined : delegationState.failure,
+                  detail:
+                    (leadPause?.reason && hideDelegationResume
+                      ? projectAgentCopy(locale).paused[leadPause.reason]
+                      : undefined) || delegationState.failure,
                 }}
               />
             ) : undefined

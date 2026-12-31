@@ -37,6 +37,7 @@ import {
   sessionActionConnectionReady,
   dispatchSessionAction,
   clearNoticeOnHealthyRefresh,
+  sessionActionRefusalReason,
   describeSettingsWrite,
   closeSettingsWriteFeedback,
   settleSettingsWriteAfterLeaving,
@@ -2521,7 +2522,7 @@ export function useSessionController<Words extends ControllerWords>(
         error instanceof ApiError && error.controlOutcome === "not-dispatched" ? error : undefined;
       if (refusal) finishPending();
       if (queueAppend ? stillCurrent() : generation.current === g) {
-        const reason = refusal && sessionControlRefusalReason(sessionAgent, refusal.code);
+        const reason = sessionActionRefusalReason(action, sessionAgent, refusal);
         retryAction.sync(!onArchiveOutcome && !!refusal, retryEntry, draftItems);
         if (!onArchiveOutcome) setNotice(refusal ? "notDispatched" : "uncertain", reason, action);
         setControlReady(false);

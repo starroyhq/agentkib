@@ -69,11 +69,3 @@ export function resolveSessionProvider(
     projectAgent,
   };
 }
-
-/** Devin quota recovery requires quota evidence or a personal send, even on older hosts. */
-export function quotaDelegationResumeUnavailable(
-  pause: { paused: boolean; reason?: string | null } | null | undefined,
-  handledByProvider: boolean,
-): boolean {
-  return handledByProvider && pause?.paused === true && pause.reason === "usage-limit";
-}

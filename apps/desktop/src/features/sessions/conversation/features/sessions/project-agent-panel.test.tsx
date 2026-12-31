@@ -77,7 +77,6 @@ function DesktopPanel({
   locale = "en-US",
   sessions,
   providerDisabled,
-  providerHandlesQuota,
   compactDrawerMode,
   recoveryAccess,
   platformComponents,
@@ -85,7 +84,6 @@ function DesktopPanel({
   locale?: string;
   sessions?: { id: string; agent: string }[];
   providerDisabled?: boolean;
-  providerHandlesQuota?: boolean;
   compactDrawerMode?: boolean;
   recoveryAccess?: Access;
   platformComponents?: Partial<typeof components>;
@@ -110,7 +108,6 @@ function DesktopPanel({
         workerRecheckAccess={recoveryAccess}
         device={recoveryAccess?.device}
         providerDisabled={providerDisabled}
-        providerHandlesQuota={providerHandlesQuota}
         compactDrawerMode={compactDrawerMode}
         sessions={sessions}
       />
@@ -435,13 +432,21 @@ it("keeps the host notice visible without a countdown when the overview has no h
   expect(screen.getByText("Current notice").parentElement).toHaveTextContent(/^Current notice$/);
 });
 
-it.each([false, true])(
-  "shows Devin quota but no manual delegation resume in the desktop panel (compact: %s)",
-  async (compactDrawerMode) => {
-    request.mockResolvedValue(agent({ paused: true, reason: "usage-limit", recovering: true }));
-    render(<DesktopPanel providerHandlesQuota compactDrawerMode={compactDrawerMode} />);
-    expect(await screen.findByText(/usage limit/i)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+it.each([
+  [false, "usage-limit", /usage limit/i],
+  [true, "usage-limit", /usage limit/i],
+  [false, "authorization-changed", /device’s access changed/i],
+  [true, "authorization-changed", /device’s access changed/i],
+] as const)(
+  "shows %s compact panel restrictions for %s without ordinary resume",
+  async (compactDrawerMode, reason, label) => {
+    request.mockResolvedValue(agent({ paused: true, reason }));
+    render(<DesktopPanel compactDrawerMode={compactDrawerMode} />);
+    expect(await screen.findByText(label)).toBeVisible();
+    const resume = screen.queryByRole("button", { name: "Resume delegation" });
+    if (resume) fireEvent.click(resume);
+    expect(resume).toBeNull();
+    expect(request.mock.calls.map(([body]) => body.operation)).not.toContain("lead-resume");
   },
 );
 
@@ -865,6 +870,7 @@ it.each([-3_600_000, 3_600_000])(
       const status = (hostNow: number, paused: boolean) => ({
         ...agent({
           paused,
+          reason: paused ? "user-paused" : null,
           workers: [
             {
               sessionId: "waiting",
@@ -1627,16 +1633,12 @@ describe("Project Agent panel on desktop", () => {
       fireEvent.click(row);
       expect(choose).toHaveBeenCalledWith("codex-1");
 
-      request.mockResolvedValueOnce(agent({ paused: true, reason: "auto-turn-limit" }));
+      request.mockResolvedValueOnce(agent({ paused: true, reason: "user-paused" }));
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Pause delegation" }));
       });
       expect(request).toHaveBeenLastCalledWith({ operation: "lead-pause", sessionId: "lead-1" });
-      expect(
-        screen.getByText(
-          "Delegation paused at the limit of automatic turns. Send this session a message to go on.",
-        ),
-      ).toBeInTheDocument();
+      expect(screen.getByText("Delegation is paused.")).toBeInTheDocument();
       request.mockResolvedValueOnce(agent());
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
@@ -2242,10 +2244,8 @@ describe("Project Agent panel on Web", () => {
     async (reason) => {
       projectAgent.mockResolvedValueOnce(agent({ paused: true, recovering: true, reason }));
       render(<WebPanel device={full} />);
-      const resume = await screen.findByRole("button", { name: "Resume delegation" });
-      expect(resume).toBeDisabled();
-      expect(resume).toHaveAttribute("aria-busy", "true");
-      fireEvent.click(resume);
+      await screen.findByText("0 workers · Delegation paused");
+      expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
       expect(manageProjectAgent).not.toHaveBeenCalled();
       expect(screen.queryByText("Resuming delegation…")).not.toBeInTheDocument();
       expect(screen.queryByText(/desktop session directory/)).not.toBeInTheDocument();

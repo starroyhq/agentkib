@@ -1,3 +1,4 @@
+import { isQueueResumeRefusal } from "./conversation/sessions/queue-pause-recovery";
 import { sessionDegradationMemory } from "./conversation/sessions/session-control-notice";
 import { useEffect, useRef } from "react";
 import {
@@ -31,6 +32,19 @@ import {
   matchesSourceSessionInputReceipt,
 } from "./session-continuation-drafts";
 import { canDeleteLockedQueue, sessionQueuePanel } from "./agents/session-queue";
+
+export function sessionActionRefusalReason(
+  action: SessionAction,
+  agent?: string,
+  refusal?: ApiError,
+) {
+  if (action === "queue-resume" && refusal) {
+    const { reason, code } = refusal;
+    if (reason && isQueueResumeRefusal(reason)) return reason;
+    if (isQueueResumeRefusal(code)) return code;
+  }
+  return sessionControlRefusalReason(agent, refusal?.code);
+}
 
 export function useTerminalFormInvalidation(
   live: Live | undefined,

@@ -172,6 +172,41 @@ describe("session header status", () => {
     expect(screen.getByText("3 Worker reports waiting for delivery")).toBeVisible();
   });
 
+  it("requires Worker scope evidence for a dispatch pause", () => {
+    const schedule = { paused: true, reason: "user-paused", revision: 2 };
+    const view = render(
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        schedule={{ ...schedule, workerQueueRequiresResume: true }}
+      />,
+    );
+    expect(screen.getByText("Session queue paused")).toBeVisible();
+    expect(screen.queryByText("Worker dispatch paused")).toBeNull();
+    view.rerender(
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        orchestration={{ role: "worker", leadId: "lead", name: "Test Worker" }}
+        schedule={schedule}
+      />,
+    );
+    expect(screen.queryByText("Worker dispatch paused")).toBeNull();
+    view.rerender(
+      <SessionHeaderStatus
+        locale={locale}
+        status={ready}
+        reconnecting={false}
+        orchestration={{ role: "worker", leadId: "lead", name: "Test Worker" }}
+        schedule={{ ...schedule, workerQueueRequiresResume: true }}
+      />,
+    );
+    expect(screen.getByText("Worker dispatch paused")).toBeVisible();
+    expect(screen.getByText("Session queue paused")).toBeVisible();
+  });
+
   it("keeps a known quota hold visible during a personal attempt with both manual pauses", () => {
     render(
       <SessionHeaderStatus
@@ -188,7 +223,7 @@ describe("session header status", () => {
     expect(screen.getByText("Project Agent delegation paused")).toBeVisible();
   });
 
-  it("shows quota-only delegation and queue holds as one related state", () => {
+  it("separates quota-held delegation from the quota-held session queue", () => {
     render(
       <SessionHeaderStatus
         locale={locale}
@@ -204,10 +239,8 @@ describe("session header status", () => {
         live={{ status: "idle", usageLimit: limit }}
       />,
     );
-    expect(screen.getByRole("status")).toHaveTextContent(
-      /^Project Agent delegation paused · Quota exhausted$/,
-    );
-    expect(screen.queryByText("Session queue paused")).not.toBeInTheDocument();
+    expect(screen.getByText("Project Agent delegation paused · Quota exhausted")).toBeVisible();
+    expect(screen.getByText("Session queue paused")).toBeVisible();
   });
 
   it("keeps a stale reservation visible only with evidence that its quota is still held", () => {
@@ -290,8 +323,7 @@ describe("session header status", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Waiting for quota");
     expect(screen.queryByText("Session queue paused")).not.toBeInTheDocument();
     view.rerender(header(true));
-    expect(screen.getByText(/Waiting for quota/)).toBeVisible();
-    expect(screen.getByText("Session queue paused")).toBeVisible();
+    expect(screen.getByText(/^Session queue paused · Waiting for quota/)).toBeVisible();
     view.rerender(header(false));
     expect(screen.queryByText("Session queue paused")).not.toBeInTheDocument();
   });

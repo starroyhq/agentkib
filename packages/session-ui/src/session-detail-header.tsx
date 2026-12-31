@@ -13,7 +13,8 @@ export type SessionDelegationResume = {
   /** Omits recovery when the current pause has no manual resume action. */
   hideResume?: boolean;
   busy: boolean;
-  /** The host's refusal, as a short phrase. */
+  /** The pause reason or the host’s refusal. */
+  detail?: string;
   failure?: string;
 };
 
@@ -39,7 +40,7 @@ export function DelegationPausedSlot({
       tone="amber"
       className="mx-auto w-full max-w-3xl"
       label={catalogCopy[locale].delegationPaused}
-      scope={delegation.failure}
+      scope={delegation.failure || delegation.detail}
       actions={
         delegation.hideResume
           ? undefined

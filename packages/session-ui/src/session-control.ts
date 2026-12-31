@@ -1,3 +1,4 @@
+import type { QueueResumeRefusalCode } from "./conversation/sessions/queue-pause-recovery";
 import type { ControlEvidenceCheck } from "./conversation/sessions/session-send-admission";
 import type { SessionStopAdmission } from "./conversation/sessions/session-send-admission";
 import { useEffect, useMemo, useState, type RefObject } from "react";
@@ -166,6 +167,7 @@ type DevinRefusal =
   | "attachments-unsupported";
 
 export type NotDispatchedReason =
+  | QueueResumeRefusalCode
   | DegradedWriteRefusal
   | CodexSettingsRecoveryReason
   | ClaudeCommandRefusal

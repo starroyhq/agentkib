@@ -42,10 +42,8 @@ import {
   useProjectAgentRecoveryOrder,
 } from "../../project-agent-worker-recovery";
 import { useSessionPlatform } from "../../session-platform";
-import {
-  quotaDelegationResumeUnavailable,
-  sessionProviderControlsDisabled,
-} from "../../session-provider";
+import { sessionProviderControlsDisabled } from "../../session-provider";
+import { canResumeManualPause } from "./queue-pause-recovery";
 import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
 import { UserTodoList } from "../../user-todo/user-todo-section";
@@ -277,7 +275,6 @@ export function ProjectAgentPanel({
   formatCatalogTime,
   client,
   device,
-  providerHandlesQuota = false,
   providerDisabled = false,
   allowWorkerRecheck = false,
   workerRecheckAccess,
@@ -299,7 +296,6 @@ export function ProjectAgentPanel({
   formatCatalogTime(value: string): string;
   client: ProjectAgentPanelClient;
   device?: Access["device"];
-  providerHandlesQuota?: boolean;
   providerDisabled?: boolean;
   allowWorkerRecheck?: boolean;
   workerRecheckAccess?: Pick<Access, "bootId" | "status" | "disabledSessionProviders">;
@@ -491,7 +487,7 @@ export function ProjectAgentPanel({
 
   /** Resolves to whether the host did it; a refusal stays on screen with its reason. */
   async function run(params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean> {
-    if (!selected) return false;
+    if (!selected || (params.operation === "resume" && !manualResume)) return false;
     const revision = issue();
     setBusyOperation(params.operation);
     setFailure(null);
@@ -574,8 +570,7 @@ export function ProjectAgentPanel({
   const mayApprove = desktop || !!device?.approve;
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
-  const quotaResumeUnavailable =
-    agent?.sessionId === selected && quotaDelegationResumeUnavailable(agent, providerHandlesQuota);
+  const manualResume = agent?.sessionId === selected && canResumeManualPause(agent);
   const supportsRoleEditing =
     !!agent &&
     (agent.roleChanges !== undefined || agent.workers.some((worker) => worker.role !== undefined));
@@ -597,7 +592,7 @@ export function ProjectAgentPanel({
   const renderFailure = (currentFailure: ProjectAgentFailure | null) => {
     if (!currentFailure) return null;
     const resumeHandler =
-      !releaseOnly && !quotaResumeUnavailable && agent?.paused && mayTakeOver
+      !releaseOnly && manualResume && mayTakeOver
         ? () => void run({ operation: "resume" })
         : undefined;
     return (
@@ -845,7 +840,7 @@ export function ProjectAgentPanel({
   ];
   const recovering = agent.paused && agent.recovering === true;
   const mayToggle = agent.paused
-    ? mayTakeOver && !quotaResumeUnavailable
+    ? mayTakeOver && manualResume
     : desktop || (full && !!device?.send);
   const mayStop = desktop || (full && !!device?.send);
   if (compactDrawerMode) {
@@ -863,7 +858,6 @@ export function ProjectAgentPanel({
         formatCatalogTime={formatCatalogTime}
         busy={busy}
         resumeBusy={resumeBusy}
-        quotaResumeUnavailable={quotaResumeUnavailable}
         showResumeSpinner={showResumeSpinner}
         providerDisabled={providerDisabled}
         mayToggle={mayToggle}
@@ -1003,7 +997,7 @@ export function ProjectAgentPanel({
             }
           >
             <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
-            {agent.paused && (!recovering || quotaResumeUnavailable) ? (
+            {agent.paused && (!recovering || agent.reason === "usage-limit") ? (
               <p className="text-amber-800 dark:text-amber-300">
                 {text.paused[agent.reason ?? "user-paused"] ?? text.paused["user-paused"]}
               </p>
@@ -1012,7 +1006,9 @@ export function ProjectAgentPanel({
                 {summarySubtitleParts.join(" · ")}
               </p>
             ) : null}
-            {!agent.paused && !recovering && !agent.workers.length && <p>{text.none}</p>}
+            {!agent.paused &&
+              (!recovering || agent.reason === "usage-limit") &&
+              !agent.workers.length && <p>{text.none}</p>}
           </OperationCopy>
           {mayToggle && (
             <Button

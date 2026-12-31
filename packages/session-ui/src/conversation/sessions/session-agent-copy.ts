@@ -17,6 +17,7 @@ export const sessionAgentCopy: Record<
     queueRecovery: string;
     queueItemUnconfirmed: string;
     pendingReports: (count: number) => string;
+    reportsUnavailable: string;
   }
 > = {
   "zh-CN": {
@@ -33,6 +34,7 @@ export const sessionAgentCopy: Record<
     queueRecovery: "排队已暂停",
     queueItemUnconfirmed: "结果未确认",
     pendingReports: (count) => `待送达 Worker 汇报 ${count} 条`,
+    reportsUnavailable: "待送达 Worker 汇报数暂不可核实",
   },
   "zh-Hant": {
     permission: "工具權限",
@@ -48,6 +50,7 @@ export const sessionAgentCopy: Record<
     queueRecovery: "佇列已暫停",
     queueItemUnconfirmed: "結果未確認",
     pendingReports: (count) => `待送達 Worker 回報 ${count} 則`,
+    reportsUnavailable: "待送達 Worker 回報數暫時無法核實",
   },
   "en-US": {
     permission: "Tool permissions",
@@ -63,6 +66,7 @@ export const sessionAgentCopy: Record<
     queueRecovery: "Queue paused",
     queueItemUnconfirmed: "Outcome unconfirmed",
     pendingReports: (count) => `${count} Worker reports waiting for delivery`,
+    reportsUnavailable: "Pending Worker report count unavailable",
   },
   "ja-JP": {
     permission: "ツール権限",
@@ -78,5 +82,6 @@ export const sessionAgentCopy: Record<
     queueRecovery: "キュー一時停止",
     queueItemUnconfirmed: "結果未確認",
     pendingReports: (count) => `送達待ちの Worker 報告 ${count} 件`,
+    reportsUnavailable: "送達待ちの Worker 報告件数を確認できません",
   },
 };

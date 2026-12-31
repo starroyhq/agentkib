@@ -1,0 +1,431 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { useEffect } from "react";
+import {
+  decodeApiError,
+  WebClient,
+  type ConversationClientBridge,
+  type ConversationSessionSummary,
+  type Live,
+  type SessionCapabilities,
+} from "@agentkib/web-client";
+import { CodexHostQueue } from "../../../../../packages/backend/src/agents/codex/codex-host-queue";
+import { LeadReportUsageLimit } from "../../../../../packages/backend/src/message-lead-reports";
+import { projectCatalogRoles } from "../../../../../packages/backend/src/orchestration-notifications";
+import { OrchestrationService } from "../../../../../packages/backend/src/orchestration-service";
+import { render } from "@/features/conversation/web-reader-test-utils";
+import { SessionProvider, useSession } from "@/features/conversation/web-session-context";
+import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
+import { SessionWorkspace } from "./session-workspace";
+
+vi.mock("@tanstack/react-router", () => ({
+  useLocation: ({ select }: { select: (location: { pathname: string }) => unknown }) =>
+    select({ pathname: "/sessions/session" }),
+  useRouter: () => ({ state: { location: { pathname: "/sessions/session" } } }),
+  useNavigate: () => () => undefined,
+  Outlet: () => <SessionReader />,
+}));
+vi.mock("@/features/conversation/features/catalog/session-catalog", () => ({
+  SessionCatalog: () => null,
+}));
+vi.mock("@/features/conversation/features/history/web-history-search", () => ({
+  WebHistorySearchTrigger: () => null,
+  WebHistorySearchControls: () => null,
+}));
+
+afterEach(() => {
+  cleanup();
+  sessionStorage.clear();
+  vi.restoreAllMocks();
+});
+
+const id = "session";
+const workspaceId = "workspace";
+const deviceId = "paired-browser";
+const runtimeBootId = "runtime";
+const owner = { sessionId: id, deviceId, workspaceId };
+const cursor = "test-cursor";
+
+function row(agent: ConversationSessionSummary["agent"]) {
+  return {
+    id,
+    title: "Queue test",
+    agent,
+    workspace_id: workspaceId,
+    availability: "readable",
+    archived: false,
+    sidechain: false,
+  } satisfies Partial<ConversationSessionSummary>;
+}
+
+function idle(executionMode: Live["executionMode"]): Live {
+  return {
+    sessionId: id,
+    workspaceId,
+    revision: 4,
+    status: "idle",
+    executionMode,
+    runtimeBootId,
+    sendEnabled: true,
+    stopEnabled: false,
+    approvals: [],
+    questions: [],
+  };
+}
+
+function Workspace() {
+  const { access, sessions, selected, choose, page } = useSession();
+  useEffect(() => {
+    if (access?.status === "approved" && sessions.length && !selected) void choose(id);
+  }, [access?.status, sessions.length, selected, choose]);
+  return page && selected ? <SessionWorkspace /> : null;
+}
+
+async function mountReader(
+  live: Live,
+  readSessions: () => unknown[],
+  endpoint: (path: string, input: unknown) => Promise<unknown>,
+  { send = true, capabilities }: { send?: boolean; capabilities?: SessionCapabilities } = {},
+) {
+  const writes = vi.fn<(operation: string, input: unknown) => void>();
+  const readBack = vi.fn<(path: string) => void>();
+  const request: ConversationClientBridge["request"] = async <T,>(path: string, body?: unknown) => {
+    const route = path.split("?")[0]!;
+    if (route === "live") readBack(route);
+    if (route === "managed/action" || (route === "managed/project-agent" && body))
+      writes(route, body);
+    const response =
+      route === "access"
+        ? {
+            status: "approved",
+            protocolVersion: 2,
+            csrfToken: "test",
+            bootId: runtimeBootId,
+            experimentalEnabled: true,
+            device: {
+              id: deviceId,
+              attachments: true,
+              files: true,
+              name: "Browser",
+              accessMode: send ? "full" : undefined,
+              send,
+              manage: send,
+              approve: send,
+              advancedControl: true,
+            },
+          }
+        : route === "catalog"
+          ? {
+              indexEnabled: true,
+              sessions: readSessions(),
+              workspaces: [{ id: workspaceId, name: "Project", path: "/project" }],
+            }
+          : route === "events"
+            ? {
+                events: [{ id: "history", kind: "agent-message", content: "Saved history" }],
+                warnings: [],
+              }
+            : route === "live"
+              ? live
+              : route.endsWith("capabilities")
+                ? (capabilities ?? { ...live, features: { send: { available: true } } })
+                : await endpoint(route, body);
+    return response as T;
+  };
+  const client = new WebClient(
+    undefined,
+    { type: "same-origin" },
+    {
+      request,
+      uploadAttachment: vi.fn(),
+      stream(sessionId, handlers) {
+        let closed = false;
+        queueMicrotask(() => {
+          if (closed) return;
+          handlers.open();
+          if (sessionId)
+            handlers.event(
+              "session-event",
+              JSON.stringify({
+                protocolVersion: 2,
+                subscriptionId: sessionId,
+                sessionId,
+                runtimeBootId,
+                epoch: "test",
+                seq: 0,
+                cursor,
+                type: "snapshot",
+                payload: { live },
+              }),
+            );
+          handlers.event("session-ready", JSON.stringify({ cursor }));
+        });
+        return () => {
+          closed = true;
+        };
+      },
+    },
+  );
+  render(
+    <SessionProvider client={client} embedded initialLocale="en-US">
+      <Workspace />
+    </SessionProvider>,
+  );
+  await screen.findByText("Saved history");
+  return { writes, readBack };
+}
+
+async function tempDirectory() {
+  const directory = await mkdtemp(join(tmpdir(), "queue-pause-ui-"));
+  onTestFinished(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+it.each([
+  ["manual", "1 Worker reports waiting for delivery"],
+  ["quota", "16 Worker reports waiting for delivery"],
+  ["authorization", "16 Worker reports waiting for delivery"],
+  ["partial", "Pending Worker report count unavailable"],
+  ["active", "1 Worker reports waiting for delivery"],
+  ["zero", "Project Agent delegation paused"],
+  ["turn", "Delegation paused at the limit of automatic turns."],
+] as const)(
+  "projects live Lead reports and %s recovery into the paired workspace",
+  async (mode, label) => {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const live = idle("claude-managed");
+    const workerIds = Array.from({ length: 16 }, (_, index) => `worker-${index}`);
+    const hasQuota = mode === "quota" || mode === "authorization" || mode === "partial";
+    let releaseReport!: (value: boolean) => void;
+    const delivery = new Promise<boolean>((resolve) => {
+      releaseReport = resolve;
+    });
+    const reports = vi.fn(() => {
+      if (hasQuota) throw new LeadReportUsageLimit("usage-limit", "user");
+      return delivery;
+    });
+    const service = new OrchestrationService(
+      await tempDirectory(),
+      runtimeBootId,
+      {
+        control: async () => ({ accepted: true }),
+        live: async () => ({ ...live }),
+        events: async () => [],
+        session: (key) => ({
+          agent: key === id ? "claude-code" : "codex",
+          workspaceId,
+          title: key,
+        }),
+        managed: async () => true,
+        workspaces: () => [{ id: workspaceId, name: "Project" }],
+      },
+      (key) => key === id,
+      reports,
+      () => {
+        if (mode === "partial") throw new Error("count unavailable");
+        return 0;
+      },
+    );
+    onTestFinished(async () => {
+      releaseReport(false);
+      await service.close();
+    });
+    service.designate({ ...owner, scope: { maxAutoTurns: mode === "turn" ? 2 : 25 } });
+    for (const worker of hasQuota ? workerIds : workerIds.slice(0, 1))
+      await service.assignWorkers({ ...owner, workers: [worker] });
+    if (mode === "manual" || mode === "zero") service.pause(id);
+    if (mode === "turn") service.pause(id, "auto-turn-limit");
+    if (mode !== "zero" && mode !== "turn")
+      await service.laneTurnEnded(
+        workerIds[0]!,
+        "first",
+        "completed",
+        20,
+        undefined,
+        "First report",
+      );
+    if (hasQuota) {
+      now += 61_000;
+      await service.catchUp();
+      expect(service.leadPauseReason(id)).toBe("usage-limit");
+      for (const worker of workerIds.slice(1))
+        await service.laneTurnEnded(worker, worker, "completed", 20, undefined, worker);
+      if (mode === "authorization") service.invalidateDevice(deviceId);
+    }
+    const catalog = () => projectCatalogRoles([row("claude-code")], service).sessions;
+    const { writes } = await mountReader(live, catalog, async (path, input) => {
+      if (path === "managed/project-agent" && input && "operation" in Object(input)) {
+        service.resume(id, deviceId);
+        return { lead: service.status(id), capable: true };
+      }
+      return { available: false, data: [] };
+    });
+    expect(await screen.findByText(label, { exact: mode !== "turn" })).toBeVisible();
+    if (mode === "zero") expect(screen.getByText(label).parentElement).toHaveTextContent(/paused$/);
+    if (mode === "partial")
+      expect(screen.queryByText("16 Worker reports waiting for delivery")).toBeNull();
+    const resume = screen.queryByRole("button", { name: "Resume delegation" });
+    if (mode === "manual") {
+      expect(resume).toBeEnabled();
+      await act(async () => fireEvent.click(resume!));
+      expect(writes).toHaveBeenCalledExactlyOnceWith("managed/project-agent", {
+        sessionId: id,
+        operation: "resume",
+      });
+      expect(service.status(id)?.paused).toBe(false);
+    } else if (mode !== "zero") {
+      if (resume) await act(async () => fireEvent.click(resume));
+      expect(writes).not.toHaveBeenCalled();
+      expect(resume).toBeNull();
+    }
+  },
+);
+
+it.each([
+  ["missing-manual", "Session queue paused · Reason unverified"],
+  ["missing-authorization", "Session queue paused · Reason unverified"],
+  ["operations", "Reason unverified"],
+  ["stale_state", "Session state changed. Read it again."],
+  ["authorization-changed", "Authorization required"],
+  ["control-outcome-unconfirmed", "Check the unconfirmed operation"],
+  ["session-busy", "Resume is blocked by the current turn"],
+  ["quota-observation", "Waiting for quota"],
+] as const)(
+  "uses real queued input evidence and handles %s in the paired reader",
+  async (result, label) => {
+    const live = idle("codex-managed");
+    const host = new CodexHostQueue(
+      await tempDirectory(),
+      runtimeBootId,
+      () => ({ agent: "codex", workspaceId, nativeId: "native", enabled: true }),
+      async () => ({ ...live }),
+      async () => {
+        throw new Error("A paused queued input must not dispatch");
+      },
+      () => undefined,
+      { reconcile: async () => ({ outcome: "not-dispatched" }) },
+      async () => ({ data: [], complete: true }),
+    );
+    const control = (operation: string, fields = {}) =>
+      host.control(
+        {
+          operation,
+          sessionId: id,
+          requestId: crypto.randomUUID(),
+          deviceId,
+          runtimeBootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          ...fields,
+        },
+        false,
+        () => undefined,
+      );
+    await control("queue-add", { text: "My pending text" });
+    const quota = result === "quota-observation";
+    if (!quota) await control("queue-pause");
+    expect(host.serial.list(id).reason ?? null).toBe(quota ? null : "user-paused");
+    const operations = result === "operations";
+    const missingReason = operations || result.startsWith("missing");
+    if (result === "missing-authorization") host.serial.invalidate(deviceId);
+    const stored = host.serial.list(id);
+    expect(stored.reason ?? null).toBe(
+      quota ? null : result === "missing-authorization" ? "authorization-changed" : "user-paused",
+    );
+    const persisted = stored.data.map(({ requestId }) => requestId);
+    const capabilities: SessionCapabilities = {
+      sessionId: id,
+      status: "idle",
+      executionMode: "codex-managed",
+      features: {
+        send: { available: !operations },
+        ...host.capabilityObservation(id, { ...live }, !operations),
+      },
+    };
+    const projectQueue = () =>
+      host
+        .readPlan(id, 100, undefined, () => quota)!
+        .list(async () => ({
+          kind: "owner-wait",
+          page: { data: [], complete: true, nextCursor: null },
+        }));
+    if (!missingReason) {
+      const projected = await projectQueue();
+      live.schedule = {
+        paused: "paused" in projected && projected.paused === true,
+        revision: 1,
+        reason: projected.reason ?? null,
+      };
+      capabilities.schedule = live.schedule;
+    }
+    const { writes, readBack } = await mountReader(
+      live,
+      () => [row("codex")],
+      async (path, payload) => {
+        if (path.endsWith("/queue")) {
+          const { reason: _reason, ...snapshot } = await projectQueue();
+          return snapshot;
+        }
+        if (
+          path === "managed/action" &&
+          (payload as { operation?: string })?.operation === "queue-resume"
+        )
+          throw decodeApiError(
+            409,
+            {
+              error: result === "stale_state" ? result : "request_failed",
+              reason: result,
+              controlOutcome: "not-dispatched",
+            },
+            path,
+          );
+        return { available: false, data: [] };
+      },
+      { capabilities, send: !operations },
+    );
+    if (operations) {
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Session actions" })),
+      );
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(await dialog.findByText("My pending text")).toBeVisible();
+      expect(dialog.getByText("Session queue paused")).toBeVisible();
+      expect(dialog.getByText(label)).toBeVisible();
+      expect(dialog.queryByText("Worker dispatch paused")).toBeNull();
+      expect(dialog.queryByRole("button", { name: /^(Resume|Resume queue)$/ })).toBeNull();
+      await act(async () => fireEvent.click(dialog.getByRole("button", { name: "Check" })));
+      expect(writes).not.toHaveBeenCalled();
+      expect(host.serial.list(id).data.map(({ requestId }) => requestId)).toEqual(persisted);
+      return;
+    }
+    const queue = await screen.findByRole("region", { name: "Queued messages" });
+    expect(within(queue).getByText("My pending text")).toBeVisible();
+    const cannotResume = missingReason || quota;
+    const resume = cannotResume
+      ? screen.queryByRole("button", { name: "Resume queue" })
+      : await screen.findByRole("button", { name: "Resume queue" });
+    if (resume) await act(async () => fireEvent.click(resume));
+    expect(await screen.findByText(label)).toBeVisible();
+    if (cannotResume) {
+      expect(resume).toBeNull();
+      expect(writes).not.toHaveBeenCalled();
+    } else {
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(writes.mock.calls[0]?.[1]).toMatchObject({ operation: "queue-resume", sessionId: id });
+    }
+    const checkName = result === "authorization-changed" ? "Recheck authorization" : "Check";
+    if (result === "session-busy" || quota) {
+      expect(screen.queryByRole("button", { name: checkName })).toBeNull();
+    } else {
+      const reads = readBack.mock.calls.length;
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: checkName })));
+      expect(readBack.mock.calls.length).toBeGreaterThan(reads);
+    }
+    expect(writes).toHaveBeenCalledTimes(cannotResume ? 0 : 1);
+    expect(host.serial.list(id).data.map(({ requestId }) => requestId)).toEqual(persisted);
+  },
+);

@@ -156,7 +156,7 @@ it("says the connection is lost in Slot A after two seconds and clears on return
 });
 
 it("keeps a paused delegation's resume and failure per session, and shows only the lost connection when both apply", async () => {
-  const paused = { role: "lead", workers: 1, paused: true } as const;
+  const paused = { role: "lead", workers: 1, paused: true, reason: "user-paused" } as const;
   let fail!: (error: Error) => void;
   const manageProjectAgent = vi.fn(
     () =>

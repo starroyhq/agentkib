@@ -16,6 +16,8 @@ import {
   type registeredSessionQueue,
 } from "../../agents/session-queue";
 
+import { canResumeManualPause } from "./queue-pause-recovery";
+
 /** A live end-of-pause supersedes any retained capability projection. */
 export function latestSessionSchedule(
   sessionId: string,
@@ -146,30 +148,19 @@ export function isQueueResumable({
   const selectedLive = live?.sessionId === sessionId ? live : undefined;
   const schedule = latestSessionSchedule(sessionId, selectedLive, capabilities);
   if (
-    schedule?.paused === false ||
-    schedule?.requiresReconcile === true ||
+    !canResumeManualPause(schedule) ||
     queueResumeWriteBlocked(
       selectedLive?.reason,
       selectedLive?.sendDisabledReason,
       capabilities.reason,
       capabilities.features.send?.reason,
     ) ||
-    schedule?.reason === "released" ||
-    selectedLive?.state?.lease.reason === "takeover-unconfirmed" ||
-    (schedule?.reason === "usage-limit" && selectedLive?.usageLimit?.continueAt != null)
+    selectedLive?.state?.lease.reason === "takeover-unconfirmed"
   ) {
     return false;
   }
 
-  const snapshotPaused = queue?.paused === true || queue?.requiresResume === true;
-  if (!snapshotPaused && schedule?.paused !== true) return false;
-
-  if (queue) {
-    return (
-      queue.data.some(queueItemOutstanding) || schedule?.reason === "scheduled-input-unconfirmed"
-    );
-  }
-  return hasPendingQueue !== false || schedule?.reason === "scheduled-input-unconfirmed";
+  return queue ? queue.data.some(queueItemOutstanding) : hasPendingQueue !== false;
 }
 
 /**
@@ -323,16 +314,8 @@ export function resolveComposerQueueResume({
     queuePanel?.surface === "managed" &&
     canReadSessionQueue(queuePanel, sessionId, capabilities, access);
   const snapshotFresh = !queueReadableNow || activeSnapshot?.fresh === true;
-  const hasConfirmedSnapshot =
-    Boolean(activeSnapshot?.queue) || selectedSchedule?.reason === "scheduled-input-unconfirmed";
-  const pauseReason = selectedSchedule?.paused === true ? selectedSchedule.reason : undefined;
-  const honestPause =
-    pauseReason === "usage-limit" ||
-    pauseReason === "authorization-changed" ||
-    pauseReason === "control-outcome-unconfirmed" ||
-    pauseReason === "scheduled-input-unconfirmed";
+  const hasConfirmedSnapshot = Boolean(activeSnapshot?.queue);
   const queueResumable =
-    !honestPause &&
     stopPausesQueue &&
     !providerDisabled &&
     composerRendered &&

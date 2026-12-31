@@ -1975,7 +1975,7 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
           revision: 4,
           sendEnabled: true,
           approvals: [],
-          schedule: { paused: true, reason: "cancelled", revision: 4 },
+          schedule: { paused: true, reason: "user-paused", revision: 4 },
         },
         capabilities: {
           sessionId: "first",
@@ -2143,6 +2143,7 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
       sessionId: "first",
       executionMode: "codex-managed",
       status: "idle",
+      ...(queue.available && { schedule: { paused: true, reason: "user-paused", revision: 4 } }),
       features: {
         "queue-list": queue,
         "queue-delete": queue,
@@ -2234,7 +2235,7 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
           revision: 4,
           sendEnabled: true,
           approvals: [],
-          schedule: { paused: true, reason: "cancelled", revision: 4 },
+          schedule: { paused: true, reason: "user-paused", revision: 4 },
         },
         capabilities: {
           sessionId: "first",

@@ -193,9 +193,8 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     },
     paused: {
       "user-paused": "已暂停委派。",
-      "restart-confirmation-required":
-        "AgentKib 重启后暂停了委派。恢复委派，或在这个会话里发一条消息就会继续。",
-      "authorization-changed": "设定它的设备授权已变更，已暂停委派。",
+      "restart-confirmation-required": "AgentKib 重启后暂停了委派。请重新核对会话状态。",
+      "authorization-changed": "设定委派的设备授权已变更。请核对设备授权设置。",
       "auto-turn-limit": "达到连续自动轮次上限，已暂停委派。在这个会话里发一条消息就会继续。",
       "usage-limit":
         "项目 Agent 达到使用上限，汇报会在它重置后继续送达。在这个会话里发一条消息也会继续。",
@@ -307,9 +306,8 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     },
     paused: {
       "user-paused": "已暫停委派。",
-      "restart-confirmation-required":
-        "AgentKib 重新啟動後暫停了委派。恢復委派，或在這個對話裡傳一則訊息就會繼續。",
-      "authorization-changed": "設定它的裝置授權已變更，已暫停委派。",
+      "restart-confirmation-required": "AgentKib 重新啟動後暫停了委派。請重新核對會話狀態。",
+      "authorization-changed": "設定委派的裝置授權已變更。請核對裝置授權設定。",
       "auto-turn-limit": "達到連續自動輪次上限，已暫停委派。在這個對話裡傳一則訊息就會繼續。",
       "usage-limit":
         "專案 Agent 達到使用上限，回報會在重置後繼續送達。在這個對話裡傳一則訊息也會繼續。",
@@ -422,8 +420,9 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     paused: {
       "user-paused": "委任を一時停止しています。",
       "restart-confirmation-required":
-        "AgentKib の再起動後、委任を一時停止しました。委任を再開するか、この会話にメッセージを送ると再開します。",
-      "authorization-changed": "設定したデバイスの権限が変わったため、委任を一時停止しました。",
+        "AgentKib の再起動後、委任を一時停止しました。会話の状態を再確認してください。",
+      "authorization-changed":
+        "委任を設定したデバイスの権限が変わりました。デバイスのアクセス設定を確認してください。",
       "auto-turn-limit":
         "連続する自動ターンの上限に達したため、委任を一時停止しました。この会話にメッセージを送ると再開します。",
       "usage-limit":
@@ -540,8 +539,9 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     paused: {
       "user-paused": "Delegation is paused.",
       "restart-confirmation-required":
-        "Delegation paused when AgentKib restarted. Resume it, or send this session a message, to go on.",
-      "authorization-changed": "Delegation paused: the device that set it up has changed access.",
+        "Delegation paused when AgentKib restarted. Check the session state again.",
+      "authorization-changed":
+        "Delegation paused: the device’s access changed. Check the device access settings.",
       "auto-turn-limit":
         "Delegation paused at the limit of automatic turns. Send this session a message to go on.",
       "usage-limit":

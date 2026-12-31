@@ -7,6 +7,7 @@ import type {
   SessionSchedule,
 } from "@agentkib/web-client";
 import { queueItemOutstanding } from "../../agents/session-queue";
+import { canResumeManualPause } from "./queue-pause-recovery";
 import { latestSessionSchedule } from "./inline-queue-state";
 
 type PauseObservation = {
@@ -79,7 +80,7 @@ export function useQueuePauseGeneration({
     current?.connectionGeneration,
   ]);
   const ended =
-    schedule?.paused === false ||
+    (schedule !== undefined && !canResumeManualPause(schedule)) ||
     current?.status === "running" ||
     current?.turnId != null ||
     (queue !== undefined &&
@@ -132,7 +133,8 @@ export function queueResumeEvidenceChanged(
     !current ||
     current.revision !== clicked.revision ||
     current.runtimeBootId !== clicked.runtimeBootId ||
-    after?.paused === false ||
+    !canResumeManualPause(before) ||
+    !canResumeManualPause(after) ||
     (before !== undefined && after !== undefined && after.revision !== before.revision)
   );
 }

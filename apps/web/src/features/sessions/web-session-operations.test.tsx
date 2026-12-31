@@ -178,7 +178,7 @@ describe("Web SessionOperations quota delegation", () => {
       mode: "dsh-follower",
       reason: "usage-limit",
       currentLive: true,
-      resumes: true,
+      resumes: false,
     },
     {
       label: "an explicit Devin pause",
@@ -194,7 +194,7 @@ describe("Web SessionOperations quota delegation", () => {
       mode: "devin-print",
       reason: "usage-limit",
       currentLive: false,
-      resumes: true,
+      resumes: false,
     },
   ] as const)(
     "shows the permitted recovery for $label",

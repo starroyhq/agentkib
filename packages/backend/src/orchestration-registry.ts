@@ -708,14 +708,20 @@ export class LeadRegistry {
   }
 
   /** Changes one lead; `fn` may return null to remove it. Throws `lead-unavailable` when absent. */
-  update<T>(sessionId: string, fn: (lead: Lead) => T, deletedSessionId?: string): T {
+  update<T>(
+    sessionId: string,
+    fn: (lead: Lead) => T,
+    deletedSessionId?: string,
+    assertSource?: () => void,
+  ): T {
     return this.#transaction(
       sessionId,
       (lead) => {
         if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+        assertSource?.();
         const value = fn(lead);
         lead.revision++;
-        return { lead, value };
+        return { lead, value, beforeCommit: assertSource };
       },
       deletedSessionId,
     );

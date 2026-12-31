@@ -282,7 +282,6 @@ import {
   type ManagedModelOption,
 } from "./codex-managed-models";
 import type { LaneObserver } from "../../sessions/lane-observer";
-import { refuseAbandonedLeadCaller } from "../../orchestration/caller-wait";
 import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import type { CodexWorkerSendOptions } from "../../orchestration/lane-host";
 import type {
@@ -4010,6 +4009,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
     };
+    const waitWriteFailure = (error: unknown) => {
+      if (error instanceof LeadCallerAbandonedError) return refuse(error.reason);
+      if (error instanceof Error && error.message === REMOTE_ERROR_CODES.controlOutcomeUnconfirmed)
+        return {
+          ...codexControlRefusal(request, this.host.runtimeBootId, error.message),
+          controlOutcome: "unknown",
+        };
+      throw error;
+    };
     const reject = (reason: string, workspaceId: string) => {
       const prior = prepared ? null : claim(workspaceId);
       return prior ?? refuse(reason);
@@ -4125,9 +4133,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             callerWait?.assertWaiting,
           );
         } catch (error) {
-          if (!(error instanceof LeadCallerAbandonedError)) throw error;
-          // This is the new attempt's receipt. The original wait and its request stay paused.
-          return refuse(error.reason);
+          // Settle this attempt separately from the original wait and its request.
+          return waitWriteFailure(error);
         }
         const receipt = resumed
           ? result
@@ -4219,14 +4226,29 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           return rejectInactive("stale-or-disabled-control");
         }
       }
-      const wait = () =>
-        !report &&
-        !this.#usageLimits.isAutomaticContinue(request.sessionId, request.requestId) &&
-        !ownerWaitDispatch &&
-        request.operation === "send" &&
-        (workerOwner || !desktopOwnerHandoff) &&
-        (refuseAbandonedLeadCaller(callerWait, refuse) ??
-          this.#acceptOwnerWait(inactive, request, fingerprint, restrictNativePolicy, workerOwner));
+      const wait = () => {
+        if (
+          report ||
+          ownerWaitDispatch ||
+          request.operation !== "send" ||
+          (!workerOwner && desktopOwnerHandoff) ||
+          this.#usageLimits.isAutomaticContinue(request.sessionId, request.requestId)
+        )
+          return false;
+        try {
+          callerWait?.assertWaiting();
+          return this.#acceptOwnerWait(
+            inactive,
+            request,
+            fingerprint,
+            restrictNativePolicy,
+            workerOwner,
+            callerWait?.assertWaiting,
+          );
+        } catch (error) {
+          return waitWriteFailure(error);
+        }
+      };
       const waitAfterFollower = () =>
         this.#codexWriterOwnership(inactive, true) === "codex-owner-busy" && wait();
       if (
@@ -6842,6 +6864,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     fingerprint: string,
     restrictNativePolicy: boolean,
     worker?: DeferredCodexSendOwner,
+    beforeAccept?: () => void,
   ) {
     if (
       !record.native_id ||
@@ -6872,6 +6895,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       },
       fingerprint,
       codexCommandEvidence(request, record.workspace_id),
+      beforeAccept,
     );
   }
 

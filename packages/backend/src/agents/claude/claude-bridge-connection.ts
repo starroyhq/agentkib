@@ -109,10 +109,16 @@ export type ClaudeTerminalExitSource = {
 };
 
 /** Keep automatic turns subject to delegation accounting while leaving terminal control local. */
-export function observeLeadSelfTurn(connection: Connection, id: string, lead?: BridgeLead) {
+export function observeLeadSelfTurn(
+  connection: Connection,
+  id: string,
+  lead?: BridgeLead,
+  assertSource?: () => void,
+) {
   if (!connection.leadTools) return null;
   try {
-    return lead?.selfTurn?.(id) ?? null;
+    assertSource?.();
+    return lead?.selfTurn?.(id, assertSource) ?? null;
   } catch {
     return null;
   }

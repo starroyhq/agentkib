@@ -94,6 +94,7 @@ import {
   assertClaudeScheduleDispatchPermit,
   assertClaudeScheduleInput,
   appendClaudeQueuedInput,
+  ClaudeWorkerSourceRefused,
   claudeNativeDispatch,
   isClaudeWorkerControl,
 } from "./claude-host-control-input";
@@ -2133,8 +2134,10 @@ export class ClaudeManagedReadOwner {
             reason === REMOTE_ERROR_CODES.staleClaudeRevision && { reason }),
           ...(value.operation === "queue-delete" &&
             reason === REMOTE_ERROR_CODES.queueItemUnavailableDetail && { reason }),
-          ...(error instanceof ClaudeUndispatchedError &&
-            reason === REMOTE_ERROR_CODES.authorizationChanged && { reason }),
+          ...(error instanceof ClaudeWorkerSourceRefused
+            ? { reason: error.reason }
+            : error instanceof ClaudeUndispatchedError &&
+              reason === REMOTE_ERROR_CODES.authorizationChanged && { reason }),
         }));
         if (result.controlOutcome !== "not-dispatched") throw error;
         throw new ClaudeHostControlPreflightError(

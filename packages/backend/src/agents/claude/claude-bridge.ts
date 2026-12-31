@@ -2614,10 +2614,7 @@ export class ClaudeBridge {
         return;
       }
       const sessionId = row.target.sessionId;
-      const currentLease = () =>
-        !this.#closed &&
-        this.#connections.get(sessionId) === connection &&
-        this.holdsLeadEndpoint(sessionId);
+      const currentLease = () => this.#holdsConnectionLease(sessionId, connection);
       if (request.url === CLAUDE_BRIDGE_PATHS.commands) {
         const input = bridgePollSchema.parse(value);
         const { leadReportsPaused } = input;
@@ -2931,12 +2928,14 @@ export class ClaudeBridge {
   }
   #apply(row: Binding, connection: Connection, event: ClaudeBridgeEvent): void {
     const id = row.target.sessionId;
+    const assertSource = () => this.#assertConnectionLease(id, connection);
     if (event.type === "invalidated") return this.#disconnect(id);
     if (event.type === "snapshot") assertBridgeSnapshot(row.target, connection, event.snapshot);
     if (connection.leadOnly)
       return observeToolsOnlyEvent(connection, event, (origin) => {
         if (origin === "terminal") this.#leadSpoke(connection, id);
-        else if (origin === undefined) observeLeadSelfTurn(connection, id, this.options.lead);
+        else if (origin === undefined)
+          observeLeadSelfTurn(connection, id, this.options.lead, assertSource);
       });
     if (event.type === "gap") {
       connection.workerStarts.forgetObservation();
@@ -3004,7 +3003,7 @@ export class ClaudeBridge {
             // Reporting must not affect the terminal's message.
           }
         } else if (event.origin === undefined) {
-          const refused = observeLeadSelfTurn(connection, id, this.options.lead);
+          const refused = observeLeadSelfTurn(connection, id, this.options.lead, assertSource);
           if (refused) stop = { turnId: event.turnId, deviceId: refused.stopAs };
         }
       } else if (event.type === "text") {
@@ -3091,11 +3090,19 @@ export class ClaudeBridge {
     this.#workerObserver = observer;
   }
 
-  /** The person wrote to this session; for a terminal Project Agent, its turns restart. */
+  #holdsConnectionLease(id: string, connection: Connection): boolean {
+    return !this.#closed && this.#connections.get(id) === connection && this.holdsLeadEndpoint(id);
+  }
+  #assertConnectionLease(id: string, connection: Connection): void {
+    if (!this.#holdsConnectionLease(id, connection)) throw new Error("bridge-lease-expired");
+  }
+
   #leadSpoke(connection: Connection, sessionId: string): void {
     if (!connection.leadTools) return;
+    const assertSource = () => this.#assertConnectionLease(sessionId, connection);
     try {
-      this.options.lead?.userSpoke(sessionId);
+      assertSource();
+      this.options.lead?.userSpoke(sessionId, assertSource);
     } catch {
       /* A lead's bookkeeping never disturbs the terminal. */
     }

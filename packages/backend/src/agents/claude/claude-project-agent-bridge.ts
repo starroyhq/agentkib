@@ -53,16 +53,16 @@ export function claudeProjectAgentBridge(
         );
       return orchestration.call(sessionId, name, input, { hostResources, callerWait });
     },
-    userSpoke: (sessionId) => {
+    userSpoke: (sessionId, assertSource) => {
       const orchestration = current();
-      if (orchestration?.status(sessionId)) orchestration.userSpoke(sessionId);
+      if (orchestration?.status(sessionId)) orchestration.userSpoke(sessionId, assertSource);
     },
     // Its own turns count toward the limit and can stop as the device that set the lead up.
-    selfTurn: (sessionId) => {
+    selfTurn: (sessionId, assertSource) => {
       const orchestration = current();
       const lead = orchestration?.status(sessionId);
       if (!orchestration || !lead) return null;
-      return orchestration.leadSelfTurn(sessionId) ? null : { stopAs: lead.deviceId };
+      return orchestration.leadSelfTurn(sessionId, assertSource) ? null : { stopAs: lead.deviceId };
     },
     paused: (sessionId) => current()?.leadPauseReason(sessionId) ?? null,
     ownedReportIds: (sessionId) => claudeOwner.ownedTerminalReportIds(sessionId),

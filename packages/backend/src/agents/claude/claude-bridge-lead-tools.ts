@@ -30,13 +30,13 @@ export interface BridgeLead {
     hostResources?: boolean,
     callerWait?: LeadCallerWait,
   ): Promise<{ text: string; isError?: boolean }>;
-  /** The person wrote to it, in the terminal or from AgentKib. */
-  userSpoke(sessionId: string): void;
+  /** A person wrote to it. Resuming delegation requires a current source lease when supplied. */
+  userSpoke(sessionId: string, assertSource?: () => void): void;
   /**
    * Its CLI began a turn by itself (background work woke it). Past the Project Agent's automatic
    * turns it names the device to stop that turn as; null lets it run.
    */
-  selfTurn?(sessionId: string): { stopAs: string } | null;
+  selfTurn?(sessionId: string, assertSource?: () => void): { stopAs: string } | null;
   /** Why its delegation is paused, or null; the terminal tells the person. */
   paused?(sessionId: string): string | null;
   reportUnconfirmed?(sessionId: string, reportIds: readonly string[]): void;

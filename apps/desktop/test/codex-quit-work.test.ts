@@ -1,7 +1,8 @@
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 // @vitest-environment node
 import { createHash, randomUUID } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { Worker } from "node:worker_threads";
 import {
   appendFileSync,
   mkdirSync,
@@ -34,6 +35,7 @@ import {
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexDesktopFollower } from "../../../packages/backend/src/agents/codex/desktop-follower";
 import { ManagedCodexEventBridge } from "../../../packages/backend/src/agents/codex/managed-codex-event-bridge";
+import { CodexHostQueue } from "../../../packages/backend/src/agents/codex/codex-host-queue";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
@@ -823,11 +825,158 @@ describe("Codex quit continuation through the backend runtime", () => {
     "terminal Lead dispatch against a Codex Worker",
     () => {
       it.each([
+        "expires behind the writer",
+        "expires after staging",
+        "accepted before disconnect",
+      ] as const)(
+        "commits the first Codex owner wait only with live authority: %s",
+        async (mode) => {
+          const f = await fixture({ affiliationOwner: true });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          const start = Date.now();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+          try {
+            await host.restart();
+            const release = acquirePortableFileLease(f.lock);
+            cleanups.push(release);
+            const readOwner = captureReadDeliveryWriteOwner(f.data);
+            expect(readOwner?.current()).toBe(true);
+            const wait = () =>
+              withManagedLedgerReader(f.data, (db) =>
+                db
+                  .prepare("SELECT request_id FROM codex_owner_wait WHERE session_id=?")
+                  .get(f.sessionId),
+              );
+            const receipt = (requestId: string) =>
+              readControlReceipt(f.data, {
+                deviceId: "agentkib-local-owner",
+                requestId,
+              });
+            const behindWriter = mode === "expires behind the writer";
+            const afterStaging = mode === "expires after staging";
+            const accepts = mode === "accepted before disconnect";
+            const writerState = new Int32Array(new SharedArrayBuffer(4));
+            let writer: Worker | undefined;
+            if (behindWriter) {
+              // The independent writer holds SQLite until the production BEGIN IMMEDIATE is reached.
+              writer = new Worker(
+                `
+              const { parentPort, workerData } = require("node:worker_threads");
+              const { DatabaseSync } = require("node:sqlite");
+              const state = new Int32Array(workerData.state);
+              const db = new DatabaseSync(workerData.file);
+              parentPort.postMessage("ready");
+              parentPort.on("message", () => {
+                db.exec("BEGIN IMMEDIATE");
+                Atomics.store(state, 0, 1);
+                Atomics.notify(state, 0);
+                if (Atomics.wait(state, 0, 1, 2000) === "timed-out") throw Error("Missing BEGIN");
+                // The test clock advances at acquisition, independently of the runner's speed.
+                db.exec("ROLLBACK");
+                db.close();
+                parentPort.close();
+              });
+            `,
+                {
+                  eval: true,
+                  workerData: { state: writerState.buffer, file: managedLedgerPath(f.data) },
+                },
+              );
+              const peer = writer;
+              cleanups.push(() => peer.terminate());
+              expect(await once(peer, "message")).toEqual(["ready"]);
+            }
+            let accepting = false;
+            let writerReached = false;
+            let staged = false;
+            const accept = CodexOwnerWait.prototype.accept;
+            vi.spyOn(CodexOwnerWait.prototype, "accept").mockImplementation(function (
+              this: CodexOwnerWait,
+              ...args
+            ) {
+              clock.mockReturnValue(start + 34_990);
+              accepting = true;
+              try {
+                return accept.apply(this, args);
+              } finally {
+                accepting = false;
+              }
+            });
+            const exec = DatabaseSync.prototype.exec;
+            vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                if (writer && accepting && sql === "BEGIN IMMEDIATE" && !writerReached) {
+                  writer.postMessage("lock");
+                  if (Atomics.wait(writerState, 0, 0, 2000) === "timed-out")
+                    throw new Error("The rival writer did not acquire SQLite");
+                  writerReached = Atomics.exchange(writerState, 0, 2) === 1;
+                  Atomics.notify(writerState, 0);
+                  exec.call(this, sql);
+                  clock.mockReturnValue(start + 35_001);
+                  return;
+                }
+                exec.call(this, sql);
+                if (accepting && sql === "RELEASE managed_control_receipt") {
+                  staged = true;
+                  if (afterStaging) clock.mockReturnValue(start + 35_001);
+                }
+              },
+            );
+            const sent = f.starts.length;
+            const task = "First owner wait belongs to the terminal request";
+            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+            const result = await host.send(task);
+            expect.soft(writerReached).toBe(behindWriter);
+            expect
+              .soft(staged, "a caller lost behind the lock cannot stage an accepted receipt")
+              .toBe(!behindWriter);
+            expect.soft(result.accepted).toBe(accepts);
+            expect.soft(wait()).toEqual(accepts ? { request_id: result.requestId } : undefined);
+            expect.soft(receipt(result.requestId)).toMatchObject({
+              sessionId: f.sessionId,
+              status: accepts ? "accepted" : "not-dispatched",
+              ...(!accepts && {
+                ack: { reason: "lead-unavailable", controlOutcome: "not-dispatched" },
+              }),
+            });
+            expect.soft(readOwner?.current()).toBe(true);
+            if (!accepts)
+              expect
+                .soft(result)
+                .toMatchObject({ reason: "lead-unavailable", controlOutcome: "not-dispatched" });
+
+            clock.mockReturnValue(start + 35_001);
+            expect(await host.terminal.local("bridge-status")).toMatchObject({ connected: false });
+            const settled = Promise.withResolvers<void>();
+            const unsubscribe = observeManagedCommandResolutions(f.data, (id) => {
+              if (id === result.requestId && receipt(id)?.ack?.status === "sent") settled.resolve();
+            });
+            try {
+              release();
+              await vi.advanceTimersByTimeAsync(2000);
+              if (result.accepted) await settled.promise;
+            } finally {
+              unsubscribe();
+            }
+            const delivered = f.starts.slice(sent);
+            expect.soft(delivered).toHaveLength(accepts ? 1 : 0);
+            if (accepts) expect(JSON.stringify(delivered[0]?.input)).toContain(task);
+          } finally {
+            vi.useRealTimers();
+            clock.mockRestore();
+          }
+        },
+        20_000,
+      );
+
+      it.each([
         "no second send",
         "at deadline",
         "expired",
         "rollback",
         "expired after accepted",
+        "expires reopening the wait",
       ] as const)(
         "binds the Codex same-text restart to the new caller: %s",
         async (mode) => {
@@ -866,6 +1015,33 @@ describe("Codex quit continuation through the backend runtime", () => {
             const readOwner = captureReadDeliveryWriteOwner(f.data);
             expect(readOwner?.current()).toBe(true);
             const active = mode === "at deadline" || mode === "expired after accepted";
+            const expiresReopening = mode === "expires reopening the wait";
+            let acquiredReopenWriter = false;
+            if (expiresReopening) {
+              const resume = CodexOwnerWait.prototype.resume;
+              let reopening = false;
+              vi.spyOn(CodexOwnerWait.prototype, "resume").mockImplementation(function (
+                this: CodexOwnerWait,
+                ...args
+              ) {
+                reopening = true;
+                try {
+                  return resume.apply(this, args);
+                } finally {
+                  reopening = false;
+                }
+              });
+              const exec = DatabaseSync.prototype.exec;
+              vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+                function (this: DatabaseSync, sql) {
+                  exec.call(this, sql);
+                  if (reopening && sql === "BEGIN IMMEDIATE") {
+                    acquiredReopenWriter = true;
+                    clock.mockReturnValue(start + 70_001);
+                  }
+                },
+              );
+            }
             let reopened = false;
             vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
             if (mode !== "no second send") {
@@ -897,15 +1073,17 @@ describe("Codex quit continuation through the backend runtime", () => {
                     pending.then(() => "early reply"),
                   ]),
                 ).resolves.toBe("live");
-                clock.mockReturnValue(start + (active ? 35_000 : 35_001));
+                const liveAtRouting = active || expiresReopening;
+                clock.mockReturnValue(start + (liveAtRouting ? 35_000 : 35_001));
                 expect(await host.terminal.local("bridge-status")).toMatchObject({
-                  connected: active,
+                  connected: liveAtRouting,
                 });
                 if (mode === "rollback") clock.mockReturnValue(start + 34_990);
               } finally {
                 proceed.resolve();
               }
               const attempt = await pending;
+              expect.soft(acquiredReopenWriter).toBe(expiresReopening);
               reopened = attempt.accepted;
               expect(attempt.requestId).not.toBe(original.requestId);
               expect.soft(attempt.accepted).toBe(active);
@@ -964,7 +1142,8 @@ describe("Codex quit continuation through the backend runtime", () => {
 
       it.each([
         "at deadline",
-        "expired at entry",
+        "expired at host entry",
+        "expired at queue entry",
         "expired before append",
         "rollback before append",
       ] as const)(
@@ -976,7 +1155,8 @@ describe("Codex quit continuation through the backend runtime", () => {
           const clock = vi.spyOn(Date, "now").mockReturnValue(start);
           const reached = Promise.withResolvers<void>();
           const proceed = Promise.withResolvers<void>();
-          const atEntry = mode === "expired at entry";
+          const atHostEntry = mode === "expired at host entry";
+          const atQueueEntry = mode === "expired at queue entry";
           const active = mode === "at deadline";
           const control = SerialSessionQueue.prototype.control;
           const snapshot = ManagedCodexEventBridge.prototype.snapshot;
@@ -987,13 +1167,19 @@ describe("Codex quit continuation through the backend runtime", () => {
             reached.resolve();
             await proceed.promise;
           };
+          const hostControl = CodexHostQueue.prototype.control;
+          vi.spyOn(CodexHostQueue.prototype, "control").mockImplementation(function (...args) {
+            if (!atHostEntry || held || args[0].operation !== "queue-add")
+              return hostControl.apply(this, args);
+            return limit().then(() => hostControl.apply(this, args));
+          });
           vi.spyOn(SerialSessionQueue.prototype, "control").mockImplementation(async function (
             this: SerialSessionQueue,
             ...args
           ) {
             if (!entered) {
               entered = true;
-              if (atEntry) await limit();
+              if (atQueueEntry) await limit();
             }
             return control.apply(this, args);
           });

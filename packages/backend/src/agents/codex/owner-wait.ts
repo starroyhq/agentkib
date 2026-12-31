@@ -14,7 +14,6 @@ import {
   commitReadDeliveryFacts,
   writeReadDeliveryFacts,
 } from "../../sessions/read-delivery-write";
-import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import { pathIdentity } from "../../paths";
 import type { ManagedRecord } from "./managed-records";
@@ -196,7 +195,12 @@ export class CodexOwnerWait {
     );
   }
 
-  accept(entry: OwnerWaitEntry, fingerprint: string, evidence: Record<string, unknown>) {
+  accept(
+    entry: OwnerWaitEntry,
+    fingerprint: string,
+    evidence: Record<string, unknown>,
+    beforeAccept?: () => void,
+  ) {
     const { request } = entry;
     const result = {
       accepted: true,
@@ -207,9 +211,8 @@ export class CodexOwnerWait {
       requestId: request.requestId,
       runtimeBootId: this.deps.bootId,
     };
-    const stored = this.#withTable(true, (db) => {
-      beginManagedLedgerWrite(db);
-      try {
+    const stored = this.#withTable(true, (db) =>
+      this.#writeAdmission(db, request.sessionId, beforeAccept, () => {
         const inserted = db
           .prepare(
             "INSERT OR IGNORE INTO codex_owner_wait(session_id, request_id, device_id, boot_id, entry) SELECT ?,?,?,?,? WHERE (SELECT count(*) FROM codex_owner_wait) < ?",
@@ -231,15 +234,9 @@ export class CodexOwnerWait {
             evidence,
             result,
           });
-        commitReadDeliveryFacts(db, this.deps.dataDir, () =>
-          this.#queueReadChanged(request.sessionId),
-        );
         return inserted.changes === 1;
-      } catch (error) {
-        if (db.isTransaction) db.exec("ROLLBACK");
-        throw error;
-      }
-    });
+      }),
+    );
     if (!stored) return;
     this.#arm(entry, POLL_MS);
     this.#changed(request.sessionId);
@@ -287,28 +284,25 @@ export class CodexOwnerWait {
       request,
       restrictNativePolicy: entry.restrictNativePolicy || restrictNativePolicy,
     };
-    let refusal: LeadCallerAbandonedError | undefined;
-    const saved = this.#withTable(false, (db) => {
-      const update = db.prepare(
-        "UPDATE codex_owner_wait SET boot_id=?,entry=? WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
-      );
-      const encoded = JSON.stringify(resumed);
-      return this.#writeQueueFact(request.sessionId, () => {
-        try {
-          beforeResume?.();
-        } catch (error) {
-          if (!(error instanceof LeadCallerAbandonedError)) throw error;
-          // No write ran. Settle the read-delivery section before raising the refusal.
-          refusal = error;
-          return false;
-        }
-        return (
-          update.run(this.deps.bootId, encoded, request.sessionId, request.requestId, bootId)
-            .changes === 1
-        );
-      });
-    });
-    if (refusal) throw refusal;
+    const saved = this.#withTable(false, (db) =>
+      this.#writeAdmission(
+        db,
+        request.sessionId,
+        beforeResume,
+        () =>
+          db
+            .prepare(
+              "UPDATE codex_owner_wait SET boot_id=?,entry=? WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
+            )
+            .run(
+              this.deps.bootId,
+              JSON.stringify(resumed),
+              request.sessionId,
+              request.requestId,
+              bootId,
+            ).changes === 1,
+      ),
+    );
     if (!saved) return false;
     this.#arm(resumed, POLL_MS);
     this.#changed(request.sessionId);
@@ -599,6 +593,34 @@ export class CodexOwnerWait {
       }) === true;
     if (settled) notifyManagedCommandResolution(this.deps.dataDir, request.requestId);
     return settled;
+  }
+
+  #writeAdmission(
+    db: DatabaseSync,
+    sessionId: string,
+    assertCaller: (() => void) | undefined,
+    write: () => boolean,
+  ): boolean {
+    beginManagedLedgerWrite(db);
+    try {
+      // SQLite can block on a competing writer after the caller was first checked.
+      assertCaller?.();
+      const changed = write();
+      commitReadDeliveryFacts(
+        db,
+        this.deps.dataDir,
+        changed ? () => this.#queueReadChanged(sessionId) : undefined,
+        assertCaller && { beforeCommit: assertCaller },
+      );
+      return changed;
+    } catch (error) {
+      try {
+        if (db.isTransaction) db.exec("ROLLBACK");
+      } catch {
+        throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+      }
+      throw error;
+    }
   }
 
   #queueReadChanged(sessionId: string): void {

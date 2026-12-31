@@ -131,6 +131,15 @@ export function assertClaudeHostControlInput(value: Record<string, unknown>, boo
 const workerControl = Symbol("claude-worker-control");
 const workerDispatch = Symbol("claude-worker-dispatch");
 
+export class ClaudeWorkerSourceRefused extends ClaudeUndispatchedError {
+  readonly reason: LeadCallerAbandonedError["reason"];
+
+  constructor(error: LeadCallerAbandonedError) {
+    super(error.reason);
+    this.reason = error.reason;
+  }
+}
+
 export function claudeWorkerDispatchInput(
   value: Record<string, unknown>,
   beforeDispatch: () => void,
@@ -141,8 +150,7 @@ export function claudeWorkerDispatchInput(
       try {
         beforeDispatch();
       } catch (error) {
-        if (error instanceof LeadCallerAbandonedError)
-          throw new ClaudeUndispatchedError(error.message);
+        if (error instanceof LeadCallerAbandonedError) throw new ClaudeWorkerSourceRefused(error);
         throw error;
       }
     },

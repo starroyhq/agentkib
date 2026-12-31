@@ -1025,18 +1025,18 @@ export class OrchestrationService {
    * reports held at a turn or usage limit can go on. Pauses the person chose
    * or that concern device authorization wait for the panel.
    */
-  userSpoke(sessionId: string): void {
-    this.#resumeOnMessage(sessionId);
+  userSpoke(sessionId: string, assertSource?: () => void): void {
+    this.#resumeOnMessage(sessionId, assertSource);
   }
 
-  #resumeOnMessage(sessionId: string): void {
+  #resumeOnMessage(sessionId: string, assertSource?: () => void): void {
     if (!this.#enabledLead(sessionId)) return;
     let resumeAfterStop = false;
     const hold = this.#leadUsageHolds.get(sessionId);
     const dsh = hold
       ? hold.resumeWhen !== "native-reset"
       : this.lanes.session(sessionId)?.agent === "deepseek-harness";
-    const waitForUsage = this.registry.update(sessionId, (lead) => {
+    const resume = (lead: Lead) => {
       mutateLeadReport(lead, "resetCount", () => clearLeadAutoTurns(lead));
       if (
         !lead.paused ||
@@ -1056,7 +1056,8 @@ export class OrchestrationService {
         queueHeldReports(lead, (entry) => this.#enabledReport(lead, entry)),
       );
       return false;
-    });
+    };
+    const waitForUsage = this.registry.update(sessionId, resume, undefined, assertSource);
     if (resumeAfterStop) this.lanes.resumeDueUsageLimit?.(sessionId);
     if (waitForUsage) {
       if (needsColdCodexProof(this.lanes, sessionId, hold)) return;
@@ -1070,11 +1071,11 @@ export class OrchestrationService {
   }
 
   /** Count a turn started by the lead's CLI, without recording a turn that we refuse. */
-  leadSelfTurn(sessionId: string): boolean {
+  leadSelfTurn(sessionId: string, assertSource?: () => void): boolean {
     if (!this.#enabledLead(sessionId)) return false;
     if (this.registry.pauseReason(sessionId) === undefined) return true;
     let changed = false;
-    const allowed = this.registry.update(sessionId, (lead) => {
+    const count = (lead: Lead) => {
       if (lead.paused && lead.reason !== "usage-limit") return false;
       const reason = leadAutoTurnBlock(lead, Number(this.#reservingReportTurn.has(sessionId)));
       if (!reason) {
@@ -1088,7 +1089,8 @@ export class OrchestrationService {
         changed = true;
       }
       return false;
-    });
+    };
+    const allowed = this.registry.update(sessionId, count, undefined, assertSource);
     if (changed) this.delegationChanged();
     return allowed;
   }

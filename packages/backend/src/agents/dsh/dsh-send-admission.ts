@@ -16,9 +16,11 @@ export const dshRefusal = (error: string | undefined) =>
 
 export function dshUndelivered(type: DshBridgeCommand["type"], error: unknown) {
   const reason =
-    error instanceof LeadCallerAbandonedError || type === "answer"
-      ? workerToolReason(error)
-      : undefined;
+    error instanceof LeadCallerAbandonedError
+      ? error.reason
+      : type === "answer"
+        ? workerToolReason(error)
+        : undefined;
   return { ok: false as const, error: reason ?? "not-dispatched" };
 }
 

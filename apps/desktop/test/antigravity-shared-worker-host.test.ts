@@ -224,7 +224,7 @@ function seedSharedHistoryIndex(
 }
 
 function fixtureProcessTable(read = () => "1 0 /sbin/launchd\n") {
-  vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+  if (process.platform !== "darwin") vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
   vi.spyOn(Commands.prototype, "run").mockImplementation(
     function (this: Commands, executable, args, options) {
       if (executable !== "/bin/ps") return runCommand.call(this, executable, args, options);
@@ -1325,6 +1325,15 @@ it("persists the real session origin from the production create settlement", asy
   const f = fixture(false, false, undefined, true);
   const requestId = randomUUID();
   const created = await f.create(requestId);
+  // Assert outside the probe, which treats command failures as unavailable evidence.
+  const probes = vi
+    .mocked(Commands.prototype.run)
+    .mock.calls.filter(([file]) => file === "/bin/ps");
+  expect(probes.length).toBeGreaterThan(0);
+  for (const [, args, options] of probes) {
+    expect(args).toEqual(["-axww", "-o", "pid=", "-o", "ppid=", "-o", "comm="]);
+    expect(options).toMatchObject({ timeout: 1_000, limit: 1024 * 1024, allowFailure: true });
+  }
   expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
   const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
   try {

@@ -6121,6 +6121,7 @@ describe("Codex Plan mode", () => {
           defaults: { model: null },
         });
       }
+      expect(await control(f, "settings", { model: "model-a" })).toMatchObject({ accepted: true });
       expect(await control(f, "send")).toMatchObject({ accepted: true });
       expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(3);
     },
@@ -6173,9 +6174,91 @@ describe("Codex Plan mode", () => {
       model: "model-a",
     });
     model = "model-a";
+    expect(await resume()).toMatchObject({ accepted: false, reason: "model-unverified" });
+    expect(resumes()).toHaveLength(count);
+    expect(await control(f, "settings", { model: "model-a" })).toMatchObject({ accepted: true });
     expect(await resume()).toMatchObject({ accepted: true });
     expect(resumes()).toHaveLength(count + 1);
   });
+
+  it.each([undefined, "workspace-a"])(
+    "requires an explicit same-name selection after the account changes (route %s)",
+    async (routing) => {
+      const f = fixture();
+      let account = "account-a";
+      f.setModels([listedCodexModel("model-a"), listedCodexModel("model-b", false)]);
+      f.intercept((method) =>
+        method === "account/read" ? chatgptAccount(account, routing) : undefined,
+      );
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const resident = f.servers.at(-1)!;
+      resident.complete();
+      await f.live();
+      const select = () => control(f, "settings", { model: "model-b" });
+      expect(await select()).toMatchObject({ accepted: true });
+      expect(await control(f, "send")).toMatchObject({ accepted: true });
+      resident.complete();
+      await f.live();
+      account = "account-b";
+      expect(await settingsState(f)).toMatchObject({
+        nextTurnModelAvailability: { available: false, reason: "model-unverified" },
+      });
+      const frames = () => f.requests.filter(({ method }) => method === "turn/start");
+      const before = frames().length;
+      expect(await control(f, "send")).toMatchObject({
+        accepted: false,
+        reason: "model-unverified",
+        controlOutcome: "not-dispatched",
+      });
+      expect(frames()).toHaveLength(before);
+      expect(await select()).toMatchObject({ accepted: true });
+      expect(await control(f, "send")).toMatchObject({ accepted: true });
+      expect(frames().slice(before)).toMatchObject([{ params: { model: "model-b" } }]);
+    },
+  );
+
+  it.each([true, false])(
+    "carries the same successful model through cold reads only without an account switch (%s)",
+    async (switched) => {
+      const f = fixture();
+      let account = "account-a";
+      f.intercept((method) =>
+        method === "account/read" ? chatgptAccount(account, "workspace-a") : undefined,
+      );
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      await f.live();
+      expect(
+        await f.web.managedLifecycle({
+          operation: "release",
+          sessionId: f.summary.id,
+          deviceId: "fixture",
+          requestId: randomUUID(),
+        }),
+      ).toMatchObject({ accepted: true });
+      for (const user of ["account-a", switched ? "account-b" : "account-a", "account-a"]) {
+        account = user;
+        expect(await f.web.sessionProviderOptions("codex")).toMatchObject({ available: true });
+      }
+      f.setModels([listedCodexModel("model-b")]);
+      const live = await f.live();
+      const resume = await f.web.managedResume({
+        operation: "resume",
+        sessionId: f.summary.id,
+        deviceId: "fixture",
+        requestId: randomUUID(),
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+      });
+      expect(resume).toMatchObject(
+        switched ? { accepted: false, reason: "model-unverified" } : { accepted: true },
+      );
+      expect(f.requests.filter(({ method }) => method === "thread/resume").slice(1)).toHaveLength(
+        switched ? 0 : 1,
+      );
+    },
+  );
 
   it("keeps an observed turn unknown and removes native account text from its receipt", async () => {
     const f = fixture();
@@ -7325,60 +7408,51 @@ describe("Codex fork model recovery", () => {
     });
   });
 
-  it.each([false, true])(
-    "keeps an unlisted inherited selection and requires a new model after release=%s",
-    async (release) => {
+  it.each([true, false])(
+    "applies the same model admission to a fork after a native catalog rejection (%s)",
+    async (restricted) => {
       const f = fixture();
       f.setModels(catalog);
-      f.setSourceSettings("unlisted-source-model", "low");
-      const id = await fork(f);
-      expect(readManagedRecord(f.root, id)).toMatchObject({
-        model: "unlisted-source-model",
-        effort: "low",
-      });
-      if (release)
-        await f.web.managedLifecycle({
-          operation: "release",
-          sessionId: id,
-          requestId: randomUUID(),
-          deviceId: "fixture",
+      f.setSourceSettings("model-a", "low");
+      expect(await f.send()).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      await f.live();
+      if (restricted) {
+        f.setTurnFailure(
+          new CodexAppServerError({ code: 400, message: "model_not_in_accessible_catalog" }),
+        );
+        expect(await action(f, f.summary.id, "send")).toMatchObject({
+          reason: "account-restricted",
         });
-      const explicit = await action(f, id, "settings", { model: "unlisted-source-model" });
-      expect(explicit).toMatchObject({
-        accepted: false,
-        controlOutcome: "not-dispatched",
-      });
-      expect(explicit.reason ?? explicit.error).toBe("unsupported-model");
-      expect(f.methods).not.toContain("turn/start");
-      expect(readUnknownManagedCommands(f.root, id)).toEqual([]);
-      const requestId = randomUUID();
-      expect(await action(f, id, "send", { requestId })).toMatchObject({
-        accepted: false,
-        controlOutcome: "not-dispatched",
-        reason: "model-unverified",
-      });
-      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
-        found: true,
-        status: "not-dispatched",
-        operation: "send",
-      });
-      expect(f.methods).not.toContain("turn/start");
-      expect(readManagedRecord(f.root, id)?.model).toBe("unlisted-source-model");
-      expect(await action(f, id, "settings", { model: "model-a" })).toMatchObject({
-        accepted: true,
-      });
-      expect(await action(f, id, "send")).toMatchObject({ accepted: true });
-      expect(f.requests.filter(({ method }) => method === "turn/start")).toEqual([
-        expect.objectContaining({
-          params: expect.objectContaining({ model: "model-a", effort: "low" }),
-        }),
-      ]);
+        f.setTurnFailure(undefined);
+      }
+      expect(await forkResult(f)).toMatchObject(
+        restricted
+          ? { accepted: false, reason: "account-restricted", controlOutcome: "not-dispatched" }
+          : { accepted: true },
+      );
+      expect(f.requests.filter(({ method }) => method === "thread/fork")).toHaveLength(
+        restricted ? 0 : 1,
+      );
     },
   );
 
+  it("does not fork an unlisted inherited selection without execution evidence", async () => {
+    const f = fixture();
+    f.setModels(catalog);
+    f.setSourceSettings("unlisted-source-model", "low");
+    expect(await forkResult(f)).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "model-unverified",
+    });
+    expect(f.methods).not.toContain("thread/fork");
+    expect(readUnknownManagedCommands(f.root, f.summary.id)).toEqual([]);
+  });
+
   it("preserves the inherited selection when the app-server cannot verify its catalog", async () => {
     const f = fixture();
-    f.setSourceSettings("unlisted-source-model", "low");
+    f.setSourceSettings("model-a", "low");
     const id = await fork(f);
     await f.web.managedLifecycle({
       operation: "release",
@@ -7397,7 +7471,7 @@ describe("Codex fork model recovery", () => {
     });
     expect(f.methods).not.toContain("thread/resume");
     expect(f.methods).not.toContain("turn/start");
-    expect(readManagedRecord(f.root, id)?.model).toBe("unlisted-source-model");
+    expect(readManagedRecord(f.root, id)?.model).toBe("model-a");
   });
 
   it.each([

@@ -57,7 +57,11 @@ const options: Record<ManagedAgent, ManagedOptions> = {
       { id: "gpt-6.1-sol", name: "gpt-6.1-sol", efforts: ["low", "medium", "high"] },
       { id: "gpt-6.1-mini", name: "gpt-6.1-mini", efforts: ["low", "medium"] },
     ],
-    defaults: { model: "gpt-6.1-sol", effort: "medium" },
+    defaults: {
+      model: "gpt-6.1-sol",
+      effort: "medium",
+      modelAvailability: { available: true, verification: "prechecked" },
+    },
     policies: [
       { id: "workspace-write-on-request", name: "On request" },
       { id: "workspace-write-auto-review", name: "Auto review" },
@@ -1469,40 +1473,45 @@ describe("Web NewSessionComposer", () => {
     expect(takeNewSessionDraft("unconfirmed-session")).toBeUndefined();
   });
 
-  it("does not prefill a Codex candidate whose account access is checked on use", async () => {
-    const { client } = setup({
-      codexOptions: {
-        ...options.codex,
-        models: [
-          {
-            id: "candidate-a",
-            isDefault: true,
-            availability: { available: true, verification: "on-use" },
-          },
-          { id: "candidate-b", availability: { available: true, verification: "on-use" } },
-          { id: "denied", availability: { available: false, reason: "account-restricted" } },
-        ],
-        defaults: { model: "candidate-a", effort: "medium" },
-      },
-    });
-    const user = userEvent.setup();
-    await user.click(await screen.findByRole("button", { name: modelCopy.modelSettings }));
-    const overview = await screen.findByRole("dialog", { name: modelCopy.modelSettings });
-    await user.click(within(overview).getByRole("button", { name: modelCopy.chooseModel }));
-    const candidate = await screen.findByRole("button", {
-      name: /candidate-b.*account access checked on use/i,
-    });
-    expect(screen.getByRole("button", { name: "denied" })).toBeDisabled();
-    await user.click(candidate);
-    await user.keyboard("{Escape}");
-    expect(client.managedAction).not.toHaveBeenCalled();
-    await write("Use the model I chose");
-    await user.click(send());
-    expect(client.managedAction).toHaveBeenCalledWith(
-      "create",
-      expect.objectContaining({ model: "candidate-b" }),
-    );
-  });
+  it.each(["on-use", "legacy-default", "legacy-row"] as const)(
+    "does not prefill a Codex candidate without prechecked access (%s)",
+    async (source) => {
+      const { client } = setup({
+        codexOptions: {
+          ...options.codex,
+          models: [
+            {
+              id: "candidate-a",
+              isDefault: true,
+              availability:
+                source === "on-use" ? { available: true, verification: "on-use" } : undefined,
+            },
+            { id: "candidate-b", availability: { available: true, verification: "on-use" } },
+            { id: "denied", availability: { available: false, reason: "account-restricted" } },
+          ],
+          defaults:
+            source === "legacy-row" ? undefined : { model: "candidate-a", effort: "medium" },
+        },
+      });
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole("button", { name: modelCopy.modelSettings }));
+      const overview = await screen.findByRole("dialog", { name: modelCopy.modelSettings });
+      await user.click(within(overview).getByRole("button", { name: modelCopy.chooseModel }));
+      const candidate = await screen.findByRole("button", {
+        name: /candidate-b.*account access checked on use/i,
+      });
+      expect(screen.getByRole("button", { name: "denied" })).toBeDisabled();
+      await user.click(candidate);
+      await user.keyboard("{Escape}");
+      expect(client.managedAction).not.toHaveBeenCalled();
+      await write("Use the model I chose");
+      await user.click(send());
+      expect(client.managedAction).toHaveBeenCalledWith(
+        "create",
+        expect.objectContaining({ model: "candidate-b" }),
+      );
+    },
+  );
 
   it("disables the fixed permission slot when a host explicitly does not support it", async () => {
     const provider = sessionProviderCapabilities("codex")!;
@@ -1520,6 +1529,65 @@ describe("Web NewSessionComposer", () => {
     await userEvent.setup().click(send());
     expect(client.managedAction.mock.calls[0]?.[1]).not.toHaveProperty("policyId");
   });
+
+  it.each([true, false])(
+    "keeps an explicit new-session model when a background catalog refresh drops it (%s)",
+    async (dropped) => {
+      const model = (id: string) => ({
+        id,
+        availability: { available: true as const, verification: "on-use" as const },
+      });
+      const catalog = {
+        ...options.codex,
+        defaults: undefined,
+        models: [model("candidate-a"), model("candidate-b")],
+      };
+      const { client, onCreated, view } = setup({ codexOptions: catalog });
+      await screen.findByRole("button", { name: modelCopy.modelSettings });
+      const stale = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5 * 60_000 + 1);
+      try {
+        const refresh = Promise.withResolvers<ManagedOptions>();
+        client.managedOptions.mockReturnValueOnce(refresh.promise);
+        view.unmount();
+        render(<NewSessionComposer onCreated={onCreated} />);
+        const user = userEvent.setup();
+        await user.click(await screen.findByRole("button", { name: modelCopy.modelSettings }));
+        await user.click(screen.getByRole("button", { name: modelCopy.chooseModel }));
+        await user.click(
+          await screen.findByRole("button", {
+            name: /candidate-b.*account access checked on use/i,
+          }),
+        );
+        await user.keyboard("{Escape}");
+        await write("Keep this draft on the model I picked");
+        await act(async () =>
+          refresh.resolve(dropped ? { ...catalog, models: [model("candidate-a")] } : catalog),
+        );
+        expect(message()).toHaveValue("Keep this draft on the model I picked");
+        if (dropped) {
+          expect(send()).toBeDisabled();
+          expect(screen.getByText(/refresh the list and choose a model/i)).toBeVisible();
+          fireEvent.click(send());
+          expect(client.managedAction).not.toHaveBeenCalled();
+          await user.click(screen.getByRole("button", { name: /candidate-b/ }));
+          await user.click(screen.getByRole("button", { name: /select model: candidate-b/i }));
+          await user.click(
+            await screen.findByRole("button", {
+              name: /candidate-a.*account access checked on use/i,
+            }),
+          );
+          await user.keyboard("{Escape}");
+        }
+        await user.click(send());
+        expect(client.managedAction).toHaveBeenCalledExactlyOnceWith(
+          "create",
+          expect.objectContaining({ model: dropped ? "candidate-a" : "candidate-b" }),
+        );
+      } finally {
+        stale.mockRestore();
+      }
+    },
+  );
 
   it("keeps an offered DSH startup permission disabled on a restricted device", async () => {
     const { client } = setup({ full: false });

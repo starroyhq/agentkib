@@ -33,6 +33,7 @@ function accountScope(value: unknown) {
   const verified = typeof response?.requiresOpenaiAuth === "boolean" && (signedIn || external);
   // Workspace names help detect a change, but only a routing ID proves which workspace it is.
   const cacheable = verified && account?.type === "chatgpt" && !!user && !!workspace;
+  const externallyManaged = external || (verified && account?.type !== "chatgpt");
   const scopeKey = createHash("sha256")
     .update(
       JSON.stringify([
@@ -48,7 +49,7 @@ function accountScope(value: unknown) {
       ]),
     )
     .digest("hex");
-  return { scopeKey, verified, cacheable };
+  return { scopeKey, verified, cacheable, externallyManaged };
 }
 
 type AccountScope = ReturnType<typeof accountScope>;
@@ -63,6 +64,10 @@ async function readScope(session: CodexAppServerSession): Promise<AccountScope> 
 }
 
 type CatalogGeneration = { id: number; denied: Set<string> };
+type ModelTarget = { id: string; model?: string | null; home: string; cwd: string };
+type ModelProofReader = {
+  carries: (proof: CodexModelExecutionProof | undefined, model: string, cwd: string) => boolean;
+};
 
 /** A terminal notice can precede the reply that binds this dispatch to its turn. */
 export class CodexModelTurnObservation {
@@ -100,6 +105,9 @@ export class CodexModelTurnObservation {
 export class CodexAccountModelCatalog {
   #generations = new Map<string, CatalogGeneration>();
   #sessions = new WeakMap<CodexAppServerSession, { key: string; generation: CatalogGeneration }>();
+  #sources = new Map<string, string>();
+  #choices = new CodexModelExecutionHistory();
+  #executions = new CodexModelExecutionHistory();
   #epoch = 0;
 
   accountChanged(session: CodexAppServerSession) {
@@ -109,7 +117,7 @@ export class CodexAccountModelCatalog {
     if (this.#generations.get(prior.key) === prior.generation) this.#generations.delete(prior.key);
   }
 
-  async observe(session: CodexAppServerSession, home: string) {
+  async observe(session: CodexAppServerSession, home: string, source = home) {
     const sameAccount = captureCodexSendAccountGeneration(session);
     const credentials = codexCredentialVersion(home);
     const access = await readScope(session);
@@ -126,14 +134,11 @@ export class CodexAccountModelCatalog {
       this.#generations.set(key, generation);
     }
     this.#sessions.set(session, { key, generation });
-    const isCurrentGeneration = () =>
-      access.verified &&
-      codexCredentialVersion(home) === credentials &&
-      this.#generations.get(key) === generation;
     const sameScope = () =>
       sameAccount() &&
       codexCredentialVersion(home) === credentials &&
       this.#generations.get(key) === generation;
+    const isCurrentGeneration = () => access.verified && sameScope();
     const assertScope = () => {
       if (!sameScope()) throw new Error(REMOTE_ERROR_CODES.sessionRetiring);
     };
@@ -220,6 +225,30 @@ export class CodexAccountModelCatalog {
       project,
       readModels,
       recheck,
+      recordSource: () => {
+        const previous = this.#sources.get(source);
+        if (previous && previous !== key) {
+          this.#generations.delete(previous);
+        }
+        this.#sources.delete(source);
+        if (this.#sources.size >= 128) this.#sources.delete(this.#sources.keys().next().value!);
+        this.#sources.set(source, key);
+      },
+      prove: (model: string, cwd: string): CodexModelExecutionProof | undefined =>
+        isCurrentGeneration()
+          ? { model, cwd, session: new WeakRef(session), generation }
+          : undefined,
+      carries: (
+        proof: CodexModelExecutionProof | undefined,
+        model: string,
+        cwd: string,
+        sourceSession = session,
+      ) =>
+        proof?.model === model &&
+        proof.cwd === cwd &&
+        (access.cacheable || proof.session.deref() === sourceSession || proof.selected === true) &&
+        proof.generation === generation &&
+        isCurrentGeneration(),
     };
   }
 
@@ -244,18 +273,82 @@ export class CodexAccountModelCatalog {
             : availability.reason,
         );
     };
-    const carryProof =
-      (proof: CodexModelExecutionProof | undefined, model: string, cwd: string) => () =>
-        proof?.model === model &&
-        proof.cwd === cwd &&
-        (observation.access.cacheable || proof.session.deref() === session) &&
-        proof.generation === observation.generation &&
-        observation.isCurrentGeneration();
-    const proveModel = (model: string, cwd: string): CodexModelExecutionProof | undefined =>
-      observation.isCurrentGeneration()
-        ? { model, cwd, session: new WeakRef(session), generation: observation.generation }
-        : undefined;
-    return { ...observation, models, carryProof, proveModel, requireModel, selection };
+    return { ...observation, models, requireModel, selection };
+  }
+
+  carried(observation: ModelProofReader, target: ModelTarget) {
+    const model = target.model;
+    return !!model && observation.carries(this.#executions.get(target.id), model, target.cwd);
+  }
+
+  selected(
+    observation: ModelProofReader,
+    target: ModelTarget,
+    availability: ModelAvailability,
+  ): ModelAvailability {
+    if (!availability.available || !target.model) return availability;
+    const choice = this.#choices.get(target.id);
+    if (
+      this.carried(observation, target) ||
+      observation.carries(choice, target.model, target.cwd) ||
+      (!choice && !this.#executions.has(target.id))
+    )
+      return availability;
+    return { available: false, reason: REMOTE_ERROR_CODES.modelUnverified };
+  }
+
+  rememberChoice(id: string, proof: CodexModelExecutionProof | undefined) {
+    this.#choices.remember(id, proof);
+  }
+
+  availability(
+    catalog: Awaited<ReturnType<CodexAccountModelCatalog["read"]>>,
+    target: ModelTarget,
+  ) {
+    return this.selected(
+      catalog,
+      target,
+      catalog.selection(target.model, () => this.carried(catalog, target)),
+    );
+  }
+
+  async prepareDispatch(
+    session: CodexAppServerSession,
+    target: ModelTarget,
+    explicit = false,
+    sourceSession?: CodexAppServerSession,
+  ) {
+    const catalog = await this.read(session, target.home);
+    const { id, model, cwd } = target;
+    const validate = () => {
+      catalog.assertCurrent();
+      if (!model) return;
+      if (explicit) return catalog.requireModel(model);
+      const inherited = () =>
+        this.carried(catalog, target) ||
+        (!!sourceSession && catalog.carries(this.#executions.get(id), model, cwd, sourceSession));
+      const evidence = catalog.selection(model, inherited);
+      const availability =
+        inherited() || catalog.access.externallyManaged
+          ? evidence
+          : this.selected(catalog, target, evidence);
+      if (!availability.available && availability.reason !== "model-not-offered")
+        throw new Error(availability.reason);
+      catalog.requireModel(model, inherited);
+    };
+    validate();
+    return {
+      models: catalog.models,
+      validate,
+      block: () => !!model && catalog.block(model),
+      remember: (resolved: string, destination = id) => {
+        if (explicit || destination !== id)
+          this.rememberChoice(destination, catalog.prove(resolved, cwd));
+      },
+      confirm: () => {
+        if (model) this.#executions.remember(id, catalog.prove(model, cwd));
+      },
+    };
   }
 }
 
@@ -264,13 +357,13 @@ export type CodexModelExecutionProof = {
   cwd: string;
   session: WeakRef<CodexAppServerSession>;
   generation: CatalogGeneration;
+  selected?: true;
 };
 
 export class CodexModelExecutionHistory extends Map<string, CodexModelExecutionProof> {
   remember(id: string, proof: CodexModelExecutionProof | undefined) {
     if (!proof) return;
     this.delete(id);
-    if (this.size >= 256) this.delete(this.keys().next().value!);
     this.set(id, proof);
   }
 }

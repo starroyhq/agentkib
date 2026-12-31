@@ -14,6 +14,7 @@ const unavailable = { available: false };
 export function newSessionModelSettings(
   options: ManagedOptions | undefined,
   provider: SessionProviderCapabilities | undefined,
+  requirePrechecked = false,
 ): SessionSettings | undefined {
   if (!options?.available || !options.models?.length) return undefined;
   const reported = options.defaults?.model;
@@ -23,7 +24,11 @@ export function newSessionModelSettings(
     : options.models.find((item) => item.isDefault);
   const evidence = options.defaults?.modelAvailability ?? candidate?.availability;
   const permitsDefault =
-    evidence === undefined || (evidence.available && evidence.verification === "prechecked");
+    evidence === undefined
+      ? !requirePrechecked
+      : evidence.available &&
+        evidence.verification === "prechecked" &&
+        candidate?.availability?.available !== false;
   const defaults = {
     modelId: permitsDefault ? (candidate?.id ?? reported ?? undefined) : undefined,
     effort: permitsDefault ? (options.defaults?.effort ?? undefined) : undefined,
@@ -93,14 +98,19 @@ export function useNewSessionModel({
     provider?.create.catalogScope === "host" ? null : workspaceId,
   ]);
   const settings = useMemo(
-    () => (provider?.create.modelPicker ? newSessionModelSettings(options, provider) : undefined),
-    [options, provider],
+    () =>
+      provider?.create.modelPicker
+        ? newSessionModelSettings(options, provider, agent === "codex")
+        : undefined,
+    [agent, options, provider],
   );
   const saved = draft?.scope === scope ? draft : undefined;
   const models = settings?.options.models ?? [];
   const selectedModel = models.find((item) => item.id === saved?.model);
-  const current = selectedModel ?? models.find((item) => item.id === settings?.defaults.modelId);
-  const modelId = current?.id ?? settings?.defaults.modelId;
+  const current = saved?.model
+    ? selectedModel
+    : models.find((item) => item.id === settings?.defaults.modelId);
+  const modelId = saved?.model || current?.id || settings?.defaults.modelId;
   const chosenTier =
     saved?.serviceTierId !== undefined &&
     provider?.create.serviceTiers &&
@@ -126,7 +136,9 @@ export function useNewSessionModel({
   const model =
     chosenTier === "" && current?.variants?.some((item) => item.id === saved?.exactModel)
       ? (saved?.exactModel ?? "")
-      : (selectedModel?.id ?? "");
+      : (saved?.model ?? "");
+  const selectionUnavailable =
+    !!saved?.model && (!selectedModel || selectedModel.availability?.available === false);
 
   function reset() {
     setDraft(undefined);
@@ -181,6 +193,7 @@ export function useNewSessionModel({
     settings,
     modelId,
     model,
+    selectionUnavailable,
     effort,
     chosenTier,
     shownTier,

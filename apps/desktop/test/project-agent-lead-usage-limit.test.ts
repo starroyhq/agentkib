@@ -358,6 +358,26 @@ describe("a Project Agent at its own usage limit", () => {
     });
   });
 
+  it("returns a held lead-resume result with a safe pause diagnostic", async () => {
+    const runtime = harness("codex", armed, () => true);
+    const service = runtime.open("boot");
+    await prepare(service);
+    await report(service, "first", "Held report.");
+
+    const result = service.resumeResult(owner.sessionId, owner.deviceId);
+
+    expect(result).toMatchObject({
+      resumeOutcome: "held",
+      pauseScope: "lead",
+      reason: "usage-limit",
+      recovery: "wait-for-quota",
+    });
+    expect(service.roles().get(owner.sessionId)).toMatchObject({
+      paused: true,
+      reason: "usage-limit",
+    });
+  });
+
   it("deduplicates a Codex limitEnded callback during a live read", async () => {
     let limited = true;
     const runtime = harness("codex", armed, () => limited);

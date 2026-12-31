@@ -6,7 +6,7 @@ import {
 import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
 import { HttpError } from "./http-error";
-import { readStateFailure } from "./read-request-errors";
+import { classifyHistoryReadReason, readStateFailure } from "./read-request-errors";
 import { ScopedSessionReadError } from "./session-read-exit";
 
 // Scoped capability compatibility for paired devices with a workspace allowlist.
@@ -87,11 +87,15 @@ export function mapTimelineScopeFailure(
   // LAN historically lets the native reader report failures for unavailable sessions.
   if (lan && error instanceof ScopedSessionReadError && error.refusal === "refused") {
     const { code, http } = REMOTE_ERROR_CONTRACT.requestFailed;
+    if (live) return new HttpError(http.status, code);
+    const { category, retry } = classifyHistoryReadReason(undefined);
     return new HttpError(
       http.status,
       code,
       undefined,
-      live ? undefined : REMOTE_ERROR_CODES.historyReadFailed,
+      REMOTE_ERROR_CODES.historyReadFailed,
+      category,
+      retry,
     );
   }
   return mapScopeFailure(error, undefined, restricted);
@@ -151,6 +155,25 @@ export function mapSessionImageFailure(error: unknown): never {
   throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.requestFailed);
 }
 
+const mediaErrors = new Map<unknown, Parameters<typeof HttpError.fromContract>[0]>([
+  [REMOTE_ERROR_CODES.sessionMediaUnavailable, REMOTE_ERROR_CONTRACT.sessionMediaUnavailable],
+  [REMOTE_ERROR_CODES.sessionMediaChanged, REMOTE_ERROR_CONTRACT.sessionMediaChanged],
+  [REMOTE_ERROR_CODES.sessionMediaInvalid, REMOTE_ERROR_CONTRACT.sessionMediaInvalid],
+  [REMOTE_ERROR_CODES.sessionMediaRangeInvalid, REMOTE_ERROR_CONTRACT.sessionMediaRangeInvalid],
+  [REMOTE_ERROR_CODES.sessionMediaUnsupported, REMOTE_ERROR_CONTRACT.sessionMediaUnsupported],
+]);
+
+export function mapSessionMediaFailure(error: unknown): never {
+  const detail =
+    error instanceof RuntimeRequestError ? snapshotField(error.data, "detail") : undefined;
+  const mapped = mediaErrors.get(
+    typeof detail === "string" ? detail : error instanceof Error ? error.message : undefined,
+  );
+  if (mapped) throw HttpError.fromContract(mapped);
+  if (error instanceof HttpError) throw error;
+  throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.requestFailed);
+}
+
 export function imageScopeChanged() {
   return new HttpError(
     REMOTE_ERROR_CONTRACT.accessChanged.http.overrides.accessRevokedDuringRequest,
@@ -171,6 +194,30 @@ export async function legacySessionImage<Device extends { id: string }>(
   } catch (error) {
     check();
     mapSessionImageFailure(error);
+  }
+  check();
+  if (workspace !== (await access.workspace())) throw imageScopeChanged();
+  const assertCurrent = () => {
+    if (!access.allowed(workspace, check()))
+      throw HttpError.fromContract(REMOTE_ERROR_CONTRACT.workspaceNotAuthorized);
+  };
+  assertCurrent();
+  return { result, assertCurrent };
+}
+
+export async function legacySessionMedia<Device extends { id: string }>(
+  access: SessionReadAccess<Device>,
+  request: Record<string, unknown>,
+) {
+  const { check } = verifySameGrant(access);
+  const workspace = await access.workspace();
+  check();
+  let result: unknown;
+  try {
+    result = await access.request(request);
+  } catch (error) {
+    check();
+    mapSessionMediaFailure(error);
   }
   check();
   if (workspace !== (await access.workspace())) throw imageScopeChanged();

@@ -25,6 +25,56 @@ export class RpcFault extends Error {
 
 const declaredRpcFailures = new WeakSet<object>();
 
+const historyReadClasses = new Set([
+  "retryable-transient",
+  "source-changed",
+  "source-missing-or-unreadable",
+  "scope-revoked",
+  "limit-or-cursor",
+  "fenced-unproven",
+]);
+const historyReadActions = new Set([
+  "after-backoff",
+  "refresh-source",
+  "check-access",
+  "fix-input",
+  "manual-review",
+]);
+
+function historyReadFailureData(error: unknown): Record<string, unknown> {
+  if (!error || typeof error !== "object") return {};
+  const value = error as Record<string, unknown>;
+  const historyClass =
+    typeof value.historyReadClass === "string" && historyReadClasses.has(value.historyReadClass)
+      ? value.historyReadClass
+      : undefined;
+  const retryAction =
+    typeof value.historyReadAction === "string" && historyReadActions.has(value.historyReadAction)
+      ? value.historyReadAction
+      : undefined;
+  const attempts =
+    typeof value.historyReadAttempts === "number" &&
+    Number.isSafeInteger(value.historyReadAttempts) &&
+    value.historyReadAttempts > 0
+      ? value.historyReadAttempts
+      : undefined;
+  return {
+    ...(historyClass && { historyClass }),
+    ...(retryAction && { retryAction }),
+    ...(attempts !== undefined && { historyReadAttempts: attempts }),
+  };
+}
+
+function withHistoryReadFailureData(data: unknown, error: unknown) {
+  const history = historyReadFailureData(error);
+  return Object.keys(history).length === 0
+    ? data
+    : {
+        ...(data && typeof data === "object" ? data : {}),
+        ...history,
+      };
+}
+
 /** In-process provenance for explicit protocol faults before serialization. */
 export function isDeclaredRpcFailure(error: unknown): boolean {
   return !!error && typeof error === "object" && declaredRpcFailures.has(error);
@@ -33,16 +83,19 @@ export function isDeclaredRpcFailure(error: unknown): boolean {
 export function rpcFailure(id: unknown, error: unknown) {
   const fault =
     error instanceof RpcFault
-      ? error
+      ? new RpcFault(error.code, error.message, withHistoryReadFailureData(error.data, error))
       : new RpcFault(
           REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
           "AgentKib command failed",
-          error instanceof HostReadRefusal
-            ? error.rpcData()
-            : {
-                detail: error instanceof Error ? error.message : "Backend operation failed",
-                ...(error instanceof TaskAdmissionError && { stage: "not-dispatched" }),
-              },
+          withHistoryReadFailureData(
+            error instanceof HostReadRefusal
+              ? error.rpcData()
+              : {
+                  detail: error instanceof Error ? error.message : "Backend operation failed",
+                  ...(error instanceof TaskAdmissionError && { stage: "not-dispatched" }),
+                },
+            error,
+          ),
         );
   const reply = {
     code: fault.code,

@@ -612,7 +612,15 @@ export async function historyCall(
     ]);
   } catch (error) {
     const mapped = readRequestErrors.historyReadFailure(error);
-    if (mapped) throw new HttpError(mapped.status, mapped.code);
+    if (mapped)
+      throw new HttpError(
+        mapped.status,
+        mapped.code,
+        undefined,
+        mapped.reason,
+        mapped.category,
+        mapped.retry,
+      );
     throw error;
   } finally {
     if (timer) clearTimeout(timer);

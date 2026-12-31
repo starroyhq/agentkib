@@ -739,7 +739,14 @@ export async function handleStreams(
     const { error } = historyFailure;
     if (error instanceof HttpError) throw error;
     const failure = readRequestErrors.sessionEventsFailure(error, !!params.cursor);
-    throw new HttpError(failure.status, failure.code, undefined, failure.reason);
+    throw new HttpError(
+      failure.status,
+      failure.code,
+      undefined,
+      failure.reason,
+      failure.category,
+      failure.retry,
+    );
   }
   try {
     proof?.assertCurrent();

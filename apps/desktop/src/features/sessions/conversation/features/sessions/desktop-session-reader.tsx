@@ -22,6 +22,7 @@ import {
 } from "../../../read-state-scope";
 import { useConversationDisplayLive } from "../../../DesktopConversationWindow";
 import { applyDesktopReadState } from "../../../conversation-catalog";
+import { useCallback } from "react";
 
 function ReaderContextUsage({ source, capacity }: ReaderContextUsageProps) {
   return <ContextUsageGauge source={source} limit={capacity} />;
@@ -52,6 +53,14 @@ export function SessionReader({
     scopeKey: desktopRead.key,
     getScope: currentDesktopReadScope,
   });
+  const mediaScope = imageLoader?.cacheScope;
+  const mediaLoader = useCallback(
+    async (mediaId: string, size: number, signal: AbortSignal) => {
+      if (!mediaScope) throw new DOMException("Media read scope unavailable", "AbortError");
+      return client.sessionMedia(selected, mediaId, size, signal);
+    },
+    [client, selected, mediaScope],
+  );
   const banner = sessionConnectionBanner(session);
   return (
     <SharedSessionReader
@@ -73,6 +82,7 @@ export function SessionReader({
           applyDesktopReadState(desktopRead.key, sessionId, state, catalogVersionAtDispatch),
       }}
       imageLoader={imageLoader}
+      mediaLoader={mediaScope ? mediaLoader : undefined}
       queue={queue}
       agentMark={(workerAgent) => <AgentMark agent={workerAgent} size={16} />}
       onOpenSession={onOpenSession}

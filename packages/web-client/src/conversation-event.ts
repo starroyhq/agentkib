@@ -19,6 +19,10 @@ export interface ConversationImageData {
   mimeType: string;
   base64: string;
 }
+export interface ConversationMediaData {
+  mimeType: string;
+  bytes: ArrayBuffer;
+}
 export interface ConversationEvent {
   id: string;
   /** Verified request UUID when a native user message has a different row ID.

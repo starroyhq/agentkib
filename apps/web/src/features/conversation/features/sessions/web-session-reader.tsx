@@ -1,5 +1,5 @@
 import { AgentMark, agentName } from "@agentkib/agent-identity";
-import { use } from "react";
+import { use, useCallback } from "react";
 import { NewSessionEntryContext } from "@/features/sessions/new-session/new-session-pane";
 import {
   SessionReader as SharedSessionReader,
@@ -32,6 +32,14 @@ export function SessionReader() {
     indexEnabled,
     requestVersion: imageRequestVersion,
   });
+  const mediaScope = imageLoader?.cacheScope;
+  const mediaLoader = useCallback(
+    async (mediaId: string, size: number, signal: AbortSignal) => {
+      if (!mediaScope) throw new DOMException("Media read scope unavailable", "AbortError");
+      return client.sessionMedia(selected, mediaId, size, signal);
+    },
+    [client, selected, mediaScope],
+  );
   const banner = sessionConnectionBanner(session, "web");
   return (
     <SharedSessionReader
@@ -44,6 +52,7 @@ export function SessionReader() {
       composerBanner={sessionBannerAtComposer(banner)}
       connectionNoticeInToolbar={!!(banner?.connection && panels?.statusOutsideComposer)}
       imageLoader={imageLoader}
+      mediaLoader={mediaScope ? mediaLoader : undefined}
       queue={queue}
       agentMark={(workerAgent) => <AgentMark agent={workerAgent} size={16} />}
       onOpenSession={(sessionId) => navigate({ to: "/sessions/$sessionId", params: { sessionId } })}

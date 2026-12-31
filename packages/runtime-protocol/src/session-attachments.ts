@@ -11,6 +11,13 @@ export const SESSION_ATTACHMENT_RASTER_TYPES: readonly string[] = [
   "image/gif",
 ];
 
+export const SESSION_ATTACHMENT_VIDEO_TYPES: readonly string[] = [
+  "video/mp4",
+  "video/webm",
+  "video/quicktime",
+  "video/ogg",
+];
+
 export type SessionAttachmentKinds = { image: boolean; files: boolean };
 
 /** Keep the historical attachment marker used by queue editing and DSH command detection. */

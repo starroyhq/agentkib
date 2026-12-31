@@ -2269,6 +2269,10 @@ export const REMOTE_SENT_ATTACHMENT_CONTRACT = {
             type: "string",
             description: "Opaque session-images reference for a readable raster image.",
           },
+          mediaId: {
+            type: "string",
+            description: "Opaque session-media reference for a readable video attachment.",
+          },
         },
       },
     },
@@ -3506,6 +3510,7 @@ export const REMOTE_ROUTE = {
   readState: "/read-state",
   events: "/events",
   sessionImages: "/session-images",
+  sessionMedia: "/session-media",
   live: "/live",
   stream: "/stream",
   attachments: "/attachments",
@@ -3583,6 +3588,7 @@ export const REMOTE_REQUEST_PATH = {
   readState: "read-state",
   events: "events",
   sessionImages: "session-images",
+  sessionMedia: "session-media",
   live: "live",
   stream: "stream",
   attachments: "attachments",
@@ -3689,6 +3695,9 @@ export const REMOTE_ROUTE_SPECS: Readonly<
       lan: true,
     },
     "/session-images": {
+      lan: true,
+    },
+    "/session-media": {
       lan: true,
     },
     "/live": {
@@ -4378,6 +4387,11 @@ export const REMOTE_ERROR_CODES = {
   sessionImageTooLarge: "session-image-too-large",
   sessionImageUnavailable: "session-image-unavailable",
   sessionImageUnsupported: "session-image-unsupported",
+  sessionMediaChanged: "session-media-changed",
+  sessionMediaInvalid: "session-media-invalid",
+  sessionMediaRangeInvalid: "session-media-range-invalid",
+  sessionMediaUnavailable: "session-media-unavailable",
+  sessionMediaUnsupported: "session-media-unsupported",
   sessionIndexStale: "session_index_stale",
   sessionIndexStaleDetail: "session-index-stale",
   sessionIsAProjectAgent: "session-is-a-project-agent",
@@ -9039,6 +9053,66 @@ export const REMOTE_ERROR_CONTRACT = {
       detail: "session-image-unsupported",
     },
   },
+  sessionMediaChanged: {
+    code: "session-media-changed",
+    retry: "after-refresh",
+    http: {
+      status: 409,
+    },
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "session-media-changed",
+    },
+  },
+  sessionMediaInvalid: {
+    code: "session-media-invalid",
+    retry: "after-refresh",
+    http: {
+      status: 400,
+    },
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "session-media-invalid",
+    },
+  },
+  sessionMediaRangeInvalid: {
+    code: "session-media-range-invalid",
+    retry: "never",
+    http: {
+      status: 416,
+    },
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "session-media-range-invalid",
+    },
+  },
+  sessionMediaUnavailable: {
+    code: "session-media-unavailable",
+    retry: "after-refresh",
+    http: {
+      status: 404,
+    },
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "session-media-unavailable",
+    },
+  },
+  sessionMediaUnsupported: {
+    code: "session-media-unsupported",
+    retry: "after-user-action",
+    http: {
+      status: 415,
+    },
+    ipc: {
+      kind: "rpc",
+      rpcCode: -32000,
+      detail: "session-media-unsupported",
+    },
+  },
   sessionIndexStale: {
     code: "session_index_stale",
     retry: "unclassified",
@@ -10851,6 +10925,8 @@ export type ConversationSentAttachment = {
   available: boolean;
   /** Opaque session-images reference for a readable raster image. */
   imageId?: string;
+  /** Opaque session-media reference for a readable video attachment. */
+  mediaId?: string;
 };
 
 export type SessionQuestionOption = {

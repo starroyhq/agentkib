@@ -742,7 +742,11 @@ it.each([
     for (const suffix of ["", "&cursor=older"])
       await expect(host.http(routes.events + suffix)).resolves.toMatchObject({
         status,
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          ...body,
+          historyClass: "retryable-transient",
+          retryAction: "after-backoff",
+        }),
       });
     host.state.workspaceId = outside;
     await expect(host.get("events")).resolves.toMatchObject(outsideScope);
@@ -765,7 +769,11 @@ it.each([
       status: 500,
       body: JSON.stringify({
         error: "request_failed",
-        ...(operation === "events" && { reason: "history-read-failed" }),
+        ...(operation === "events" && {
+          reason: "history-read-failed",
+          historyClass: "fenced-unproven",
+          retryAction: "manual-review",
+        }),
       }),
     };
 

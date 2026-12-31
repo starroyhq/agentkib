@@ -50,6 +50,7 @@ const get = {
   live: sessionRead(ok({ ...operationReply("live"), revision: 1 })),
   readState: sessionRead(read("read-state")),
   sessionImages: sessionRead(refusal(400, "invalid_image_request")),
+  sessionMedia: [`${sessionQuery}&mediaId=opaque-media`, refusal(404, "session-media-unavailable")],
   pushPolicy: ["", policyReply],
   sendWhileRunningPreference: ["", ok({ preference: null })],
   pushActivity: ["", ok({ activity: { waiting: 0, running: 0 } })],

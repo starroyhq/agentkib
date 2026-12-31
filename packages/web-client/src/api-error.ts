@@ -12,6 +12,8 @@ import {
 export class ApiError extends Error {
   retryAfterMs?: number;
   unregisteredReason?: true;
+  historyClass?: string;
+  retryAction?: string;
   controlBinding?: Readonly<Record<string, unknown>>;
 
   constructor(
@@ -97,12 +99,15 @@ export function decodeApiError(
     );
   }
   if (retryAfter != null) error.retryAfterMs = parseRetryAfter(retryAfter);
+  if (typeof record.historyClass === "string") error.historyClass = record.historyClass;
+  if (typeof record.retryAction === "string") error.retryAction = record.retryAction;
   return error;
 }
 
 export type ConversationHistoryFailure = {
   reason: RemoteErrorCode;
   retry: RemoteErrorRetry;
+  historyClass?: string;
   unregistered?: true;
 };
 
@@ -119,9 +124,29 @@ const unregisteredHistoryFailure: ConversationHistoryFailure = {
   unregistered: true,
 };
 
+const historyClassRetry = new Map<string, RemoteErrorRetry>([
+  ["retryable-transient", "after-backoff"],
+  ["source-changed", "after-refresh"],
+  ["source-missing-or-unreadable", "after-refresh"],
+  ["scope-revoked", "after-user-action"],
+  ["limit-or-cursor", "unclassified"],
+  ["fenced-unproven", "unclassified"],
+]);
+
 export function conversationHistoryFailure(error: unknown): ConversationHistoryFailure {
   if (error instanceof ApiError) {
     if (error.unregisteredReason) return unregisteredHistoryFailure;
+    if (error.historyClass) {
+      const code =
+        historyEventReason(error.status, parseRemoteErrorCode(error.code), error.reason) ??
+        error.code;
+      return {
+        reason: parseRemoteErrorCode(code) ?? REMOTE_ERROR_CODES.historyReadFailed,
+        retry: historyClassRetry.get(error.historyClass) ?? "unclassified",
+        historyClass: error.historyClass,
+      };
+    }
+    // Compatibility: Older hosts return the history reason without classification.
     const code =
       historyEventReason(error.status, parseRemoteErrorCode(error.code), error.reason) ??
       error.code;

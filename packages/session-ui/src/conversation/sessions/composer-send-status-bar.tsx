@@ -5,10 +5,13 @@ import type { ComposerSendPresentation } from "./composer-send-state";
 export function ComposerSendStatusBar({
   presentation,
   delayedVisible: controlledDelayedVisible,
+  hideWhenDraftEmpty = false,
 }: {
   presentation: ComposerSendPresentation;
   /** Shared U44 300ms delay state so the status bar and disabled submit button reveal together. */
   delayedVisible?: boolean;
+  /** Empty drafts have no user-facing status to explain in this slot. */
+  hideWhenDraftEmpty?: boolean;
 }) {
   const internalDelayedVisible = useDelayedBusy(
     controlledDelayedVisible === undefined && presentation.showBar && presentation.delayed,
@@ -19,7 +22,7 @@ export function ComposerSendStatusBar({
 
   // This slot is icon-only. State text remains available through the primary control tooltip,
   // but no status copy occupies the composer area.
-  if (!visible || !blockedNotice) return null;
+  if (!visible || !blockedNotice || hideWhenDraftEmpty) return null;
 
   return (
     <div

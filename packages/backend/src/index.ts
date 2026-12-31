@@ -116,7 +116,7 @@ import { routeLeadReports } from "./agents/lead-report-routing";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
-import { workerCatalogSession } from "./orchestration/lane-host";
+import { workerCatalogSession, workerLaneObservations } from "./orchestration/lane-host";
 import { watchMacHostRouteRecovery } from "./orchestration/worker-network-recovery";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
@@ -179,6 +179,7 @@ import { sessionTransferReadMethods } from "./runtime-session-transfer-methods";
 import { RuntimeMethodScheduler } from "./runtime-method-scheduler";
 import {
   batchMethod,
+  localCostProvider,
   ownerReadMethods,
   readMethod,
   runtimeHandshake,
@@ -248,7 +249,7 @@ import {
   leadReportReceiptReader,
   leadReportTransferReceiptReader,
 } from "./message-lead-reports";
-import { SessionSentAttachments } from "./session-sent-attachments";
+import { readSentAttachment, SessionSentAttachments } from "./session-sent-attachments";
 import { workerReportProjectionVersion } from "./worker-report-ledger";
 import { readDispatchProof, requestHostProviderAccount } from "./sessions/providers";
 import type { LocalAgentAccountRequest } from "./local-runtime-ipc";
@@ -687,12 +688,6 @@ export class TypeScriptBackend {
         ),
         [rpc.resolveStoragePath]: readMethod((params) =>
           this.#storage!.resolve(string(params, "workspaceId"), string(params, "relativePath")),
-        ),
-        [rpc.localCostSnapshot]: readMethod((params) =>
-          this.#quota!.costSnapshot(localCostProvider(params.provider)),
-        ),
-        [rpc.localCostStatus]: readMethod((params) =>
-          this.#quota!.costStatus(localCostProvider(params.provider)),
         ),
         [rpc.refreshInsights]: batchMethod(() => this.#insightRefresh!.refresh(), {
           key: () => "",
@@ -2405,6 +2400,7 @@ export class TypeScriptBackend {
             confirm,
           )
         : confirm();
+    let resume: ReturnType<OrchestrationService["resumeResult"]> | undefined;
     let toolsChanged = false;
     switch (operation) {
       case "lead-status":
@@ -2445,9 +2441,11 @@ export class TypeScriptBackend {
       case "lead-pause":
         orchestration.pause(sessionId, "user-paused", params.resumeOnMessage === true);
         break;
-      case "lead-resume":
-        orchestration.resume(sessionId, deviceId, authorizedLeadWorkspaces(params), workspaceId);
+      case "lead-resume": {
+        const resumeWorkspaces = authorizedLeadWorkspaces(params);
+        resume = orchestration.resumeResult(sessionId, deviceId, resumeWorkspaces, workspaceId);
         break;
+      }
       case "lead-update": {
         const scope = params.scope;
         if (!scope || typeof scope !== "object" || Array.isArray(scope))
@@ -2506,7 +2504,10 @@ export class TypeScriptBackend {
       this.#claudeBridge?.terminalReportPause(sessionId) === "checking"
     )
       throw new ProjectAgentCommandRefusal(REMOTE_ERROR_CODES.claudeTerminalReportUnconfirmed);
-    return readProjectAgentOverview(orchestration, scope, workspaceId, params);
+    return {
+      ...(await readProjectAgentOverview(orchestration, scope, workspaceId, params)),
+      ...resume,
+    };
   }
 
   #leadOwnTurn(sessionId: string, turnId: string) {
@@ -2601,29 +2602,24 @@ export class TypeScriptBackend {
       (id) => this.#claudeManaged?.managedWorkspace(id) ?? this.#claudeBridge?.workspaceOf(id),
       (id) => this.#webRead?.managedWorkspace(id),
     );
-    const live: LaneHost["live"] = async (sessionId, intent) => {
-      const bridge = dsh(sessionId);
-      if (bridge) return this.#withWebRead((owner) => owner.dshQueueLive(sessionId));
-      const agent = session(sessionId)?.agent;
-      if (agent === "codex")
-        return this.#withWebRead((owner) =>
-          (owner.codexSessionProvider() as CodexSessionProvider).workerLive(
-            sessionId,
-            true,
-            intent,
-          ),
-        );
-      if (agent === "claude-code")
-        return this.#claudeSessionProvider!.workerLive(sessionId, intent);
-      if (intent === "send")
-        return this.#withWebRead((owner) => owner.projectAgentWorkerSendLive(sessionId));
-      const request = { operation: "live", sessionId, experimentalEnabled: true };
-      const snapshot = await this.#withWebRead((owner) => owner.request(request));
-      return snapshot as Record<string, unknown>;
-    };
+    const { live, activeWorkerSummary } = workerLaneObservations({
+      session,
+      providerLive: (id, intent) => {
+        if (dsh(id)) return this.#withWebRead((owner) => owner.dshQueueLive(id));
+        const agent = session(id)?.agent;
+        if (agent === "codex")
+          return this.#withWebRead((owner) =>
+            (owner.codexSessionProvider() as CodexSessionProvider).workerLive(id, true, intent),
+          );
+        if (agent === "claude-code") return this.#claudeSessionProvider!.workerLive(id, intent);
+      },
+      withWebRead: (read) => this.#withWebRead(read),
+    });
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
+      leadPauseDiagnostic: (id, queuePauseDiagnostic) =>
+        this.#sessionStream?.publish(id, "invalidate", { domains: [], queuePauseDiagnostic }),
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
       reportTransfer: routeLeadReportTransfer({
         provider: (id) => sessionProviderDeclaration(session(id)?.agent),
@@ -2664,6 +2660,7 @@ export class TypeScriptBackend {
           ]);
         return readHostResourceSummary(running.size);
       },
+      activeWorkerSummary,
       session,
       live,
       workspacePath: (workspaceId) => store.workspacePath(workspaceId),
@@ -2936,8 +2933,8 @@ export class TypeScriptBackend {
       return this.#withWebRead((owner) => owner.prepareCodexWorkspaceResume(request));
     const params =
       terminalDisplay && request.operation === "live" ? { ...request, terminalDisplay } : request;
-    const image = this.#sentAttachments?.image(params);
-    if (image) return image;
+    const attachment = readSentAttachment(this.#sentAttachments, params);
+    if (attachment) return attachment;
     if (!target && params.operation === "approval-audit-list") {
       const input = parameters(approvalAuditListSchema, params);
       return this.#approvalAudit!.list({
@@ -3224,6 +3221,8 @@ export class TypeScriptBackend {
       const input = parseSessionPinRequest(params);
       return this.#setSessionPin(input.sessionId, input.workspaceId, input.pinned);
     }
+    if (params.operation === "active-workers")
+      return OrchestrationService.activeWorkerSnapshotRequest(this.#orchestration);
     if (isScopedSessionRead(params.operation))
       return this.#withWebRead((owner) => owner.scopedSessionRead(params, this.#claudeManaged!));
     if (params.operation === "read-state" || params.operation === "read-state-update")
@@ -3241,8 +3240,6 @@ export class TypeScriptBackend {
         this.#claudeManaged!.hasManagedSession(params.sessionId)
         ? this.#claudeManaged!.request(params)
         : this.#withWebRead((owner) => owner.request(params));
-    // Claude managed sessions run in their registered workspace root, so they have no
-    // narrower directory; every other session reads it from the index or Codex ledger.
     if (params.operation === "session-directory")
       return typeof params.sessionId === "string" &&
         this.#claudeManaged!.hasManagedSession(params.sessionId)
@@ -3741,8 +3738,4 @@ export class TypeScriptBackend {
   #preferences() {
     return runtimePreferences(this.#dataDir!, this.environment);
   }
-}
-function localCostProvider(value: unknown): "codex" | "claude" {
-  if (value !== "codex" && value !== "claude") invalid("Unsupported local cost provider");
-  return value;
 }

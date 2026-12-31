@@ -62,6 +62,14 @@ export function workspaceSessionsReadKey(params: Record<string, unknown>) {
     return JSON.stringify([request.data.workspaceId, request.data.readerScope]);
 }
 
+const localCostProviders = z.enum(["codex", "claude"]);
+
+export function localCostProvider(value: unknown) {
+  const provider = localCostProviders.safeParse(value);
+  if (!provider.success) invalidParams("Unsupported local cost provider");
+  return provider.data;
+}
+
 export function ownerReadMethods({
   store,
   git,
@@ -100,6 +108,12 @@ export function ownerReadMethods({
     [rpc.gitDiff]: gitRead(rpc.gitDiff),
     [rpc.workspaceDoctorSummaries]: readMethod((params) =>
       doctor().request(rpc.workspaceDoctorSummaries, params),
+    ),
+    [rpc.localCostSnapshot]: readMethod((params) =>
+      quota().costSnapshot(localCostProvider(params.provider)),
+    ),
+    [rpc.localCostStatus]: readMethod((params) =>
+      quota().costStatus(localCostProvider(params.provider)),
     ),
     [rpc.quotaSnapshot]: readMethod(() => quota().snapshot()),
     [rpc.quotaCollectorStatus]: readMethod(() => quota().status()),

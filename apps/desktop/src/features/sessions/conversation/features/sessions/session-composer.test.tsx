@@ -23,7 +23,9 @@ import type { UploadedAttachment } from "@agentkib/web-client";
 import {
   composerAddCopy,
   composerSendStateCopy,
+  ComposerSendStatusBar,
   SendWhileRunningProvider,
+  type ComposerSendPresentation,
   type SendWhileRunning,
   createComposerAttachmentDrafts,
   sessionContinuationCopy,
@@ -160,6 +162,25 @@ const attachment: UploadedAttachment = {
   size: 3,
   version: "1",
 };
+
+it("removes the blocked-state dot when the composer draft is empty", () => {
+  const presentation: ComposerSendPresentation = {
+    state: "blocked",
+    substate: "draft-occupied",
+    primaryMode: "send",
+    tone: "amber",
+    label: "Draft is held",
+    delayed: false,
+    showBar: true,
+    showSpinner: false,
+    showDot: true,
+    pulseDot: false,
+  };
+  const view = render(
+    <ComposerSendStatusBar presentation={presentation} hideWhenDraftEmpty={true} />,
+  );
+  expect(view.container.querySelector('[data-slot="composer-send-state"]')).toBeNull();
+});
 
 async function expectUploadedFile(name: string) {
   const row = (await screen.findByText(name)).closest("li")!;

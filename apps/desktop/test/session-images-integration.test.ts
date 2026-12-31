@@ -1,9 +1,18 @@
 // @vitest-environment node
+import { SessionTranscript } from "@agentkib/session-ui";
+import { act, render } from "@testing-library/react";
+import { JSDOM } from "jsdom";
+import { resolveObjectURL } from "node:buffer";
+import { EventEmitter } from "node:events";
+import { createElement } from "react";
 import { RUNTIME_METHODS, type SessionSubscription } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   mkdirSync,
+  renameSync,
+  statSync,
+  utimesSync,
   mkdtempSync,
   realpathSync,
   rmSync,
@@ -12,6 +21,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createServer } from "node:net";
 import { Readable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -34,17 +44,40 @@ import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { SessionSnapshotHistory } from "../../../packages/backend/src/session-snapshot-history";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import type { ConversationHub } from "../electron/main/conversation-hub";
+import { registerConversationIpc } from "../electron/main/ipc/conversation";
 import { AttachmentStore } from "../electron/main/web/attachments";
+import { RuntimeRequestError } from "../electron/main/runtime-host";
+import { WebAccessService } from "../electron/main/web/service";
+import {
+  createDesktopConversationAdapter,
+  type DesktopConversationBridge,
+} from "../src/core/conversation-bridge";
+import { WebClient } from "@agentkib/web-client";
+
+const { ipcHandlers } = vi.hoisted(() => ({
+  ipcHandlers: new Map<string, (...args: unknown[]) => unknown>(),
+}));
+vi.mock("electron", () => ({
+  ipcMain: {
+    handle: (name: string, handler: (...args: unknown[]) => unknown) =>
+      ipcHandlers.set(name, handler),
+  },
+}));
 
 // A real one-pixel PNG, not a MIME label attached to arbitrary text bytes.
 const png =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNwaPgPAALDAcBv0mA2AAAAAElFTkSuQmCC";
 const answerPng =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP438AAAAQBAYDFKhhdAAAAAElFTkSuQmCC";
+// A generated 32 × 32 VP9 clip for the real media reader.
+const webm =
+  "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAIrEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEyTbuMU6uEHFO7a1OsggIV7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjMuMS4xMDJXQYxMYXZmNjMuMS4xMDJEiYhAXgAAAAAAABZUrmvXrgEAAAAAAABO14EBc8WIbQL+60+EtS6cgQAitZyDdW5kiIEAhoVWX1ZQOYOBASPjg4QCYloA4JCwgSC6gSCagQJVsIRVuYEBVe6BAOwBAAAAAAAAAgAAElTDZ/5zc59jwIBnyJlFo4dFTkNPREVSRIeMTGF2ZjYzLjEuMTAyc3PZY8CLY8WIbQL+60+EtS5nyKRFo4dFTkNPREVSRIeXTGF2YzYzLjEuMTAyIGxpYnZweC12cDlnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjEyMDAwMDAwMAAfQ7Z12+eBAKOsgQAAgIJJg0IAAfAB9gA4JBwYSgAAMHAAAHBwf9Hgb///6rCD//9HZxzzSACjk4EAKACGAECSnABQAAADIAAAQ0Cjk4EAUACGAECSnABO4AADIAAAQ0AcU7trkbuPs4EAt4r3gQHxggG18IED";
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 function fixture() {
@@ -258,7 +291,7 @@ async function sessionRuntime(f: Pick<ReturnType<typeof fixture>, "root" | "envi
       method,
       params,
     });
-    if (response.error) throw new Error(JSON.stringify(response.error));
+    if (response.error) throw new RuntimeRequestError(response.error);
     return response.result as T;
   };
   await request(BACKEND_INITIALIZE, { dataDir: f.root });
@@ -269,6 +302,309 @@ async function sessionRuntime(f: Pick<ReturnType<typeof fixture>, "root" | "envi
       request<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, { sessionId }),
   };
 }
+
+async function videoFixture(afterMediaRead?: (media: unknown) => Promise<void>) {
+  const f = fixture();
+  const sessionId = f.ids[0]!;
+  const bytes = Buffer.from(webm, "base64");
+  const store = new AttachmentStore(path.join(f.root, "attachments"));
+  const owner = { deviceId: "fixture-device", sessionId };
+  const upload = await store.upload(
+    Readable.from([bytes]),
+    owner,
+    "Clip.webm",
+    "video/webm",
+    () => {},
+  );
+  const input = await store.input(owner.deviceId, sessionId, [upload.id], "Review this clip");
+  appendFileSync(
+    f.transcripts[0]!,
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        id: "with-sent-video",
+        content: input.map(({ text }) => ({ type: "input_text", text })),
+      },
+    }) + "\n",
+  );
+  const { host } = await sessionRuntime(f);
+  const staticDir = path.join(f.root, "static");
+  mkdirSync(staticDir);
+  writeFileSync(path.join(staticDir, "index.html"), "<!doctype html><title>Media fixture</title>");
+  const service = new WebAccessService({
+    dataDir: path.join(f.root, "web"),
+    staticDir,
+    sessionRequest: async (params) => {
+      const { request } = (params as { host: { request: Record<string, unknown> } }).host;
+      const result = await host(request);
+      if (request.operation === "session-media") await afterMediaRead?.(result);
+      return result;
+    },
+    workspaceRequest: async () => [{ id: "workspace", name: "Synthetic", path: f.workspace }],
+  });
+  cleanups.push(() => service.dispose());
+  await service.initialize();
+  const reservation = createServer();
+  await new Promise<void>((resolve, reject) => {
+    reservation.once("error", reject);
+    reservation.listen(0, "127.0.0.1", resolve);
+  });
+  const address = reservation.address();
+  if (!address || typeof address === "string") throw new Error("missing port");
+  await new Promise<void>((resolve, reject) =>
+    reservation.close((error) => (error ? reject(error) : resolve())),
+  );
+  const { localUrl: origin } = await service.request({
+    operation: "configure",
+    enabled: true,
+    port: address.port,
+    experimentalEnabled: false,
+    externalOrigin: "",
+    allowedWorkspaceIds: ["workspace"],
+  });
+  const access = await fetch(origin + "/api/web/v1/access");
+  const cookie = access.headers.getSetCookie()[0]!.split(";")[0]!;
+  const { csrfToken } = await access.json();
+  const { code } = await service.request({ operation: "generate-code", access: "full" });
+  const pair = await fetch(origin + "/api/web/v1/pair", {
+    method: "POST",
+    headers: {
+      Cookie: cookie,
+      Origin: origin,
+      "X-CSRF-Token": csrfToken,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ name: "Video fixture", code: code?.value }),
+  });
+  const pairing = await pair.json();
+  expect(pairing).toMatchObject({ status: "approved", device: { id: expect.any(String) } });
+  const revoke = () => service.request({ operation: "revoke", id: pairing.device.id });
+  const pairedCookie = pair.headers.getSetCookie()[0]?.split(";")[0] ?? cookie;
+  const pairedFetch: typeof fetch = (input, init) => {
+    const headers = new Headers(init?.headers);
+    headers.set("Cookie", pairedCookie);
+    headers.set("Origin", origin);
+    return fetch(new URL(String(input), origin), { ...init, headers });
+  };
+  const sender = Object.assign(new EventEmitter(), {
+    id: 1,
+    isDestroyed: () => false,
+    send: vi.fn(),
+  });
+  registerConversationIpc({
+    service,
+    hub: new EventEmitter() as ConversationHub,
+    assertTrustedRenderer: () => {},
+  });
+  cleanups.push(() => {
+    sender.emit("destroyed");
+    ipcHandlers.clear();
+  });
+  const event = { sender, senderFrame: {} };
+  const invoke = ipcHandlers.get("agentkib:conversation:request");
+  if (!invoke) throw new Error("missing conversation IPC request handler");
+  const request: DesktopConversationBridge["request"] = async (path, body, requestId) =>
+    (await invoke(event, path, body, requestId)) as Awaited<
+      ReturnType<DesktopConversationBridge["request"]>
+    >;
+  const desktopBridge = createDesktopConversationAdapter(
+    () => ({ request }) as DesktopConversationBridge,
+  );
+  return {
+    ...f,
+    bytes,
+    upload,
+    sessionId,
+    origin,
+    pairedFetch,
+    revoke,
+    navigateDesktop: () =>
+      sender.emit("did-start-navigation", {}, "app://bundle/index.html", false, true),
+    desktop: new WebClient(undefined, undefined, desktopBridge),
+    web: new WebClient(pairedFetch),
+  };
+}
+
+describe("sent video through the authenticated session runtime", () => {
+  it.each(["desktop", "web"] as const)("loads the projected attachment in %s", async (surface) => {
+    const f = await videoFixture();
+    const client = f[surface];
+    const page = await client.events(f.sessionId);
+    const attachment = page.events.find(({ attachments }) => attachments?.length)?.attachments?.[0];
+    expect(attachment).toMatchObject({
+      name: "Clip.webm",
+      available: true,
+      mediaId: expect.stringMatching(/^sent-media-v1-/),
+    });
+    if (!attachment?.mediaId) throw new Error("missing projected media reference");
+    const dom = new JSDOM("<!doctype html><body></body>", { url: f.origin });
+    cleanups.push(() => dom.window.close());
+    vi.stubGlobal("window", dom.window);
+    vi.stubGlobal("document", dom.window.document);
+    vi.stubGlobal("Node", dom.window.Node);
+    vi.stubGlobal("HTMLElement", dom.window.HTMLElement);
+    vi.stubGlobal("getComputedStyle", dom.window.getComputedStyle);
+    const mediaLoader = vi.fn((mediaId: string, size: number, signal: AbortSignal) =>
+      client.sessionMedia(f.sessionId, mediaId, size, signal),
+    );
+    const view = render(
+      createElement(SessionTranscript, {
+        sessionId: f.sessionId,
+        events: page.events,
+        locale: "en-US",
+        earlierLabel: "Earlier",
+        labels: {
+          process: "Process",
+          tools: "tools",
+          failed: "failed",
+          incomplete: "incomplete",
+          details: "Details",
+          attachments: "attachments",
+          truncated: "truncated",
+          unknownTool: "Tool",
+        },
+        mediaLoader,
+      }),
+    );
+    cleanups.push(() => view.unmount());
+    expect(mediaLoader).toHaveBeenCalledExactlyOnceWith(
+      attachment.mediaId,
+      attachment.size,
+      expect.any(AbortSignal),
+    );
+    const delivery = mediaLoader.mock.results[0]?.value;
+    await act(async () => {
+      await expect(delivery).resolves.toEqual({
+        mimeType: "video/webm",
+        bytes: Uint8Array.from(f.bytes).buffer,
+      });
+    });
+    const video = view.container.querySelector<HTMLVideoElement>("video");
+    expect(video?.getAttribute("aria-label")).toBe("Clip.webm");
+    if (!video) throw new Error("missing video player");
+    const objectUrl = video.src;
+    const blob = resolveObjectURL(objectUrl);
+    expect(blob?.type).toBe("video/webm");
+    expect(Buffer.from((await blob?.arrayBuffer()) ?? new ArrayBuffer(0))).toEqual(f.bytes);
+    view.unmount();
+    expect(resolveObjectURL(objectUrl)).toBeUndefined();
+    await expect(
+      client.sessionMedia(f.ids[1]!, attachment.mediaId, attachment.size),
+    ).rejects.toMatchObject({
+      status: 404,
+      code: "session-media-unavailable",
+    });
+    expect(f.start).not.toHaveBeenCalled();
+  });
+
+  it.each(["stable", "navigated"] as const)(
+    "checks desktop media delivery after the real host read on a %s main frame",
+    async (frame) => {
+      const hostRead = Promise.withResolvers<unknown>();
+      const release = Promise.withResolvers<void>();
+      const f = await videoFixture((media) => {
+        hostRead.resolve(media);
+        return release.promise;
+      });
+      const page = await f.desktop.events(f.sessionId);
+      const attachment = page.events.find(({ attachments }) => attachments?.length)
+        ?.attachments?.[0];
+      if (!attachment?.mediaId) throw new Error("missing projected media reference");
+
+      const delivery = f.desktop.sessionMedia(f.sessionId, attachment.mediaId, attachment.size);
+      const observed = delivery.then(
+        (media) => ({ bytes: Buffer.from(media.bytes) }),
+        (error: unknown) => ({ refusal: error instanceof Error ? error.message : error }),
+      );
+      try {
+        // Pause after the real host found and read the projected file, before the local response
+        // hands off those bytes to the requesting renderer.
+        const result = await Promise.race([hostRead.promise, observed]);
+        expect(result).toMatchObject({
+          mimeType: "video/webm",
+          base64: f.bytes.toString("base64"),
+        });
+        if (frame === "navigated") f.navigateDesktop();
+      } finally {
+        release.resolve();
+        await observed;
+      }
+      expect(await observed).toEqual(
+        frame === "navigated" ? { refusal: "access_ended" } : { bytes: f.bytes },
+      );
+    },
+  );
+
+  it("serves a single authenticated range and rejects a malformed range", async () => {
+    const f = await videoFixture();
+    const page = await f.web.events(f.sessionId);
+    const mediaId = page.events.find(({ attachments }) => attachments?.length)?.attachments?.[0]
+      ?.mediaId;
+    if (!mediaId) throw new Error("missing projected media reference");
+    const url =
+      "/api/web/v1/session-media?" + new URLSearchParams({ sessionId: f.sessionId, mediaId });
+    const unauthorized = await fetch(f.origin + url);
+    expect(unauthorized.status).toBe(401);
+
+    const complete = await f.pairedFetch(url);
+    expect(complete.status).toBe(200);
+    expect(complete.headers.get("Content-Range")).toBeNull();
+    expect(Buffer.from(await complete.arrayBuffer())).toEqual(f.bytes);
+
+    const partial = await f.pairedFetch(url, { headers: { Range: "bytes=0-0" } });
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get("Content-Type")).toBe("video/webm");
+    expect(partial.headers.get("Accept-Ranges")).toBe("bytes");
+    expect(partial.headers.get("Content-Range")).toBe(`bytes 0-0/${f.bytes.length}`);
+    expect(partial.headers.get("Content-Length")).toBe("1");
+    expect(Buffer.from(await partial.arrayBuffer())).toEqual(f.bytes.subarray(0, 1));
+
+    const multiple = await f.pairedFetch(url, { headers: { Range: "bytes=0-0,2-3" } });
+    expect(multiple.status).toBe(416);
+    expect(await multiple.json()).toEqual({ error: "session-media-range-invalid" });
+
+    await f.revoke();
+    const revoked = await f.pairedFetch(url, { headers: { Range: "bytes=0-0" } });
+    expect(revoked.status).toBe(401);
+    expect(revoked.headers.get("Content-Range")).toBeNull();
+  });
+
+  it.each(["replaced inode", "changed timestamp"] as const)(
+    "refuses a previously issued reference after a %s",
+    async (change) => {
+      const f = await videoFixture();
+      const page = await f.web.events(f.sessionId);
+      const mediaId = page.events.find(({ attachments }) => attachments?.length)?.attachments?.[0]
+        ?.mediaId;
+      if (!mediaId) throw new Error("missing projected media reference");
+      const file = path.join(f.root, "attachments", f.upload.id);
+      const before = statSync(file);
+      if (change === "replaced inode") {
+        writeFileSync(file + ".replacement", f.bytes);
+        renameSync(file + ".replacement", file);
+        expect(statSync(file).ino).not.toBe(before.ino);
+      } else {
+        utimesSync(file, before.atime, new Date(before.mtimeMs - 60_000));
+        expect(statSync(file).mtimeMs).not.toBe(before.mtimeMs);
+      }
+      await expect(f.web.sessionMedia(f.sessionId, mediaId, f.bytes.length)).rejects.toMatchObject({
+        status: 409,
+        code: "session-media-changed",
+      });
+    },
+  );
+
+  it("allows local video Blob URLs under the served page's CSP", async () => {
+    const { origin } = await videoFixture();
+    const response = await fetch(origin);
+    expect(response.status).toBe(200);
+    const policy = response.headers.get("Content-Security-Policy");
+    expect(policy).toMatch(/(?:^|; )media-src [^;]*blob:/);
+    expect(policy).toContain("script-src 'self';");
+  });
+});
 
 describe("sent attachments through the real session runtime", () => {
   it("projects a Claude terminal upload into an image alongside unchanged native images", async () => {

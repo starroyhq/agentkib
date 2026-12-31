@@ -680,6 +680,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       },
       (sessionId) => this.#nativeQueue({ operation: "queue-list", sessionId }),
       host.serialLeadReports,
+      (id, diagnostic) =>
+        host.publishConversationEvent?.(id, "invalidate", {
+          domains: ["queue"],
+          queuePauseDiagnostic: diagnostic,
+        }),
     );
     this.#desktopFollower = new CodexDesktopFollower({
       dataDir: host.dataDir,

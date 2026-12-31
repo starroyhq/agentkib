@@ -1,5 +1,6 @@
+import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 // @vitest-environment node
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   appendFileSync,
@@ -11,10 +12,17 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { RUNTIME_METHODS, type QuitWorkPreview } from "@agentkib/runtime-protocol";
+import {
+  RUNTIME_METHODS,
+  SESSION_EVENT_NOTIFICATION,
+  type QuitWorkPreview,
+  type SessionStreamEvent,
+} from "@agentkib/runtime-protocol";
+import { SseParser } from "@agentkib/web-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CodexAppServerError,
@@ -35,8 +43,12 @@ import { acquirePortableFileLease } from "../../../packages/backend/src/managed-
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
+import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { chatgptAccount, listedCodexModel } from "./fixtures/codex-account-protocol";
+import { ConversationHub } from "../electron/main/conversation-hub";
+import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
+import { WebAccessService } from "../electron/main/web/service";
 
 type Body = Record<string, unknown>;
 type Turn = { id: string; status: "completed" | "interrupted" | "inProgress"; items: Body[] };
@@ -60,12 +72,14 @@ async function fixture({
   lostContinuationAdd = false,
   finishContinuationImmediately = false,
   signOutOnReorder = false,
+  notify,
 }: {
   cannotReorder?: boolean;
   incompleteQueue?: boolean;
   lostContinuationAdd?: boolean;
   finishContinuationImmediately?: boolean;
   signOutOnReorder?: boolean;
+  notify?: (method: string, params: unknown) => void;
 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ak-codex-quit-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -433,19 +447,22 @@ async function fixture({
   vi.spyOn(HistorySearch.prototype, "refresh").mockImplementation(() => {});
   vi.spyOn(HistorySearch.prototype, "clear").mockResolvedValue();
   const boot = async () => {
-    const backend = new TypeScriptBackend({
-      HOME: home,
-      USERPROFILE: home,
-      PATH: bin,
-      CODEX_HOME: codexHome,
-      CLAUDE_CONFIG_DIR: join(home, ".claude"),
-      DSH_HOME: join(home, ".dsh"),
-      DEVIN_SESSIONS_DIR: join(home, "devin"),
-      XDG_CONFIG_HOME: join(home, ".config"),
-      XDG_DATA_HOME: join(home, ".local", "share"),
-      AGENTKIB_HOME: join(home, ".agentkib"),
-      AGENTKIB_DSH_PLUGIN_DIR: "",
-    });
+    const backend = new TypeScriptBackend(
+      {
+        HOME: home,
+        USERPROFILE: home,
+        PATH: bin,
+        CODEX_HOME: codexHome,
+        CLAUDE_CONFIG_DIR: join(home, ".claude"),
+        DSH_HOME: join(home, ".dsh"),
+        DEVIN_SESSIONS_DIR: join(home, "devin"),
+        XDG_CONFIG_HOME: join(home, ".config"),
+        XDG_DATA_HOME: join(home, ".local", "share"),
+        AGENTKIB_HOME: join(home, ".agentkib"),
+        AGENTKIB_DSH_PLUGIN_DIR: "",
+      },
+      notify,
+    );
     let closed = false;
     cleanups.push(() => (closed ? undefined : backend.closeAsync()));
     const rpc = async <T = Body>(method: string, params: Body = {}) => {
@@ -528,6 +545,7 @@ async function fixture({
     },
     before,
     data,
+    workspace,
     sessionId,
     firstTurn,
     follower,
@@ -562,16 +580,50 @@ async function fixture({
       });
       appendFileSync(transcript, (line + "\n").repeat(2304));
     },
-    assignLead: async () => {
+    assignLead: async (workspaceId = "workspace") => {
+      const leadNativeId = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
+      const leadWorkspace = workspaceId === "workspace" ? workspace : join(root, workspaceId);
+      if (workspaceId !== "workspace") {
+        mkdirSync(leadWorkspace);
+        const store = new BackendStore(join(data, "agentkib.db"));
+        try {
+          store.sql.run(
+            "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+            workspaceId,
+            leadWorkspace,
+            "Offline Lead workspace",
+            "healthy",
+            "2026-11-20T00:00:00Z",
+          );
+        } finally {
+          store.close();
+        }
+        const leadTranscript = join(codexHome, "sessions", "rollout-" + leadNativeId + ".jsonl");
+        writeFileSync(
+          leadTranscript,
+          JSON.stringify({
+            type: "session_meta",
+            payload: { id: leadNativeId, cwd: leadWorkspace, source: "cli" },
+          }) + "\n",
+        );
+        const index = new DatabaseSync(join(codexHome, "state_5.sqlite"));
+        try {
+          index
+            .prepare("INSERT INTO threads VALUES(?,?,?,?,?,?)")
+            .run(leadNativeId, leadTranscript, leadWorkspace, "Offline Project Agent", "cli", 0);
+        } finally {
+          index.close();
+        }
+      }
       const lead = "offline-quit-lead";
       const leadDevice = "agentkib-local-owner";
       const report = vi.spyOn(MessageLeadReports.prototype, "send").mockResolvedValue(false);
       saveManagedRecord(data, {
         id: lead,
-        native_id: "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff",
-        workspace_id: "workspace",
-        workspace,
-        cwd: workspace,
+        native_id: leadNativeId,
+        workspace_id: workspaceId,
+        workspace: leadWorkspace,
+        cwd: leadWorkspace,
         home: codexHome,
         title: "Offline Project Agent",
         created_at: "2026-11-20T00:00:00Z",
@@ -592,7 +644,7 @@ async function fixture({
           "claude-code",
         ),
       ).toMatchObject({ lead: { sessionId: lead }, capable: true });
-      return { lead, leadDevice, report };
+      return { lead, leadDevice, report, workspaceId, workspace: leadWorkspace };
     },
     finish: () => owner!.finish("completed"),
     approveRequest: (id: number) =>
@@ -623,6 +675,24 @@ async function fixture({
       appendEvent("task_complete", external);
     },
   };
+}
+
+async function recoverQuitReport(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.before.quit((await f.before.preview()).ticket);
+  const journalPath = join(f.data, "quit-work.json");
+  const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+    version: number;
+    entries: Array<{ phase: string; reported: boolean }>;
+  };
+  expect(journal.entries).toMatchObject([{ phase: "pending", reported: false }]);
+  // The previous backend recorded the result and shut down before reporting it.
+  journal.entries[0]!.phase = "skipped";
+  writeFileSync(journalPath, JSON.stringify(journal));
+
+  const after = await f.boot();
+  after.backend.activateQuitWork();
+  await after.rpc(RUNTIME_METHODS.quitWorkList);
+  return after;
 }
 
 describe("Codex quit continuation through the backend runtime", () => {
@@ -775,21 +845,7 @@ describe("Codex quit continuation through the backend runtime", () => {
       { operation: "lead-pause", sessionId: lead.lead, deviceId: lead.leadDevice },
       "claude-code",
     );
-    const preview = await f.before.preview();
-    await f.before.quit(preview.ticket);
-    const journalFile = join(f.data, "quit-work.json");
-    const journal = JSON.parse(readFileSync(journalFile, "utf8")) as {
-      version: number;
-      entries: Array<{ phase: string; reported: boolean }>;
-    };
-    expect(journal.entries).toMatchObject([{ phase: "pending", reported: false }]);
-    // The previous backend recorded the result and shut down before reporting it.
-    journal.entries[0]!.phase = "skipped";
-    writeFileSync(journalFile, JSON.stringify(journal));
-
-    const after = await f.boot();
-    after.backend.activateQuitWork();
-    await after.rpc(RUNTIME_METHODS.quitWorkList);
+    const after = await recoverQuitReport(f);
     const status = () =>
       after.session(
         { operation: "lead-status", sessionId: lead.lead, deviceId: lead.leadDevice },
@@ -801,10 +857,22 @@ describe("Codex quit continuation through the backend runtime", () => {
       }),
     );
     expect(lead.report).not.toHaveBeenCalled();
-    await after.session(
+    const resumed = await after.session(
       { operation: "lead-resume", sessionId: lead.lead, deviceId: lead.leadDevice },
       "claude-code",
     );
+    expect(resumed).toMatchObject({
+      capable: true,
+      eligibility: expect.any(Object),
+      hostNow: expect.any(Number),
+      resumeOutcome: "applied",
+      lead: {
+        workers: [expect.objectContaining({ sessionId: f.sessionId })],
+        pendingReports: expect.any(Number),
+      },
+    });
+    expect(resumed.lead).not.toHaveProperty("reportDeliveries");
+    expect(resumed.lead).not.toHaveProperty("lanes");
     await vi.waitFor(() =>
       expect(lead.report).toHaveBeenCalledExactlyOnceWith(
         lead.lead,
@@ -817,6 +885,262 @@ describe("Codex quit continuation through the backend runtime", () => {
       ),
     );
     expect(await status()).toMatchObject({ lead: { paused: false, reason: null } });
+  });
+
+  it("keeps cross-workspace report totals in the authorized Lead HTTP view", async () => {
+    let hub: ConversationHub | undefined;
+    const f = await fixture({ notify: (method, params) => hub?.notification(method, params) });
+    const lead = await f.assignLead("lead-only-workspace");
+    const deviceId = "fixture-revoked-device";
+    const resume = { operation: "lead-resume", sessionId: lead.lead, deviceId };
+    await f.before.session(
+      {
+        ...resume,
+        authorizedWorkspaceIds: [lead.workspaceId, "workspace"],
+      },
+      "claude-code",
+    );
+    await f.before.session({ ...resume, operation: "lead-pause" }, "claude-code");
+    const after = await recoverQuitReport(f);
+    await after.rpc(RUNTIME_METHODS.claudeManaged, {
+      operation: "schedule-invalidate",
+      deviceId,
+    });
+
+    const listener = createServer();
+    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
+    const port = (listener.address() as { port: number }).port;
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+    hub = new ConversationHub((method, params) => after.rpc(method, params as Body));
+    const service = new WebAccessService({
+      dataDir: join(f.data, "web"),
+      staticDir: f.data,
+      conversationHub: hub,
+      runtimeRequest: (params) => after.rpc(RUNTIME_METHODS.webRequest, params as Body),
+      sessionRequest: (params) => after.rpc(RUNTIME_METHODS.sessionRequest, params),
+      claudeManagedRequest: (params) => after.rpc(RUNTIME_METHODS.claudeManaged, params as Body),
+      managedRequest: (params) => after.rpc(RUNTIME_METHODS.codexManaged, params as Body),
+      verifiedClaudeManaged: true,
+      workspaceRequest: async () => [
+        { id: lead.workspaceId, name: "Lead workspace", path: lead.workspace },
+        { id: "workspace", name: "Worker workspace", path: f.workspace },
+      ],
+    });
+    cleanups.push(() => service.shutdown());
+    await service.initialize();
+    await service.request({
+      operation: "configure",
+      enabled: true,
+      port,
+      externalOrigin: "",
+      experimentalEnabled: true,
+      allowedWorkspaceIds: [lead.workspaceId],
+    });
+    const origin = `http://127.0.0.1:${port}`;
+    const url = `${origin}/api/web/v1`;
+    const headers = { Origin: origin, "X-AgentKib-Protocol": "2" };
+    const browser = async () => {
+      const access = await fetch(`${url}/access`, { headers });
+      const Cookie = access.headers.getSetCookie()[0]!.split(";")[0]!;
+      const { csrfToken } = await access.json();
+      return { ...headers, Cookie, "X-CSRF-Token": csrfToken };
+    };
+    const restricted = await browser();
+    await approveLegacyBrowser(service, restricted.Cookie);
+    const full = await browser();
+    const pairing = await service.request({ operation: "generate-code" });
+    const paired = await fetch(`${url}/pair`, {
+      method: "POST",
+      headers: { ...full, "Content-Type": "application/json" },
+      body: JSON.stringify({ code: pairing.code!.value, name: "Full Lead viewer" }),
+    });
+    expect(paired.status).toBe(200);
+    expect(await paired.json()).toMatchObject({
+      status: "approved",
+      device: { accessMode: "full" },
+    });
+
+    const query = `sessionId=${lead.lead}`;
+    const overview = async (device: typeof full) => {
+      const response = await fetch(`${url}/managed/project-agent?${query}`, { headers: device });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const expectScopedReports = async () => {
+      expect(await overview(full)).toMatchObject({
+        lead: {
+          pendingReports: 1,
+          reason: "authorization-changed",
+          workers: [expect.objectContaining({ sessionId: f.sessionId })],
+        },
+      });
+      expect(await overview(restricted)).toMatchObject({
+        lead: { workers: [], pendingReports: 0 },
+      });
+    };
+    await expectScopedReports();
+
+    const stream = await fetch(`${url}/stream?${query}&protocolVersion=2`, { headers: restricted });
+    expect(stream.status).toBe(200);
+    const reader = stream.body!.getReader();
+    try {
+      const ready = Promise.withResolvers<void>();
+      const diagnostics = Promise.withResolvers<Body>();
+      let receivedSnapshot = false;
+      let unavailable: string | undefined;
+      const parser = new SseParser((event, data) => {
+        if (event === "unavailable") unavailable = data;
+        if (event === "session-ready") ready.resolve();
+        if (event !== "session-event") return;
+        const frame = JSON.parse(data) as SessionStreamEvent;
+        if (frame.type === "snapshot") receivedSnapshot = true;
+        const diagnostic = frame.payload.queuePauseDiagnostic as Body | undefined;
+        if (frame.type === "invalidate" && diagnostic) diagnostics.resolve(diagnostic);
+      });
+      const decoder = new TextDecoder();
+      const consume = (async () => {
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          parser.push(decoder.decode(next.value, { stream: true }));
+        }
+        throw new Error("Lead event stream closed" + (unavailable ? ": " + unavailable : ""));
+      })();
+      await Promise.race([ready.promise, consume]);
+      expect(receivedSnapshot).toBe(true);
+      expect(await after.session(resume, "claude-code")).toMatchObject({
+        resumeOutcome: "blocked",
+        reason: "authorization-changed",
+      });
+      expect(await Promise.race([diagnostics.promise, consume])).toMatchObject({
+        scope: "lead",
+        reason: "authorization-changed",
+        queueRevision: expect.any(Number),
+        pendingReports: null,
+        resumeOutcome: "blocked",
+      });
+      await expectScopedReports();
+    } finally {
+      await reader.cancel();
+    }
+  });
+
+  it("returns Codex queue pause and resume receipts on replay without publishing stale diagnostics", async () => {
+    const notify = vi.fn<(method: string, params: unknown) => void>();
+    const f = await fixture({ notify });
+    const { subscriptionId } = await f.before.rpc(RUNTIME_METHODS.sessionsSubscribe, {
+      sessionId: f.sessionId,
+    });
+    const diagnostics = () =>
+      notify.mock.calls.flatMap(([method, params]) => {
+        if (method !== SESSION_EVENT_NOTIFICATION) return [];
+        const frame = params as SessionStreamEvent;
+        return frame.subscriptionId === subscriptionId &&
+          frame.type === "invalidate" &&
+          frame.payload.queuePauseDiagnostic
+          ? [frame.payload.queuePauseDiagnostic]
+          : [];
+      });
+
+    const command = async (operation: "queue-pause" | "queue-resume") => {
+      const live = await f.before.session({ operation: "live", sessionId: f.sessionId });
+      const request = {
+        operation,
+        sessionId: f.sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+      };
+      return { request, result: await f.before.session(request) };
+    };
+    const durableQueue = () => ({
+      states: withManagedLedgerReader(f.data, (database) =>
+        database
+          .prepare("SELECT session_id,record FROM claude_host_states ORDER BY session_id")
+          .all(),
+      ),
+      wal: createHash("sha256")
+        .update(readFileSync(managedLedgerPath(f.data) + "-wal"))
+        .digest("hex"),
+    });
+    const queue = () => f.before.session({ operation: "queue-list", sessionId: f.sessionId });
+    const replay = async (
+      receipt: Awaited<ReturnType<typeof command>>,
+      paused: boolean,
+      reason: string | null,
+    ) => {
+      const count = diagnostics().length;
+      const state = durableQueue();
+      const runs = [...f.nativeRuns];
+      expect(await f.before.session(receipt.request)).toEqual(receipt.result);
+      expect(await queue()).toMatchObject({ paused, reason });
+      expect(durableQueue()).toEqual(state);
+      expect(f.nativeRuns).toEqual(runs);
+      expect.soft(diagnostics()).toHaveLength(count);
+    };
+
+    try {
+      await f.before.control(f.sessionId, "queue-add", { text: "Still queued" });
+      const paused = await command("queue-pause");
+      const resumed = await command("queue-resume");
+      expect(diagnostics()).toMatchObject([
+        { scope: "provider", resumeOutcome: "held", queueRevision: expect.any(Number) },
+        { scope: "provider", resumeOutcome: "applied", queueRevision: expect.any(Number) },
+      ]);
+      await replay(paused, false, null);
+      await command("queue-pause");
+      expect(diagnostics().at(-1)).toMatchObject({
+        scope: "provider",
+        reason: "user-paused",
+        resumeOutcome: "held",
+      });
+      await replay(resumed, true, "user-paused");
+    } finally {
+      await f.before.rpc(RUNTIME_METHODS.sessionsUnsubscribe, { subscriptionId });
+    }
+  });
+
+  it("requires fresh workspace authorization before resuming a revoked Lead", async () => {
+    const f = await fixture();
+    const { lead } = await f.assignLead();
+    const published = vi.spyOn(SessionStreamHub.prototype, "publish");
+    const deviceId = "paired-device";
+    const resume = { operation: "lead-resume", sessionId: lead, deviceId };
+    const authorizedWorkspaceIds = ["workspace"];
+    await f.before.session({ ...resume, authorizedWorkspaceIds }, "claude-code");
+    await f.before.rpc(RUNTIME_METHODS.claudeManaged, {
+      operation: "schedule-invalidate",
+      deviceId,
+    });
+    const status = () => f.before.session({ ...resume, operation: "lead-status" }, "claude-code");
+    const paused = { lead: { paused: true, reason: "authorization-changed" } };
+    expect(await status()).toMatchObject(paused);
+    expect(await f.before.session(resume, "claude-code")).toMatchObject({
+      ...paused,
+      resumeOutcome: "blocked",
+      reason: "authorization-changed",
+      recovery: "reauthorize",
+    });
+    expect(await status()).toMatchObject(paused);
+    expect(published).toHaveBeenCalledWith(lead, "invalidate", {
+      domains: [],
+      queuePauseDiagnostic: {
+        scope: "lead",
+        reason: "authorization-changed",
+        source: "authorization",
+        queueRevision: expect.any(Number),
+        pendingReports: null,
+        resumeOutcome: "blocked",
+      },
+    });
+    expect(
+      await f.before.session({ ...resume, authorizedWorkspaceIds }, "claude-code"),
+    ).toMatchObject({
+      resumeOutcome: "applied",
+      lead: { paused: false, reason: null },
+    });
   });
 
   it.each([

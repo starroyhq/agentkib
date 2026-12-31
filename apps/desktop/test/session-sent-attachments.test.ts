@@ -72,6 +72,15 @@ describe("sent message attachment projection", () => {
     return reader.image({ operation: "session-image", sessionId: session, imageId });
   }
 
+  function readMedia(mediaId: string, size: number, session = sessionId) {
+    return reader.media({
+      operation: "session-media",
+      sessionId: session,
+      mediaId,
+      range: `bytes=0-${size - 1}`,
+    });
+  }
+
   it("projects a terminal upload the same way in pages, live snapshots and individual items", async () => {
     const image = await upload("screenshot.png", "image/png", png);
     const input = await store.inputForTerminal(
@@ -116,6 +125,61 @@ describe("sent message attachment projection", () => {
       },
     ]);
     expect(() => read(imageId)).toThrow("session-image-unavailable");
+  });
+
+  it("projects playable video media separately from image references and enforces session binding", async () => {
+    const videoBytes = Buffer.from("video-fixture");
+    const video = await upload("recording.mp4", "video/mp4", videoBytes);
+    const input = await store.input("desktop", sessionId, [video.id], "", "codex");
+    const projected = reader.project(sessionId, event(String(input[0]?.text)));
+    const attachment = projected.attachments?.[0];
+    expect(attachment).toMatchObject({
+      name: "recording.mp4",
+      kind: "file",
+      mimeType: "video/mp4",
+      available: true,
+    });
+    expect(attachment?.imageId).toBeUndefined();
+    expect(attachment?.mediaId).toMatch(/^sent-media-v1-/);
+    expect(readMedia(attachment!.mediaId!, videoBytes.length)).toMatchObject({
+      mimeType: "video/mp4",
+      base64: videoBytes.toString("base64"),
+      start: 0,
+      end: videoBytes.length - 1,
+      total: videoBytes.length,
+    });
+    expect(() => readMedia(attachment!.mediaId!, videoBytes.length, "another-session")).toThrow(
+      "session-media-unavailable",
+    );
+    expect(() =>
+      reader.media({
+        operation: "session-media",
+        sessionId,
+        mediaId: attachment!.mediaId,
+        range: "bytes=0-1,3-4",
+      }),
+    ).toThrow("session-media-range-invalid");
+  });
+
+  it("preserves a video media reference through the upload manifest projection chain", async () => {
+    const videoBytes = Buffer.from("video-fixture");
+    const video = await upload("recording.mp4", "video/mp4", videoBytes);
+    const input = await store.input("desktop", sessionId, [video.id], "", "codex");
+    const raw = { events: [event(String(input[0]?.text))] };
+    const projected = reader.projectConversation(sessionId, raw);
+    const mediaId = projected.events[0]!.attachments?.[0]?.mediaId;
+    expect(mediaId).toMatch(/^sent-media-v1-/);
+    expect(reader.media({ operation: "session-media", sessionId, mediaId })).toMatchObject({
+      mimeType: "video/mp4",
+      base64: videoBytes.toString("base64"),
+      start: 0,
+      end: videoBytes.length - 1,
+      total: videoBytes.length,
+    });
+
+    expect(() =>
+      reader.media({ operation: "session-media", sessionId, mediaId: "opaque-media" }),
+    ).toThrow("session-media-unavailable");
   });
 
   it("projects multiple exact lines inside a redacted body, preserving the surrounding text", async () => {

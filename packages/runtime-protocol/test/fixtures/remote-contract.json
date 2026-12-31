@@ -5254,6 +5254,101 @@
         }
       }
     },
+    "sessionMediaChanged": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "session-media-changed"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "session-media-changed"
+          }
+        }
+      }
+    },
+    "sessionMediaInvalid": {
+      "http": {
+        "status": 400,
+        "body": {
+          "error": "session-media-invalid"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "session-media-invalid"
+          }
+        }
+      }
+    },
+    "sessionMediaRangeInvalid": {
+      "http": {
+        "status": 416,
+        "body": {
+          "error": "session-media-range-invalid"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "session-media-range-invalid"
+          }
+        }
+      }
+    },
+    "sessionMediaUnavailable": {
+      "http": {
+        "status": 404,
+        "body": {
+          "error": "session-media-unavailable"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "session-media-unavailable"
+          }
+        }
+      }
+    },
+    "sessionMediaUnsupported": {
+      "http": {
+        "status": 415,
+        "body": {
+          "error": "session-media-unsupported"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "error": {
+          "code": -32000,
+          "message": "AgentKib command failed",
+          "data": {
+            "detail": "session-media-unsupported"
+          }
+        }
+      }
+    },
     "sessionIndexStale": {},
     "sessionIndexStaleDetail": {
       "ipc": {

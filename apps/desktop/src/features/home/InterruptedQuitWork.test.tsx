@@ -317,6 +317,8 @@ it("does not cache a stale first read when a settlement notification arrives dur
 it.each([
   [codes.quitWorkCandidateUnavailable, "Session verification unavailable"],
   [codes.requestFailed, "Continuation unavailable"],
+  [codes.accountUnavailable, "The current Codex sign-in is unavailable"],
+  [codes.accountRestricted, "The current account cannot use the model from the original session"],
 ] as const)(
   "shows a neutral reason when a manual continuation is refused (%s)",
   async (reason, label) => {

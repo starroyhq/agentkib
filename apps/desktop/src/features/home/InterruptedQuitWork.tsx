@@ -41,6 +41,10 @@ function quitWorkStatus(reason: RemoteErrorCode | undefined) {
       return "home.quitWork.verificationUnavailable";
     case codes.modelUnverified:
       return "home.quitWork.accountModelUnverified";
+    case codes.accountUnavailable:
+      return "home.quitWork.accountUnavailable";
+    case codes.accountRestricted:
+      return "home.quitWork.accountRestricted";
     case codes.quitWorkEvidenceChanged:
       return "home.quitWork.evidenceChanged";
     case codes.claudeOwnerBusy:

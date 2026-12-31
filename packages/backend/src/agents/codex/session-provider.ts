@@ -198,22 +198,19 @@ import {
 } from "../../session-provider";
 import { validateCodexControl } from "../../sessions/validate/codex";
 import { settingsRevisionMatches } from "../../sessions/validate/settings";
+import { quitWorkReason, type NoteQuitWorkReason } from "../../sessions/quit-work-result";
 import {
-  quitWorkBlocked,
-  quitWorkReason,
-  type NoteQuitWorkReason,
-} from "../../sessions/quit-work-result";
-import {
-  codexQuitEvidence,
   codexQuitQueue,
   CodexQuitQueueManual,
-  codexQuitSendOutcome,
   codexQuitSettingsProof,
   CodexQuitRecovery,
   dispatchCodexQuitContinuation,
+  interruptedCodexEvidence,
   readManagedQueue,
   type CodexQuitEvidence,
 } from "./codex-quit-work";
+import type { QuitWorkSource } from "../../sessions/quit-work-source-witness";
+import type { CodexQuitModelSource } from "./codex-quit-model-source";
 import {
   assertCodexRunnerAccount,
   assertCodexSendAccount,
@@ -1508,6 +1505,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   async interruptForQuit(
     sessionId: string,
     turnId: string,
+    source?: { requestId: string; upgrade: boolean },
   ): Promise<Record<string, unknown> | undefined> {
     const candidate = this.#runningForQuit(sessionId);
     if (!candidate || candidate.turnId !== turnId) return;
@@ -1553,32 +1551,25 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       );
       if (!(await completed)) return;
       await runner.bridge.flush();
-      if (
-        runner.state.status !== "idle" ||
-        runner.state.turnsStarted !== turnsStarted ||
-        this.#quitSettings(runner, record) !== settings
-      )
-        return;
-      let history: string | null = null;
-      try {
-        await this.#closeManagedRunner(sessionId, runner);
-        if (this.#codexWriterOwnership(record, true) === null)
-          history = codexQuitHistoryProof(transcript, turnId) ?? null;
-      } catch {
-        // The native interruption settled. Keep the worker report even when the
-        // process or rollout cannot prove that a continuation would be safe.
-      }
-      if (history)
-        this.#accountModels.retainQuitBinding({ ...record, cwd: this.#managedCwd(record) }, turnId);
-      return {
-        turnId,
-        nativeId: record.native_id!,
-        workspaceId: record.workspace_id,
-        createdAt: record.created_at,
-        settings,
-        history,
-        ...(manualOnly && { manualOnly: true }),
-      } satisfies CodexQuitEvidence;
+      const target = { ...record, cwd: this.#managedCwd(record) };
+      return await interruptedCodexEvidence(record, turnId, settings, manualOnly, {
+        close: () => this.#closeManagedRunner(sessionId, runner),
+        stillInterrupted: () =>
+          runner.state.status === "idle" &&
+          runner.state.turnsStarted === turnsStarted &&
+          this.#quitSettings(runner, record) === settings,
+        history: () =>
+          this.#codexWriterOwnership(record, true) === null
+            ? codexQuitHistoryProof(transcript, turnId)
+            : undefined,
+        retain: () => this.#accountModels.retainQuitBinding(target, turnId),
+        source: source
+          ? {
+              ...source,
+              prepare: () => this.#accountModels.recordQuitSource(runner.session, target, turnId),
+            }
+          : undefined,
+      });
     } finally {
       clearTimeout(deadline);
       runner.session.off("notification", onNotification);
@@ -1586,7 +1577,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       this.#quitInterruptions.delete(sessionId);
     }
   }
-
   #quitRecovery = new CodexQuitRecovery({
     read: (id) => {
       const row = readManagedRecord(this.host.dataDir, id);
@@ -1610,11 +1600,19 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     writer: (record) => this.#codexWriterOwnership(record, true),
     model: (record, cwd, turn) =>
       this.#accountModels.canReopenQuitBinding({ ...record, cwd }, turn),
+    checkModel: async (record, cwd, source) => {
+      const executable = (await this.#preflight.check()).executable;
+      if (!executable) return REMOTE_ERROR_CODES.modelUnverified;
+      return this.#codex
+        .withSession(executable, cwd, record.home, (server) =>
+          this.#accountModels.checkQuitSource(server, { ...record, cwd }, source, "quit-work"),
+        )
+        .catch((error: unknown) => quitWorkReason(error) ?? REMOTE_ERROR_CODES.modelUnverified);
+    },
   });
 
   quitModelPreflight = this.#quitRecovery.preflight;
   checkAfterQuit = this.#quitRecovery.check;
-
   async resumeAfterQuit(
     sessionId: string,
     value: Record<string, unknown>,
@@ -1622,55 +1620,47 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     text: string,
     upgrade = false,
     note?: NoteQuitWorkReason,
+    source?: QuitWorkSource,
+    checkAssignment?: () => void,
   ): Promise<"continued" | "skipped" | "unknown" | "manual-required"> {
-    const interruption = codexQuitEvidence.safeParse(value).data;
-    if (!interruption) return "skipped";
-    if (interruption.manualOnly)
-      return quitWorkBlocked("manual-required", note, REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed);
-    try {
-      const ready = this.#quitRecovery.ready(sessionId, interruption, upgrade, note);
-      if (!ready) return "skipped";
-      const { record, evidence } = ready;
-      if (!this.#quitRecovery.canReopen(sessionId, evidence))
-        return quitWorkBlocked("manual-required", note, REMOTE_ERROR_CODES.modelUnverified);
-      const request = {
-        operation: "send" as const,
-        sessionId,
+    return this.#quitRecovery
+      .resume(
         requestId,
-        deviceId: "desktop-local",
-        runtimeBootId: this.host.runtimeBootId,
-        expectedRevision: record.snapshot?.revision ?? 0,
-        experimentalEnabled: true,
-        text,
-      };
-      const result = await this.host.runOperation(() =>
-        this.host.admitControl(request, async (control, fingerprint) => {
-          const runner = await this.#connectCodexForControl(record, control, false, false, {
-            evidence,
-            beforeResume: () => {
-              if (!this.#quitRecovery.ready(sessionId, evidence, false, note))
-                throw new Error("quit-continuation-stale");
-            },
-          });
-          return this.#codexControl(
-            { ...control, expectedRevision: runner.state.revision },
-            fingerprint,
-            { quitResume: { runner, evidence } },
-          );
-        }),
-      );
-      return codexQuitSendOutcome(result, note);
-    } catch (error) {
-      if (managedSessionHasUnknownCommands(this.host.dataDir, sessionId)) return "unknown";
-      const reason = quitWorkReason(error);
-      return quitWorkBlocked(
-        reason === CODEX_AUTH_UNAVAILABLE || reason === REMOTE_ERROR_CODES.modelUnverified
-          ? "manual-required"
-          : "skipped",
+        sessionId,
+        value,
+        upgrade,
         note,
-        reason ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged,
-      );
-    }
+        source,
+        checkAssignment,
+        (record, evidence, beforeResume, modelSource) => {
+          const request = {
+            operation: "send" as const,
+            sessionId,
+            requestId,
+            deviceId: "desktop-local",
+            runtimeBootId: this.host.runtimeBootId,
+            expectedRevision: record.snapshot?.revision ?? 0,
+            experimentalEnabled: true,
+            text,
+          };
+          return this.host.runOperation(() =>
+            this.host.admitControl(request, async (control, fingerprint) => {
+              const runner = await this.#connectCodexForControl(record, control, false, false, {
+                evidence,
+                modelSource,
+                beforeResume,
+              });
+              return this.#codexControl(
+                { ...control, expectedRevision: runner.state.revision },
+                fingerprint,
+                { quitResume: { runner, evidence, checkAssignment, modelSource } },
+              );
+            }),
+          );
+        },
+        () => managedSessionHasUnknownCommands(this.host.dataDir, sessionId),
+      )
+      .finally(() => this.#accountModels.clearQuitSource(sessionId));
   }
 
   restartWorker(input: WorkerRestartRequest, beforeDispatch: () => void) {
@@ -3790,7 +3780,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     request: SettingsControl,
     restrictNativePolicy: boolean,
     inheritNativePolicy = false,
-    resume?: { beforeResume: () => void; evidence?: CodexQuitEvidence; requestId?: string },
+    resume?: {
+      beforeResume: () => void;
+      evidence?: CodexQuitEvidence;
+      requestId?: string;
+      modelSource?: CodexQuitModelSource;
+    },
     ticket?: WorkspaceResumeTicket,
     report?: LeadReportDispatch,
     workerAuth?: { startupProbe?: CodexAccountStartupProbe; recheck: () => void },
@@ -3857,6 +3852,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inheritNativePolicy,
           allowReselectedPolicy: request.operation === "send" && !resume,
           quitResume: resume?.evidence,
+          quitModelSource: resume?.modelSource,
           workerAuth,
           firstImport: firstImport || this.#accountModels.hasStagedFirstImport({ ...record, cwd }),
           unwrittenPredecessor: startNewThread ? record.native_id : undefined,
@@ -4027,7 +4023,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerRestart?: { workspaceId: string; beforeDispatch: () => void };
       workerOwner?: DeferredCodexSendOwner;
       ownerWaitDispatch?: () => void;
-      quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
+      quitResume?: {
+        runner: ManagedRunner;
+        evidence: CodexQuitEvidence;
+        checkAssignment?: () => void;
+        modelSource?: CodexQuitModelSource;
+      };
       report?: LeadReportDispatch;
       beforeDecisionDispatch?: () => void;
     } = {},
@@ -4767,6 +4768,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           throw new Error("stale-or-disabled-control");
       };
       const assertDispatchable = () => {
+        quitResume?.checkAssignment?.();
         if (codexControlUsesAccount(request.operation)) dispatchRunner.credentials.assertCurrent();
         assertSameTarget();
       };
@@ -4869,6 +4871,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
               checkAuth && !quitResume && ["send", "steer", "queue-add"].includes(request.operation)
                 ? { allowExternal: Boolean(workerOwner || workerTurn) }
                 : undefined,
+              opensTurn ? quitResume?.modelSource : undefined,
             );
             if (opensTurn) modelDispatch = this.#observeCodexModelTurn(record.id, modelPermit);
           }
@@ -5899,6 +5902,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       firstImport = false,
       unwrittenPredecessor,
       quitResume,
+      quitModelSource,
       workerAuth,
       workspaceResume = false,
       leadAdoption,
@@ -5912,6 +5916,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       firstImport?: boolean;
       unwrittenPredecessor?: string;
       quitResume?: CodexQuitEvidence;
+      quitModelSource?: CodexQuitModelSource;
       workerAuth?: { startupProbe?: CodexAccountStartupProbe; recheck: () => void };
       workspaceResume?: boolean;
       leadAdoption?: CodexLeadAdoption;
@@ -6253,6 +6258,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
               allowExternal: !!workerAuth,
             }
           : undefined,
+        quitModelSource,
       );
       workerAuth?.recheck();
       const models = modelPermit.models;
@@ -6267,7 +6273,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (!session.connected) throw error;
         runner.planVerified = false;
       }
-      if (!nativeId && !fork && record.mode === "plan" && !runner.planVerified)
+      if (
+        ((!nativeId && !fork) || quitModelSource) &&
+        record.mode === "plan" &&
+        !runner.planVerified
+      )
         throw new Error("native-collaboration-modes-unavailable");
       const requestedEffort = record.effort ?? null;
       const clearingEffort =

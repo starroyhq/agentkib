@@ -400,4 +400,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 AgentKib 0.37.6 can write an optional `nativeQueueCount` to `quit-work.json` for DSH work interrupted during an update. It is a manual entry that opens the session. The entry contains a count and no native turn proof or message body. Older versions ignore the count and cannot resume the entry. If 0.37.5 rewrites it, it becomes an ordinary manual entry with no matching turn in the native log after upgrading again.
 
-Codex 退出续接沿用 V1 检查点和已有的 `manualOnly`。重建后端后，旧检查点没有原轮账户来源时转为打开原会话，保留原请求号和队列。当前账户读只能核对当前登录。已认领或待核的旧项仍查询原号回执。该路径沿用既有 `model-unverified` 错误码标记需确认账户和模型。
+Codex 退出续接沿用 V1 检查点。新检查点以旧版认识的 `phase: "manual"` 和 `evidence.manualOnly:true` 保存。现行 Codex 使用可选外层 `sourceWitness` 核对原本可自动续跑的项。内层严格对象保持原样。旧版（包括 0.42.3）读取时仍可打开原会话，并且正常改写检查点时会移除外层见证。之后升级回新版，缺证项保留原号和队列，转人工确认。已认领或待核的旧项仍查询原号回执。删除条件是最低支持旧版具备同等逐项来源核验，且已经复验双版本读写、原号和 FIFO。
+
+| 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
+| --- | --- | --- | --- | --- |
+| `packages/backend/src/sessions/quit-work-source-witness.ts` | `supportsQuitWorkSourceWitness` | 识别需要 V1 手动外壳的宿主管理提供者。 | 仍可从 0.42.3 读写当前 V1 检查点的宿主。 | 与 V1 续接记录条目一并退出。 |

@@ -177,6 +177,8 @@ describe("explicit desktop quit work", () => {
     expect(deps.interrupt).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ sessionId: session.sessionId }),
       "interrupted-turn",
+      true,
+      false,
     );
     const after = boot();
     after.start();
@@ -399,6 +401,8 @@ describe("explicit desktop quit work", () => {
     expect(deps.interrupt).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ sessionId: session.sessionId, manualOnly: true }),
       turnId,
+      false,
+      false,
     );
     expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
       version: 1,
@@ -441,6 +445,8 @@ describe("explicit desktop quit work", () => {
     expect(deps.interrupt).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ sessionId: session.sessionId, manualOnly: true }),
       turnId,
+      false,
+      false,
     );
 
     deps.check.mockResolvedValue("open-session");

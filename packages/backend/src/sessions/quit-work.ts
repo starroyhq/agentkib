@@ -26,6 +26,11 @@ import {
   type NoteQuitWorkReason,
   type QuitWorkReportOutcome,
 } from "./quit-work-result";
+import {
+  quitWorkSourceWitness,
+  supportsQuitWorkSourceWitness,
+  type QuitWorkSourceWitness,
+} from "./quit-work-source-witness";
 import { recordQuitWorkOutcome, recordQuitWorkTrace } from "./quit-work-trace";
 
 const MAX_ENTRIES = 50;
@@ -66,6 +71,8 @@ const checkpointSchema = sessionSchema.extend({
   upgrade: z.literal(true).optional(),
   reason: z.unknown().transform(quitWorkReason).optional(),
   nativeQueueCount: z.number().int().positive().optional(),
+  // Unknown versions are ordinary manual work even when other entries can resume.
+  sourceWitness: quitWorkSourceWitness.optional().catch(undefined),
 });
 const journalSchema = z.object({
   version: z.literal(1),
@@ -75,19 +82,36 @@ const journalSchema = z.object({
 type Session = z.infer<typeof sessionSchema>;
 type Assignment = z.infer<typeof assignmentSchema>;
 type Checkpoint = z.infer<typeof checkpointSchema>;
+function automaticSource(entry: Checkpoint): QuitWorkSourceWitness | undefined {
+  if (
+    supportsQuitWorkSourceWitness(entry.agent) &&
+    entry.phase === "manual" &&
+    entry.evidence.manualOnly === true &&
+    entry.nativeQueueCount === undefined &&
+    entry.reason === codes.modelUnverified &&
+    !entry.reported
+  )
+    return entry.sourceWitness;
+}
+
 type QuitWorkCandidate = { turnId: string; manualOnly?: boolean };
 type Candidate = Session & { id: string; reason?: RemoteErrorCode } & Partial<QuitWorkCandidate>;
 type FinishedOutcome = Exclude<QuitWorkOutcome, "manual-required">;
 export type QuitWorkNativeQueue = readonly (Session & { count: number; signature: string })[];
 
-interface QuitWorkDependencies {
+export interface QuitWorkDependencies {
   sessions: () => Promise<Session[]>;
   nativeQueue?: () => Promise<QuitWorkNativeQueue | null>;
   manualCandidates?: () => (Session & { turnId: string })[];
   resumeByDefault: () => boolean;
   candidate: (session: Session, note: NoteQuitWorkReason) => Promise<QuitWorkCandidate | undefined>;
   assignment: (sessionId: string) => Assignment | undefined;
-  interrupt: (session: Candidate, turnId: string) => Promise<Record<string, unknown> | undefined>;
+  interrupt: (
+    session: Candidate,
+    turnId: string,
+    retainSource: boolean,
+    upgrade: boolean,
+  ) => Promise<Record<string, unknown> | undefined>;
   check: (entry: Checkpoint, note: NoteQuitWorkReason) => Promise<boolean | "open-session">;
   beforeDispatch?: (
     entry: Checkpoint,
@@ -404,8 +428,14 @@ export class QuitWork {
         if (upgrade) this.#upgradingTurns.set(candidate.sessionId, turnId);
         try {
           const assignment = this.dependencies.assignment(candidate.sessionId);
-          const evidence = await this.dependencies.interrupt(candidate, turnId);
-          if (!evidence) {
+          const wantsResume = decision?.resume === true && candidate.manualOnly !== true;
+          const interrupted = await this.dependencies.interrupt(
+            candidate,
+            turnId,
+            wantsResume,
+            upgrade,
+          );
+          if (!interrupted) {
             if (upgrade)
               this.#write([
                 ...this.#entries.slice(-(MAX_ENTRIES - 1)),
@@ -425,8 +455,17 @@ export class QuitWork {
               ]);
             return;
           }
+          const { sourceWitness: witness, ...evidence } = interrupted;
           const manualOnly = candidate.manualOnly === true || evidence.manualOnly === true;
-          const reason = quitWorkReason(evidence.reason) ?? candidate.reason;
+          const guardedSource = supportsQuitWorkSourceWitness(candidate.agent);
+          const existingReason = quitWorkReason(evidence.reason) ?? candidate.reason;
+          const sourceWitness =
+            guardedSource && wantsResume && !manualOnly && !existingReason
+              ? quitWorkSourceWitness.safeParse(witness).data
+              : undefined;
+          const reason =
+            existingReason ??
+            (guardedSource && wantsResume && !manualOnly ? codes.modelUnverified : undefined);
           this.#write([
             ...this.#entries.slice(-(MAX_ENTRIES - 1)),
             {
@@ -436,8 +475,10 @@ export class QuitWork {
               agent: candidate.agent,
               turnId,
               assignment,
-              evidence: manualOnly ? { ...evidence, manualOnly: true } : evidence,
-              phase: decision?.resume && !manualOnly ? "pending" : "manual",
+              // Pre-witness readers must only offer to open the original session.
+              evidence: manualOnly || guardedSource ? { ...evidence, manualOnly: true } : evidence,
+              phase: wantsResume && !manualOnly && !guardedSource ? "pending" : "manual",
+              ...(sourceWitness && { sourceWitness }),
               ...(reason && { reason }),
               reported: false,
               ...(upgrade && { upgrade: true as const }),
@@ -457,10 +498,12 @@ export class QuitWork {
     return (
       this.#stopping ||
       this.#entries.some(
-        ({ id, sessionId: session, evidence, phase }) =>
-          sessionId === session &&
-          (this.#dispatching.has(id) ||
-            (!this.#automaticResumeScanned && phase === "pending" && evidence.manualOnly !== true)),
+        (entry) =>
+          entry.sessionId === sessionId &&
+          (this.#dispatching.has(entry.id) ||
+            (!this.#automaticResumeScanned &&
+              ((entry.phase === "pending" && entry.evidence.manualOnly !== true) ||
+                automaticSource(entry) !== undefined))),
       )
     );
   }
@@ -488,6 +531,7 @@ export class QuitWork {
       if (this.#stopping) return;
       if (
         entry.phase !== "manual" ||
+        automaticSource(entry) ||
         (entry.reason === codes.modelUnverified && this.#verifiedManual.has(entry.id))
       )
         continue;
@@ -556,7 +600,7 @@ export class QuitWork {
     for (const entry of this.#entries) {
       if (this.#stopping) return;
       try {
-        if (entry.phase === "pending") {
+        if (entry.phase === "pending" || automaticSource(entry)) {
           await this.#dispatch(entry);
         } else if (entry.phase === "claimed" || entry.phase === "unknown") {
           await this.#reconcile(entry);
@@ -589,7 +633,7 @@ export class QuitWork {
         : { outcome, ...(reason && { reason }) };
     let current: Checkpoint;
     try {
-      current = this.#update(entry, { phase: outcome, reason });
+      current = this.#update(entry, { phase: outcome, reason, sourceWitness: undefined });
     } catch {
       return this.#bookkeepingFailed(entry, result, started);
     }
@@ -600,8 +644,11 @@ export class QuitWork {
 
   async #dispatch(entry: Checkpoint): Promise<QuitWorkResult> {
     if (this.#stopping) return { outcome: "skipped", reason: codes.quitWorkPlanUnavailable };
-    if (entry.evidence.manualOnly === true) return this.#requireManual(entry);
+    const source = automaticSource(entry);
+    if (entry.evidence.manualOnly === true && !source) return this.#requireManual(entry);
     const started = performance.now();
+    if (source && !this.dependencies.beforeDispatch)
+      return this.#requireManual(entry, codes.modelUnverified);
     if (this.dependencies.beforeDispatch) {
       let reason: RemoteErrorCode | undefined;
       const preflight = await this.dependencies.beforeDispatch(entry, (code) => {
@@ -616,7 +663,7 @@ export class QuitWork {
     // establish whether this request was accepted; never submit the request again.
     let claimed: Checkpoint;
     try {
-      claimed = this.#update(entry, { phase: "claimed" });
+      claimed = this.#update(entry, { phase: "claimed", sourceWitness: undefined });
     } catch {
       return recordQuitWorkOutcome("quit-work-dispatch", started, {
         outcome: "skipped",
@@ -630,7 +677,7 @@ export class QuitWork {
       let reason: RemoteErrorCode | undefined;
       try {
         outcome = await this.dependencies.dispatch(
-          claimed,
+          { ...claimed, sourceWitness: source },
           entry.upgrade ? UPGRADE_CONTINUATION : CONTINUATION,
           (code) => {
             reason = code;
@@ -716,6 +763,7 @@ export class QuitWork {
       manual = this.#update(entry, {
         phase: "manual",
         reason: manualReason,
+        sourceWitness: undefined,
         evidence: { ...entry.evidence, manualOnly: true },
       });
     } catch {

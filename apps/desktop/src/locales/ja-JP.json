@@ -948,6 +948,8 @@
   "home.quitWork.verificationUnavailable": "セッションを確認できません",
   "home.quitWork.continuationUnavailable": "再開できません",
   "home.quitWork.accountModelUnverified": "中断前に使用していたアカウントを確認できません。元のセッションを開き、現在のアカウントとモデルを確認してから続行してください。",
+  "home.quitWork.accountUnavailable": "現在の Codex のログインを確認できません。元のセッションを開き、ログイン状態を確認してから続行してください。",
+  "home.quitWork.accountRestricted": "現在のアカウントでは元のセッションのモデルを使用できません。元のセッションを開き、利用可能なモデルを選択してください。",
   "home.quitWork.evidenceChanged": "セッションの状態が変更されました",
   "home.quitWork.listUnavailable": "タスク一覧の読み込み失敗",
   "home.quitWork.refresh": "更新",

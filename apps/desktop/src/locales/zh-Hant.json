@@ -948,6 +948,8 @@
   "home.quitWork.verificationUnavailable": "對話暫時無法核驗",
   "home.quitWork.continuationUnavailable": "暫不可續跑",
   "home.quitWork.accountModelUnverified": "無法確認中斷前使用的帳戶。請開啟原對話，核對目前的帳戶與模型後再決定是否繼續。",
+  "home.quitWork.accountUnavailable": "目前的 Codex 登入無法使用。請開啟原對話，確認登入後再繼續。",
+  "home.quitWork.accountRestricted": "目前的帳戶無法使用原對話的模型。請開啟原對話並選擇可用的模型。",
   "home.quitWork.evidenceChanged": "對話狀態已變更",
   "home.quitWork.listUnavailable": "任務清單讀取失敗",
   "home.quitWork.refresh": "重新整理",

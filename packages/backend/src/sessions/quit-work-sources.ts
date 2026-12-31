@@ -90,7 +90,10 @@ export function resolveQuitWorkReceipt(
     note(reason === codes.quitWorkManualRequired ? codes.quitWorkQueueUnconfirmed : reason);
   return reason === codes.quitWorkManualRequired ||
     reason === codes.accountUnavailable ||
-    (mode === "codex-managed" && reason === codes.modelUnverified)
+    (mode === "codex-managed" &&
+      (reason === codes.modelUnverified ||
+        reason === codes.accountRestricted ||
+        reason === codes.sessionRetiring))
     ? "manual-required"
     : "skipped";
 }

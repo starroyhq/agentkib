@@ -33,6 +33,7 @@ import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/code
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import type { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
+import { CodexQuitRecovery } from "../../../packages/backend/src/agents/codex/codex-quit-work";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
@@ -1211,6 +1212,16 @@ describe("Codex quit continuation through the backend runtime", () => {
         { method: "turn/interrupt", params: { threadId, turnId: f.firstTurn } },
       ]);
       const beforeOpen = f.requests.length;
+      const claimed = vi.fn();
+      const ready = CodexQuitRecovery.prototype.ready;
+      vi.spyOn(CodexQuitRecovery.prototype, "ready").mockImplementation(function (
+        this: CodexQuitRecovery,
+        ...args
+      ) {
+        const { entries } = JSON.parse(readFileSync(journalFile, "utf8"));
+        if (entries.some((entry: Body) => entry.id === id && entry.phase === "claimed")) claimed();
+        return ready.apply(this, args);
+      });
       const readAccount = vi.fn(() => chatgptAccount("account-b", "routing-b"));
       f.setAccountRead(readAccount);
       for (let boot = 0; boot < 2; boot++) {
@@ -1235,6 +1246,7 @@ describe("Codex quit continuation through the backend runtime", () => {
         expect(f.follower).not.toHaveBeenCalled();
         await after.backend.closeAsync();
       }
+      expect(claimed).not.toHaveBeenCalled();
       expect(readAccount).not.toHaveBeenCalled();
     },
   );

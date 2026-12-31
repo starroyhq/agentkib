@@ -7,6 +7,8 @@ import type { ConversationReadState } from "@agentkib/runtime-protocol";
 import type { AssignmentProject } from "../orchestration-assignment-project";
 import type { Lane, LaneAgent, Lead } from "../orchestration-registry";
 import type { BackendStore } from "../store";
+import type { WebReadRequests } from "../web-read";
+import { readActiveWorkerSummary } from "./active-worker-snapshot";
 import { isObject, type workerHostQueue } from "../orchestration-worker-state";
 import type { WorkerRestartLease } from "../orchestration-worker-restart-recovery";
 import type { WorkerEvidenceEvent } from "./worker-role-delivery";
@@ -84,6 +86,36 @@ export function workerCatalogSession(
     if (claude) return { agent: "claude-code", workspaceId: claude, title: null };
     const codex = codexWorkspace(id);
     return codex ? { agent: "codex", workspaceId: codex, title: null } : null;
+  };
+}
+
+export function workerLaneObservations({
+  session,
+  providerLive,
+  withWebRead,
+}: {
+  session: LaneHost["session"];
+  providerLive(...args: Parameters<LaneHost["live"]>): ReturnType<LaneHost["live"]> | undefined;
+  withWebRead<T>(read: (owner: WebReadRequests) => T): Promise<Awaited<T>>;
+}) {
+  const live: LaneHost["live"] = async (sessionId, intent) => {
+    const direct = providerLive(sessionId, intent);
+    if (direct) return direct;
+    if (intent === "send")
+      return withWebRead((owner) => owner.projectAgentWorkerSendLive(sessionId));
+    const request = { operation: "live", sessionId, experimentalEnabled: true };
+    const snapshot = await withWebRead((owner) => owner.request(request));
+    return snapshot as Record<string, unknown>;
+  };
+  return {
+    live,
+    activeWorkerSummary: () =>
+      readActiveWorkerSummary({
+        runningSessionIds: (inspect) =>
+          withWebRead((owner) => owner.sessionProviders.runningSessionIds(inspect)),
+        live,
+        session,
+      }),
   };
 }
 

@@ -1229,6 +1229,7 @@ export function ManagedSessionComposer({
           <ComposerSendStatusBar
             presentation={sendPresentation}
             delayedVisible={showDelayedPresentation}
+            hideWhenDraftEmpty={draftEmpty}
           />
         }
         onSubmit={() => {
@@ -1493,8 +1494,7 @@ export function ManagedSessionComposer({
           />
         </div>
       )}
-      {(!degradedReadOnly || (degradedReadOnly && !draftEmpty && (shallow || shallowPending))) &&
-        composer}
+      {(!degradedReadOnly || (!draftEmpty && (shallow || shallowPending))) && composer}
     </div>
   );
 }

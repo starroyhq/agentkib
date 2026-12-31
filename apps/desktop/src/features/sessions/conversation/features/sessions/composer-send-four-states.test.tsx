@@ -2141,8 +2141,7 @@ describe("composer send four-state presentation", () => {
       };
       const waitView = renderComposer("");
       expectMountedState(waitView.form, "blocked", "waiting-interaction");
-      expect(waitView.statusBar()).toHaveAttribute("data-tone", "amber");
-      expect(waitView.statusBar()?.textContent).toBe("");
+      expect(waitView.statusBar()).toBeNull();
       cleanup();
 
       // 5. compacting-no-queue
@@ -2299,7 +2298,7 @@ describe("composer send four-state presentation", () => {
       };
       const accessView = renderComposer("");
       expectMountedState(accessView.form, "blocked", "access-denied");
-      expect(accessView.statusBar()?.textContent).toBe("");
+      expect(accessView.statusBar()).toBeNull();
       cleanup();
 
       // 10. other-busy (delayed 300ms)
@@ -2329,7 +2328,7 @@ describe("composer send four-state presentation", () => {
       };
       const unknownReasonView = renderComposer("");
       expectMountedState(unknownReasonView.form, "blocked", "read-only");
-      expect(unknownReasonView.statusBar()?.textContent).toBe("");
+      expect(unknownReasonView.statusBar()).toBeNull();
       cleanup();
 
       doubles.session.live = {
@@ -2339,7 +2338,7 @@ describe("composer send four-state presentation", () => {
       };
       const genericReadOnly = renderComposer("");
       expectMountedState(genericReadOnly.form, "blocked", "read-only");
-      expect(genericReadOnly.statusBar()?.textContent).toBe("");
+      expect(genericReadOnly.statusBar()).toBeNull();
     });
 
     it("F5: reports access-denied instead of running-no-queue on idle full-access Devin and Antigravity sessions without send permission", () => {
@@ -2384,7 +2383,11 @@ describe("composer send four-state presentation", () => {
 
           const { form, statusBar, primaryButton } = renderComposer(draft);
           expectMountedState(form, "blocked", "access-denied");
-          expect(statusBar()?.textContent).toBe("");
+          if (draft) {
+            expect(statusBar()?.textContent).toBe("");
+          } else {
+            expect(statusBar()).toBeNull();
+          }
           expect(primaryButton()).toBeDisabled();
         }
       }

@@ -21,7 +21,6 @@ import {
   DSH_BRIDGE_PATHS,
   DSH_BRIDGE_PLUGIN_VERSION,
   DSH_BRIDGE_PROTOCOL,
-  DSH_HISTORY_COMMAND_TIMEOUT_MS as HISTORY_TIMEOUT_MS,
   type DshIdlePromptSource,
   dshBridgeCompatibility,
   dshBridgePluginCompatibility,
@@ -120,6 +119,7 @@ const OFFLINE_MS = 45_000;
 /** A plugin that drops its poll and does not poll again this soon has gone (DSH quit). */
 const DISCONNECT_GRACE_MS = 3_000;
 const POLL_MS = 20_000;
+const HISTORY_TIMEOUT_MS = 15_000;
 const ACTIVITY_READ_TIMEOUT_MS = 2_000;
 /** DSH lists its Agent presets from memory; the new-task form waits for them. */
 const PRESETS_TIMEOUT_MS = 5_000;

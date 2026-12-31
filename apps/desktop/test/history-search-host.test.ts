@@ -423,7 +423,7 @@ describe("history search host authorization and frozen input", () => {
           codes.dshHistoryUnavailable,
           "retryable-transient",
           "after-backoff",
-          2,
+          1,
         ],
       ] as const;
       for (const [failure, status, error, reason, historyClass, retryAction, attempts] of cases) {

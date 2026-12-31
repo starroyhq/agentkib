@@ -13168,23 +13168,30 @@ describe("Codex automatic CLI continuation", () => {
     expect(f.methods).not.toContain("turn/start");
   });
 
-  it.each([true, false])(
+  it.each(["single", "missing", "same-turn-repeat", "foreign-neighbor", "conflict"] as const)(
     "reconciles a lost turn response on restart only for the same request ID (match: %s)",
-    async (matches) => {
+    async (proof) => {
       const f = fixture();
       const firstLive = await f.live();
       const requestId = randomUUID();
+      const matches = proof !== "missing" && proof !== "conflict";
       f.setTurnFailure(new Error("native turn response lost"));
       expect(await f.sendWithState(firstLive, { requestId })).toMatchObject({
         controlOutcome: "unknown",
       });
       await f.web.closeAsync();
+      const row = (id: string, clientId: string) => ({
+        id,
+        status: "completed",
+        items: [{ id: `input-${id}`, type: "userMessage", clientId, content: [] }],
+      });
+      const first = row("started-before-shutdown", proof === "missing" ? randomUUID() : requestId);
       f.setReadTurns([
-        {
-          id: "started-before-shutdown",
-          status: "completed",
-          items: [{ type: "userMessage", clientId: matches ? requestId : randomUUID() }],
-        },
+        first,
+        ...(proof === "same-turn-repeat" ? [first] : []),
+        ...(proof === "foreign-neighbor" || proof === "conflict"
+          ? [row("another-turn", proof === "conflict" ? requestId : randomUUID())]
+          : []),
       ]);
       const readStart = f.requests.length;
       const restarted = new WebReadRequests(f.store, f.readers, f.root, () => 0n, {

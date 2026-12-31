@@ -1229,6 +1229,7 @@ export function ManagedSessionComposer({
           <ComposerSendStatusBar
             presentation={sendPresentation}
             delayedVisible={showDelayedPresentation}
+            hideWhenDraftEmpty={draftEmpty}
           />
         }
         onSubmit={() => {

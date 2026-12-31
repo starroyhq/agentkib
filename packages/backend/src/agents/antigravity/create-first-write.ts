@@ -301,11 +301,11 @@ function dispatchAntigravityFirstWrite(
   try {
     database = openManagedLedger(dataDir, false, shared ? 0 : undefined);
     if (!database) throw refuse();
+    const cliDatabaseIdentity = record.idleCliVersion.cliDatabaseIdentity;
     if (privateIdentity) {
       beginManagedLedgerWrite(database);
-      assertNewPrivateCreateIdentity(database, privateIdentity);
+      assertNewPrivateCreateIdentity(database, privateIdentity, cliDatabaseIdentity);
     }
-    const cliDatabaseIdentity = record.idleCliVersion.cliDatabaseIdentity;
     if (privateDispatch && !cliDatabaseIdentity) throw refuse();
     let association = JSON.stringify({
       nativeId,

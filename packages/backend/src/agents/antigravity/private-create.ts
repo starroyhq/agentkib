@@ -158,7 +158,7 @@ export async function preparePrivateCreate(host: AntigravitySessionHost, workspa
         !withManagedLedgerReader(
           host.dataDir,
           (database) => {
-            assertNewPrivateCreateIdentity(database, identity);
+            assertNewPrivateCreateIdentity(database, identity, version.cliDatabaseIdentity);
             return true;
           },
           "no-wait",

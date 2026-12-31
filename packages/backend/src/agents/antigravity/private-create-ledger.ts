@@ -2,10 +2,12 @@ import type { DatabaseSync } from "node:sqlite";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import {
   hasOriginRequestId,
+  verifyManagedBindingRegistrationSchema,
   type ManagedBinding,
   type ManagedBindingIdentity,
 } from "../../sessions/managed-bindings";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import { ANTIGRAVITY_NATIVE_ID_PATTERN } from "./antigravity-local-store";
 
 function hasTable(database: DatabaseSync, name: string) {
   return (
@@ -22,8 +24,8 @@ function hasDefaultBindingAssociation(
   provider: ManagedBindingIdentity["provider"],
   table: "required" | "optional",
 ) {
-  if (!hasTable(database, "managed_bindings")) {
-    if (table === "required") throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  if (table === "required") verifyManagedBindingRegistrationSchema(database);
+  else if (!hasTable(database, "managed_bindings")) {
     // Compatibility: Ordinary unbound sessions can predate the managed bindings table.
     return false;
   }
@@ -42,7 +44,16 @@ function hasCreateAssociation(
   nativeId: string | null,
   includeAmbiguous: boolean,
   mode: "association" | "admission",
+  readPhysicalIdentity?: () => string | null,
 ) {
+  database.function("agy_native_id_valid", { deterministic: true, directOnly: true }, (value) =>
+    Number(typeof value === "string" && ANTIGRAVITY_NATIVE_ID_PATTERN.test(value)),
+  );
+  let physicalIdentity: string | null | undefined;
+  database.function("agy_current_physical_identity", { directOnly: true }, () => {
+    if (physicalIdentity === undefined) physicalIdentity = readPhysicalIdentity?.() ?? null;
+    return physicalIdentity;
+  });
   const columns = new Set(
     database
       .prepare("PRAGMA table_info(managed_commands)")
@@ -78,9 +89,9 @@ function hasCreateAssociation(
     )`
     : "0";
 
-  // The claim key or frozen snapshot can identify a dispatched create after its
-  // target evidence is lost. An unbound write cannot proceed without proving a
-  // different target; this uncertainty does not attribute the row to a binding.
+  // A dispatched create with no valid target is ambiguous. The current file
+  // identity can also link it despite a different native ID in the ledger.
+  // These checks fence unbound writes without attributing them to existing bindings.
   return !!database
     .prepare(`
       WITH creates AS (
@@ -95,15 +106,19 @@ function hasCreateAssociation(
         $admission=1 AND unsettled
         AND (session_id='antigravity-create:' || request_id
           OR json_extract(intent,'$.source')='antigravity-managed-create')
-        AND NOT (
-          coalesce(json_type(evidence,'$.agyCreateSessionId')='text'
-            AND length(trim(json_extract(evidence,'$.agyCreateSessionId'))) > 0, 0)
-          OR coalesce(json_type(evidence,'$.nativeId')='text'
-            AND length(trim(json_extract(evidence,'$.nativeId'))) > 0, 0)
-          OR coalesce(json_type(receipt,'$.nativeId')='text'
-            AND length(trim(json_extract(receipt,'$.nativeId'))) > 0, 0)
-          OR coalesce(json_type(receipt,'$.sessionId')='text'
-            AND length(trim(json_extract(receipt,'$.sessionId'))) > 0, 0)
+        AND NOT (json_type(evidence,'$.agyPrivateCreate') IS NULL AND ${otherDomain})
+        AND (
+          NOT (
+            coalesce(json_type(evidence,'$.agyCreateSessionId')='text'
+              AND length(trim(json_extract(evidence,'$.agyCreateSessionId'))) > 0, 0)
+            OR agy_native_id_valid(json_extract(evidence,'$.nativeId'))
+            OR agy_native_id_valid(json_extract(receipt,'$.nativeId'))
+            OR coalesce(json_type(receipt,'$.sessionId')='text'
+              AND length(trim(json_extract(receipt,'$.sessionId'))) > 0, 0)
+          ) OR CASE WHEN json_type(evidence,'$.cliDatabaseIdentity')='text'
+              AND length(json_extract(evidence,'$.cliDatabaseIdentity')) > 0
+            THEN coalesce(json_extract(evidence,'$.cliDatabaseIdentity')=agy_current_physical_identity(), 1)
+            ELSE 0 END
         )
       ) OR (
         (session_id GLOB 'antigravity-create:*'
@@ -183,6 +198,7 @@ export function assertNoUnboundPrivateCreate(
   sessionId: string,
   nativeId: string | undefined,
   privateFacility: boolean,
+  readPhysicalIdentity: () => string | null,
 ) {
   // Compatibility: Ordinary and shallow completed creates may have an origin without a managed binding.
   // Direct private or outstanding evidence still fences those targets.
@@ -192,7 +208,14 @@ export function assertNoUnboundPrivateCreate(
     (database) =>
       hasDefaultBindingAssociation(database, sessionId, native, "antigravity", "optional") ||
       (privateFacility && hasCreateOrigin(database, sessionId, native)) ||
-      hasCreateAssociation(database, sessionId, native, privateFacility, "admission"),
+      hasCreateAssociation(
+        database,
+        sessionId,
+        native,
+        privateFacility,
+        "admission",
+        readPhysicalIdentity,
+      ),
     "no-wait",
   );
   if (conflict) throw new AcpUndispatchedError("control-outcome-unconfirmed");
@@ -206,11 +229,12 @@ export function assertNewPrivateCreateIdentity(
     provider,
     nativeId,
   }: Pick<ManagedBindingIdentity, "sessionId" | "provider" | "nativeId">,
+  physicalIdentity: string | null,
 ) {
   if (
     hasDefaultBindingAssociation(database, sessionId, nativeId, provider, "required") ||
     hasCreateOrigin(database, sessionId, nativeId) ||
-    hasCreateAssociation(database, sessionId, nativeId, true, "admission")
+    hasCreateAssociation(database, sessionId, nativeId, true, "admission", () => physicalIdentity)
   )
     throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }

@@ -207,7 +207,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       enabled: () => this.acpEnabled,
       runner: (id) => this.#attachments.get(id),
       verifyUnbound: (id, nativeId) =>
-        assertNoUnboundPrivateCreate(host.dataDir, id, nativeId, this.#strictPrivateCreate()),
+        assertNoUnboundPrivateCreate(host.dataDir, id, nativeId, this.#strictPrivateCreate(), () =>
+          nativeId ? this.#dispatchStore.version(nativeId, true).cliDatabaseIdentity : null,
+        ),
       checkWritable: (binding, check) =>
         this.#checkWritable(false, binding?.storageScope === "shared-slot", check),
       checkTrajectory: (nativeId, binding, check, unique) =>

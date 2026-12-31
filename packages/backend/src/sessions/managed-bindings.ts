@@ -114,6 +114,12 @@ function readColumns(database: DatabaseSync) {
   return `${columns}, ${origin} AS originRequestId`;
 }
 
+/** Verify that the caller can still register a binding after its schema preparation. */
+export function verifyManagedBindingRegistrationSchema(database: DatabaseSync): void {
+  if (!schemaReady(database)) throw new Error("invalid-managed-bindings-schema");
+  database.prepare(`SELECT ${columns}, origin_request_id FROM managed_bindings LIMIT 0`);
+}
+
 export function ensureManagedBindingSchema(database: DatabaseSync) {
   if (schemaReady(database) && hasOriginRequestId(database)) return;
   // A binding schema failure must stay out of the shared ledger's opening path.

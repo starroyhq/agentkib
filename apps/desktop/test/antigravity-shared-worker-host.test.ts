@@ -16698,3 +16698,35 @@ it("keeps the quota terminal pending after the physical library changes", async 
     db.close();
   }
 });
+
+it("projects the AGY quota to the original Worker assignment only", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Worker task that hits quota",
+  });
+  const receipt = JSON.parse(dispatch.text);
+  expect(receipt).toMatchObject({ accepted: true });
+  await f.failPrompt(sessionId, "quota exceeded");
+  await vi.waitFor(async () =>
+    expect(await fleet.provider.workerLive(sessionId)).toMatchObject({
+      sendEnabled: false,
+      usageLimit: { agent: "antigravity", kind: "quota" },
+    }),
+  );
+  await fleet.orchestration.release(lead);
+  expect(await fleet.provider.workerLive(sessionId)).toMatchObject({
+    sendEnabled: false,
+    usageLimit: null,
+    usageLimitPending: true,
+  });
+  expect(await f.live(sessionId)).toMatchObject({
+    sendEnabled: false,
+    usageLimit: { agent: "antigravity", kind: "quota" },
+  });
+});

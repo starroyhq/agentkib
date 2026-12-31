@@ -42,6 +42,7 @@ export async function antigravityLiveRead(
         target.attachmentVersion?.cliDatabaseIdentity ?? cached?.idleCliVersion.cliDatabaseIdentity,
         snapshot,
         !current,
+        supervision,
       );
       let promptAttachments: AcpPromptAttachmentSupport | undefined;
       if (withAttachments && canAttach && !live.usageLimit && live.usageLimitPending !== true) {

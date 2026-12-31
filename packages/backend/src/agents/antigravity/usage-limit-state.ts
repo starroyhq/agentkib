@@ -4,6 +4,7 @@ import { z } from "zod";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import type { UsageLimitView } from "../../usage-limit";
 import { AcpUndispatchedError } from "./antigravity-acp";
+import { antigravityQuotaWorkerCurrent } from "./quota-terminal-ownership";
 import type { AntigravityTarget } from "./session-target";
 
 const usageLimitRecord = z.object({
@@ -46,6 +47,7 @@ function readQuota(
   sessionId: string,
   target: AntigravityTarget,
   physicalLibrary: string | null | undefined,
+  supervision = false,
 ): State {
   try {
     return withManagedLedgerReader(
@@ -66,7 +68,8 @@ function readQuota(
           return "unverified";
         const { requestId, rpcId, attachmentGeneration, kind } = parsed.data;
         const original = db
-          .prepare(`SELECT 1 FROM managed_commands WHERE request_id=?
+          .prepare(`SELECT device_id, COALESCE(json_extract(evidence,'$.queueProofV1.editionRequestId'),request_id) AS dispatch_id
+        FROM managed_commands WHERE request_id=?
         AND (session_id=? OR json_extract(evidence,'$.agyCreateSessionId')=?)
         AND json_extract(evidence,'$.nativeId')=?
         AND json_extract(evidence,'$.cliDatabaseIdentity')=?
@@ -83,7 +86,22 @@ function readQuota(
             attachmentGeneration,
             kind,
           );
-        return original ? parsed.data : "unverified";
+        if (!original) return "unverified";
+        if (
+          supervision &&
+          (typeof original.device_id !== "string" ||
+            typeof original.dispatch_id !== "string" ||
+            !antigravityQuotaWorkerCurrent(
+              db,
+              dataDir,
+              sessionId,
+              target.workspaceId,
+              original.device_id,
+              original.dispatch_id,
+            ))
+        )
+          return "unverified";
+        return parsed.data;
       },
       "no-wait",
     );
@@ -178,8 +196,9 @@ export function projectAntigravityQuota(
   physicalLibrary: string | null | undefined,
   snapshot: Record<string, unknown>,
   cold: boolean,
+  supervision: boolean,
 ) {
-  const quota = readQuota(dataDir, sessionId, target, physicalLibrary);
+  const quota = readQuota(dataDir, sessionId, target, physicalLibrary, supervision);
   if (
     quota === "unverified" ||
     (!quota &&
@@ -193,7 +212,10 @@ export function projectAntigravityQuota(
       usageLimit: null,
       usageLimitPending: true,
       explicitNewIntentAvailable: false,
-      reason: snapshot.reason ?? "control-outcome-unconfirmed",
+      reason:
+        snapshot.reason === AGY_QUOTA_REASON
+          ? "control-outcome-unconfirmed"
+          : (snapshot.reason ?? "control-outcome-unconfirmed"),
     };
   if (!quota) return snapshot;
   return {

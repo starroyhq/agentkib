@@ -20,6 +20,73 @@ function hasTable(db: DatabaseSync, name: string) {
   return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 }
 
+function quotaAssignments(db: DatabaseSync, sessionId: string) {
+  return hasTable(db, "orchestration_leads")
+    ? db
+        .prepare(
+          `SELECT lead.session_id AS leadId, json_extract(lead.record,'$.deviceId') AS deviceId,
+      json_extract(lead.record,'$.reason') AS pauseReason,
+      json_extract(lane.value,'$.id') AS laneId, json_extract(lane.value,'$.workspaceId') AS workspaceId
+      FROM orchestration_leads lead, json_each(lead.record,'$.lanes') lane
+      WHERE lane.type='object' AND json_extract(lane.value,'$.sessionId')=? LIMIT 2`,
+        )
+        .all(sessionId)
+    : [];
+}
+
+function recordedQuotaDispatch(
+  db: DatabaseSync,
+  dataDir: string,
+  sessionId: string,
+  workspaceId: string,
+  deviceId: string | null,
+  dispatchId: string,
+  assignments: ReturnType<typeof quotaAssignments>,
+) {
+  const [current] = assignments;
+  if (
+    assignments.length !== 1 ||
+    typeof current?.leadId !== "string" ||
+    typeof current.laneId !== "string" ||
+    typeof current.deviceId !== "string" ||
+    current.deviceId !== deviceId ||
+    current.workspaceId !== workspaceId ||
+    current.pauseReason === "authorization-changed"
+  )
+    return;
+  return readRecordedWorkerDispatch(
+    dataDir,
+    {
+      sessionId: current.leadId,
+      deviceId: current.deviceId,
+    },
+    { id: current.laneId, sessionId: sessionId, workspaceId },
+    dispatchId,
+    db,
+  );
+}
+
+/** A quota hold on the physical binding is not a report for a replacement assignment. */
+export function antigravityQuotaWorkerCurrent(
+  db: DatabaseSync,
+  dataDir: string,
+  sessionId: string,
+  workspaceId: string,
+  deviceId: string,
+  dispatchId: string,
+): boolean {
+  const recorded = recordedQuotaDispatch(
+    db,
+    dataDir,
+    sessionId,
+    workspaceId,
+    deviceId,
+    dispatchId,
+    quotaAssignments(db, sessionId),
+  );
+  return recorded?.operation === "send" || recorded?.operation === "queue-add";
+}
+
 function quotaDispatchOwner(
   db: DatabaseSync,
   claim: OriginalClaim,
@@ -38,36 +105,16 @@ function quotaDispatchOwner(
   const workerDispatch =
     hasTable(db, "worker_dispatches") &&
     db.prepare("SELECT 1 FROM worker_dispatches WHERE request_id=?").get(origin);
-  const assignments = hasTable(db, "orchestration_leads")
-    ? db
-        .prepare(
-          `SELECT lead.session_id AS leadId, json_extract(lead.record,'$.deviceId') AS deviceId,
-      json_extract(lane.value,'$.id') AS laneId, json_extract(lane.value,'$.workspaceId') AS workspaceId
-      FROM orchestration_leads lead, json_each(lead.record,'$.lanes') lane
-      WHERE lane.type='object' AND json_extract(lane.value,'$.sessionId')=? LIMIT 2`,
-        )
-        .all(claim.sessionId)
-    : [];
+  const assignments = quotaAssignments(db, claim.sessionId);
   if (!workerDispatch) return assignments.length === 0;
-  const [current] = assignments;
-  if (
-    assignments.length !== 1 ||
-    typeof current?.leadId !== "string" ||
-    typeof current.laneId !== "string" ||
-    typeof current.deviceId !== "string" ||
-    current.deviceId !== claim.deviceId ||
-    current.workspaceId !== workspaceId
-  )
-    return false;
-  const recorded = readRecordedWorkerDispatch(
-    dataDir,
-    {
-      sessionId: current.leadId,
-      deviceId: current.deviceId,
-    },
-    { id: current.laneId, sessionId: claim.sessionId, workspaceId },
-    origin,
+  const recorded = recordedQuotaDispatch(
     db,
+    dataDir,
+    claim.sessionId,
+    workspaceId,
+    claim.deviceId,
+    origin,
+    assignments,
   );
   return (
     !!recorded &&

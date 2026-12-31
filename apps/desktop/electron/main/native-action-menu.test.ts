@@ -5,6 +5,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserWindow, IpcMainInvokeEvent, MenuItemConstructorOptions } from "electron";
 import { createLiquidGlassPreferencesStore } from "./floating-glass-window";
 import {
+  NATIVE_MENU_MAX_ACCELERATOR_LENGTH,
+  NATIVE_MENU_MAX_DEPTH,
+  NATIVE_MENU_MAX_ID_LENGTH,
+  NATIVE_MENU_MAX_ITEMS,
+  NATIVE_MENU_MAX_LABEL_LENGTH,
+} from "@agentkib/ui/native-menu-bounds";
+import {
+  MAX_ACCELERATOR_LENGTH,
+  MAX_ID_LENGTH,
+  MAX_LABEL_LENGTH,
+  MAX_MENU_DEPTH,
+  MAX_MENU_ITEMS,
   buildActionMenuTemplate,
   popupNativeActionMenu,
   registerNativeShellIpc,
@@ -28,6 +40,7 @@ const electronState = vi.hoisted(() => {
   };
   return {
     createImage,
+    getPathImpl: (() => undefined) as (name: string) => string | undefined,
     windowsBySender: new Map<object, BrowserWindow>(),
     lastTemplate: [] as MenuItemConstructorOptions[],
     popupHandler: undefined as
@@ -41,7 +54,7 @@ const electronState = vi.hoisted(() => {
 
 vi.mock("electron", () => ({
   app: {
-    getPath: () => undefined,
+    getPath: (name: string) => electronState.getPathImpl(name),
     getVersion: () => "0.38.0",
   },
   BrowserWindow: {
@@ -131,6 +144,18 @@ describe("LiquidGlassPreferencesStore", () => {
     const unpersisted = createLiquidGlassPreferencesStore({ userDataDir: () => blockedFile });
     expect(() => unpersisted.setEnabled(false)).toThrow();
     expect(unpersisted.isEnabled()).toBe(true);
+
+    // S4: If app.getPath("userData") itself throws during write, setEnabled propagates the error rather than mutating memory only.
+    electronState.getPathImpl = () => {
+      throw new Error("userData path unavailable");
+    };
+    try {
+      const defaultPathStore = createLiquidGlassPreferencesStore();
+      expect(() => defaultPathStore.setEnabled(false)).toThrow(/userData path unavailable/);
+      expect(defaultPathStore.isEnabled()).toBe(true);
+    } finally {
+      electronState.getPathImpl = () => undefined;
+    }
   });
 });
 
@@ -261,14 +286,37 @@ describe("native-action-menu", () => {
         false,
       ),
     ).toThrow(/not ready/);
+  });
 
-    if (process.platform === "darwin") {
-      const symbolIcon = resolveNativeMenuIcon({ symbol: "doc.on.doc" }) as unknown as {
+  it("keeps renderer staging bounds and main-process native template bounds identical", () => {
+    expect(MAX_MENU_ITEMS).toBe(NATIVE_MENU_MAX_ITEMS);
+    expect(MAX_MENU_DEPTH).toBe(NATIVE_MENU_MAX_DEPTH);
+    expect(MAX_LABEL_LENGTH).toBe(NATIVE_MENU_MAX_LABEL_LENGTH);
+    expect(MAX_ID_LENGTH).toBe(NATIVE_MENU_MAX_ID_LENGTH);
+    expect(MAX_ACCELERATOR_LENGTH).toBe(NATIVE_MENU_MAX_ACCELERATOR_LENGTH);
+  });
+
+  it("resolves SF Symbol template icons on simulated darwin while skipping them on linux and win32 (S8)", () => {
+    const darwinIcon = resolveNativeMenuIcon({ symbol: "doc.on.doc" }, "darwin") as unknown as {
+      tag: string;
+      template: boolean;
+    };
+    expect(darwinIcon.tag).toBe("sf:doc.on.doc");
+    expect(darwinIcon.template).toBe(true);
+
+    expect(resolveNativeMenuIcon({ symbol: "doc.on.doc" }, "linux")).toBeUndefined();
+    expect(resolveNativeMenuIcon({ symbol: "doc.on.doc" }, "win32")).toBeUndefined();
+  });
+
+  it.runIf(process.platform === "darwin")(
+    "resolves SF Symbol template icons using default process.platform on macOS CI (S8)",
+    () => {
+      const symbolIcon = resolveNativeMenuIcon({ symbol: "folder" }) as unknown as {
         tag: string;
         template: boolean;
       };
-      expect(symbolIcon.tag).toBe("sf:doc.on.doc");
+      expect(symbolIcon.tag).toBe("sf:folder");
       expect(symbolIcon.template).toBe(true);
-    }
-  });
+    },
+  );
 });

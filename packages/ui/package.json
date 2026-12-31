@@ -13,6 +13,7 @@
     "./dropdown-menu": "./src/dropdown-menu.tsx",
     "./input": "./src/input.tsx",
     "./native-checkbox": "./src/native-checkbox.tsx",
+    "./native-menu-bounds": "./src/native-menu-bounds.ts",
     "./native-select": "./src/native-select.tsx",
     "./resizable": "./src/resizable.tsx",
     "./select": "./src/select.tsx",

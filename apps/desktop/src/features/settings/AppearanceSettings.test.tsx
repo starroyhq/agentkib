@@ -287,4 +287,46 @@ describe("AppearanceSettings", () => {
     expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect(document.documentElement.dataset.liquidGlass).toBe("true");
   });
+
+  it("ignores a delayed setLiquidGlass write-back if a newer high-contrast push arrived while in flight", async () => {
+    const user = userEvent.setup();
+    const heldWrite = deferred<{ supported: boolean; enabled: boolean; active: boolean }>();
+    let pushListener:
+      | ((settings: { supported: boolean; enabled: boolean; active: boolean }) => void)
+      | undefined;
+    const setLiquidGlass = vi.fn(() => heldWrite.promise);
+    (window as { agentkibDesktop?: unknown }).agentkibDesktop = {
+      events: {
+        onLiquidGlassChanged: (
+          listener: (settings: { supported: boolean; enabled: boolean; active: boolean }) => void,
+        ) => {
+          pushListener = listener;
+          return () => {
+            pushListener = undefined;
+          };
+        },
+      },
+      shell: {
+        liquidGlass: vi.fn(async () => ({ supported: true, enabled: false, active: false })),
+        setLiquidGlass,
+      },
+    };
+
+    render(<AppearanceSettings runtime={runtime} onChanged={vi.fn()} />);
+    const toggle = screen.getByRole("switch", { name: "Liquid Glass (Beta)" });
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("false"));
+
+    // User toggles Liquid Glass ON; while IPC reply is still held in flight, host enables High Contrast (enabled:true, active:false).
+    const clickPromise = user.click(toggle);
+    await waitFor(() => expect(setLiquidGlass).toHaveBeenCalledExactlyOnceWith(true));
+    pushListener?.({ supported: true, enabled: true, active: false });
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    expect(document.documentElement.dataset.liquidGlass).toBeUndefined();
+
+    // Delayed pre-contrast write-back claims active:true; store must ignore the stale write-back.
+    heldWrite.resolve({ supported: true, enabled: true, active: true });
+    await clickPromise;
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    expect(document.documentElement.dataset.liquidGlass).toBeUndefined();
+  });
 });

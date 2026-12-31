@@ -2,6 +2,11 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  setUiDefaultNativeActionMenuSource,
+  type UiNativeActionMenuRequest,
+  type UiNativeActionMenuSource,
+} from "@agentkib/ui/config";
 import { changeLocale, initializeI18n, tr } from "@/core/i18n";
 import type {
   AgentKind,
@@ -42,6 +47,7 @@ beforeEach(() => {
   });
 });
 afterEach(async () => {
+  setUiDefaultNativeActionMenuSource(null);
   cleanup();
   await changeLocale("en-US");
 });
@@ -1943,4 +1949,110 @@ describe("Skill deployment state-specific safeguards", () => {
       expect(mocks.skillDeployments).toHaveBeenCalledTimes(2);
     },
   );
+
+  it("preserves workspace internal spaces ('A  B' vs 'A B') in SkillUsageList native menus and switches independently to DOM on 65 short workspaces or a 241-char spaced workspace name (S3b + S3t)", async () => {
+    const makeWs = (id: string, name: string): WorkspaceSummary => ({
+      id,
+      path: `/repos/${id}`,
+      name,
+      status: "healthy",
+      asset_count: 0,
+      warning_count: 0,
+      sources: [],
+    });
+    const makeObs = (workspaceIds: string[]): SkillObservation[] =>
+      workspaceIds.map((wsId, idx) => ({
+        ...observation,
+        id: `obs-${idx}`,
+        workspace_id: wsId,
+      }));
+
+    let stagedItems: UiNativeActionMenuRequest["items"] = [];
+    const popup = vi.fn<UiNativeActionMenuSource["popup"]>(async (req) => {
+      stagedItems = req.items;
+      return req.items[0]?.id ?? null;
+    });
+    setUiDefaultNativeActionMenuSource({ isActive: () => true, popup });
+
+    // 1) "A  B" and "A B" stay distinct in native NSMenu and open the exact selected workspace.
+    const onOpenSpaced = vi.fn();
+    const spacedView = render(
+      <SkillUsageList
+        inventory={{ observations: makeObs(["ws-double", "ws-single"]), warnings: [] }}
+        deployments={[]}
+        installed={[]}
+        workspaces={[makeWs("ws-double", "A  B"), makeWs("ws-single", "A B")]}
+        loading={false}
+        busy={false}
+        onDetail={vi.fn()}
+        onImport={vi.fn()}
+        onAction={vi.fn()}
+        onOpen={onOpenSpaced}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^More actions/ }));
+    await waitFor(() => expect(popup).toHaveBeenCalledTimes(1));
+    expect(stagedItems.map((entry) => entry.label)).toEqual([
+      "Open workspace · A  B",
+      "Open workspace · A B",
+    ]);
+    await waitFor(() => expect(onOpenSpaced).toHaveBeenCalledExactlyOnceWith("ws-double"));
+    spacedView.unmount();
+
+    // 2) Single item-count overflow: 65 short workspace names switch to DOM and workspace 65 opens cleanly.
+    popup.mockClear();
+    const onOpen65 = vi.fn();
+    const ws65 = Array.from({ length: 65 }, (_, idx) => makeWs(`ws-${idx + 1}`, `W${idx + 1}`));
+    const overCountView = render(
+      <SkillUsageList
+        inventory={{ observations: makeObs(ws65.map((w) => w.id)), warnings: [] }}
+        deployments={[]}
+        installed={[]}
+        workspaces={ws65}
+        loading={false}
+        busy={false}
+        onDetail={vi.fn()}
+        onImport={vi.fn()}
+        onAction={vi.fn()}
+        onOpen={onOpen65}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^More actions/ }));
+    const lastMenuItem = await screen.findByRole("menuitem", { name: "Open workspace · W65" });
+    expect(popup).not.toHaveBeenCalled();
+    fireEvent.click(lastMenuItem);
+    expect(onOpen65).toHaveBeenCalledExactlyOnceWith("ws-65");
+    overCountView.unmount();
+
+    // 3) Single label-length overflow with internal spaces: "Open workspace · " (17) + 221 'x' + "  z" (3) = 241 chars switches to DOM.
+    popup.mockClear();
+    const onOpen241 = vi.fn();
+    const name224 = `${"x".repeat(221)}  z`;
+    const expectedLabel241 = `Open workspace · ${name224}`;
+    expect(expectedLabel241).toHaveLength(241);
+    const overLenView = render(
+      <SkillUsageList
+        inventory={{ observations: makeObs(["ws-long"]), warnings: [] }}
+        deployments={[]}
+        installed={[]}
+        workspaces={[makeWs("ws-long", name224)]}
+        loading={false}
+        busy={false}
+        onDetail={vi.fn()}
+        onImport={vi.fn()}
+        onAction={vi.fn()}
+        onOpen={onOpen241}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^More actions/ }));
+    const longMenu = await screen.findByRole("menu");
+    const longMenuItem = within(longMenu).getAllByRole("menuitem")[0]!;
+    expect(popup).not.toHaveBeenCalled();
+    expect(longMenuItem.getAttribute("aria-label")).toBe(expectedLabel241);
+    expect(longMenuItem.getAttribute("title")).toBe(expectedLabel241);
+    expect(longMenuItem.textContent).toBe(expectedLabel241);
+    fireEvent.click(longMenuItem);
+    expect(onOpen241).toHaveBeenCalledExactlyOnceWith("ws-long");
+    overLenView.unmount();
+  });
 });

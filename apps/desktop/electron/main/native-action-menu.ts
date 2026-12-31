@@ -13,11 +13,11 @@ import type {
   PopoverMaterial,
 } from "../api";
 
-const MAX_MENU_ITEMS = 64;
-const MAX_MENU_DEPTH = 3;
-const MAX_LABEL_LENGTH = 240;
-const MAX_ID_LENGTH = 160;
-const MAX_ACCELERATOR_LENGTH = 64;
+export const MAX_MENU_ITEMS = 64;
+export const MAX_MENU_DEPTH = 3;
+export const MAX_LABEL_LENGTH = 240;
+export const MAX_ID_LENGTH = 160;
+export const MAX_ACCELERATOR_LENGTH = 64;
 const MAX_SYMBOL_LENGTH = 80;
 const MAX_ICON_DATA_URL_LENGTH = 24_576;
 const PNG_DATA_URL_PREFIX = "data:image/png;base64,";
@@ -34,10 +34,13 @@ function rememberIcon(key: string, image: NativeImage): NativeImage {
   return image;
 }
 
-export function resolveNativeMenuIcon(item: {
-  iconDataUrl?: unknown;
-  symbol?: unknown;
-}): NativeImage | undefined {
+export function resolveNativeMenuIcon(
+  item: {
+    iconDataUrl?: unknown;
+    symbol?: unknown;
+  },
+  platform: NodeJS.Platform = process.platform,
+): NativeImage | undefined {
   if (
     typeof item.iconDataUrl === "string" &&
     item.iconDataUrl.startsWith(PNG_DATA_URL_PREFIX) &&
@@ -63,7 +66,7 @@ export function resolveNativeMenuIcon(item: {
   }
 
   if (
-    process.platform === "darwin" &&
+    platform === "darwin" &&
     typeof item.symbol === "string" &&
     item.symbol.length > 0 &&
     item.symbol.length <= MAX_SYMBOL_LENGTH &&

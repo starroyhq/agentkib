@@ -354,40 +354,276 @@ describe("DropdownMenu destructive roles and native action menu staging", () => 
     await waitFor(() => expect(onRename).toHaveBeenCalledOnce());
   });
 
-  it("renders the full untrimmed DOM menu when item count exceeds 64 or a label exceeds 240 chars (S3)", async () => {
-    const popup = vi.fn<UiNativeActionMenuSource["popup"]>(async () => null);
+  it("shows in-place trigger spinner after 300ms during a 900ms explicit Retry while keeping initial 120ms snapshot non-blocking (F3b)", async () => {
+    vi.useFakeTimers();
+    const onRename = vi.fn();
+    let retryResolver: (() => void) | undefined;
+    const popup = vi.fn<UiNativeActionMenuSource["popup"]>(async (request) => {
+      const retryItem = request.items.find((entry) => entry.label?.includes("重试"));
+      if (retryItem) return retryItem.id ?? null;
+      return request.items.find((entry) => entry.label === "重命名")?.id ?? null;
+    });
     setUiDefaultNativeActionMenuSource({
       isActive: () => true,
       popup,
     });
 
-    const onSelectLast = vi.fn();
-    const longLabel = `打开工作区 · ${"极长工作区目录名称".repeat(28)}`; // > 250 chars
-    expect(longLabel.length).toBeGreaterThan(240);
+    function SlowRetryMenu() {
+      const [open, setOpen] = useState(false);
+      const [state, setState] = useState<"error" | "loading" | "ready">("error");
+      return (
+        <DropdownMenu open={open} onOpenChange={setOpen}>
+          <DropdownMenuTrigger>行菜单</DropdownMenuTrigger>
+          <DropdownMenuContent>
+            {state === "error" && (
+              <DropdownMenuItem
+                closeOnClick={false}
+                data-menu-capability-retry="true"
+                onClick={() => {
+                  setState("loading");
+                  new Promise<void>((resolve) => {
+                    retryResolver = resolve;
+                  }).then(() => setState("ready"));
+                }}
+              >
+                读取失败 · 重试
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem
+              aria-busy={state === "loading" || undefined}
+              data-capability-error={state === "error" || undefined}
+              onClick={onRename}
+            >
+              重命名
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      );
+    }
 
-    const view = render(
+    render(<SlowRetryMenu />);
+    const trigger = screen.getByRole("button", { name: "行菜单" });
+    fireEvent.click(trigger);
+
+    // First popup opens immediately in error state and selects Retry.
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(popup).toHaveBeenCalledTimes(1);
+    expect(trigger).toHaveAttribute("aria-busy", "true");
+    expect(trigger).toHaveAttribute("data-retrying", "");
+
+    // Under 300ms (e.g. 200ms): remains visually quiet without flashing a spinner.
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(trigger.querySelector("[data-native-menu-retry-spinner]")).toBeNull();
+    expect(popup).toHaveBeenCalledTimes(1);
+
+    // Past 300ms (e.g. 310ms..900ms): displays in-place non-text spinner while keeping size and label.
+    await act(async () => {
+      vi.advanceTimersByTime(110);
+    });
+    expect(trigger.querySelector("[data-native-menu-retry-spinner]")).not.toBeNull();
+    expect(popup).toHaveBeenCalledTimes(1);
+
+    // Retry settles at 900ms: spinner clears and refreshed native NSMenu pops up with Rename enabled.
+    await act(async () => {
+      vi.advanceTimersByTime(590);
+      retryResolver?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(popup).toHaveBeenCalledTimes(2);
+    expect(popup.mock.calls[1]![0].items).toMatchObject([{ label: "重命名", enabled: true }]);
+    expect(trigger.querySelector("[data-native-menu-retry-spinner]")).toBeNull();
+    expect(onRename).toHaveBeenCalledOnce();
+  });
+
+  it("ignores stale popup completions across same-root close and reopen whether the earlier popup resolves before or after reopen (F2)", async () => {
+    const firstPopup = deferred<string | null>();
+    const secondPopup = deferred<string | null>();
+    const thirdPopup = deferred<string | null>();
+    const waiters = [firstPopup, secondPopup, thirdPopup];
+    let idx = 0;
+    const popup = vi.fn<UiNativeActionMenuSource["popup"]>(() => {
+      const next = waiters[idx]!;
+      idx += 1;
+      return next.promise;
+    });
+    setUiDefaultNativeActionMenuSource({ isActive: () => true, popup });
+
+    const onAction = vi.fn();
+    let setControlledOpen!: (next: boolean) => void;
+    const onOpenChange = vi.fn((next: boolean) => setControlledOpen(next));
+
+    function SameRootMenu() {
+      const [open, setOpen] = useState(false);
+      setControlledOpen = setOpen;
+      return (
+        <DropdownMenu open={open} onOpenChange={onOpenChange}>
+          <DropdownMenuTrigger>同根菜单</DropdownMenuTrigger>
+          <DropdownMenuContent>
+            <DropdownMenuItem onClick={onAction}>执行动作</DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      );
+    }
+
+    render(<SameRootMenu />);
+    const trigger = screen.getByRole("button", { name: "同根菜单" });
+
+    // Open #1 -> externally close -> earlier popup #1 resolves BEFORE Open #2: zero action and zero extra close.
+    fireEvent.click(trigger);
+    await waitFor(() => expect(popup).toHaveBeenCalledTimes(1));
+    const firstItemId = popup.mock.calls[0]![0].items[0]!.id ?? null;
+    act(() => setControlledOpen(false));
+    onOpenChange.mockClear();
+    await act(async () => {
+      firstPopup.resolve(firstItemId);
+      await Promise.resolve();
+    });
+    expect(onAction).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    // Open #2 -> externally close & immediately Open #3 on the SAME root -> popup #2 resolves AFTER Open #3:
+    // Open #3 must stay open (no premature close) and popup #3's selection must still fire once.
+    fireEvent.click(trigger);
+    await waitFor(() => expect(popup).toHaveBeenCalledTimes(2));
+    const secondItemId = popup.mock.calls[1]![0].items[0]!.id ?? null;
+    act(() => setControlledOpen(false));
+    act(() => setControlledOpen(true));
+    await waitFor(() => expect(popup).toHaveBeenCalledTimes(3));
+    onOpenChange.mockClear();
+
+    await act(async () => {
+      secondPopup.resolve(secondItemId);
+      await Promise.resolve();
+    });
+    expect(onAction).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+
+    const thirdItemId = popup.mock.calls[2]![0].items[0]!.id ?? null;
+    await act(async () => {
+      thirdPopup.resolve(thirdItemId);
+      await Promise.resolve();
+    });
+    expect(onAction).toHaveBeenCalledOnce();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("preserves consecutive internal spaces in labels and tests item-count (64 vs 65) and label-length (240 vs 241) boundaries independently (S3b + S3t)", async () => {
+    let lastItems: UiNativeActionMenuRequest["items"] = [];
+    const popup = vi.fn<UiNativeActionMenuSource["popup"]>(async (request) => {
+      lastItems = request.items;
+      return request.items.at(-1)?.id ?? null;
+    });
+    setUiDefaultNativeActionMenuSource({
+      isActive: () => true,
+      popup,
+    });
+
+    // Case 1 (S3b + exact 64 item cap): 64 items stay on native NSMenu, distinct internal spaces "A  B" vs "A B" stay distinct, and item 64 runs.
+    const onSelect64 = vi.fn();
+    const exact64View = render(
       <DropdownMenu>
-        <DropdownMenuTrigger>使用位置</DropdownMenuTrigger>
+        <DropdownMenuTrigger>恰好64项</DropdownMenuTrigger>
         <DropdownMenuContent>
-          {Array.from({ length: 65 }, (_, idx) => (
-            <DropdownMenuItem key={idx} onClick={idx === 64 ? onSelectLast : undefined}>
-              {idx === 0 ? longLabel : `工作区 ${idx + 1}`}
+          <DropdownMenuItem aria-label="Open workspace · A  B" title="Open workspace · A  B">
+            <span>Open workspace · A B</span>
+          </DropdownMenuItem>
+          <DropdownMenuItem aria-label="Open workspace · A B" title="Open workspace · A B">
+            <span>Open workspace · A B</span>
+          </DropdownMenuItem>
+          {Array.from({ length: 62 }, (_, idx) => (
+            <DropdownMenuItem key={idx} onClick={idx === 61 ? onSelect64 : undefined}>
+              {`工作区 ${idx + 3}`}
             </DropdownMenuItem>
           ))}
         </DropdownMenuContent>
       </DropdownMenu>,
     );
+    fireEvent.click(screen.getByRole("button", { name: "恰好64项" }));
+    await waitFor(() => expect(popup).toHaveBeenCalledTimes(1));
+    expect(lastItems).toHaveLength(64);
+    expect(lastItems[0]?.label).toBe("Open workspace · A  B");
+    expect(lastItems[1]?.label).toBe("Open workspace · A B");
+    expect(lastItems[0]?.label).not.toBe(lastItems[1]?.label);
+    await waitFor(() => expect(onSelect64).toHaveBeenCalledOnce());
+    exact64View.unmount();
 
-    fireEvent.click(screen.getByRole("button", { name: "使用位置" }));
-
-    const lastItem = await screen.findByRole("menuitem", { name: "工作区 65" });
-    const firstItem = screen.getByRole("menuitem", { name: longLabel });
-    expect(firstItem).toBeInTheDocument();
-    expect(lastItem).toBeInTheDocument();
+    // Case 2 (S3t single item-count overflow): 65 short items (all labels < 20 chars) switch to DOM and item 65 runs.
+    popup.mockClear();
+    const onSelect65 = vi.fn();
+    const over65View = render(
+      <DropdownMenu>
+        <DropdownMenuTrigger>超限65项</DropdownMenuTrigger>
+        <DropdownMenuContent>
+          {Array.from({ length: 65 }, (_, idx) => (
+            <DropdownMenuItem key={idx} onClick={idx === 64 ? onSelect65 : undefined}>
+              {`短名 ${idx + 1}`}
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "超限65项" }));
+    const item65 = await screen.findByRole("menuitem", { name: "短名 65" });
     expect(popup).not.toHaveBeenCalled();
+    fireEvent.click(item65);
+    expect(onSelect65).toHaveBeenCalledOnce();
+    over65View.unmount();
 
-    fireEvent.click(lastItem);
-    expect(onSelectLast).toHaveBeenCalledOnce();
-    view.unmount();
+    // Case 3 (S3b + exact 240-char label cap): 1 item of exactly 240 chars with two spaces stays on native NSMenu verbatim.
+    popup.mockClear();
+    const prefix = "Open workspace · "; // 17 chars
+    const exact240Label = `${prefix}${"x".repeat(220)}  z`; // 17 + 220 + 3 = 240 chars
+    expect(exact240Label).toHaveLength(240);
+    const onSelect240 = vi.fn();
+    const exact240View = render(
+      <DropdownMenu>
+        <DropdownMenuTrigger>恰好240字</DropdownMenuTrigger>
+        <DropdownMenuContent>
+          <DropdownMenuItem aria-label={exact240Label} title={exact240Label} onClick={onSelect240}>
+            <span className="truncate whitespace-pre">{exact240Label}</span>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "恰好240字" }));
+    await waitFor(() => expect(popup).toHaveBeenCalledTimes(1));
+    expect(lastItems[0]?.label).toBe(exact240Label);
+    expect(lastItems[0]?.label).toHaveLength(240);
+    await waitFor(() => expect(onSelect240).toHaveBeenCalledOnce());
+    exact240View.unmount();
+
+    // Case 4 (S3b + S3t single label-length overflow): 1 item of 241 chars with two spaces ("  z") does NOT collapse to 240; switches to DOM with full 241-char label accessible.
+    popup.mockClear();
+    const over241Label = `${prefix}${"x".repeat(221)}  z`; // 17 + 221 + 3 = 241 chars
+    expect(over241Label).toHaveLength(241);
+    const onSelect241 = vi.fn();
+    const over241View = render(
+      <DropdownMenu>
+        <DropdownMenuTrigger>超限241字</DropdownMenuTrigger>
+        <DropdownMenuContent>
+          <DropdownMenuItem aria-label={over241Label} title={over241Label} onClick={onSelect241}>
+            <span className="truncate whitespace-pre">{over241Label}</span>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "超限241字" }));
+    const menu241 = await screen.findByRole("menu");
+    const item241 = menu241.querySelector<HTMLElement>('[role="menuitem"]')!;
+    expect(item241).not.toBeNull();
+    expect(popup).not.toHaveBeenCalled();
+    expect(item241.getAttribute("aria-label")).toBe(over241Label);
+    expect(item241.getAttribute("title")).toBe(over241Label);
+    expect(item241.textContent).toBe(over241Label);
+    fireEvent.click(item241);
+    expect(onSelect241).toHaveBeenCalledOnce();
+    over241View.unmount();
   });
 });

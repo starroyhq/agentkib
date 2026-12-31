@@ -166,6 +166,10 @@ function defaultUserDataDir(): string | undefined {
   }
 }
 
+function defaultUserDataDirForWrite(): string | undefined {
+  return typeof app.getPath === "function" ? app.getPath("userData") : undefined;
+}
+
 function defaultAppVersion(): string {
   try {
     return typeof app.getVersion === "function" ? app.getVersion() : "0.0.0";
@@ -379,11 +383,17 @@ export function createLiquidGlassPreferencesStore(
   options: { userDataDir?: () => string | undefined } = {},
 ): LiquidGlassPreferencesStore {
   const getUserDataDir = options.userDataDir ?? defaultUserDataDir;
+  const getWriteUserDataDir = options.userDataDir ?? defaultUserDataDirForWrite;
   let loaded = false;
   let storedEnabled: boolean | undefined;
 
   const filePath = (): string | undefined => {
     const dir = getUserDataDir();
+    return dir ? path.join(dir, PREFERENCES_FILENAME) : undefined;
+  };
+
+  const writeFilePath = (): string | undefined => {
+    const dir = getWriteUserDataDir();
     return dir ? path.join(dir, PREFERENCES_FILENAME) : undefined;
   };
 
@@ -414,7 +424,7 @@ export function createLiquidGlassPreferencesStore(
     setEnabled(enabled: boolean): void {
       ensureLoaded();
       const next = Boolean(enabled);
-      const file = filePath();
+      const file = writeFilePath();
       if (file) {
         mkdirSync(path.dirname(file), { recursive: true });
         writeFileSync(file, JSON.stringify({ enabled: next }), "utf8");

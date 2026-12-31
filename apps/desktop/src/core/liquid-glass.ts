@@ -107,8 +107,9 @@ export async function setLiquidGlassPreference(enabled: boolean): Promise<Liquid
   const setter = optionalDesktopApi()?.shell?.setLiquidGlass;
   if (!setter) return currentSettings;
   updateEpoch += 1;
+  const writeEpoch = updateEpoch;
   const updated = await setter(enabled);
-  updateEpoch += 1;
+  if (!initialized || updateEpoch !== writeEpoch) return currentSettings;
   if (updated && typeof updated === "object") publish(updated);
   return currentSettings;
 }

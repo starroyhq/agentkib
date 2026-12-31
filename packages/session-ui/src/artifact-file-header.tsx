@@ -230,7 +230,10 @@ export function ArtifactFileHeader({
                   </DropdownMenuItem>
                 ))}
               <DropdownMenuSeparator />
-              <div className="px-2 py-1 font-mono text-[11px] text-muted-foreground">
+              <div
+                data-native-menu="label"
+                className="px-2 py-1 font-mono text-[11px] text-muted-foreground"
+              >
                 {metaParts.join(" · ")}
               </div>
             </DropdownMenuContent>

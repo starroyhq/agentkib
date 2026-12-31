@@ -4,31 +4,58 @@ import * as React from "react";
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 
 import { cn } from "cn";
-import { ChevronRightIcon, CheckIcon } from "lucide-react";
+import { ChevronRightIcon, CheckIcon, LoaderCircleIcon } from "lucide-react";
 import {
   useUiNativeActionMenu,
   useUiSurface,
   type UiNativeActionMenuSource,
   type UiSurface,
 } from "./config";
-import { collectStagedNativeMenuItems } from "./native-menu-staging";
+import {
+  NATIVE_MENU_MAX_ACCELERATOR_LENGTH,
+  NATIVE_MENU_MAX_DEPTH,
+  NATIVE_MENU_MAX_ID_LENGTH,
+  NATIVE_MENU_MAX_ITEMS,
+  NATIVE_MENU_MAX_LABEL_LENGTH,
+  collectStagedNativeMenuItems,
+} from "./native-menu-staging";
 
+export {
+  NATIVE_MENU_MAX_ACCELERATOR_LENGTH,
+  NATIVE_MENU_MAX_DEPTH,
+  NATIVE_MENU_MAX_ID_LENGTH,
+  NATIVE_MENU_MAX_ITEMS,
+  NATIVE_MENU_MAX_LABEL_LENGTH,
+};
+
+/**
+ * Initial open uses a short 120ms silent snapshot cap (well below the 300ms silent UI threshold)
+ * so immediate local actions (Pin, Mark as read, Copy ID, Open workspace) are never blocked.
+ * Explicit user Retry waits for the full capability read window (15.1s > 15s read timeout) and
+ * displays an in-place spinner on the trigger once waiting exceeds 300ms.
+ */
 const CAPABILITY_SNAPSHOT_WAIT_MS = 120;
-const CAPABILITY_RETRY_WAIT_MS = 3_100;
+const CAPABILITY_RETRY_WAIT_MS = 15_100;
+const RETRY_SPINNER_DELAY_MS = 300;
 
 interface RegisteredNativeMenuAction {
   invoke: () => void;
   shouldKeepOpen: () => boolean;
 }
 
+type NativeMenuActionSnapshotter = () => RegisteredNativeMenuAction;
+
 interface NativeMenuSessionContextValue {
   isOpen: boolean;
+  isRetrying: boolean;
+  showRetrySpinner: boolean;
   openEpoch: number;
   triggerRef: React.MutableRefObject<HTMLElement | null>;
   getSource: () => UiNativeActionMenuSource | undefined;
   isStillOpen: (epoch: number) => boolean;
-  registerAction: (id: string, entry: RegisteredNativeMenuAction) => () => void;
-  getAction: (id: string) => RegisteredNativeMenuAction | undefined;
+  registerAction: (id: string, snapshot: NativeMenuActionSnapshotter) => () => void;
+  snapshotActions: () => Map<string, RegisteredNativeMenuAction>;
+  setRetrying: (epoch: number, retrying: boolean) => void;
   closeMenu: () => void;
   switchToDom: (epoch: number) => void;
 }
@@ -86,8 +113,10 @@ function DropdownMenu({
   const nativeSource = useUiNativeActionMenu();
   const [uncontrolledOpen, setUncontrolledOpen] = React.useState(Boolean(defaultOpen));
   const [domOverrideEpoch, setDomOverrideEpoch] = React.useState(0);
+  const [retryingEpoch, setRetryingEpoch] = React.useState(0);
+  const [retrySpinnerEpoch, setRetrySpinnerEpoch] = React.useState(0);
   const triggerRef = React.useRef<HTMLElement | null>(null);
-  const actionsRef = React.useRef(new Map<string, RegisteredNativeMenuAction>());
+  const actionsRef = React.useRef(new Map<string, NativeMenuActionSnapshotter>());
 
   const isControlled = open !== undefined;
   const isOpen = isControlled ? Boolean(open) : uncontrolledOpen;
@@ -102,6 +131,16 @@ function DropdownMenu({
 
   const forceDomForCurrentOpen = isOpen && domOverrideEpoch === openEpoch;
   const useNative = nativeMenu !== false && nativeSource !== undefined && !forceDomForCurrentOpen;
+  const isRetrying = useNative && isOpen && retryingEpoch === openEpoch;
+  const showRetrySpinner = isRetrying && retrySpinnerEpoch === openEpoch;
+
+  React.useEffect(() => {
+    if (!isRetrying) return;
+    const timer = setTimeout(() => {
+      setRetrySpinnerEpoch(openEpoch);
+    }, RETRY_SPINNER_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [isRetrying, openEpoch]);
 
   const isControlledRef = React.useRef(isControlled);
   isControlledRef.current = isControlled;
@@ -135,25 +174,47 @@ function DropdownMenu({
     [],
   );
 
-  const registerAction = React.useCallback((id: string, entry: RegisteredNativeMenuAction) => {
-    actionsRef.current.set(id, entry);
+  const registerAction = React.useCallback((id: string, snapshot: NativeMenuActionSnapshotter) => {
+    actionsRef.current.set(id, snapshot);
     return () => {
-      if (actionsRef.current.get(id) === entry) {
+      if (actionsRef.current.get(id) === snapshot) {
         actionsRef.current.delete(id);
       }
     };
   }, []);
 
-  const getAction = React.useCallback((id: string) => actionsRef.current.get(id), []);
+  const snapshotActions = React.useCallback(() => {
+    const frozen = new Map<string, RegisteredNativeMenuAction>();
+    for (const [id, build] of actionsRef.current.entries()) {
+      frozen.set(id, build());
+    }
+    return frozen;
+  }, []);
+  const setRetrying = React.useCallback((epoch: number, retrying: boolean) => {
+    if (!retrying) {
+      setRetryingEpoch((current) => (current === epoch ? 0 : current));
+      setRetrySpinnerEpoch((current) => (current === epoch ? 0 : current));
+      return;
+    }
+    if (isOpenRef.current && openEpochRef.current === epoch) {
+      setRetryingEpoch(epoch);
+    }
+  }, []);
   const getSource = React.useCallback(() => sourceRef.current, []);
   const isStillOpen = React.useCallback(
     (epoch: number) =>
       isOpenRef.current && openEpochRef.current === epoch && domOverrideEpochRef.current !== epoch,
     [],
   );
-  const closeMenu = React.useCallback(() => setNativeOpen(false), [setNativeOpen]);
+  const closeMenu = React.useCallback(() => {
+    setRetryingEpoch(0);
+    setRetrySpinnerEpoch(0);
+    setNativeOpen(false);
+  }, [setNativeOpen]);
   const switchToDom = React.useCallback((epoch: number) => {
     if (isOpenRef.current && openEpochRef.current === epoch) {
+      setRetryingEpoch(0);
+      setRetrySpinnerEpoch(0);
       domOverrideEpochRef.current = epoch;
       setDomOverrideEpoch(epoch);
     }
@@ -164,12 +225,15 @@ function DropdownMenu({
       useNative
         ? {
             isOpen,
+            isRetrying,
+            showRetrySpinner,
             openEpoch,
             triggerRef,
             getSource,
             isStillOpen,
             registerAction,
-            getAction,
+            snapshotActions,
+            setRetrying,
             closeMenu,
             switchToDom,
           }
@@ -177,11 +241,14 @@ function DropdownMenu({
     [
       useNative,
       isOpen,
+      isRetrying,
+      showRetrySpinner,
       openEpoch,
       getSource,
       isStillOpen,
       registerAction,
-      getAction,
+      snapshotActions,
+      setRetrying,
       closeMenu,
       switchToDom,
     ],
@@ -238,6 +305,8 @@ function DropdownMenuPortal({ ...props }: MenuPrimitive.Portal.Props) {
 
 function DropdownMenuTrigger({
   ref,
+  children,
+  disabled,
   ...props
 }: MenuPrimitive.Trigger.Props & { ref?: React.Ref<HTMLButtonElement> }) {
   const nativeSession = React.useContext(NativeMenuSessionContext);
@@ -248,13 +317,33 @@ function DropdownMenuTrigger({
     },
     [ref, nativeSession],
   );
+  const retrying = Boolean(nativeSession?.isRetrying);
+  const showSpinner = Boolean(nativeSession?.showRetrySpinner);
   return (
     <MenuPrimitive.Trigger
       ref={mergedRef}
       data-slot="dropdown-menu-trigger"
-      {...(nativeSession ? { "aria-expanded": nativeSession.isOpen } : {})}
+      disabled={disabled || retrying}
+      {...(nativeSession
+        ? {
+            "aria-expanded": nativeSession.isOpen,
+            "aria-busy": retrying || undefined,
+            "data-popup-open": nativeSession.isOpen ? "" : undefined,
+            "data-retrying": retrying ? "" : undefined,
+          }
+        : {})}
       {...props}
-    />
+    >
+      {showSpinner ? (
+        <LoaderCircleIcon
+          data-native-menu-retry-spinner=""
+          className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
+          aria-hidden="true"
+        />
+      ) : (
+        children
+      )}
+    </MenuPrimitive.Trigger>
   );
 }
 
@@ -385,6 +474,7 @@ function DropdownMenuContent({
         if (disposed || !session.isStillOpen(nativeEpoch)) return;
 
         if (exceedsBounds) {
+          // Fallback: Exceeding native IPC menu bounds renders the complete untrimmed DOM menu.
           session.switchToDom(nativeEpoch);
           return;
         }
@@ -395,9 +485,13 @@ function DropdownMenuContent({
 
         const source = session.getSource();
         if (!source) {
+          // Fallback: Losing the native menu source before popup renders the DOM menu.
           session.switchToDom(nativeEpoch);
           return;
         }
+
+        session.setRetrying(nativeEpoch, false);
+        const stagedActions = session.snapshotActions();
 
         const coords = resolveAnchorCoordinates(
           anchorRef.current,
@@ -416,15 +510,19 @@ function DropdownMenuContent({
         if (disposed || !session.isStillOpen(nativeEpoch)) return;
 
         if (selectedId) {
-          const entry = session.getAction(selectedId);
+          const entry = stagedActions.get(selectedId);
           if (entry) {
             const keepOpen = entry.shouldKeepOpen();
+            if (keepOpen) {
+              session.setRetrying(nativeEpoch, true);
+            }
             entry.invoke();
             if (keepOpen && !disposed && session.isStillOpen(nativeEpoch)) {
               await waitForRetryCommit();
               waitBudgetMs = CAPABILITY_RETRY_WAIT_MS;
               continue;
             }
+            session.setRetrying(nativeEpoch, false);
           }
         }
 
@@ -436,6 +534,7 @@ function DropdownMenuContent({
 
     return () => {
       disposed = true;
+      session.setRetrying(nativeEpoch, false);
     };
   }, [hasNativeSession, nativeOpen, nativeEpoch, inStaging, resolvedSurface]);
 
@@ -497,7 +596,13 @@ function DropdownMenuLabel({
 }) {
   const staging = React.useContext(NativeMenuStagingContext);
   if (staging) {
-    return <div data-native-menu="label">{props.children}</div>;
+    const ariaLabel = (props as { "aria-label"?: string })["aria-label"];
+    const title = (props as { title?: string }).title;
+    return (
+      <div data-native-menu="label" aria-label={ariaLabel} title={title}>
+        {props.children}
+      </div>
+    );
   }
   return (
     <MenuPrimitive.GroupLabel
@@ -542,25 +647,32 @@ function DropdownMenuItem({
 
   React.useLayoutEffect(() => {
     if (!staging || !nativeSession) return;
-    return nativeSession.registerAction(itemId, {
-      shouldKeepOpen: () => closeOnClickRef.current === false,
-      invoke: () => {
-        if (disabledRef.current || capabilityErrorRef.current) return;
-        const syntheticEvent = {
-          preventDefault: () => undefined,
-          stopPropagation: () => undefined,
-          defaultPrevented: false,
-          currentTarget: nativeSession.triggerRef.current,
-          target: nativeSession.triggerRef.current,
-        };
-        onClickRef.current?.(syntheticEvent as never);
-      },
+    return nativeSession.registerAction(itemId, () => {
+      const capturedOnClick = onClickRef.current;
+      const capturedDisabled = Boolean(disabledRef.current || capabilityErrorRef.current);
+      const capturedKeepOpen = closeOnClickRef.current === false;
+      return {
+        shouldKeepOpen: () => capturedKeepOpen,
+        invoke: () => {
+          if (capturedDisabled) return;
+          const syntheticEvent = {
+            preventDefault: () => undefined,
+            stopPropagation: () => undefined,
+            defaultPrevented: false,
+            currentTarget: nativeSession.triggerRef.current,
+            target: nativeSession.triggerRef.current,
+          };
+          capturedOnClick?.(syntheticEvent as never);
+        },
+      };
     });
   }, [staging, nativeSession, itemId]);
 
   if (staging) {
     const busy = Boolean((props as { "aria-busy"?: boolean })["aria-busy"]);
     const shortcut = (props as { "data-shortcut"?: string })["data-shortcut"];
+    const ariaLabel = (props as { "aria-label"?: string })["aria-label"];
+    const title = (props as { title?: string }).title;
     return (
       <div
         data-native-menu="item"
@@ -569,6 +681,8 @@ function DropdownMenuItem({
         data-busy={busy ? "true" : undefined}
         data-capability-error={capabilityError ? "true" : undefined}
         data-shortcut={shortcut}
+        aria-label={ariaLabel}
+        title={title}
       >
         {children}
       </div>
@@ -611,8 +725,15 @@ function DropdownMenuSubTrigger({
 }) {
   const staging = React.useContext(NativeMenuStagingContext);
   if (staging) {
+    const ariaLabel = (props as { "aria-label"?: string })["aria-label"];
+    const title = (props as { title?: string }).title;
     return (
-      <div data-native-menu="sub-trigger" data-disabled={disabled ? "true" : undefined}>
+      <div
+        data-native-menu="sub-trigger"
+        data-disabled={disabled ? "true" : undefined}
+        aria-label={ariaLabel}
+        title={title}
+      >
         {children}
       </div>
     );
@@ -691,34 +812,45 @@ function DropdownMenuCheckboxItem({
 
   React.useLayoutEffect(() => {
     if (!staging || !nativeSession) return;
-    return nativeSession.registerAction(itemId, {
-      shouldKeepOpen: () => closeOnClickRef.current === false,
-      invoke: () => {
-        if (disabledRef.current) return;
-        const syntheticEvent = {
-          preventDefault: () => undefined,
-          stopPropagation: () => undefined,
-        };
-        onClickRef.current?.(syntheticEvent as never);
-        onCheckedChangeRef.current?.(!checkedRef.current, {
-          reason: "item-press",
-          event: new Event("click"),
-          cancel: () => undefined,
-          allowPropagation: () => undefined,
-          isCanceled: false,
-          isPropagationAllowed: false,
-        } as never);
-      },
+    return nativeSession.registerAction(itemId, () => {
+      const capturedDisabled = Boolean(disabledRef.current);
+      const capturedKeepOpen = closeOnClickRef.current === false;
+      const capturedOnClick = onClickRef.current;
+      const capturedOnCheckedChange = onCheckedChangeRef.current;
+      const capturedChecked = Boolean(checkedRef.current);
+      return {
+        shouldKeepOpen: () => capturedKeepOpen,
+        invoke: () => {
+          if (capturedDisabled) return;
+          const syntheticEvent = {
+            preventDefault: () => undefined,
+            stopPropagation: () => undefined,
+          };
+          capturedOnClick?.(syntheticEvent as never);
+          capturedOnCheckedChange?.(!capturedChecked, {
+            reason: "item-press",
+            event: new Event("click"),
+            cancel: () => undefined,
+            allowPropagation: () => undefined,
+            isCanceled: false,
+            isPropagationAllowed: false,
+          } as never);
+        },
+      };
     });
   }, [staging, nativeSession, itemId]);
 
   if (staging) {
+    const ariaLabel = (props as { "aria-label"?: string })["aria-label"];
+    const title = (props as { title?: string }).title;
     return (
       <div
         data-native-menu="checkbox"
         data-item-id={itemId}
         data-checked={checked ? "true" : undefined}
         data-disabled={disabled ? "true" : undefined}
+        aria-label={ariaLabel}
+        title={title}
       >
         {children}
       </div>
@@ -813,37 +945,48 @@ function DropdownMenuRadioItem({
 
   React.useLayoutEffect(() => {
     if (!staging || !nativeSession) return;
-    return nativeSession.registerAction(itemId, {
-      shouldKeepOpen: () => closeOnClickRef.current === false,
-      invoke: () => {
-        if (disabledRef.current) return;
-        onClickRef.current?.({
-          preventDefault: () => undefined,
-          stopPropagation: () => undefined,
-        } as never);
-        radioRef.current?.onValueChange?.(
-          valueRef.current as never,
-          {
-            reason: "item-press",
-            event: new Event("click"),
-            cancel: () => undefined,
-            allowPropagation: () => undefined,
-            isCanceled: false,
-            isPropagationAllowed: false,
-          } as never,
-        );
-      },
+    return nativeSession.registerAction(itemId, () => {
+      const capturedDisabled = Boolean(disabledRef.current);
+      const capturedKeepOpen = closeOnClickRef.current === false;
+      const capturedOnClick = onClickRef.current;
+      const capturedOnValueChange = radioRef.current?.onValueChange;
+      const capturedValue = valueRef.current;
+      return {
+        shouldKeepOpen: () => capturedKeepOpen,
+        invoke: () => {
+          if (capturedDisabled) return;
+          capturedOnClick?.({
+            preventDefault: () => undefined,
+            stopPropagation: () => undefined,
+          } as never);
+          capturedOnValueChange?.(
+            capturedValue as never,
+            {
+              reason: "item-press",
+              event: new Event("click"),
+              cancel: () => undefined,
+              allowPropagation: () => undefined,
+              isCanceled: false,
+              isPropagationAllowed: false,
+            } as never,
+          );
+        },
+      };
     });
   }, [staging, nativeSession, itemId]);
 
   if (staging) {
     const isChecked = radioGroup !== null && radioGroup.value === value;
+    const ariaLabel = (props as { "aria-label"?: string })["aria-label"];
+    const title = (props as { title?: string }).title;
     return (
       <div
         data-native-menu="checkbox"
         data-item-id={itemId}
         data-checked={isChecked ? "true" : undefined}
         data-disabled={disabled ? "true" : undefined}
+        aria-label={ariaLabel}
+        title={title}
       >
         {children}
       </div>

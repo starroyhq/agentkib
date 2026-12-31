@@ -313,6 +313,7 @@ function ModeBarControls({
           onTransitionEnd={(event) => {
             if (
               event.target === event.currentTarget &&
+              event.propertyName === "transform" &&
               panelOpen &&
               morphState.active &&
               !collapsed

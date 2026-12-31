@@ -1,10 +1,19 @@
 import type { UiNativeActionMenuEntry } from "./config";
+import {
+  NATIVE_MENU_MAX_ACCELERATOR_LENGTH,
+  NATIVE_MENU_MAX_DEPTH,
+  NATIVE_MENU_MAX_ID_LENGTH,
+  NATIVE_MENU_MAX_ITEMS,
+  NATIVE_MENU_MAX_LABEL_LENGTH,
+} from "./native-menu-bounds";
 
-export const NATIVE_MENU_MAX_ITEMS = 64;
-export const NATIVE_MENU_MAX_DEPTH = 3;
-export const NATIVE_MENU_MAX_LABEL_LENGTH = 240;
-export const NATIVE_MENU_MAX_ID_LENGTH = 160;
-export const NATIVE_MENU_MAX_ACCELERATOR_LENGTH = 64;
+export {
+  NATIVE_MENU_MAX_ACCELERATOR_LENGTH,
+  NATIVE_MENU_MAX_DEPTH,
+  NATIVE_MENU_MAX_ID_LENGTH,
+  NATIVE_MENU_MAX_ITEMS,
+  NATIVE_MENU_MAX_LABEL_LENGTH,
+};
 
 const MAX_CACHED_ICONS = 128;
 const ICON_RASTER_TIMEOUT_MS = 45;
@@ -77,14 +86,28 @@ export function svgToTemplateDataUrl(svg: SVGSVGElement): Promise<string | undef
   return task;
 }
 
-function extractItemText(node: HTMLElement): string {
+function extractItemText(node: HTMLElement): { label: string; unfaithful: boolean } {
+  const explicit = node.getAttribute("aria-label") ?? node.getAttribute("title");
+  if (explicit !== null && explicit.trim().length > 0) {
+    if (/[\r\n\t\0]/.test(explicit) || explicit !== explicit.trim()) {
+      return { label: explicit.trim(), unfaithful: true };
+    }
+    return { label: explicit, unfaithful: false };
+  }
   const clone = node.cloneNode(true) as HTMLElement;
   for (const ignored of clone.querySelectorAll(
     'svg, [aria-hidden="true"], [data-slot="dropdown-menu-shortcut"], [data-native-menu-ignore]',
   )) {
     ignored.remove();
   }
-  return (clone.textContent ?? "").replace(/\s+/g, " ").trim();
+  const raw = clone.textContent ?? "";
+  if (/[\t\0]/.test(raw)) {
+    return { label: raw.replace(/\s+/g, " ").trim(), unfaithful: true };
+  }
+  return {
+    label: raw.replace(/\s*[\r\n]+\s*/g, " ").trim(),
+    unfaithful: false,
+  };
 }
 
 function extractLeadingSvg(node: HTMLElement): SVGSVGElement | undefined {
@@ -135,9 +158,9 @@ export async function collectStagedNativeMenuItems(container: HTMLElement): Prom
         continue;
       }
       if (role === "label") {
-        const label = extractItemText(child);
+        const { label, unfaithful } = extractItemText(child);
         if (label) {
-          if (label.length > NATIVE_MENU_MAX_LABEL_LENGTH) exceedsBounds = true;
+          if (unfaithful || label.length > NATIVE_MENU_MAX_LABEL_LENGTH) exceedsBounds = true;
           collected.push({ type: "normal", label, enabled: false });
         }
         continue;
@@ -146,9 +169,9 @@ export async function collectStagedNativeMenuItems(container: HTMLElement): Prom
         const triggerNode = child.querySelector<HTMLElement>('[data-native-menu="sub-trigger"]');
         const contentNode = child.querySelector<HTMLElement>('[data-native-menu="sub-content"]');
         if (!triggerNode || !contentNode) continue;
-        const label = extractItemText(triggerNode);
+        const { label, unfaithful } = extractItemText(triggerNode);
         if (!label) continue;
-        if (label.length > NATIVE_MENU_MAX_LABEL_LENGTH) exceedsBounds = true;
+        if (unfaithful || label.length > NATIVE_MENU_MAX_LABEL_LENGTH) exceedsBounds = true;
         const svg = extractLeadingSvg(triggerNode);
         const iconDataUrl = svg ? await svgToTemplateDataUrl(svg) : undefined;
         const submenu = trimSeparators(await walkChildren(contentNode, depth + 1));
@@ -163,9 +186,9 @@ export async function collectStagedNativeMenuItems(container: HTMLElement): Prom
         continue;
       }
       if (role === "item" || role === "checkbox") {
-        const label = extractItemText(child);
+        const { label, unfaithful } = extractItemText(child);
         if (!label) continue;
-        if (label.length > NATIVE_MENU_MAX_LABEL_LENGTH) exceedsBounds = true;
+        if (unfaithful || label.length > NATIVE_MENU_MAX_LABEL_LENGTH) exceedsBounds = true;
         const busy = child.dataset.busy === "true";
         const capabilityError = child.dataset.capabilityError === "true";
         if (busy) hasBusy = true;

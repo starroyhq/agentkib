@@ -4,6 +4,11 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRef, type ReactNode } from "react";
+import {
+  setUiDefaultNativeActionMenuSource,
+  type UiNativeActionMenuRequest,
+  type UiNativeActionMenuSource,
+} from "@agentkib/ui/config";
 import type { ArtifactEntry } from "@agentkib/web-client";
 import {
   ArtifactWorkspace,
@@ -74,6 +79,7 @@ describe("Desktop right panel (files & artifacts)", () => {
   });
 
   afterEach(() => {
+    setUiDefaultNativeActionMenuSource(null);
     cleanup();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -281,6 +287,15 @@ describe("Desktop right panel (files & artifacts)", () => {
       expect(controls).toHaveAttribute("data-droplet-morphing", "true");
       expect(view.container.querySelector("[data-droplet-backing]")).not.toBeNull();
 
+      // An early opacity transitionend (~220ms) must NOT tear down the filter before transform completes.
+      const widenBtn = screen.getByRole("button", { name: "加宽面板" });
+      const earlyOpacityEvent = new Event("transitionend", { bubbles: true });
+      Object.defineProperty(earlyOpacityEvent, "propertyName", { value: "opacity" });
+      act(() => {
+        widenBtn.dispatchEvent(earlyOpacityEvent);
+      });
+      expect(controls).toHaveAttribute("data-droplet-morphing", "true");
+
       await act(async () => {
         vi.advanceTimersByTime(310);
       });
@@ -421,5 +436,58 @@ describe("Desktop right panel (files & artifacts)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("stages file metadata (size · UTF-8 · Markdown) as a disabled info row in native NSMenu on ArtifactFileHeader", async () => {
+    let stagedItems: UiNativeActionMenuRequest["items"] = [];
+    const popup = vi.fn<UiNativeActionMenuSource["popup"]>(async (req) => {
+      stagedItems = req.items;
+      return null;
+    });
+    setUiDefaultNativeActionMenuSource({ isActive: () => true, popup });
+
+    const md = makeEntry("md-1", "text", "release.md", "text/plain; charset=utf-8");
+    const request = vi.fn(async (path: string) => {
+      if (path === "files/workspaces") return { workspaces: [{ id: "ws-main", name: "MainRepo" }] };
+      if (path.startsWith("artifacts?")) return { artifacts: [md] };
+      if (path.startsWith("files/text?")) return { text: "# Release notes" };
+      throw new Error(`unexpected ${path}`);
+    });
+    const session = {
+      client: { request },
+      access: { device: { files: true } },
+      current: { id: "s-1", workspace_id: "ws-main" },
+      selected: "s-1",
+      locale: "zh-CN",
+    } as unknown as SessionArtifactBrowserProps["session"];
+
+    render(
+      <DesktopHarness session={session} liquidGlassActive>
+        <ArtifactWorkspace
+          browser={<SessionArtifactBrowser session={session} open showTrigger={false} />}
+        >
+          <div>Main thread</div>
+        </ArtifactWorkspace>
+      </DesktopHarness>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "release.md" }));
+    await screen.findByRole("heading", { name: "Release notes" });
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(popup).toHaveBeenCalledTimes(1);
+    expect(stagedItems).toMatchObject([
+      { type: "normal", label: "复制全文", enabled: true },
+      { type: "separator" },
+      {
+        type: "normal",
+        label: expect.stringMatching(/KB · UTF-8 · Markdown/),
+        enabled: false,
+      },
+    ]);
   });
 });

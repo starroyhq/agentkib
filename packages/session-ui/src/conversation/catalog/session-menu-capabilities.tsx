@@ -8,7 +8,6 @@ interface SharedMenuFlight<T> {
   promise: Promise<T>;
   controller: AbortController;
   consumers: number;
-  releasePrewarmSlot?: () => void;
 }
 
 interface MenuReadCoordinator {
@@ -48,6 +47,7 @@ export function runSharedMenuRead<T>(options: {
   signal: AbortSignal;
   timeoutMs?: number;
   execute: (signal: AbortSignal) => Promise<T>;
+  onSettledValue?: (value: T) => void;
 }): Promise<T> {
   const {
     scope,
@@ -56,20 +56,14 @@ export function runSharedMenuRead<T>(options: {
     signal,
     timeoutMs = CAPABILITY_READ_TIMEOUT_MS,
     execute,
+    onSettledValue,
   } = options;
   if (signal.aborted) {
     return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
   }
   const coordinator = getMenuReadCoordinator(scope);
 
-  const attachToFlight = (
-    flight: SharedMenuFlight<T>,
-    onAllAborted?: () => void,
-    promoteForeground = false,
-  ): Promise<T> => {
-    if (promoteForeground) {
-      flight.releasePrewarmSlot?.();
-    }
+  const attachToFlight = (flight: SharedMenuFlight<T>): Promise<T> => {
     flight.consumers += 1;
     let released = false;
     const release = () => {
@@ -84,24 +78,44 @@ export function runSharedMenuRead<T>(options: {
               coordinator.inFlight.delete(flightKey);
             }
             flight.controller.abort();
-            onAllAborted?.();
           }
         });
       }
     };
-    signal.addEventListener("abort", release, { once: true });
-    return flight.promise.finally(() => {
-      signal.removeEventListener("abort", release);
+    return new Promise<T>((resolve, reject) => {
+      const onCallerAbort = () => {
+        release();
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      };
+      if (signal.aborted) {
+        onCallerAbort();
+        return;
+      }
+      signal.addEventListener("abort", onCallerAbort, { once: true });
+      flight.promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onCallerAbort);
+          release();
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onCallerAbort);
+          release();
+          reject(error);
+        },
+      );
     });
   };
 
   const existing = coordinator.inFlight.get(flightKey) as SharedMenuFlight<T> | undefined;
   if (existing) {
-    return attachToFlight(existing, undefined, !prewarm);
+    return attachToFlight(existing);
   }
 
   const launchFlight = (holdsPrewarmSlot: boolean): Promise<T> => {
     let slotReleased = false;
+    // Hold the prewarm concurrency slot until the underlying service request actually settles,
+    // preventing non-cancellable IPC reads from piling up on the backend after pointerleave.
     const releasePrewarmSlot = () => {
       if (!holdsPrewarmSlot || slotReleased) return;
       slotReleased = true;
@@ -112,15 +126,29 @@ export function runSharedMenuRead<T>(options: {
     const joined = coordinator.inFlight.get(flightKey) as SharedMenuFlight<T> | undefined;
     if (joined) {
       releasePrewarmSlot();
-      return attachToFlight(joined, undefined, !prewarm);
+      return attachToFlight(joined);
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort(new DOMException("Timed out", "TimeoutError"));
-    }, timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const timeoutError = new DOMException("Timed out", "TimeoutError");
+        controller.abort(timeoutError);
+        reject(timeoutError);
+      }, timeoutMs);
+    });
 
-    const rawPromise = execute(controller.signal).finally(() => {
+    const rawPromise = execute(controller.signal).then(
+      (value) => {
+        onSettledValue?.(value);
+        return value;
+      },
+      (error) => {
+        throw error;
+      },
+    );
+    const trackedPromise = Promise.race([rawPromise, timeoutPromise]).finally(() => {
       clearTimeout(timer);
       if (coordinator.inFlight.get(flightKey)?.controller === controller) {
         coordinator.inFlight.delete(flightKey);
@@ -129,13 +157,12 @@ export function runSharedMenuRead<T>(options: {
     });
 
     const flight: SharedMenuFlight<T> = {
-      promise: rawPromise,
+      promise: trackedPromise,
       controller,
       consumers: 0,
-      releasePrewarmSlot,
     };
     coordinator.inFlight.set(flightKey, flight);
-    return attachToFlight(flight, releasePrewarmSlot, !prewarm);
+    return attachToFlight(flight);
   };
 
   if (!prewarm) {
@@ -152,12 +179,19 @@ export function runSharedMenuRead<T>(options: {
       cancelled: false,
       start: () => {
         signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          drainPrewarmQueue(coordinator);
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+          return;
+        }
         coordinator.activePrewarms += 1;
         launchFlight(true).then(resolve, reject);
       },
     };
     const onAbort = () => {
       entry.cancelled = true;
+      const idx = coordinator.prewarmQueue.indexOf(entry);
+      if (idx >= 0) coordinator.prewarmQueue.splice(idx, 1);
       reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
     };
     signal.addEventListener("abort", onAbort, { once: true });

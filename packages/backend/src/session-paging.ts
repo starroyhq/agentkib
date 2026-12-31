@@ -44,7 +44,7 @@ import { toolEventBytes } from "./conversation-tools";
 import { TurnSummaryProjection } from "./session-turn-summary";
 import { MAX_IMAGE_RECORD_BYTES, SessionImages } from "./session-images";
 import {
-  CLAUDE_SOURCE_HEAD_BYTES,
+  CLAUDE_SCOPE_READ_BUDGET,
   ClaudeBlockSources,
   type ClaudeBlockSource,
 } from "./agents/claude/claude-block-identity";
@@ -591,7 +591,7 @@ export class SessionPaging {
     const reader = new ReverseReader(
         Math.min(
           firstScreen
-            ? FIRST_PAGE_BYTES - 24 * 1024 - (claudeBlockSource ? 2 * CLAUDE_SOURCE_HEAD_BYTES : 0)
+            ? FIRST_PAGE_BYTES - 24 * 1024 - (claudeBlockSource ? CLAUDE_SCOPE_READ_BUDGET : 0)
             : SCAN_BYTES,
           imageScanBudget?.remainingBytes ?? SCAN_BYTES,
         ),

@@ -14,7 +14,11 @@ import type { JsonObject } from "./claude-managed-io";
 
 const secret = randomBytes(32);
 const MAX_BLOCK_SOURCES = 128;
-export const CLAUDE_SOURCE_HEAD_BYTES = 16 * 1024;
+const CLAUDE_SOURCE_HEAD_BYTES = 16 * 1024;
+const MAX_SCOPE_VERIFICATION_ATTEMPTS = 3;
+// One opening witness in prepare(), then at most one per verification attempt.
+export const CLAUDE_SCOPE_READ_BUDGET =
+  (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * CLAUDE_SOURCE_HEAD_BYTES;
 
 function sign(...parts: string[]): string {
   return createHmac("sha256", secret)
@@ -216,15 +220,34 @@ export class ClaudeBlockSources {
 
   async verify(source: ObservedSource, log: SessionLogSnapshot): Promise<boolean> {
     try {
-      const current = await log.currentGeneration();
-      if (
-        current &&
-        current.stat.size >= source.generation.stat.size &&
-        (current === source.generation ||
-          ((await nativeSource(log, current.stat, source.key, source.namespace)).nativeScope ===
-            source.nativeScope &&
-            (await isSessionLogVersion(source.file, current.stat))))
-      ) {
+      let previous: BigIntStats | undefined;
+      for (let attempt = 0; attempt < MAX_SCOPE_VERIFICATION_ATTEMPTS; attempt++) {
+        const current = await log.currentGeneration();
+        if (!current || current.stat.size < source.generation.stat.size) break;
+        if (
+          previous &&
+          (current.stat.size <= previous.size ||
+            current.stat.birthtimeNs !== previous.birthtimeNs ||
+            sessionLogIdentity(current.stat) !== sessionLogIdentity(previous))
+        )
+          break;
+
+        if (previous || current !== source.generation) {
+          const { nativeScope } = await nativeSource(
+            log,
+            current.stat,
+            source.key,
+            source.namespace,
+          );
+          if (nativeScope !== source.nativeScope) break;
+          // A writer may have appended while we read the opening record. Only growth
+          // of the same source gets another witness, on this same descriptor.
+          if (!(await isSessionLogVersion(source.file, current.stat))) {
+            previous = current.stat;
+            continue;
+          }
+        }
+
         source.generation = current;
         return true;
       }

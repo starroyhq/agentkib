@@ -1,6 +1,7 @@
 import {
   appendFileSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   renameSync,
   rmSync,
@@ -16,9 +17,15 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ClaudeStreamBlocks } from "../../../packages/backend/src/agents/claude/claude-block-identity";
 import { claudeAssistantSnapshot } from "../../../packages/backend/src/agents/claude/claude-managed-io";
-import { ClaudeRunnerState } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import {
+  ClaudeManagedRunnerProcess,
+  ClaudeRunnerState,
+} from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { Commands } from "../../../packages/backend/src/commands";
 import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
+import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { BackendStore } from "../../../packages/backend/src/store";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { historyBeforeRefresh } from "../../../packages/session-ui/src/session-controller-history";
 import {
@@ -32,11 +39,15 @@ import {
   type NativeCoverage,
 } from "@agentkib/conversation-state";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { createFakeClaude } from "./fixtures/claude-fake-cli";
 
 const io = vi.hoisted(() => ({
   beforePageStat: undefined as { file: string; replace: () => void } | undefined,
   appendProbe: undefined as { file: string; release: Promise<void> } | undefined,
   matchingMetadata: undefined as { file: string; previous: BigIntStats } | undefined,
+  afterRead: undefined as
+    | { file: string; run: (position: number, length: number, bytesRead: number) => void }
+    | undefined,
   retirement: undefined as { file: string; complete: () => void } | undefined,
 }));
 
@@ -76,7 +87,13 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       handle.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
         const probe = io.appendProbe;
         if (probe && args[0] === probe.file) await probe.release;
-        return read(buffer, offset, length, position);
+        const result = await read(buffer, offset, length, position);
+        const after = io.afterRead;
+        if (after?.file === args[0]) {
+          io.afterRead = undefined;
+          after.run(position, length, result.bytesRead);
+        }
+        return result;
       }) as FileHandle["read"];
       const stat = handle.stat.bind(handle);
       let calls = 0;
@@ -99,6 +116,7 @@ afterEach(() => {
   io.appendProbe = undefined;
   io.matchingMetadata = undefined;
   io.retirement = undefined;
+  io.afterRead = undefined;
   for (const paging of pagers.splice(0)) paging.clear();
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -811,6 +829,155 @@ it("revalidates a live proof from the first record after reopening with matching
   expect(await proof?.revalidate()).toBe(false);
   expect(proof?.isCurrent()).toBe(false);
 });
+
+it
+  .skipIf(process.platform === "win32")
+  .each(
+    (["idle", "LRU"] as const).flatMap((retirement) =>
+      (
+        [
+          "append before",
+          "append during",
+          "append after",
+          "replace opening",
+          "replace later row",
+          "rewrite opening during append",
+        ] as const
+      ).map((change) => ({ retirement, change })),
+    ),
+  )(
+  "rechecks a live Claude scope on a reopened reader ($retirement, $change)",
+  async ({ retirement, change }) => {
+    const f = createFakeClaude("agentkib-reopen-scope-");
+    directories.push(f.root);
+    const project = join(f.config, "projects", "fixture");
+    mkdirSync(project, { recursive: true });
+    const file = join(project, `${nativeId}.jsonl`);
+    const row = (id: number, content = text.text) => ({
+      ...assistant(uuid(id), { ...text, text: content }, id - 2),
+      cwd: f.workspace,
+      timestamp: "2026-10-01T00:00:00.000Z",
+    });
+    const first = row(2);
+    const latest = row(3);
+    const original = encode(first, latest);
+    const suffix = encode(row(4, "Newly appended"));
+    writeFileSync(file, original);
+    const store = new BackendStore(join(f.root, "backend.db"));
+    const commands = new Commands();
+    const readers = new SessionReaders(store.sessions, commands, f.environment, {
+      profiles: () => [],
+    });
+    const firstDelta = Promise.withResolvers<unknown>();
+    const secondDelta = Promise.withResolvers<unknown>();
+    const waiting = Promise.withResolvers<void>();
+    const requestId = "scope-reopen-fixture";
+    const delta = (value: string) =>
+      stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: value } });
+    f.setPlan({
+      onUser: [
+        stream({ type: "message_start", message: { id: messageId, role: "assistant" } }),
+        stream({
+          type: "content_block_start",
+          index: 1,
+          content_block: { type: "text", text: "" },
+        }),
+        delta("First"),
+        {
+          type: "control_request",
+          request_id: requestId,
+          request: {
+            subtype: "can_use_tool",
+            tool_name: "mcp__fixture__continue",
+            input: {},
+            tool_use_id: "toolu_fixture_approval",
+          },
+        },
+        { __wait: requestId },
+        delta(" second"),
+      ],
+    });
+    const runner = new ClaudeManagedRunnerProcess(
+      f.workspace,
+      nativeId,
+      true,
+      0,
+      f.environment,
+      (snapshot) => {
+        if (snapshot.status === "waiting-approval") waiting.resolve();
+      },
+      true,
+      (type, payload) => {
+        if (type !== "text-delta") return;
+        if (payload.text === "First") firstDelta.resolve(payload.block_identity);
+        if (payload.text === " second") secondDelta.resolve(payload.block_identity);
+      },
+      { blockScope: readers.claudeBlockScope(nativeId, f.workspace) },
+    );
+    const read = (cursor: string | null = null) =>
+      readers.eventsForNative("claude-code", nativeId, f.workspace, cursor, 1);
+    try {
+      const initial = await retireReader(project, file, retirement, async () => {
+        const page = await read();
+        const identity = page.events[0]?.block_identity;
+        expect(identity).toBeDefined();
+        expect(page.next_cursor).toEqual(expect.any(String));
+        await runner.send(f.executable, "Synthetic turn", uuid(8), runner.snapshot().revision);
+        expect(await firstDelta.promise).toEqual(identity);
+        await waiting.promise;
+        return page;
+      });
+      const append = () => appendFileSync(file, suffix);
+      const changed = "Synthetic edit";
+      if (change === "append before") append();
+      if (change === "replace opening")
+        replaceWithMatchingMetadata(project, file, row(2, changed), latest);
+      if (change === "replace later row")
+        replaceWithMatchingMetadata(project, file, first, row(3, changed));
+      const during = change === "append during" || change === "rewrite opening during append";
+      let witness: number[] | undefined;
+      if (during) {
+        io.afterRead = {
+          file,
+          run: (position, length, bytesRead) => {
+            witness = [position, length, bytesRead];
+            if (change === "append during") append();
+            else writeFileSync(file, encode(row(2, changed), latest) + suffix);
+          },
+        };
+      }
+      const snapshot = runner.snapshot();
+      await runner.approve(requestId, snapshot.turnId, "deny", snapshot.revision);
+      const liveIdentity = await secondDelta.promise;
+      if (during)
+        expect(witness).toEqual([0, Buffer.byteLength(original), Buffer.byteLength(original)]);
+      if (change === "append after") append();
+
+      const rotation = change === "replace opening" || change === "rewrite opening during append";
+      const refreshed = await read();
+      expect.soft(liveIdentity).toEqual(rotation ? null : initial.events[0]?.block_identity);
+      expect.soft(refreshed.block_source_scope === initial.block_source_scope).toBe(!rotation);
+      if (change.startsWith("append")) {
+        expect(refreshed.events[0]?.content).toBe("Newly appended");
+        await expect(read(initial.next_cursor)).resolves.toMatchObject({
+          events: [expect.objectContaining({ id: uuid(2), content: text.text })],
+          block_source_scope: initial.block_source_scope,
+        });
+      } else {
+        await expect(read(initial.next_cursor)).rejects.toThrow(
+          REMOTE_ERROR_CODES.transcriptCursorStale,
+        );
+      }
+    } finally {
+      io.afterRead = undefined;
+      await runner.shutdown();
+      readers.close();
+      commands.close();
+      store.close();
+    }
+  },
+  15_000,
+);
 
 it("rejects an older cursor when an append follows a change to its original prefix", async () => {
   const opening = assistant(uuid(2), text, 0);

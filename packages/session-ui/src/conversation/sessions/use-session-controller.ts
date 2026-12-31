@@ -66,7 +66,6 @@ import {
   acceptSessionDegradationScope,
   clearSessionDegradationScope,
   sessionDegradationMemory,
-  createActionNotice,
   useSessionControlNotice,
   type SessionControlNotice,
   useSessionDegradationEvidence,
@@ -466,7 +465,7 @@ export function useSessionController<Words extends ControllerWords>(
     retention,
   );
   const { online, notice, reason: noticeReason, source: noticeSource } = connectionNotice;
-  const { setNotice, clearQueueResumeNotice, queueResumeHold, blocksQueueResume } =
+  const { setNotice, clearQueueResumeNotice, queueResumeHold, blocksQueueResume, actionNotice } =
     useSessionControlNotice(client, selected, setConnectionNotice, retryAction);
 
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
@@ -2256,15 +2255,7 @@ export function useSessionController<Words extends ControllerWords>(
       session,
       liveValue,
     ]);
-    const reportAction = createActionNotice(
-      client,
-      setNotice,
-      action,
-      requestId,
-      access,
-      live,
-      fields,
-    );
+    const reportAction = actionNotice(action, requestId, access, live, fields);
     if (
       action === "queue-resume" &&
       !(await confirmQueueResume({
@@ -2569,8 +2560,7 @@ export function useSessionController<Words extends ControllerWords>(
       const refusal =
         error instanceof ApiError && error.controlOutcome === "not-dispatched" ? error : undefined;
       const reason = sessionActionRefusalReason(action, sessionAgent, refusal);
-      if (!currentAtCatch && refusal && action === "queue-resume")
-        reportAction("notDispatched", reason, false);
+      if (!currentAtCatch && refusal) reportAction("notDispatched", reason, false);
       if (refusal) finishPending();
       if (scopedQueueAction ? stillCurrent() : generation.current === g) {
         retryAction.sync(

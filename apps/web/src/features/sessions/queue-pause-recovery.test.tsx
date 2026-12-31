@@ -694,7 +694,11 @@ it.each([
     expect(view().queryByText("Saved history")).toBeNull();
     await act(async () => finishRefusal());
     fireEvent.click(view().getByRole("button", { name: "Open session" }));
-    expect(await view().findByText("Saved history")).toBeVisible();
+    expect(await view().findByText("Retained input")).toBeVisible();
+    for (const button of view().queryAllByRole("button", { name: /^Resume(?: queue)?$/ })) {
+      await act(async () => fireEvent.click(button));
+    }
+    expect(writes).toHaveBeenCalledOnce();
     const recheck = await view().findByRole("button", { name: "Recheck authorization" });
     await act(async () => fireEvent.click(recheck));
     expect(view().queryByRole("button", { name: "Resume queue" })).toBeNull();

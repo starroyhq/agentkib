@@ -125,10 +125,16 @@ export function useSessionControlNotice(
     },
     [clearResumeHold, setConnectionNotice],
   );
-  return { setNotice, clearQueueResumeNotice, queueResumeHold, blocksQueueResume };
+  return {
+    setNotice,
+    clearQueueResumeNotice,
+    queueResumeHold,
+    blocksQueueResume,
+    actionNotice: createActionNotice.bind(undefined, client, setNotice),
+  };
 }
 
-export function createActionNotice(
+function createActionNotice(
   client: WebClient,
   setNotice: ReturnType<typeof useSessionControlNotice>["setNotice"],
   action: PendingControl["kind"],

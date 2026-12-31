@@ -137,6 +137,75 @@ describe("Project Agent lead transfer", () => {
     );
   };
 
+  it("rejects an ordinary AGY report that self-declares independent", async () => {
+    const report = {
+      reportId: randomUUID(),
+      text: "Ordinary report",
+      sourceLaneIds: [lane.id],
+    };
+    seedLeadFixture(registry, source, (current) => {
+      current.paused = false;
+      current.reason = null;
+      current.lanes = current.lanes.map((item) =>
+        item.id === lane.id ? { ...item, agent: "antigravity" } : item,
+      );
+      current.reportDeliveries = [report];
+    });
+    expect(rememberWorkerReport(root, source, report)).toBe(true);
+    expect(
+      bindWorkerReportMessage(
+        root,
+        source,
+        { type: "request", id: report.reportId },
+        [report.reportId],
+        report.text,
+        [lane.id],
+      ),
+    ).toBe(true);
+    const control = vi.fn(async () => ({ accepted: true }));
+    const reports = new MessageLeadReports({
+      dataDir: () => root,
+      live: async () => ({
+        status: "idle",
+        workspaceId: "workspace-a",
+        revision: 4,
+        runtimeBootId: bootId,
+      }),
+      queue: async () => ({ data: [] }),
+      control,
+    });
+    const route = routeLeadReports({
+      dataDir: root,
+      managedClaude: { hasManagedSession: () => false } as Parameters<
+        typeof routeLeadReports
+      >[0]["managedClaude"],
+      managedClaudeExecution: () => false,
+      bridge: () => undefined,
+      usesDsh: () => false,
+      usesManagedControl: () => true,
+      usesAntigravity: () => true,
+      dshReports: reports,
+      managedReports: reports,
+      loadWebIfNeeded: () => undefined,
+    });
+    const guard = Object.assign(() => true, {
+      leadCreatedAt: createdAt,
+      queueRouting: { sourceLaneIds: undefined },
+      transferredReport: {
+        retryUnclaimed: true,
+        owns: () => true,
+      },
+    });
+    await expect(
+      route(source, deviceId, report.text, guard, report.reportId, undefined, {
+        requestId: report.reportId,
+        reportIds: [report.reportId],
+        independent: true,
+      }),
+    ).rejects.toThrow("control-outcome-unconfirmed");
+    expect(control).not.toHaveBeenCalled();
+  });
+
   it.each(["workspace-a", "workspace-b"])(
     "moves the entire team and its durable keys from a single write transaction (%s)",
     (targetWorkspaceId) => {
@@ -591,6 +660,7 @@ describe("Project Agent lead transfer", () => {
     "temporary live failure followed by take rollback",
     "temporary routing failure followed by take rollback",
     "missing source lane",
+    "forged independent",
   ] as const)(
     "delivers a transferred unattempted AGY report only with its handoff: %s",
     async (proof) => {
@@ -598,7 +668,10 @@ describe("Project Agent lead transfer", () => {
       const report = {
         reportId: randomUUID(),
         text: "Carried report",
-        ...(proof !== "missing source lane" && { sourceLaneIds: [lane.id] }),
+        ...(proof !== "missing source lane" &&
+          proof !== "forged independent" && {
+            sourceLaneIds: [lane.id],
+          }),
       };
       seedLeadFixture(registry, source, (current) => {
         current.paused = false;
@@ -812,7 +885,11 @@ describe("Project Agent lead transfer", () => {
               });
               if (proof === "lost before offer read" && offers.length === 1) removeTransferProof();
             }
-            const merged = await route(id, device, body, guard, reportId, _timing, options);
+            const routedOptions =
+              proof === "forged independent" && body === report.text
+                ? { ...(options ?? {}), independent: true as const }
+                : options;
+            const merged = await route(id, device, body, guard, reportId, _timing, routedOptions);
             if (
               body === report.text &&
               (proof === "lost before report settlement" ||
@@ -853,7 +930,7 @@ describe("Project Agent lead transfer", () => {
         await finished.promise;
         const receiver = lead(target)!;
         const requestId = leadReportRequestId(report.reportId, receiver);
-        if (proof === "missing source lane") {
+        if (proof === "missing source lane" || proof === "forged independent") {
           control.mockClear();
           expect(offers).toHaveLength(1);
           expect(control).not.toHaveBeenCalled();

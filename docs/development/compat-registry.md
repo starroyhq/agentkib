@@ -6,6 +6,7 @@
 
 ## Tracked branches
 
+| `apps/desktop/test/antigravity-a3.test.ts` | `restoreLegacyAssignment` | 将旧版已登记的无绑定 Worker lane 写入测试账本，继续通过生产派工和原生接管入口核对目录、写者、停止及回执行为。 | M2 资格探针上线前已登记的 AGY Worker lane。 | 旧 lane 的迁移和回退窗口结束且已无受支持的无绑定 lane 后，随原生目录兼容路径移除此夹具。 |
 | `apps/desktop/test/agy-legacy-queue-hold.test.ts` | `legacy` | v0.40.5 AGY queue fixtures are upgraded to the current private ledger column shape while retaining their queue-proof semantics. | v0.40.5 fixture data. | Remove after legacy fixture migration is retired. |
 | `packages/backend/src/managed/submitted-intent-replay.ts` | `legacyTerminalEvidence` | Legacy AGY terminal evidence is accepted only as a read-only completion witness and never grants write or replay authority without the remaining binding facts. | Supported older AGY ledgers with terminal observation evidence. | Remove after all supported ledgers carry submitted intent snapshots and terminal witness fields. |
 | `apps/desktop/src/features/sessions/SessionRowMenu.test.tsx` | `A static Worker declaration and a null legacy reason are not live proof.` | The M1 live eligibility projection is authoritative. The test keeps the legacy candidate shape to prove that a missing live candidate projection remains disabled during the mixed-version window. | 0.42.3 mixed desktop/host responses while Worker eligibility is being rolled out. | Remove after every supported host response includes per-candidate `eligibility` and the legacy candidate shape is no longer accepted. |

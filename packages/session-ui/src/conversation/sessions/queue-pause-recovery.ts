@@ -1,4 +1,4 @@
-import type { SessionSchedule } from "@agentkib/web-client";
+import type { SessionQueue, SessionSchedule } from "@agentkib/web-client";
 
 /** Pause flags and action capabilities do not distinguish manual holds from host refusals. */
 export function canResumeManualPause(pause?: {
@@ -15,13 +15,28 @@ export function canResumeManualPause(pause?: {
   );
 }
 
-export function queuePauseReason(schedule?: SessionSchedule, snapshotPaused = false) {
-  if (schedule?.paused === false || schedule?.reason === "released") return undefined;
-  if (schedule?.requiresReconcile) return "unconfirmed";
-  if (!schedule?.paused && !snapshotPaused) return undefined;
-  switch (schedule?.reason) {
-    case "user-paused":
-      return "manual";
+export function queuePauseReason(
+  sessionId: string,
+  schedule: SessionSchedule | undefined,
+  queue: SessionQueue | undefined,
+  personStopPausesQueue: boolean,
+) {
+  if (schedule?.reason === "released") return undefined;
+  if (schedule?.requiresReconcile || queue?.unconfirmedItemIds?.length) return "unconfirmed";
+  if (schedule?.paused === false) return undefined;
+  const queuePaused = queue?.paused === true || queue?.requiresResume === true;
+  if (!schedule?.paused && !queuePaused) return undefined;
+
+  const queueReason = queuePaused && queue?.sessionId === sessionId ? queue.reason : undefined;
+  const manual = (reason?: string | null) =>
+    reason === "user-paused" || (reason === "cancelled" && personStopPausesQueue);
+  // Either source can veto a normal resume. A queue-only reason needs a session-bound read.
+  const reason =
+    [schedule?.reason, queueReason].find((value) => value && !manual(value)) ??
+    schedule?.reason ??
+    queueReason;
+  if (manual(reason)) return "manual";
+  switch (reason) {
     case "usage-limit":
       return "quota";
     case "authorization-changed":

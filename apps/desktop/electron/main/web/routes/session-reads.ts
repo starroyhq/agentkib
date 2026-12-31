@@ -502,26 +502,32 @@ export function matchSessionRead(
           currentQueueGrant(true);
         });
         const entries = result.data ?? [];
+        const paused = snapshotField(result, "paused") === true;
+        const requiresResume = snapshotField(result, "requiresResume") === true;
+        const reason = snapshotField(result, "reason");
+        // The published paired queue view exposes semantic reasons only.
+        const pauseReason =
+          !lan && (paused || requiresResume) ? publicQueuePauseReason(reason) : undefined;
+
         return await deliverSessionJson(
           svc,
           res,
           200,
           {
             sessionId,
+            ...(pauseReason && { reason: pauseReason }),
             ...(!legacyCodex
               ? {
-                  paused: snapshotField(result, "paused") === true,
-                  requiresResume: snapshotField(result, "requiresResume") === true,
+                  paused,
+                  requiresResume,
                   ...("unconfirmedItemIds" in result
                     ? { unconfirmedItemIds: result.unconfirmedItemIds }
                     : {}),
                 }
               : !lan
                 ? {
-                    ...(snapshotField(result, "paused") === true && { paused: true }),
-                    ...(snapshotField(result, "requiresResume") === true && {
-                      requiresResume: true,
-                    }),
+                    ...(paused && { paused }),
+                    ...(requiresResume && { requiresResume }),
                   }
                 : {}),
             data: entries.map((item) => ({
@@ -897,4 +903,19 @@ export function matchSessionRead(
           : withoutClaudeUpdateSummaries(result),
       );
     };
+}
+
+function publicQueuePauseReason(reason: unknown) {
+  switch (reason) {
+    case "user-paused":
+    case "cancelled":
+    case "usage-limit":
+    case "authorization-changed":
+    case "authorization-revoked":
+    case "authorization-ended":
+    case "control-outcome-unconfirmed":
+    case "scheduled-input-unconfirmed":
+    case "scheduled-outcome-unknown":
+      return reason;
+  }
 }

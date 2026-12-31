@@ -1,3 +1,4 @@
+import { useQueueResumeFeedback, type QueueResumeObservation } from "./queue-resume-feedback";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import { nextQueueObservationOrder } from "./queue-read-order";
 import {
@@ -64,10 +65,11 @@ import { sessionQueueRecoveryCopy } from "./session-unavailable-slot";
 import { blockedWhileCompacting } from "./session-activity";
 import {
   latestSessionSchedule,
+  personStoppedQueue,
   sessionStopPausesQueue,
   nextInlineQueueReadVersion,
 } from "./inline-queue-state";
-import { canResumeManualPause, queuePauseReason, queueResumeRefusal } from "./queue-pause-recovery";
+import { queuePauseReason, queueResumeRefusal } from "./queue-pause-recovery";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { archiveQueueCopy } from "./archive-queue-copy";
 import {
@@ -123,6 +125,8 @@ type SessionToolsSession = {
   notice?: string;
   noticeSource?: string;
   noticeReason?: string;
+  queueResumeObservation?: QueueResumeObservation;
+  clearQueueResumeNotice?: (observation: QueueResumeObservation) => void;
   settingsNotice?: {
     status: "writing" | "uncertain" | "notDispatched";
     reason?: string;
@@ -474,6 +478,13 @@ export function SessionTools({
     queueGeneration,
     queueAuthority,
   ]);
+  const schedule = latestSessionSchedule(selected, live, capabilities);
+  const queueFeedback = useQueueResumeFeedback({
+    session,
+    live,
+    schedule,
+    grant: currentQueue?.grant,
+  });
   if (!current || !provider?.operations.execution) return null;
   const turnActive = !!sessionTurnStatus(selected, live, current.externalTurn);
   const observedSettings =
@@ -482,9 +493,16 @@ export function SessionTools({
       : undefined;
   const activeModelSettings = activeSettingsEvidence(live, capabilities, observedSettings);
   const effectiveOperation = operation || archiveSubmitting;
-  const schedule = latestSessionSchedule(selected, live, capabilities);
+  const pauseReason = queuePauseReason(
+    selected,
+    schedule,
+    queue,
+    personStoppedQueue(selected, live, capabilities),
+  );
   const resumeRefusal =
-    session.notice === "notDispatched" && session.noticeSource === "queue-resume"
+    session.notice === "notDispatched" &&
+    session.noticeSource === "queue-resume" &&
+    !queueFeedback.superseded
       ? queueResumeRefusal(session.noticeReason)
       : undefined;
   function enabled(action: SessionAction, fields?: ActionFields) {
@@ -493,7 +511,7 @@ export function SessionTools({
       !busy &&
       !effectiveOperation &&
       !session.blocksOutcome?.(action) &&
-      (action !== "queue-resume" || canResumeManualPause(schedule)) &&
+      (action !== "queue-resume" || pauseReason === "manual") &&
       (action === "settings"
         ? !turnActive ||
           (fields
@@ -654,7 +672,6 @@ export function SessionTools({
   };
   const queuePaused =
     schedule?.paused === true || queue?.requiresResume === true || queue?.paused === true;
-  const pauseReason = queuePauseReason(schedule, queuePaused);
   const recoveryReason = resumeRefusal ?? (pauseReason === "manual" ? undefined : pauseReason);
   const queueRecovery =
     recoveryReason &&
@@ -897,7 +914,7 @@ export function SessionTools({
                       {agentCopy.sessionQueuePaused}
                     </span>
                   )}
-                  {(!queuePaused || canResumeManualPause(schedule)) &&
+                  {(!queuePaused || pauseReason === "manual") &&
                     !queueReleased &&
                     !stopPausesQueue &&
                     actionButton(

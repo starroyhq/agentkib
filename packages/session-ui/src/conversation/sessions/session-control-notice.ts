@@ -1,3 +1,5 @@
+import { queueActionRead } from "./queue-write-grant";
+import { observeQueueResume, type QueueResumeObservation } from "./queue-resume-feedback";
 import {
   useCallback,
   useEffect,
@@ -76,6 +78,7 @@ export type SessionControlNotice = {
   notice?: ControlNotice;
   reason?: NotDispatchedReason;
   source?: PendingControl["kind"];
+  queueResumeObservation?: QueueResumeObservation;
 };
 
 export function useSessionControlNotice(
@@ -83,16 +86,57 @@ export function useSessionControlNotice(
   retryAction: { clear(): void },
 ) {
   return useCallback(
-    (notice?: ControlNotice, reason?: NotDispatchedReason, source?: PendingControl["kind"]) => {
+    (
+      notice?: ControlNotice,
+      reason?: NotDispatchedReason,
+      source?: PendingControl["kind"],
+      queueResumeObservation?: QueueResumeObservation,
+    ) => {
       if (notice !== "notDispatched") retryAction.clear();
       setConnectionNotice((value) => ({
         ...value,
         notice,
         reason: notice === "notDispatched" ? reason : undefined,
         source: notice ? source : undefined,
+        queueResumeObservation,
       }));
     },
     [retryAction, setConnectionNotice],
+  );
+}
+
+export function createActionNotice(
+  setNotice: ReturnType<typeof useSessionControlNotice>,
+  action: PendingControl["kind"],
+  request: () => string,
+  access: Parameters<typeof observeQueueResume>[1],
+  live: Parameters<typeof observeQueueResume>[2],
+  fields: Parameters<typeof queueActionRead>[0],
+) {
+  return (
+    state: "accepted" | "notDispatched" | "uncertain",
+    reason?: SessionControlNotice["reason"],
+  ) =>
+    setNotice(
+      state,
+      reason,
+      action,
+      action === "queue-resume" && state !== "uncertain"
+        ? observeQueueResume(request(), access, live, queueActionRead(fields)?.queue)
+        : undefined,
+    );
+}
+
+export function useClearQueueResumeNotice(
+  setNotice: Dispatch<SetStateAction<SessionControlNotice>>,
+) {
+  return useCallback(
+    (observation: QueueResumeObservation) => {
+      setNotice((previous) =>
+        previous.queueResumeObservation === observation ? { online: previous.online } : previous,
+      );
+    },
+    [setNotice],
   );
 }
 

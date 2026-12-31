@@ -74,10 +74,3 @@ export interface SettingsInFlight {
   expectedRevision: number;
   controlChanged?: boolean;
 }
-
-export interface ConnectionNoticeState<Notice = string, Reason = string, Source = string> {
-  online: boolean;
-  notice?: Notice;
-  reason?: Reason;
-  source?: Source;
-}

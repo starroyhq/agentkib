@@ -869,6 +869,7 @@ export {
 export { SessionActivitiesProvider, SessionActivityButton } from "./session-activities";
 export { SessionActivitySidebar } from "./session-activity-sidebar";
 export { sessionQueuePanel, type SessionQueuePanelAgent } from "./agents/session-queue";
+export { canResumeManualPause } from "./conversation/sessions/queue-pause-recovery";
 
 export {
   formatShortRelativeTime,

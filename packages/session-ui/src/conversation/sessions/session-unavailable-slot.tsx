@@ -22,6 +22,7 @@ import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-s
 import {
   isQueueResumable,
   latestSessionSchedule,
+  personStoppedQueue,
   queueResumeWriteBlocked,
   type InlineQueueSnapshot,
 } from "./inline-queue-state";
@@ -240,6 +241,7 @@ export function SessionUnavailableSlot({
   noticeReason,
   actionUnavailableReason,
   queueResumeFeedback,
+  queueResumedDuringTurn,
   notDispatchedText,
   notDispatchedActionKind = "send",
   showNotDispatched = false,
@@ -272,7 +274,8 @@ export function SessionUnavailableSlot({
   notice?: string;
   noticeReason?: string;
   actionUnavailableReason?: string | null;
-  queueResumeFeedback?: "accepted" | "notDispatched";
+  queueResumeFeedback?: "notDispatched";
+  queueResumedDuringTurn?: boolean;
   notDispatchedText?: string;
   notDispatchedActionKind?: "send" | "control" | "queue-resume";
   showNotDispatched?: boolean;
@@ -344,6 +347,7 @@ export function SessionUnavailableSlot({
     live,
     schedule,
     queue: slotQueue,
+    personStopPausesQueue: personStoppedQueue(sessionId, selectedLive, capabilities),
   });
   const scheduleScope = String(pauseGeneration);
   const resuming = resumingScope === scheduleScope;
@@ -359,7 +363,12 @@ export function SessionUnavailableSlot({
     readError: slotQueueReadError,
   });
   const queuePaused = !inlineQueueRecovery && queueResumable;
-  const pause = queuePauseReason(schedule, slotQueue?.paused || slotQueue?.requiresResume);
+  const pause = queuePauseReason(
+    sessionId,
+    schedule,
+    slotQueue,
+    personStoppedQueue(sessionId, selectedLive, capabilities),
+  );
   const refusal =
     queueResumeFeedback === "notDispatched" ? queueResumeRefusal(noticeReason) : undefined;
   const recovery = refusal ?? (pause === "manual" ? undefined : pause);
@@ -479,12 +488,7 @@ export function SessionUnavailableSlot({
     );
   }
 
-  if (
-    queueResumeFeedback === "accepted" &&
-    (selectedLive?.status === "running" ||
-      selectedLive?.status === "awaiting-approval" ||
-      selectedLive?.status === "waiting-input")
-  )
+  if (queueResumedDuringTurn)
     return <SessionStatusSlot slot="B" tone="muted" label={copy.resumedDuringTurn} />;
 
   if (canResume || (queuePaused && (resuming || waitingForQueue))) {

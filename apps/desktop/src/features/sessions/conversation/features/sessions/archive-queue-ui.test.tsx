@@ -521,7 +521,7 @@ describe("Acceptance #1, #2, #4, #6: Partitioning, incremental invariance, and D
         live: {
           sessionId: "session-1",
           revision: 4,
-          schedule: { paused: true, reason: "user", revision: 1 },
+          schedule: { paused: true, reason: "user-paused", revision: 1 },
         } as never,
         capabilities: pureArchivedSession.capabilities,
         queue: {
@@ -546,6 +546,7 @@ describe("Acceptance #1, #2, #4, #6: Partitioning, incremental invariance, and D
             sessionId: "session-1",
             paused: true,
             requiresResume: true,
+            reason: "user-paused",
             data: [
               { id: "act-1", status: "pending", text: "Active queued task" },
               makeArchivedItem("arc-1", "old unsent message"),

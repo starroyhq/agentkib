@@ -1,3 +1,4 @@
+import { useQueueResumeFeedback, type QueueResumeObservation } from "./queue-resume-feedback";
 import type { ControlEvidenceCheck } from "./session-send-admission";
 import {
   publishSessionInvalidation,
@@ -90,7 +91,7 @@ import { ComposerPrimaryStatus } from "../../session-composer-input";
 import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import { canResumeManualPause } from "./queue-pause-recovery";
-import { projectAgentCopy } from "../../project-agent-copy";
+import { projectAgentCopy, projectAgentPauseDetail } from "../../project-agent-copy";
 import type { SessionTranscriptProps } from "../../session-transcript";
 import { WorkerDisplayNameProvider, type WorkerDisplaySession } from "../../worker-display-name";
 import type { MessageReceiptPhase } from "../../message-actions";
@@ -240,6 +241,8 @@ type ReaderSession = ReadState["session"] &
     pendingMessagePreviews?: History["pendingMessagePreviews"];
     sendPreviewCorrelation?: History["sendPreviewCorrelation"];
     actionUnavailableReason?: string | null;
+    queueResumeObservation?: QueueResumeObservation;
+    clearQueueResumeNotice?: (observation: QueueResumeObservation) => void;
     writeRefusal?: SessionWriteRefusal;
     retainedWriteState?: SessionWritePresentation;
     writeEvidenceVerified?: boolean;
@@ -503,7 +506,9 @@ function SessionReaderContent({
     access?.device?.advancedControl &&
     queueAgent &&
     (probeAcceptedQueue ||
-      (!inlineReadsQueue && showsPausedSessionQueue(queueSchedule, selectedLive)))
+      (!inlineReadsQueue &&
+        (session.noticeSource === "queue-resume" ||
+          showsPausedSessionQueue(queueSchedule, selectedLive))))
       ? JSON.stringify([queueSchedule?.revision, probeAcceptedQueue, queueEpoch])
       : undefined;
   const queueProbe = useMemo(
@@ -556,6 +561,12 @@ function SessionReaderContent({
   }, [client, selected, probingQueue, queueScope, queueGeneration]);
   const currentQueueEvidence =
     queueProbe && queueEvidence?.probe === queueProbe ? queueEvidence : undefined;
+  const queueResumeFeedback = useQueueResumeFeedback({
+    session,
+    live: selectedLive,
+    schedule: queueSchedule,
+    grant: inlineQueueSnapshot?.writeGrant ?? currentQueueEvidence?.grant,
+  });
   useLayoutEffect(() => {
     if (!queueProbe || !queueAgent || !queueScope.readCurrent(queueGeneration)) return;
     const abort = (activeQueueProbe.current = new AbortController());
@@ -935,7 +946,8 @@ function SessionReaderContent({
     notice === "notDispatched" &&
     noticeReason !== "antigravity-acp-disabled" &&
     !draftKept &&
-    !noticeExternallyHandled;
+    !noticeExternallyHandled &&
+    !queueResumeFeedback.superseded;
   const refusalReason = draftKept ? noticeReason : session.actionUnavailableReason || noticeReason;
   const inlineQueueOwnsRecovery = inlineQueueRecovery === selected;
   const slotNotDispatchedIsQueueResume = session.noticeSource === "queue-resume";
@@ -1018,10 +1030,13 @@ function SessionReaderContent({
       noticeReason={noticeReason}
       actionUnavailableReason={session.actionUnavailableReason}
       queueResumeFeedback={
-        slotNotDispatchedIsQueueResume && (notice === "accepted" || notice === "notDispatched")
-          ? notice
+        slotNotDispatchedIsQueueResume &&
+        notice === "notDispatched" &&
+        !queueResumeFeedback.superseded
+          ? "notDispatched"
           : undefined
       }
+      queueResumedDuringTurn={queueResumeFeedback.waitingForOriginalTurn}
       notDispatchedText={slotNotDispatchedText}
       notDispatchedActionKind={
         slotNotDispatchedIsQueueResume
@@ -1184,7 +1199,11 @@ function SessionReaderContent({
                   busy: delegationState.busy,
                   detail:
                     (leadPause?.reason && hideDelegationResume
-                      ? projectAgentCopy(locale).paused[leadPause.reason]
+                      ? projectAgentPauseDetail(
+                          projectAgentCopy(locale),
+                          leadPause.reason,
+                          leadPause.requiresUser,
+                        )
                       : undefined) || delegationState.failure,
                 }}
               />
@@ -1234,7 +1253,7 @@ function SessionReaderContent({
                 }
                 live={selectedLive}
                 notice={
-                  writerRestart || degraded
+                  writerRestart || degraded || queueResumeFeedback.superseded
                     ? undefined
                     : turnStartError
                       ? "notDispatched"

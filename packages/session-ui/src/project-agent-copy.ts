@@ -196,8 +196,8 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
       "restart-confirmation-required": "AgentKib 重启后暂停了委派。请重新核对会话状态。",
       "authorization-changed": "设定委派的设备授权已变更。请核对设备授权设置。",
       "auto-turn-limit": "达到连续自动轮次上限，已暂停委派。在这个会话里发一条消息就会继续。",
-      "usage-limit":
-        "项目 Agent 达到使用上限，汇报会在它重置后继续送达。在这个会话里发一条消息也会继续。",
+      "usage-limit": "项目 Agent 达到使用上限。请查看额度状态。",
+      "usage-limit-manual": "项目 Agent 达到使用上限，需要你处理。额度可用后，请在此会话发送消息。",
       "report-undelivered": "汇报没有送达，已暂停委派。",
     },
     errors: {
@@ -309,8 +309,8 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
       "restart-confirmation-required": "AgentKib 重新啟動後暫停了委派。請重新核對會話狀態。",
       "authorization-changed": "設定委派的裝置授權已變更。請核對裝置授權設定。",
       "auto-turn-limit": "達到連續自動輪次上限，已暫停委派。在這個對話裡傳一則訊息就會繼續。",
-      "usage-limit":
-        "專案 Agent 達到使用上限，回報會在重置後繼續送達。在這個對話裡傳一則訊息也會繼續。",
+      "usage-limit": "專案 Agent 達到使用上限。請查看額度狀態。",
+      "usage-limit-manual": "專案 Agent 達到使用上限，需要你處理。額度可用後，請在此對話傳送訊息。",
       "report-undelivered": "回報沒有送達，已暫停委派。",
     },
     errors: {
@@ -425,8 +425,9 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
         "委任を設定したデバイスの権限が変わりました。デバイスのアクセス設定を確認してください。",
       "auto-turn-limit":
         "連続する自動ターンの上限に達したため、委任を一時停止しました。この会話にメッセージを送ると再開します。",
-      "usage-limit":
-        "プロジェクト Agent が利用制限に達しました。報告はリセット後に届けられます。この会話でメッセージを送っても続行します。",
+      "usage-limit": "プロジェクト Agent が利用制限に達しました。利用枠の状態を確認してください。",
+      "usage-limit-manual":
+        "プロジェクト Agent が利用制限に達しました。利用枠を確認してから、この会話でメッセージを送ってください。",
       "report-undelivered": "報告を届けられなかったため、委任を一時停止しました。",
     },
     errors: {
@@ -544,8 +545,9 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
         "Delegation paused: the device’s access changed. Check the device access settings.",
       "auto-turn-limit":
         "Delegation paused at the limit of automatic turns. Send this session a message to go on.",
-      "usage-limit":
-        "The Project Agent hit its usage limit. Reports go on once it resets, or when you send a message in this session.",
+      "usage-limit": "The Project Agent hit its usage limit. Check the usage status.",
+      "usage-limit-manual":
+        "The Project Agent hit its usage limit and needs your action. Check available usage before sending a message in this session.",
       "report-undelivered": "Delegation paused: a report could not be delivered.",
     },
     errors: {
@@ -607,4 +609,18 @@ export function workerModelSummary(locale: string, settings: WorkerModelSettings
     else speedLabel = speed.label || id;
   }
   return [model?.label || model?.id, effort, speedLabel].filter(Boolean).join(" · ");
+}
+
+export function projectAgentPauseDetail(
+  copy: ProjectAgentCopy,
+  reason?: string | null,
+  requiresUser?: boolean,
+) {
+  const key =
+    reason === "auto-turn-runaway"
+      ? "auto-turn-limit"
+      : reason === "usage-limit" && requiresUser
+        ? "usage-limit-manual"
+        : reason;
+  return (key && copy.paused[key]) || copy.paused["user-paused"];
 }

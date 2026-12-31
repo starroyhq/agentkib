@@ -2915,6 +2915,65 @@ describe("a session row's menu on the desktop", () => {
   });
 
   it.each([
+    ["manual", "user-paused"],
+    ["quota", "usage-limit"],
+    ["authorization", "authorization-changed"],
+    ["automatic turn protection", "auto-turn-runaway"],
+    ["unverified", null],
+    ["changed on click", "user-paused"],
+  ] as const)(
+    "checks Lead identity and current pause before recovery from assignment: %s",
+    async (mode, reason) => {
+      const user = userEvent.setup();
+      const lead = { ...summary("claude-code"), id: "lead" };
+      const worker = { ...summary("codex"), id: "worker" };
+      const openProject = vi.fn();
+      let currentReason: string | null = reason;
+      claudeRequest.mockImplementation(async (input) => {
+        switch (input.operation) {
+          case "lead-assignment-options":
+            return { capable: true, remaining: 0, reason: "delegation-paused", candidates: [] };
+          case "lead-status":
+            return {
+              capable: true,
+              lead: {
+                sessionId: mode === "unverified" ? worker.id : lead.id,
+                paused: true,
+                reason: currentReason,
+              },
+            };
+          case "lead-resume":
+            return { lead: { sessionId: lead.id, paused: false, reason: null } };
+          default:
+            throw new Error(input.operation);
+        }
+      });
+      features({});
+      open(lead, { sessions: [lead, worker], onOpenLeadPanel: openProject });
+      await user.click(await screen.findByRole("menuitem", { name: "Assign Workers" }));
+      const dialog = within(await screen.findByRole("dialog"));
+      await dialog.findByText("Paused");
+      if (reason === "user-paused") {
+        const resume = await dialog.findByRole("button", { name: "Resume delegation" });
+        if (mode === "changed on click") currentReason = "authorization-changed";
+        await user.click(resume);
+        if (mode === "changed on click") {
+          expect(await dialog.findByRole("button", { name: "Project Agent panel" })).toBeEnabled();
+        }
+      } else {
+        expect(dialog.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+        await user.click(dialog.getByRole("button", { name: "Project Agent panel" }));
+        expect(openProject).toHaveBeenCalledWith(lead.id);
+      }
+      const operations = claudeRequest.mock.calls.map(([input]) => input.operation);
+      expect(operations.filter((operation) => operation === "lead-resume")).toHaveLength(
+        mode === "manual" ? 1 : 0,
+      );
+      expect(operations).toContain("lead-status");
+    },
+  );
+
+  it.each([
     ["lead-claude-terminal-disconnected", "Disconnected"],
     ["delegation-paused", "Paused"],
     [undefined, "Not controllable"],

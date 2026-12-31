@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Check } from "lucide-react";
 import type { LocalAgentAccountProvider } from "@agentkib/backend/local-runtime-ipc";
 import {
+  canResumeManualPause,
   DelayedSpinner,
   LoadingSkeleton,
   devinTerminalCopy,
@@ -21,6 +22,7 @@ import {
   REMOTE_ERROR_CODES,
   sessionProviderDeclaration,
   type ProjectAgentLeadEligibility,
+  type ProjectAgentStatus,
   type ProjectAgentWorkerEligibility,
 } from "@agentkib/web-client";
 import { useAppDialogs } from "@/components/AppDialogProvider";
@@ -75,6 +77,7 @@ type AssignmentOptions = {
   reason?: string | null;
   eligibility?: ProjectAgentLeadEligibility;
   candidates: Candidate[];
+  manualPause?: boolean;
 };
 
 const READ_BACKOFF_DELAYS_MS = [400, 800] as const;
@@ -121,6 +124,22 @@ async function assignmentOptions(
       eligibility,
     })),
   };
+}
+
+async function manualDelegationPause(bridge: ReturnType<typeof desktopApi>, sessionId: string) {
+  try {
+    const response = (await bridge.claude.request({
+      operation: "lead-status",
+      sessionId,
+    })) as ProjectAgentStatus | null;
+    return (
+      response?.capable !== false &&
+      response?.lead?.sessionId === sessionId &&
+      canResumeManualPause(response.lead)
+    );
+  } catch {
+    return false;
+  }
 }
 
 function candidateReasonOf(
@@ -257,6 +276,7 @@ function WorkerAssignmentDialog({
   const [activeReadIssueId, setActiveReadIssueId] = useState(0);
   const settledReadRef = useRef<{ readId: number; key: string } | undefined>(undefined);
   const nextActionFailureIdRef = useRef(0);
+  const resumePending = useRef(false);
   const nextTrustOpIdRef = useRef(0);
   const trustGenerationRef = useRef(0);
   const lastTrustEvidenceKeyRef = useRef<string | null>(null);
@@ -434,9 +454,16 @@ function WorkerAssignmentDialog({
       let attempt = 0;
       while (true) {
         try {
-          return {
-            value: await assignmentOptions(bridge, optionsLeadId, candidateIds, removalRevision),
-          };
+          const value = await assignmentOptions(
+            bridge,
+            optionsLeadId,
+            candidateIds,
+            removalRevision,
+          );
+          if (value.reason === "delegation-paused" && value.capable && isCurrent()) {
+            value.manualPause = await manualDelegationPause(bridge, session.id);
+          }
+          return { value };
         } catch (error) {
           // Failure code, retry policy, and recovery kind do not depend on UI locale;
           // display phrases are localized in render so locale sync never re-reads eligibility.
@@ -543,6 +570,9 @@ function WorkerAssignmentDialog({
     resumeSessions: readonly { id: string; title: string }[] = [],
     onSettled?: () => void,
   ) {
+    const resuming = params.operation === "lead-resume";
+    if (resuming && (!result?.manualPause || resumePending.current)) return;
+    if (resuming) resumePending.current = true;
     const attemptedWorkers = Array.isArray(params.workers)
       ? params.workers.filter((id): id is string => typeof id === "string")
       : [];
@@ -555,6 +585,14 @@ function WorkerAssignmentDialog({
     let sent = false;
     try {
       const command = { sessionId: session.id, ...params };
+      if (resuming) {
+        const confirmed = await manualDelegationPause(bridge, session.id);
+        if (!stillCurrent() || !dialogOpenRef.current) return;
+        if (!confirmed || currentResponse?.issueId !== activeReadIssueIdRef.current) {
+          reload({ preserveSelection: true });
+          return;
+        }
+      }
       const workspaceResumeTickets = resumeSessions.length
         ? await createWorkspaceResumeConfirmation(dialogs.confirm)(
             { ...command, operation: "lead-assign-workers" },
@@ -606,6 +644,7 @@ function WorkerAssignmentDialog({
       });
       if (sent) reload();
     } finally {
+      if (resuming) resumePending.current = false;
       onSettled?.();
       setBusy(false);
     }
@@ -1015,6 +1054,23 @@ function WorkerAssignmentDialog({
       );
     }
     if (recovery === "resume-delegation") {
+      if (!result?.manualPause) {
+        return (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => {
+              if (onOpenLeadPanel) {
+                closeDialog();
+                onOpenLeadPanel(session.id);
+              } else reload({ preserveSelection: true });
+            }}
+          >
+            {onOpenLeadPanel ? management.openLeadPanel : management.refresh}
+          </Button>
+        );
+      }
       return (
         <Button
           variant="outline"

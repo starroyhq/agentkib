@@ -1,9 +1,10 @@
+// @vitest-environment node
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
-import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { useEffect } from "react";
+import { builtinEnvironments } from "vitest/runtime";
 import {
   decodeApiError,
   WebClient,
@@ -16,10 +17,22 @@ import { CodexHostQueue } from "../../../../../packages/backend/src/agents/codex
 import { LeadReportUsageLimit } from "../../../../../packages/backend/src/message-lead-reports";
 import { projectCatalogRoles } from "../../../../../packages/backend/src/orchestration-notifications";
 import { OrchestrationService } from "../../../../../packages/backend/src/orchestration-service";
-import { render } from "@/features/conversation/web-reader-test-utils";
-import { SessionProvider, useSession } from "@/features/conversation/web-session-context";
-import { SessionReader } from "@/features/conversation/features/sessions/web-session-reader";
-import { SessionWorkspace } from "./session-workspace";
+// Run the real host in Node, and install DOM globals before importing the renderer.
+const dom = await builtinEnvironments.jsdom.setup(globalThis, {});
+window.ResizeObserver = class ResizeObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+};
+afterAll(() => dom.teardown(globalThis));
+
+const { act, cleanup, fireEvent, within } = await import("@testing-library/react");
+const view = () => within(document.body);
+const { render } = await import("@/features/conversation/web-reader-test-utils");
+const { SessionProvider, useSession } = await import("@/features/conversation/web-session-context");
+const { SessionReader } =
+  await import("@/features/conversation/features/sessions/web-session-reader");
+const { SessionWorkspace } = await import("./session-workspace");
 
 vi.mock("@tanstack/react-router", () => ({
   useLocation: ({ select }: { select: (location: { pathname: string }) => unknown }) =>
@@ -88,13 +101,16 @@ async function mountReader(
   live: Live,
   readSessions: () => unknown[],
   endpoint: (path: string, input: unknown) => Promise<unknown>,
-  { send = true, capabilities }: { send?: boolean; capabilities?: SessionCapabilities } = {},
+  {
+    send = true,
+    capabilities,
+  }: { send?: boolean; capabilities?: SessionCapabilities | (() => SessionCapabilities) } = {},
 ) {
   const writes = vi.fn<(operation: string, input: unknown) => void>();
   const readBack = vi.fn<(path: string) => void>();
   const request: ConversationClientBridge["request"] = async <T,>(path: string, body?: unknown) => {
     const route = path.split("?")[0]!;
-    if (route === "live") readBack(route);
+    if (route === "live" || route.endsWith("/queue")) readBack(route);
     if (route === "managed/action" || (route === "managed/project-agent" && body))
       writes(route, body);
     const response =
@@ -129,9 +145,11 @@ async function mountReader(
                 warnings: [],
               }
             : route === "live"
-              ? live
+              ? { ...live }
               : route.endsWith("capabilities")
-                ? (capabilities ?? { ...live, features: { send: { available: true } } })
+                ? typeof capabilities === "function"
+                  ? capabilities()
+                  : (capabilities ?? { ...live, features: { send: { available: true } } })
                 : await endpoint(route, body);
     return response as T;
   };
@@ -174,7 +192,7 @@ async function mountReader(
       <Workspace />
     </SessionProvider>,
   );
-  await screen.findByText("Saved history");
+  await view().findByText("Saved history");
   return { writes, readBack };
 }
 
@@ -192,6 +210,7 @@ it.each([
   ["active", "1 Worker reports waiting for delivery"],
   ["zero", "Project Agent delegation paused"],
   ["turn", "Delegation paused at the limit of automatic turns."],
+  ["runaway", "Delegation paused at the limit of automatic turns."],
 ] as const)(
   "projects live Lead reports and %s recovery into the paired workspace",
   async (mode, label) => {
@@ -239,7 +258,12 @@ it.each([
       await service.assignWorkers({ ...owner, workers: [worker] });
     if (mode === "manual" || mode === "zero") service.pause(id);
     if (mode === "turn") service.pause(id, "auto-turn-limit");
-    if (mode !== "zero" && mode !== "turn")
+    if (mode === "runaway") {
+      for (let turn = 0; turn < 30; turn++) expect(service.leadSelfTurn(id)).toBe(true);
+      expect(service.leadSelfTurn(id)).toBe(false);
+      expect(service.leadPauseReason(id)).toBe("auto-turn-runaway");
+    }
+    if (mode !== "zero" && mode !== "turn" && mode !== "runaway")
       await service.laneTurnEnded(
         workerIds[0]!,
         "first",
@@ -264,11 +288,14 @@ it.each([
       }
       return { available: false, data: [] };
     });
-    expect(await screen.findByText(label, { exact: mode !== "turn" })).toBeVisible();
-    if (mode === "zero") expect(screen.getByText(label).parentElement).toHaveTextContent(/paused$/);
+    expect(
+      await view().findByText(label, { exact: mode !== "turn" && mode !== "runaway" }),
+    ).toBeVisible();
+    if (mode === "zero") expect(view().getByText(label).parentElement).toHaveTextContent(/paused$/);
+    if (mode === "quota") expect(view().getByText(/needs your action/)).toBeVisible();
     if (mode === "partial")
-      expect(screen.queryByText("16 Worker reports waiting for delivery")).toBeNull();
-    const resume = screen.queryByRole("button", { name: "Resume delegation" });
+      expect(view().queryByText("16 Worker reports waiting for delivery")).toBeNull();
+    const resume = view().queryByRole("button", { name: "Resume delegation" });
     if (mode === "manual") {
       expect(resume).toBeEnabled();
       await act(async () => fireEvent.click(resume!));
@@ -329,6 +356,7 @@ it.each([
     const quota = result === "quota-observation";
     if (!quota) await control("queue-pause");
     expect(host.serial.list(id).reason ?? null).toBe(quota ? null : "user-paused");
+    let operationsReread = false;
     const operations = result === "operations";
     const missingReason = operations || result.startsWith("missing");
     if (result === "missing-authorization") host.serial.invalidate(deviceId);
@@ -368,7 +396,12 @@ it.each([
       async (path, payload) => {
         if (path.endsWith("/queue")) {
           const { reason: _reason, ...snapshot } = await projectQueue();
-          return snapshot;
+          return operationsReread
+            ? {
+                ...snapshot,
+                data: snapshot.data.map((item) => ({ ...item, text: "Current host queue" })),
+              }
+            : snapshot;
         }
         if (
           path === "managed/action" &&
@@ -389,27 +422,32 @@ it.each([
     );
     if (operations) {
       await act(async () =>
-        fireEvent.click(screen.getByRole("button", { name: "Session actions" })),
+        fireEvent.click(view().getByRole("button", { name: "Session actions" })),
       );
-      const dialog = within(await screen.findByRole("dialog"));
+      const dialog = within(await view().findByRole("dialog"));
       expect(await dialog.findByText("My pending text")).toBeVisible();
       expect(dialog.getByText("Session queue paused")).toBeVisible();
       expect(dialog.getByText(label)).toBeVisible();
       expect(dialog.queryByText("Worker dispatch paused")).toBeNull();
       expect(dialog.queryByRole("button", { name: /^(Resume|Resume queue)$/ })).toBeNull();
+      operationsReread = true;
+      readBack.mockClear();
       await act(async () => fireEvent.click(dialog.getByRole("button", { name: "Check" })));
+      expect(await dialog.findByText("Current host queue")).toBeVisible();
+      expect(dialog.queryByText("My pending text")).toBeNull();
+      expect(readBack).toHaveBeenCalledWith("codex/queue");
       expect(writes).not.toHaveBeenCalled();
       expect(host.serial.list(id).data.map(({ requestId }) => requestId)).toEqual(persisted);
       return;
     }
-    const queue = await screen.findByRole("region", { name: "Queued messages" });
+    const queue = await view().findByRole("region", { name: "Queued messages" });
     expect(within(queue).getByText("My pending text")).toBeVisible();
     const cannotResume = missingReason || quota;
     const resume = cannotResume
-      ? screen.queryByRole("button", { name: "Resume queue" })
-      : await screen.findByRole("button", { name: "Resume queue" });
+      ? view().queryByRole("button", { name: "Resume queue" })
+      : await view().findByRole("button", { name: "Resume queue" });
     if (resume) await act(async () => fireEvent.click(resume));
-    expect(await screen.findByText(label)).toBeVisible();
+    expect(await view().findByText(label)).toBeVisible();
     if (cannotResume) {
       expect(resume).toBeNull();
       expect(writes).not.toHaveBeenCalled();
@@ -419,13 +457,170 @@ it.each([
     }
     const checkName = result === "authorization-changed" ? "Recheck authorization" : "Check";
     if (result === "session-busy" || quota) {
-      expect(screen.queryByRole("button", { name: checkName })).toBeNull();
+      expect(view().queryByRole("button", { name: checkName })).toBeNull();
     } else {
       const reads = readBack.mock.calls.length;
-      await act(async () => fireEvent.click(screen.getByRole("button", { name: checkName })));
+      await act(async () => fireEvent.click(view().getByRole("button", { name: checkName })));
       expect(readBack.mock.calls.length).toBeGreaterThan(reads);
     }
     expect(writes).toHaveBeenCalledTimes(cannotResume ? 0 : 1);
     expect(host.serial.list(id).data.map(({ requestId }) => requestId)).toEqual(persisted);
   },
 );
+
+it.each([
+  "manual",
+  "person stop",
+  "quota before write",
+  "wrong session before write",
+  "unpaused on recheck",
+  "failed authorization recheck",
+  "new turn",
+  "original turn",
+] as const)("uses current host queue evidence for %s through the paired reader", async (mode) => {
+  const live = idle("codex-managed");
+  const host = new CodexHostQueue(
+    await tempDirectory(),
+    runtimeBootId,
+    () => ({ agent: "codex", workspaceId, nativeId: "native", enabled: true }),
+    async () => ({ ...live }),
+    async () => {
+      throw new Error("Pending item has no native dispatch in this test");
+    },
+    () => undefined,
+    { reconcile: async () => ({ outcome: "not-dispatched" }) },
+    async () => ({ data: [], complete: true }),
+  );
+  const control = (operation: string, fields: Record<string, unknown> = {}) =>
+    host.control(
+      {
+        deviceId,
+        sessionId: id,
+        operation,
+        requestId: crypto.randomUUID(),
+        runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        ...fields,
+      },
+      false,
+      () => undefined,
+    );
+  await expect(control("queue-add", { text: "Retained input" })).resolves.toMatchObject({
+    accepted: true,
+  });
+  if (mode === "person stop" || mode === "quota before write") {
+    host.serial.stopUserQueue(id);
+    expect(host.serial.list(id).reason).toBe("cancelled");
+  } else await control("queue-pause");
+  if (mode === "original turn") {
+    live.status = "running";
+    live.turnId = "original";
+    live.schedule = { revision: 1, paused: true, reason: "user-paused" };
+  }
+  let quota = false;
+  let wrongSession = false;
+  let failedRead = false;
+  let dispatched = false;
+  const capabilities = (): SessionCapabilities => ({
+    sessionId: id,
+    status: live.status,
+    executionMode: "codex-managed",
+    features: {
+      send: { available: true },
+      ...host.capabilityObservation(id, { ...live }, true),
+      ...(mode === "original turn" && { "stop-pauses-queue": { available: false } }),
+    },
+  });
+  const { writes, readBack } = await mountReader(
+    live,
+    () => [row("codex")],
+    async (path, payload) => {
+      if (path.endsWith("/queue")) {
+        if (failedRead) throw decodeApiError(403, { error: "workspace_not_authorized" }, path);
+        const queue = await host
+          .readPlan(id, 100, undefined, () => quota)!
+          .list(async () => ({
+            kind: "owner-wait",
+            page: { data: [], complete: true, nextCursor: null },
+          }));
+        return {
+          ...queue,
+          sessionId: wrongSession ? "different-session" : id,
+          data: queue.data.map((item) => (dispatched ? { ...item, status: "dispatched" } : item)),
+        };
+      }
+      if (
+        path === "managed/action" &&
+        (payload as { operation?: string })?.operation === "queue-resume"
+      ) {
+        if (mode === "unpaused on recheck" || mode === "failed authorization recheck") {
+          throw decodeApiError(
+            409,
+            {
+              error: "request_failed",
+              reason: "authorization-changed",
+              controlOutcome: "not-dispatched",
+            },
+            path,
+          );
+        }
+        const submitted = payload as Record<string, unknown>;
+        expect(submitted.sessionId).toBe(id);
+        expect(submitted.expectedRevision).toBe(live.revision);
+        const result = await control("queue-resume", { requestId: submitted.requestId });
+        expect(result).toMatchObject({ accepted: true });
+        if (mode === "original turn") {
+          live.revision++;
+          live.schedule = { revision: 2, paused: false, reason: null };
+        }
+        if (mode === "new turn") {
+          live.revision++;
+          live.status = "running";
+          live.turnId = "dispatched-queue-head";
+          dispatched = true;
+        }
+        return result;
+      }
+      return { available: false, data: [] };
+    },
+    { capabilities },
+  );
+
+  const resume = await view().findByRole("button", { name: /^Resume(?: queue)?$/ });
+  if (mode !== "original turn") expect(live.schedule).toBeUndefined();
+  expect(capabilities().schedule).toBeUndefined();
+  quota = mode === "quota before write";
+  wrongSession = mode === "wrong session before write";
+  await act(async () => fireEvent.click(resume));
+  const waitingLabel = "Queue resumed · Waiting for the current turn";
+  if (quota || wrongSession) {
+    expect(await view().findByText("Session state changed. Read it again.")).toBeVisible();
+    expect(writes).not.toHaveBeenCalled();
+    expect(host.serial.list(id).paused).toBe(true);
+    return;
+  }
+  expect(writes).toHaveBeenCalledOnce();
+  expect(writes.mock.calls[0]?.[1]).toMatchObject({ operation: "queue-resume", sessionId: id });
+  if (mode === "unpaused on recheck" || mode === "failed authorization recheck") {
+    const recheck = await view().findByRole("button", { name: "Recheck authorization" });
+    if (mode === "unpaused on recheck") {
+      await control("queue-resume");
+      live.revision++;
+      const queue = host.serial.list(id);
+      expect(queue.paused).toBe(false);
+    } else failedRead = true;
+    readBack.mockClear();
+    await act(async () => fireEvent.click(recheck));
+    expect(readBack).toHaveBeenCalledWith("codex/queue");
+    expect(!!view().queryByText("Authorization required")).toBe(failedRead);
+    expect(writes).toHaveBeenCalledOnce();
+  } else {
+    expect(host.serial.list(id).paused).toBe(false);
+    if (mode === "original turn") expect(await view().findByText(waitingLabel)).toBeVisible();
+    if (mode === "new turn") {
+      expect(live.turnId).toBe("dispatched-queue-head");
+      expect(view().queryByText(waitingLabel)).toBeNull();
+    }
+  }
+});

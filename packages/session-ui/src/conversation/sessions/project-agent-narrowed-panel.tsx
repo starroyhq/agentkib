@@ -136,6 +136,7 @@ export function ProjectAgentNarrowedPanel({
   text,
   agent,
   noticeClock,
+  pauseDetails,
   leadStatusBadges,
   choose,
   formatCatalogTime,
@@ -157,6 +158,7 @@ export function ProjectAgentNarrowedPanel({
   text: ProjectAgentCopy;
   agent: ProjectAgent;
   noticeClock?: ProjectAgentNoticeClock;
+  pauseDetails: string;
   leadStatusBadges?: ReactNode;
   leadEligibility?: ProjectAgentLeadEligibility;
   choose(sessionId: string): Promise<void> | void;
@@ -198,9 +200,7 @@ export function ProjectAgentNarrowedPanel({
   const recovering = agent.paused && agent.recovering === true;
   const showPaused = agent.paused && (!recovering || agent.reason === "usage-limit");
   const pauseReasonText =
-    !agent.reason || agent.reason === "user-paused"
-      ? text.pausedBadge
-      : (text.paused[agent.reason] ?? text.paused["user-paused"]);
+    !agent.reason || agent.reason === "user-paused" ? text.pausedBadge : pauseDetails;
 
   const approveFiles = agent.scope.approvals?.includes("file-change") ?? false;
   const approveCommands = agent.scope.approvals?.includes("command") ?? false;

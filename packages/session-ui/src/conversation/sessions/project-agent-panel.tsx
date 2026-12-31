@@ -1,6 +1,7 @@
 import {
   REMOTE_WORKER_ROLE_CONTRACT,
   type Access,
+  type ConversationSessionSummary,
   type ProjectAgentLeadEligibility,
   type ProjectAgentState as ProjectAgent,
   type WebClient,
@@ -25,6 +26,7 @@ import { catalogCopy } from "../../catalog-copy";
 import { useDelayedBusy } from "../../delayed-busy";
 import {
   projectAgentCopy,
+  projectAgentPauseDetail,
   projectAgentLocale,
   type ProjectAgentCopy,
 } from "../../project-agent-copy";
@@ -302,7 +304,11 @@ export function ProjectAgentPanel({
   /** Keep only the release control for an existing Lead whose provider is unsupported on this host. */
   releaseOnly?: boolean;
   /** Local catalog sessions used to resolve each Worker's Agent icon without extra protocol data. */
-  sessions?: readonly { id: string; agent?: string }[];
+  sessions?: readonly {
+    id: string;
+    agent?: string;
+    orchestration?: ConversationSessionSummary["orchestration"];
+  }[];
   workerAgent?: (sessionId: string) => string | undefined;
   /** The selected session if it belongs to the to-do provider's host. */
   todoSource?: { id: string; title?: string };
@@ -842,6 +848,14 @@ export function ProjectAgentPanel({
   const mayToggle = agent.paused
     ? mayTakeOver && manualResume
     : desktop || (full && !!device?.send);
+  const catalogRole = sessions?.find(({ id }) => id === agent.sessionId)?.orchestration;
+  const pauseDetails = projectAgentPauseDetail(
+    text,
+    agent.reason,
+    catalogRole?.role === "lead" && catalogRole.paused && catalogRole.reason === agent.reason
+      ? catalogRole.requiresUser
+      : undefined,
+  );
   const mayStop = desktop || (full && !!device?.send);
   if (compactDrawerMode) {
     return (
@@ -850,6 +864,7 @@ export function ProjectAgentPanel({
         text={text}
         agent={agent}
         noticeClock={noticeClock}
+        pauseDetails={pauseDetails}
         leadEligibility={leadEligibility}
         leadStatusBadges={
           <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
@@ -998,9 +1013,7 @@ export function ProjectAgentPanel({
           >
             <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
             {agent.paused && (!recovering || agent.reason === "usage-limit") ? (
-              <p className="text-amber-800 dark:text-amber-300">
-                {text.paused[agent.reason ?? "user-paused"] ?? text.paused["user-paused"]}
-              </p>
+              <p className="text-amber-800 dark:text-amber-300">{pauseDetails}</p>
             ) : summarySubtitleParts.length > 0 ? (
               <p className="truncate" title={summarySubtitleParts.join(" · ")}>
                 {summarySubtitleParts.join(" · ")}

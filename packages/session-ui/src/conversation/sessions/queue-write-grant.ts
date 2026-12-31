@@ -14,10 +14,11 @@ type ReadBoundary = {
   subscribe(listener: () => void): () => void;
 };
 
-type QueueWriteGrant = {
+export type QueueWriteGrant = {
   client: WebClient;
   sessionId: string;
   queue: SessionQueue;
+  started: number;
   isCurrent(): boolean;
   subscribe(listener: () => void): () => void;
 };
@@ -51,6 +52,7 @@ export function queueWriteGrant(
     client: scope.client,
     sessionId,
     queue,
+    started,
     isCurrent: () => !signal.aborted && scope.queueCurrent(token),
     subscribe(listener) {
       const unsubscribe = scope.subscribe(listener);
@@ -73,6 +75,10 @@ export function bindQueueAction<T extends WriteFields>(
   const input = { ...fields };
   requests.set(input, { action, grant });
   return input;
+}
+
+export function queueActionRead(fields: WriteFields) {
+  return requests.get(fields)?.grant;
 }
 
 export function queueActionSubscription(fields: WriteFields) {

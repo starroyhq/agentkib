@@ -1,3 +1,6 @@
+import { sessionContinuationRegistration } from "../../agents/session-continuation";
+import type { SessionRefresh } from "../../session-read-retry";
+import type { SessionMutation } from "../../session-control";
 import type {
   Access,
   ConversationSessionSummary,
@@ -111,4 +114,85 @@ export function continuationResources(resources: SessionResource[]): SessionReso
     available: false,
     reason: "continuation-reference-reselect",
   }));
+}
+
+export function useContinuationOccupancy({
+  selection,
+  generation,
+  accessRef,
+  catalogSessions,
+  excludedIds,
+  mutating,
+  online,
+  selected,
+  live,
+  refresh,
+}: {
+  selection: RefObject<string>;
+  generation: RefObject<number>;
+  accessRef: RefObject<Access | undefined>;
+  catalogSessions: RefObject<ConversationSessionSummary[]>;
+  excludedIds: RefObject<ReadonlySet<string>>;
+  mutating: RefObject<SessionMutation>;
+  online: boolean;
+  selected: string;
+  live?: Live;
+  refresh: SessionRefresh;
+}) {
+  const continuationCheck = useRef({
+    sessionId: "",
+    generation: -1,
+    at: 0,
+    pending: false,
+    promise: undefined as Promise<void> | undefined,
+  });
+  const checkContinuation = useCallback(async () => {
+    const id = selection.current;
+    const prior = continuationCheck.current;
+    if (
+      !id ||
+      (prior.pending && prior.sessionId === id && prior.generation === generation.current) ||
+      mutating.current ||
+      excludedIds.current.has(id) ||
+      accessRef.current?.status !== "approved" ||
+      accessRef.current.protocolVersion !== 2 ||
+      !sessionContinuationRegistration(
+        catalogSessions.current.find((item) => item.id === id)?.agent,
+      )?.refreshOccupancy ||
+      (prior.sessionId === id &&
+        prior.generation === generation.current &&
+        Date.now() - prior.at < 4000)
+    )
+      return;
+    const check = {
+      sessionId: id,
+      generation: generation.current,
+      at: Date.now(),
+      pending: true,
+      promise: undefined as Promise<void> | undefined,
+    };
+    continuationCheck.current = check;
+    try {
+      check.promise = refresh(false, true);
+      await check.promise;
+    } finally {
+      check.pending = false;
+    }
+  }, [refresh]);
+  useEffect(() => {
+    if (
+      !online ||
+      live?.sessionId !== selected ||
+      ![
+        "codex-owner-busy",
+        "claude-owner-busy",
+        "claude-background-session-running",
+        "owner-opened-elsewhere",
+      ].includes(live.ownershipReason || live.reason || "")
+    )
+      return;
+    const timer = setInterval(() => void checkContinuation(), 4000);
+    return () => clearInterval(timer);
+  }, [online, selected, live?.sessionId, live?.ownershipReason, live?.reason, checkContinuation]);
+  return { continuationCheck, checkContinuation };
 }

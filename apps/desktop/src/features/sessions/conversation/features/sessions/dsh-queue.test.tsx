@@ -569,6 +569,7 @@ it.each(["devin", "antigravity"] as const)(
       sessionId: "session",
       paused: true,
       requiresResume: true,
+      reason: "user-paused",
       data: [{ id: "item-u", status: "unknown", text: "retired uncertain item" }],
     });
     await user.click(screen.getByRole("button", { name: "Pause queue" }));
@@ -692,7 +693,7 @@ it("paints the paused tone when a paused host schedule offers resume", async () 
   });
   state.live = {
     ...state.live!,
-    schedule: { paused: true, reason: "user", revision: 3 },
+    schedule: { paused: true, reason: "user-paused", revision: 3 },
   } as NonNullable<Session["live"]>;
   const { rerender } = render(<SessionSendQueue session={state} agent="devin" />);
   expect(await screen.findByRole("button", { name: "Resume queue" })).toBeEnabled();
@@ -701,14 +702,14 @@ it("paints the paused tone when a paused host schedule offers resume", async () 
 
   rerender(<SessionSendQueue session={state} agent="devin" composerLocked />);
   expect(within(region).queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
-  expect(region).toHaveAttribute("data-tone", "running");
+  expect(region).toHaveAttribute("data-tone", "paused");
 });
 
 it.each([
   ["resume unavailable", { available: false }, "pending"],
   ["only dispatched items remain", available, "dispatched"],
 ] as const)(
-  "keeps the neutral tone when a paused host schedule offers pause (%s)",
+  "keeps both actions hidden for an unverified paused host schedule (%s)",
   async (_case, resume, status) => {
     state = session(
       { ...state.capabilities!.features, "queue-pause": available, "queue-resume": resume },
@@ -719,15 +720,18 @@ it.each([
       schedule: { paused: true, reason: "user", revision: 3 },
     } as NonNullable<Session["live"]>;
     render(<SessionSendQueue session={state} agent="devin" />);
-    expect(await screen.findByRole("button", { name: "Pause queue" })).toBeEnabled();
+    expect(await screen.findByText("run the tests next")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Pause queue" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
+    expect(state.runSessionAction).not.toHaveBeenCalled();
     expect(screen.getByRole("region", { name: "Queued messages" })).toHaveAttribute(
       "data-tone",
-      "running",
+      "paused",
     );
   },
 );
 
-it("keeps queue pause available when a scheduled quota recovery has no resume action", async () => {
+it("keeps both actions hidden during scheduled quota recovery", async () => {
   state = session({ ...state.capabilities!.features, "queue-pause": available });
   state.live = {
     ...state.live!,
@@ -735,7 +739,8 @@ it("keeps queue pause available when a scheduled quota recovery has no resume ac
     usageLimit: { continueAt: Date.now() + 60_000 },
   } as NonNullable<Session["live"]>;
   render(<SessionSendQueue session={state} agent="devin" />);
-  expect(await screen.findByRole("button", { name: "Pause queue" })).toBeEnabled();
+  expect(await screen.findByText("run the tests next")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Pause queue" })).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
 });
 
@@ -1375,7 +1380,7 @@ describe("P31 inline queue without whole-queue bay when stop-pauses-queue is ava
     state.live = {
       ...state.live!,
       status: "idle",
-      schedule: { paused: true, reason: "user", revision: 2 },
+      schedule: { paused: true, reason: "user-paused", revision: 2 },
     } as Session["live"];
     vi.mocked(state.client.sessionQueue).mockReturnValueOnce(read.promise);
 

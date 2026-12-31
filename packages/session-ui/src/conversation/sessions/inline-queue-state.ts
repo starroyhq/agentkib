@@ -16,7 +16,7 @@ import {
   type registeredSessionQueue,
 } from "../../agents/session-queue";
 
-import { canResumeManualPause } from "./queue-pause-recovery";
+import { queuePauseReason } from "./queue-pause-recovery";
 
 /** A live end-of-pause supersedes any retained capability projection. */
 export function latestSessionSchedule(
@@ -117,6 +117,22 @@ export function sessionStopPausesQueue(
   return features[STOP_PAUSES_QUEUE_FEATURE]?.available === true;
 }
 
+export function personStoppedQueue(
+  sessionId: string,
+  live?: Live,
+  capabilities?: SessionCapabilities,
+) {
+  if (!sessionStopPausesQueue(capabilities, sessionId)) return false;
+  const mode =
+    (live?.sessionId === sessionId ? live.executionMode : undefined) ?? capabilities?.executionMode;
+  // Claude also reports "cancelled" for a queue held through an upgrade.
+  return (
+    mode !== undefined &&
+    (mode !== "claude-managed" ||
+      latestSessionSchedule(sessionId, live, capabilities)?.workerQueueRequiresResume === true)
+  );
+}
+
 /**
  * Single shared resumability predicate used across the inline queue card, composer primary action,
  * and Slot B deduplication so all three views always agree.
@@ -148,7 +164,12 @@ export function isQueueResumable({
   const selectedLive = live?.sessionId === sessionId ? live : undefined;
   const schedule = latestSessionSchedule(sessionId, selectedLive, capabilities);
   if (
-    !canResumeManualPause(schedule) ||
+    queuePauseReason(
+      sessionId,
+      schedule,
+      queue,
+      personStoppedQueue(sessionId, selectedLive, capabilities),
+    ) !== "manual" ||
     queueResumeWriteBlocked(
       selectedLive?.reason,
       selectedLive?.sendDisabledReason,

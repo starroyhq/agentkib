@@ -7,6 +7,7 @@ import { createServer, request, Server, type IncomingHttpHeaders } from "node:ht
 import { WebAccessService, createWebControlState, HOSTED_ORIGIN } from "./service";
 import { approveLegacyBrowser } from "./legacy-pairing-fixture";
 import { RuntimeRequestError } from "../runtime-host";
+import { AttachmentStore } from "./attachments";
 
 describe("session image read boundary", () => {
   let directory: string;
@@ -96,6 +97,35 @@ describe("session image read boundary", () => {
     });
   }
 
+  async function httpRaw(path: string, headers: Record<string, string> = {}) {
+    return new Promise<{ status: number; headers: IncomingHttpHeaders; body: Buffer }>(
+      (resolve, reject) => {
+        const req = request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: `/api/web/v1${path}`,
+            headers: { Origin: origin, Cookie: cookie, ...headers },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("error", reject);
+            res.on("end", () =>
+              resolve({
+                status: res.statusCode!,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      },
+    );
+  }
+
   beforeEach(async () => {
     cookie = "";
     csrf = "";
@@ -172,6 +202,96 @@ describe("session image read boundary", () => {
     expect(control.active.size).toBe(0);
     expect(control.receiptObservation.size).toBe(0);
     expect(control.admission).toBe(true);
+  });
+
+  it("returns video bytes through the trusted desktop session-read route", async () => {
+    const media = {
+      mimeType: "video/mp4",
+      base64: Buffer.from("video-fixture").toString("base64"),
+      start: 0,
+      end: 12,
+      total: 13,
+    };
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "session-media") return media;
+      return implementation(params);
+    });
+    const response = await service.localRequest(
+      "/session-media?sessionId=s&mediaId=opaque-media&range=bytes%3D0-12",
+    );
+    expect(response).toMatchObject({
+      status: 206,
+      body: {
+        mimeType: media.mimeType,
+        bytes: Uint8Array.from(Buffer.from("video-fixture")).buffer,
+      },
+    });
+    expect(runtime).toHaveBeenCalledWith({
+      operation: "session-media",
+      sessionId: "s",
+      mediaId: "opaque-media",
+      range: "bytes=0-12",
+    });
+  });
+
+  it("serves a single binary media range with the expected response headers", async () => {
+    const media = {
+      mimeType: "video/mp4",
+      base64: Buffer.from("video-fixture").toString("base64"),
+      start: 0,
+      end: 12,
+      total: 13,
+    };
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "session-media") return media;
+      return implementation(params);
+    });
+    const response = await httpRaw("/session-media?sessionId=s&mediaId=opaque-media", {
+      Range: "bytes=0-12",
+    });
+    expect(response.status).toBe(206);
+    expect(response.headers["accept-ranges"]).toBe("bytes");
+    expect(response.headers["content-range"]).toBe("bytes 0-12/13");
+    expect(response.headers["content-type"]).toBe("video/mp4");
+    expect(response.body.toString()).toBe("video-fixture");
+  });
+
+  it("maps an unknown media id to the media contract without provider fallback", async () => {
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "session-media")
+        throw new RuntimeRequestError({
+          code: -32000,
+          message: "unknown media",
+          data: { detail: "session-media-unavailable" },
+        });
+      return implementation(params);
+    });
+    const response = await http("/session-media?sessionId=s&mediaId=opaque-media");
+    expect(response.status).toBe(404);
+    expect(response.data).toEqual({ error: "session-media-unavailable" });
+    expect(runtime).toHaveBeenCalledTimes(2);
+    expect(runtime).toHaveBeenLastCalledWith({
+      operation: "session-media",
+      sessionId: "s",
+      mediaId: "opaque-media",
+    });
+  });
+
+  it.each([
+    ["session-media-unavailable", 404],
+    ["session-media-changed", 409],
+    ["session-media-invalid", 400],
+    ["session-media-range-invalid", 416],
+    ["session-media-unsupported", 415],
+  ] as const)("maps %s through the media contract", async (detail, status) => {
+    runtime.mockImplementation(async (params) => {
+      if ((params as { operation: string }).operation === "session-media")
+        throw new RuntimeRequestError({ code: -32000, message: detail, data: { detail } });
+      return implementation(params);
+    });
+    const response = await http("/session-media?sessionId=s&mediaId=opaque-media");
+    expect(response.status).toBe(status);
+    expect(response.data).toEqual({ error: detail });
   });
 
   it("exposes the image GET through the trusted desktop conversation whitelist", async () => {
@@ -322,7 +442,7 @@ describe("session image read boundary", () => {
     expect(response.data).toEqual({ error: "invalid_image_response" });
   });
 
-  it("preflights only the image GET with the exact hosted LAN origin and allowed headers", async () => {
+  it("preflights authenticated image and media GETs with only their permitted headers", async () => {
     await service.shutdown();
     const originalListen = Server.prototype.listen;
     vi.spyOn(Server.prototype, "listen").mockImplementation(function (
@@ -350,8 +470,8 @@ describe("session image read boundary", () => {
       lanAddress: "192.168.20.10",
       allowPlaintext: true,
     });
-    const preflight = (headers: Record<string, string> = {}) =>
-      http(route, {
+    const preflight = (headers: Record<string, string> = {}, path = route) =>
+      http(path, {
         method: "OPTIONS",
         headers: {
           Host: `192.168.20.10:${port}`,
@@ -366,6 +486,11 @@ describe("session image read boundary", () => {
     expect(allowed.status).toBe(204);
     expect(allowed.headers["access-control-allow-origin"]).toBe(HOSTED_ORIGIN);
     expect(allowed.headers["access-control-allow-credentials"]).toBeUndefined();
+    const rangeHeaders = { "Access-Control-Request-Headers": "authorization,range" };
+    const media = await preflight(rangeHeaders, "/session-media?sessionId=s&mediaId=opaque");
+    expect(media.status).toBe(204);
+    expect(media.headers["access-control-allow-headers"]).toContain("Range");
+    expect((await preflight(rangeHeaders)).status).toBe(403);
     expect((await preflight({ "Access-Control-Request-Method": "POST" })).status).toBe(403);
     expect((await preflight({ Origin: "https://other.test" })).status).toBe(403);
     expect((await preflight({ "Access-Control-Request-Headers": "x-arbitrary" })).status).toBe(403);

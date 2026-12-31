@@ -176,6 +176,7 @@ import {
   matchHistoryPost,
   matchApprovalRead,
   matchSessionImage,
+  matchSessionMedia,
   matchHistoryStatus,
   matchSessionRead,
 } from "./routes/session-reads";
@@ -1099,7 +1100,7 @@ export class WebAccessService {
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader(
       "Content-Security-Policy",
-      `default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob: ${this.previewOrigin}; media-src ${this.previewOrigin || "'none'"}; frame-src ${this.previewOrigin || "'none'"}; connect-src 'self' ${this.previewOrigin}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
+      `default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob: ${this.previewOrigin}; media-src blob:${this.previewOrigin ? ` ${this.previewOrigin}` : ""}; frame-src ${this.previewOrigin || "'none'"}; connect-src 'self' ${this.previewOrigin}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
     );
     this.expire();
     this.checkCredentialExpiry();
@@ -1195,6 +1196,7 @@ export class WebAccessService {
         !lanPreflightAllowed(method, requestedPath) ||
         headers.some(
           (header) =>
+            !(requestedPath === REMOTE_ROUTE.sessionMedia && header === "range") &&
             ![
               "authorization",
               "content-type",
@@ -1209,7 +1211,7 @@ export class WebAccessService {
       res.setHeader("Access-Control-Allow-Methods", method!);
       res.setHeader(
         "Access-Control-Allow-Headers",
-        `Authorization, Content-Type, X-CSRF-Token, ${REMOTE_HEADERS.protocol}, Last-Event-ID`,
+        `Authorization, Content-Type, X-CSRF-Token, ${REMOTE_HEADERS.protocol}, Last-Event-ID${requestedPath === REMOTE_ROUTE.sessionMedia ? ", Range" : ""}`,
       );
       if (req.headers["access-control-request-private-network"] === "true")
         res.setHeader("Access-Control-Allow-Private-Network", "true");
@@ -1487,6 +1489,7 @@ export class WebAccessService {
       matchApprovalRead(this, route) ??
       matchReadState(this, route) ??
       matchSessionImage(this, route) ??
+      matchSessionMedia(this, route) ??
       matchHistoryStatus(this, route) ??
       matchAttachmentList(this, route) ??
       matchSessionRead(this, route);

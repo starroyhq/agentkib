@@ -64,7 +64,7 @@ import { FoldRegion } from "./fold-region";
 import { toolStatusLabel } from "./tool-status";
 import { projectWorkerDispatchTool } from "./agents/worker-dispatch-presentation";
 import { SessionImagePreview } from "./session-image-preview";
-import { SentAttachmentStrip } from "./sent-attachments";
+import { SentAttachmentStrip, type MessageMediaLoader } from "./sent-attachments";
 import { HistoryQuestionCard } from "./interaction-card";
 import { observedQuestionRequest } from "./interaction-model";
 import {
@@ -308,12 +308,14 @@ function EventRow({
   labels,
   locale,
   imageLoader,
+  mediaLoader,
   groupTimestamp,
 }: {
   event: ConversationEvent;
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
+  mediaLoader?: MessageMediaLoader;
   groupTimestamp?: string | null;
 }) {
   const isTool = event.kind === "tool-summary";
@@ -367,6 +369,7 @@ function EventRow({
     <SentAttachmentStrip
       attachments={sentAttachments}
       load={imageLoader}
+      mediaLoader={mediaLoader}
       locale={locale}
       align={isUser ? "end" : "start"}
       renderPreview={renderPreview}
@@ -588,6 +591,7 @@ function MessageBlock({
   labels,
   locale,
   imageLoader,
+  mediaLoader,
   openProcesses,
   onToggleProcess,
   earlierProcessKey,
@@ -605,6 +609,7 @@ function MessageBlock({
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
+  mediaLoader?: MessageMediaLoader;
   openProcesses: Record<string, boolean>;
   onToggleProcess: (key: string, open: boolean) => void;
   earlierProcessKey?: string;
@@ -738,6 +743,7 @@ function MessageBlock({
                     labels={labels}
                     locale={locale}
                     imageLoader={imageLoader}
+                    mediaLoader={mediaLoader}
                   />
                 );
               }
@@ -838,6 +844,7 @@ function MessageBlock({
                             labels={labels}
                             locale={locale}
                             imageLoader={imageLoader}
+                            mediaLoader={mediaLoader}
                           />
                         ) : (
                           <MessageRows
@@ -846,6 +853,7 @@ function MessageBlock({
                             labels={labels}
                             locale={locale}
                             imageLoader={imageLoader}
+                            mediaLoader={mediaLoader}
                           />
                         ),
                       )}
@@ -886,6 +894,7 @@ export interface SessionTranscriptProps {
   labels: ReaderLabels;
   locale: string;
   imageLoader?: MessageImageLoader;
+  mediaLoader?: MessageMediaLoader;
   hasEarlier?: boolean;
   canLoadEarlier?: boolean;
   loadingEarlier?: boolean;
@@ -924,6 +933,7 @@ export function SessionTranscript({
   labels,
   locale,
   imageLoader,
+  mediaLoader,
   hasEarlier = false,
   canLoadEarlier,
   loadingEarlier = false,
@@ -1368,6 +1378,7 @@ export function SessionTranscript({
                   labels={labels}
                   locale={locale}
                   imageLoader={imageLoader}
+                  mediaLoader={mediaLoader}
                   openProcesses={openProcesses}
                   onToggleProcess={(key, open) =>
                     setOpenProcesses((value) => ({ ...value, [key]: !open }))

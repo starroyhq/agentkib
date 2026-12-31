@@ -50,6 +50,7 @@ const runtimeReads = new Set([
   "resume-command",
   "session-directory",
   "session-image",
+  "session-media",
   "settings-state",
   "subagent-events",
   "subagents",

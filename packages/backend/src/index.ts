@@ -248,7 +248,7 @@ import {
   leadReportReceiptReader,
   leadReportTransferReceiptReader,
 } from "./message-lead-reports";
-import { SessionSentAttachments } from "./session-sent-attachments";
+import { readSentAttachment, SessionSentAttachments } from "./session-sent-attachments";
 import { workerReportProjectionVersion } from "./worker-report-ledger";
 import { readDispatchProof, requestHostProviderAccount } from "./sessions/providers";
 import type { LocalAgentAccountRequest } from "./local-runtime-ipc";
@@ -2936,8 +2936,8 @@ export class TypeScriptBackend {
       return this.#withWebRead((owner) => owner.prepareCodexWorkspaceResume(request));
     const params =
       terminalDisplay && request.operation === "live" ? { ...request, terminalDisplay } : request;
-    const image = this.#sentAttachments?.image(params);
-    if (image) return image;
+    const attachment = readSentAttachment(this.#sentAttachments, params);
+    if (attachment) return attachment;
     if (!target && params.operation === "approval-audit-list") {
       const input = parameters(approvalAuditListSchema, params);
       return this.#approvalAudit!.list({

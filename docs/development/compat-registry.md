@@ -355,6 +355,9 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 
 | `apps/desktop/test/fixtures/owned-pty-fixture.ts` | `Compatibility: legacy numeric PTY ledgers stay visible and are never signaled.` | 旧版 PTY ledger 只有裸组号，无法证明当前组的 PID 出生身份。升级路径不可安全补证时保留原 ledger，并写入 `.groups.legacy` 降级标记，不静默删除或向其发送信号。 | 含旧版 owned-pty fixture ledger 的受支持测试进程树。 | 所有受支持 ledger 都写入 group、PID 和 birth 证据，并完成旧 ledger 处置后，才可移除保留与降级分支。 |
 
+| `apps/desktop/electron/main/web/routes/session-reads.ts` | `legacySessionMedia` | Retain the unauthenticated-scope fallback for older session-read transports while the scoped media route rolls out. The helper still applies the same grant and workspace checks. | Older session-read transports without scoped media proof. | Remove when every supported transport supplies scoped media reads. |
+| `apps/desktop/electron/main/web/session-read-routes.ts` | `legacySessionMedia` | Keep the legacy grant recheck and workspace boundary for the media fallback. | Older session-read transports without scoped media proof. | Remove with the route fallback above after mixed transport validation. |
+
 ## 远程发送范围契约
 
 | 契约位置                                         | 标识符      | 兼容行为                                                                                                                                                                            | 支持版本                                                                                        | 复核条件                                                                                                                                     |

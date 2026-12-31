@@ -1,7 +1,9 @@
 import {
   ApiError,
   REMOTE_ERROR_CONTRACT,
+  SESSION_ATTACHMENT_VIDEO_TYPES,
   type ConversationSentAttachment,
+  type ConversationMediaData,
 } from "@agentkib/web-client";
 import { RotateCw } from "lucide-react";
 import {
@@ -66,6 +68,12 @@ export function formatAttachmentSize(bytes: number): string | undefined {
   if (mib < 1024) return formatScaledUnit(mib, "MB");
   return formatScaledUnit(mib / 1024, "GB");
 }
+
+export type MessageMediaLoader = (
+  mediaId: string,
+  size: number,
+  signal: AbortSignal,
+) => Promise<ConversationMediaData>;
 
 function SentFileCardBody({
   attachment,
@@ -335,9 +343,111 @@ function SentImageAttachmentCard({
   );
 }
 
+function SentVideoAttachmentCard({
+  attachment,
+  load,
+  locale,
+}: {
+  attachment: ConversationSentAttachment;
+  load: MessageMediaLoader;
+  locale: string;
+}) {
+  const [preview, setPreview] = useState<{ load: MessageMediaLoader; url: string }>();
+  const source = preview?.load === load ? preview.url : undefined;
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const copy = sentAttachmentCopy(locale);
+  const name = attachment.name || "video";
+  const classification = useMemo(
+    () => classifyAttachmentFile(attachment.name, attachment.mimeType),
+    [attachment.name, attachment.mimeType],
+  );
+
+  useEffect(() => {
+    if (!attachment.mediaId || !attachment.available) return;
+    const controller = new AbortController();
+    let url: string | undefined;
+    setPreview(undefined);
+    setFailed(false);
+    void load(attachment.mediaId, attachment.size, controller.signal)
+      .then((media) => {
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(new Blob([media.bytes], { type: media.mimeType }));
+        setPreview({ load, url });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      });
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [attachment.available, attachment.mediaId, attachment.size, load, retry]);
+
+  const card = (
+    <div className="relative size-full overflow-hidden rounded-xl border border-border/80 bg-background shadow-[0_1px_2px_rgba(0,0,0,0.04)]">
+      {source && !failed ? (
+        <div className="flex size-full min-h-0 flex-col">
+          <video
+            data-slot="sent-attachment-video"
+            className="min-h-0 flex-1 bg-black object-contain"
+            controls
+            preload="metadata"
+            playsInline
+            src={source}
+            aria-label={name}
+            onError={() => {
+              if (source) URL.revokeObjectURL(source);
+              setFailed(true);
+              setPreview(undefined);
+            }}
+          />
+          <div className="flex h-6 shrink-0 items-center gap-1 border-t border-border/60 bg-background px-1.5">
+            <AttachmentTypeIcon
+              kind={classification.icon}
+              className={`size-3 shrink-0 ${classification.accentClass}`}
+            />
+            <AttachmentFilename name={attachment.name} />
+          </div>
+        </div>
+      ) : (
+        <SentFileCardBody
+          attachment={attachment}
+          muted={failed}
+          retryLabel={failed ? copy.retry : undefined}
+        />
+      )}
+    </div>
+  );
+
+  return (
+    <li
+      data-slot="sent-attachment-card"
+      data-sent-attachment-state={failed ? "retry" : source ? "video" : "loading"}
+      aria-label={attachment.name}
+      title={attachment.name}
+      className="relative size-[104px] shrink-0 @max-[28rem]:size-20"
+    >
+      {failed ? (
+        <button
+          type="button"
+          className="size-full text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          aria-label={`${copy.retry}: ${name}`}
+          onClick={() => setRetry((value) => value + 1)}
+        >
+          {card}
+        </button>
+      ) : (
+        card
+      )}
+    </li>
+  );
+}
+
 export interface SentAttachmentStripProps {
   attachments: readonly ConversationSentAttachment[];
   load?: MessageImageLoader;
+  mediaLoader?: MessageMediaLoader;
   locale: string;
   align?: "start" | "end";
   renderPreview: (preview: MessageImagePreview) => ReactNode;
@@ -346,6 +456,7 @@ export interface SentAttachmentStripProps {
 export function SentAttachmentStrip({
   attachments,
   load,
+  mediaLoader,
   locale,
   align = "end",
   renderPreview,
@@ -363,7 +474,7 @@ export function SentAttachmentStrip({
       }`}
     >
       {attachments.map((attachment, index) => {
-        const key = `${attachment.imageId ?? attachment.name}:${index}`;
+        const key = `${attachment.imageId ?? attachment.mediaId ?? attachment.name}:${index}`;
         if (attachment.kind === "image" && attachment.available && attachment.imageId && load) {
           return (
             <SentImageAttachmentCard
@@ -373,6 +484,22 @@ export function SentAttachmentStrip({
               load={load}
               locale={locale}
               renderPreview={renderPreview}
+            />
+          );
+        }
+        if (
+          attachment.kind === "file" &&
+          attachment.available &&
+          attachment.mediaId &&
+          mediaLoader &&
+          SESSION_ATTACHMENT_VIDEO_TYPES.includes(attachment.mimeType)
+        ) {
+          return (
+            <SentVideoAttachmentCard
+              key={key}
+              attachment={attachment}
+              load={mediaLoader}
+              locale={locale}
             />
           );
         }

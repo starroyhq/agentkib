@@ -67,6 +67,14 @@ CI 把错误条目与基准提交逐项对比。只有内容未变且仍未分�
 
 直接发送仍可返回原有回执。只有带有效 `queuedSubmission` 的 `status: "queued"` 回执表示宿主已收下待发项，客户端结束发送预览并刷新待发队列。查原请求时，外层仍是 `status: "accepted"`，已排队回执在 `ack` 内。普通回执按原有发送路径结清。同一原请求号重放返回原回执，`allowQueue` 不参与输入指纹。结果未知时只核对原请求。
 
+### 已发送视频附件
+
+会话历史可以为可读视频附上短期 `mediaId`。新客户端用当前会话 ID 和该引用请求认证 `GET /session-media`。图片继续使用独立的 `imageId` 和 `/session-images`。缺少视频引用或无法取件时显示文件卡。
+
+HTTP 无 `Range` 时返回完整二进制和 200。合法单范围返回 206、`Content-Range`、`Content-Length`、`Content-Type` 和 `Accept-Ranges: bytes`。多范围和越界返回 416 `session-media-range-invalid`。局域网允许此 GET 的 Range 预检并暴露范围响应头。桌面桥用范围参数请求同一认证路由，响应体经 Electron 结构化克隆传递字节。
+
+当前播放器一次取完整附件范围再创建本地 Blob URL。大小沿用上传单文件的 25 MiB 上限。宿主每次取件先按会话核对附件清单和物理身份，再校验整文件 SHA-256，成功后才交出所请求的字节。引用过期、会话不同或文件已变化需重读历史。
+
 ### Devin 和 Antigravity 的 ACP 待发附件
 
 从 0.39.3 起，已有会话在运行中可按当前 ACP 连接声明的能力上传下一轮附件。此时 `features.send.available` 仍可为 `false`。这项协商仅适用于 Devin 和 Antigravity 的宿主串行队列。Codex、Claude Code 和 DeepSeek Harness 沿用各自的队列规则。

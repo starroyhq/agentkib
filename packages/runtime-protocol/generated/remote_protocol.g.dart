@@ -2600,6 +2600,10 @@ abstract final class AgentKibRemoteContract {
               "type": "string",
               "description": "Opaque session-images reference for a readable raster image.",
             },
+            "mediaId": {
+              "type": "string",
+              "description": "Opaque session-media reference for a readable video attachment.",
+            },
           },
         },
       },
@@ -3992,6 +3996,7 @@ abstract final class AgentKibRemoteContract {
     "readState": "/read-state",
     "events": "/events",
     "sessionImages": "/session-images",
+    "sessionMedia": "/session-media",
     "live": "/live",
     "stream": "/stream",
     "attachments": "/attachments",
@@ -4069,6 +4074,7 @@ abstract final class AgentKibRemoteContract {
     "readState": "read-state",
     "events": "events",
     "sessionImages": "session-images",
+    "sessionMedia": "session-media",
     "live": "live",
     "stream": "stream",
     "attachments": "attachments",
@@ -4173,6 +4179,9 @@ abstract final class AgentKibRemoteContract {
         "lan": true,
       },
       "/session-images": {
+        "lan": true,
+      },
+      "/session-media": {
         "lan": true,
       },
       "/live": {
@@ -4854,6 +4863,11 @@ abstract final class AgentKibRemoteContract {
     "sessionImageTooLarge": "session-image-too-large",
     "sessionImageUnavailable": "session-image-unavailable",
     "sessionImageUnsupported": "session-image-unsupported",
+    "sessionMediaChanged": "session-media-changed",
+    "sessionMediaInvalid": "session-media-invalid",
+    "sessionMediaRangeInvalid": "session-media-range-invalid",
+    "sessionMediaUnavailable": "session-media-unavailable",
+    "sessionMediaUnsupported": "session-media-unsupported",
     "sessionIndexStale": "session_index_stale",
     "sessionIndexStaleDetail": "session-index-stale",
     "sessionIsAProjectAgent": "session-is-a-project-agent",
@@ -9489,6 +9503,66 @@ abstract final class AgentKibRemoteContract {
         "kind": "rpc",
         "rpcCode": -32000,
         "detail": "session-image-unsupported",
+      },
+    },
+    "sessionMediaChanged": {
+      "code": "session-media-changed",
+      "retry": "after-refresh",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-changed",
+      },
+    },
+    "sessionMediaInvalid": {
+      "code": "session-media-invalid",
+      "retry": "after-refresh",
+      "http": {
+        "status": 400,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-invalid",
+      },
+    },
+    "sessionMediaRangeInvalid": {
+      "code": "session-media-range-invalid",
+      "retry": "never",
+      "http": {
+        "status": 416,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-range-invalid",
+      },
+    },
+    "sessionMediaUnavailable": {
+      "code": "session-media-unavailable",
+      "retry": "after-refresh",
+      "http": {
+        "status": 404,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-unavailable",
+      },
+    },
+    "sessionMediaUnsupported": {
+      "code": "session-media-unsupported",
+      "retry": "after-user-action",
+      "http": {
+        "status": 415,
+      },
+      "ipc": {
+        "kind": "rpc",
+        "rpcCode": -32000,
+        "detail": "session-media-unsupported",
       },
     },
     "sessionIndexStale": {

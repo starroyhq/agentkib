@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import headers from "../hosting/_headers?raw";
 
-it("permits local image previews in hosted Remote without permitting blob scripts or embeds", () => {
+it("permits local image and video previews in hosted Remote without permitting blob scripts or embeds", () => {
   const policy = headers.match(/Content-Security-Policy: (.+)/)?.[1];
   expect(policy).toBeDefined();
   const directives = new Map(
@@ -11,6 +11,7 @@ it("permits local image previews in hosted Remote without permitting blob script
     }),
   );
   expect(directives.get("img-src")).toContain("blob:");
+  expect(directives.get("media-src")).toEqual(["blob:"]);
   expect(directives.get("script-src")).toEqual(["'self'"]);
   expect(directives.get("default-src")).toEqual(["'self'"]);
   expect(directives.get("object-src")).toEqual(["'none'"]);

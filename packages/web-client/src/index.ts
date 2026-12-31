@@ -23,12 +23,14 @@ import type {
   ConversationEvent,
   ConversationEventPage,
   ConversationImageData,
+  ConversationMediaData,
 } from "./conversation-event";
 export type {
   ConversationEvent,
   ConversationEventPage,
   ConversationImage,
   ConversationImageData,
+  ConversationMediaData,
 } from "./conversation-event";
 export type {
   BlockedModelSelection,
@@ -107,6 +109,10 @@ export {
 import type { ConversationTaskSummary } from "./task-summary";
 export * from "./user-todo";
 import { sessionMessageRequestText } from "./message-text";
+import {
+  SESSION_ATTACHMENT_LIMITS,
+  SESSION_ATTACHMENT_VIDEO_TYPES,
+} from "@agentkib/runtime-protocol";
 import {
   projectAgentAssignmentPath,
   verifyProjectAgentAssignment,
@@ -260,6 +266,7 @@ export {
   sessionProviderCapabilities,
   sessionProviderDeclaration,
   SESSION_ATTACHMENT_RASTER_TYPES,
+  SESSION_ATTACHMENT_VIDEO_TYPES,
   sessionDetailCapabilities,
   type LiveSessionAgent,
   type SessionProviderCapabilities,
@@ -1250,6 +1257,16 @@ export class WebClient {
         REMOTE_CONTROL_OUTCOMES.notDispatched,
       );
     if (this.bridge) return this.bridge.request<T>(path, body, signal);
+    const response = await this.requestHttp(path, body, signal);
+    return response.status === 204 ? (undefined as T) : (response.json() as Promise<T>);
+  }
+  private async requestHttp(
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    range?: string,
+  ): Promise<Response> {
+    const operation = path.split("?")[0];
     if (
       this.connection.type === "lan-http" &&
       path !== REMOTE_REQUEST_PATH.info &&
@@ -1267,7 +1284,7 @@ export class WebClient {
         "operation" in body &&
         body.operation === "settings" && { keepalive: true }),
       signal: signal ?? AbortSignal.timeout(this.connection.type === "lan-http" ? 15000 : 25000),
-      headers: this.headers(body),
+      headers: { ...this.headers(body), ...(range && { Range: range }) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (!response.ok) {
@@ -1289,7 +1306,7 @@ export class WebClient {
             : undefined,
       });
     }
-    return response.status === 204 ? (undefined as T) : (response.json() as Promise<T>);
+    return response;
   }
   async access(signal?: AbortSignal, options?: AccessOptions) {
     if (this.connection.type === "lan-http" && !options && this.accessFlight)
@@ -1824,6 +1841,33 @@ export class WebClient {
       undefined,
       signal,
     );
+  }
+  async sessionMedia(
+    sessionId: string,
+    mediaId: string,
+    size: number,
+    signal?: AbortSignal,
+  ): Promise<ConversationMediaData> {
+    if (!Number.isSafeInteger(size) || size <= 0 || size > SESSION_ATTACHMENT_LIMITS.fileBytes)
+      throw new ApiError(400, REMOTE_ERROR_CODES.sessionMediaInvalid);
+    const query = new URLSearchParams({ sessionId, mediaId });
+    const range = `bytes=0-${size - 1}`;
+    const path = `${REMOTE_REQUEST_PATH.sessionMedia}?${query}`;
+    if (this.bridge)
+      return this.bridge.request(`${path}&${new URLSearchParams({ range })}`, undefined, signal);
+    const response = await this.requestHttp(path, undefined, signal, range);
+    const mimeType = response.headers.get("Content-Type");
+    if (
+      response.status !== 206 ||
+      !mimeType ||
+      !SESSION_ATTACHMENT_VIDEO_TYPES.includes(mimeType) ||
+      response.headers.get("Content-Range") !== `bytes 0-${size - 1}/${size}` ||
+      response.headers.get("Content-Length") !== String(size)
+    )
+      throw new ApiError(409, REMOTE_ERROR_CODES.sessionMediaChanged);
+    const bytes = await response.arrayBuffer();
+    if (bytes.byteLength !== size) throw new ApiError(409, REMOTE_ERROR_CODES.sessionMediaChanged);
+    return { mimeType, bytes };
   }
   live(sessionId: string, signal?: AbortSignal) {
     return this.request<Live>(

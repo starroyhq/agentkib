@@ -66,6 +66,7 @@ async function readScope(session: CodexAppServerSession): Promise<AccountScope> 
 type CatalogGeneration = { id: number; denied: Set<string> };
 type ModelTarget = { id: string; model?: string | null; home: string; cwd: string };
 type ModelProofReader = {
+  access: Pick<AccountScope, "externallyManaged">;
   carries: (proof: CodexModelExecutionProof | undefined, model: string, cwd: string) => boolean;
   matches: (proof: CodexModelExecutionProof | undefined, model: string, cwd: string) => boolean;
 };
@@ -260,16 +261,12 @@ export class CodexAccountModelCatalog {
     const models = observation.project(offered);
     const selection = (model: string | null | undefined, inherited?: () => boolean) =>
       observation.selection(model, offered, complete, inherited);
-    const requireModel = (model: string, inherited?: () => boolean) => {
+    const requireModel = (model: string) => {
       observation.assertCurrent();
-      const availability = selection(model, inherited);
+      const availability = selection(model);
       if (!availability.available)
         throw new Error(
-          availability.reason === "model-not-offered"
-            ? inherited
-              ? REMOTE_ERROR_CODES.modelUnverified
-              : "unsupported-model"
-            : availability.reason,
+          availability.reason === "model-not-offered" ? "unsupported-model" : availability.reason,
         );
     };
     return { ...observation, models, requireModel, selection };
@@ -285,7 +282,8 @@ export class CodexAccountModelCatalog {
     target: ModelTarget,
     availability: ModelAvailability,
   ): ModelAvailability {
-    if (!availability.available || !target.model) return availability;
+    if (!availability.available || !target.model || observation.access.externallyManaged)
+      return availability;
     const choice = this.#choices.get(target.id);
     const execution = this.#executions.get(target.id);
     if (
@@ -319,15 +317,13 @@ export class CodexAccountModelCatalog {
       catalog.assertCurrent();
       if (!model) return;
       if (explicit) return catalog.requireModel(model);
-      const inherited = () => this.carried(catalog, target);
-      const evidence = catalog.selection(model, inherited);
-      const availability =
-        inherited() || catalog.access.externallyManaged
-          ? evidence
-          : this.selected(catalog, target, evidence);
-      if (!availability.available && availability.reason !== "model-not-offered")
-        throw new Error(availability.reason);
-      catalog.requireModel(model, inherited);
+      const availability = this.availability(catalog, target);
+      if (!availability.available)
+        throw new Error(
+          availability.reason === "model-not-offered"
+            ? REMOTE_ERROR_CODES.modelUnverified
+            : availability.reason,
+        );
     };
     validate();
     return {

@@ -4814,13 +4814,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         this.#usageLimits.assertAutomaticContinueDispatch(request.sessionId, request.requestId);
         assertDispatchable();
         assertQueueAccount?.();
-        assertTurnModelAccount?.();
         if (coldWorker && this.host.checkDeferredCodexSend?.(coldWorker) !== "ready")
           throw new Error(REMOTE_ERROR_CODES.accessChanged);
         callerWait?.assertWaiting();
         workerRestart?.beforeDispatch();
         ownerWaitDispatch?.();
         if (report) this.#hostQueue.beforeReportDispatch(request, report);
+        assertTurnModelAccount?.();
         dispatchManagedCommand(this.host.dataDir, request.requestId);
         if (method === "turn/start" || method === "thread/compact/start")
           dispatchRunner.state.noteTurnDispatch(request.requestId, method);

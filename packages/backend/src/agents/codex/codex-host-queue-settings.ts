@@ -1,5 +1,5 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { isCodexAccountModelRejection } from "./codex-account-model-access";
+import { requestCodexModelWrite } from "./codex-account-model-access";
 import type { CodexAppServerSession } from "./codex-app-server";
 import { managedWritableRootsMatch } from "./codex-native-policy";
 import { nativeModelSettings } from "./codex-model-settings";
@@ -79,7 +79,7 @@ export async function ensureCodexHostQueueSettings(
   record: ManagedRecord,
   cwd: string,
   beforeWrite: () => void,
-  onModelRejection?: () => void,
+  onModelRejection?: (step: string) => void,
   observation?: { current: unknown; confirm: () => void },
 ): Promise<boolean> {
   const unconfirmed = () => new Error(REMOTE_ERROR_CODES.nativePolicyUnconfirmed);
@@ -146,29 +146,28 @@ export async function ensureCodexHostQueueSettings(
   session.on("close", stop);
   const timer = setTimeout(stop, CONFIRMATION_MS);
   try {
-    void session
-      .request(
-        "thread/settings/update",
-        { threadId, ...settings },
-        () => {
-          beforeWrite();
-          sent = true;
-        },
-        CONFIRMATION_MS,
-      )
-      .then(
-        (response) => {
-          if (!isObject(response) || Object.keys(response).length !== 0) return stop();
-          acknowledged = true;
-          if (superseded) stop();
-          else if (confirmed) settle(true);
-        },
-        (error: unknown) => {
-          if (sent && isCodexAccountModelRejection(error)) onModelRejection?.();
-          failure = error;
-          stop();
-        },
-      );
+    void requestCodexModelWrite(
+      session,
+      "thread/settings/update",
+      { threadId, ...settings },
+      () => {
+        beforeWrite();
+        sent = true;
+      },
+      onModelRejection,
+      CONFIRMATION_MS,
+    ).then(
+      (response) => {
+        if (!isObject(response) || Object.keys(response).length !== 0) return stop();
+        acknowledged = true;
+        if (superseded) stop();
+        else if (confirmed) settle(true);
+      },
+      (error: unknown) => {
+        failure = error;
+        stop();
+      },
+    );
     if ((await completed) && confirmed) return true;
     if (!sent && failure !== undefined) throw failure;
     throw unconfirmed();

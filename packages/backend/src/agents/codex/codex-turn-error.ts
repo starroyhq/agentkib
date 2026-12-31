@@ -4,6 +4,7 @@
  * `task_complete.error {message}`; both become the same conversation row.
  */
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { sanitizeSessionText } from "../../session-handoff";
 
 type JsonObject = Record<string, unknown>;
 export const CODEX_TURN_START_REJECTED = REMOTE_ERROR_CODES.codexTurnStartRejected;
@@ -11,6 +12,27 @@ const isObject = (value: unknown): value is JsonObject =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 const ACCOUNT_MODEL_REJECTED = "model_not_in_accessible_catalog";
+
+export function codexTurnStartRefusal(
+  { sessionId, requestId }: { sessionId: string; requestId: string },
+  runtimeBootId: string,
+  message: string,
+) {
+  const reason = CODEX_TURN_START_REJECTED;
+  const nativeError = sanitizeSessionText(message, { value: 0 }).trim().slice(0, 4096);
+  return {
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    reason,
+    nativeError,
+    // The Project Agent's send tool reports the existing error string.
+    error: nativeError ? `${reason}: ${nativeError}` : reason,
+    sessionId,
+    requestId,
+    runtimeBootId,
+  };
+}
 
 export function codexAccountModelRejection(value: unknown, ...legacyText: unknown[]): boolean {
   const data = isObject(value) ? value : undefined;

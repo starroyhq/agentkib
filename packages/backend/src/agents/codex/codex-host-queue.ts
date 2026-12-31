@@ -6,7 +6,7 @@ import { readManagedRecord } from "../../managed-ledger";
 import { SCHEDULE_DISPATCH_REFUSED } from "../../schedule-rejection";
 import { managedRecordSchema } from "./managed-session-catalog";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
-import { isCodexAccountModelRejection } from "./codex-account-model-access";
+import { isCodexAccountModelRejection, requestCodexModelWrite } from "./codex-account-model-access";
 import type { ManagedRecord } from "./managed-records";
 import { persistIdleCodexRetirement } from "./idle-retirement";
 import { managedTurnSettings } from "./managed-policy";
@@ -434,7 +434,7 @@ export class CodexHostQueue {
     beforeTurnStart?: (exclusiveStep: boolean) => void;
     confirmTurn: (turn: Record<string, unknown>) => boolean;
     discardTurn: () => void;
-    onModelRejection?: () => void;
+    onModelRejection?: (step: string) => void;
     onTurn: (turn: { id: string; status: unknown }) => void;
     idle: () => boolean;
   }) {
@@ -466,26 +466,21 @@ export class CodexHostQueue {
       return { accepted: true, controlOutcome: "accepted" };
     };
     const requestTurn = async (...args: Parameters<CodexAppServerSession["request"]>) => {
-      const [method, , beforeWrite] = args;
-      let written = false;
-      try {
-        return await session.request(
-          args[0],
-          args[1],
-          () => {
-            beforeWrite?.();
-            if (method === "turn/start" || method === "thread/queue/start") {
-              beforeTurnStart?.(method === "turn/start" && !hasNativeQueue);
-              turnDispatched = true;
-            }
-            written = true;
-          },
-          args[3],
-        );
-      } catch (error) {
-        if (written && isCodexAccountModelRejection(error)) onModelRejection?.();
-        throw error;
-      }
+      const [method, params, beforeWrite, timeout] = args;
+      return requestCodexModelWrite(
+        session,
+        method,
+        params,
+        () => {
+          beforeWrite?.();
+          if (method === "turn/start" || method === "thread/queue/start") {
+            beforeTurnStart?.(method === "turn/start" && !hasNativeQueue);
+            turnDispatched = true;
+          }
+        },
+        onModelRejection,
+        timeout,
+      );
     };
     if (!hasNativeQueue) {
       let response: unknown;

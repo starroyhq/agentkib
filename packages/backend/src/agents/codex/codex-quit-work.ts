@@ -11,7 +11,7 @@ import {
 import type { QuitWorkSource } from "../../sessions/quit-work-source-witness";
 import type { CodexQuitModelContext, CodexQuitModelSource } from "./codex-quit-model-source";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
-import { isCodexAccountModelRejection } from "./codex-account-model-access";
+import { isCodexAccountModelRejection, requestCodexModelWrite } from "./codex-account-model-access";
 import { managedTurnMode, managedTurnSettings } from "./managed-policy";
 import { CodexRunnerAccountChanged } from "./codex-runner-credentials";
 import { CODEX_AUTH_UNAVAILABLE, type CodexAccountStartupProbe } from "./codex-send-auth";
@@ -446,16 +446,23 @@ export async function dispatchCodexQuitContinuation(
   consumeModelPermission: (step: string) => void,
   beforeTurnStart: () => void,
   noteQueueWrite: () => void,
+  onModelRejection: (step: string) => void,
   witnessed = false,
 ): Promise<unknown> {
   if (!queued) throw new CodexQuitQueueManual();
   await auth("quit-work");
   await recheckModel();
   if (!queued.length)
-    return session.request("turn/start", params, () => {
-      claimDispatch("turn/start");
-      beforeTurnStart();
-    });
+    return requestCodexModelWrite(
+      session,
+      "turn/start",
+      params,
+      () => {
+        claimDispatch("turn/start");
+        beforeTurnStart();
+      },
+      onModelRejection,
+    );
 
   const clientUserMessageId = params.clientUserMessageId;
   const queue = () => readManagedQueue(session, threadId, 100);
@@ -468,13 +475,15 @@ export async function dispatchCodexQuitContinuation(
   try {
     // The cancelled native turn keeps the queue paused across cold resume. Codex
     // does not deduplicate add, so write the dispatch receipt before adding once.
-    added = await session.request(
+    added = await requestCodexModelWrite(
+      session,
       "thread/queue/add",
       { threadId, input: params.input, clientUserMessageId },
       () => {
         claimDispatch("thread/queue/add");
         noteQueueWrite();
       },
+      onModelRejection,
     );
   } catch (error) {
     if (explicitlyRejected(error)) throw new CodexQuitQueueManual();
@@ -549,11 +558,17 @@ export async function dispatchCodexQuitContinuation(
   }
   await recheckModel();
   try {
-    return await session.request("thread/queue/start", { threadId, queuedSubmissionId: id }, () => {
-      assertDispatchable();
-      consumeModelPermission("thread/queue/start");
-      beforeTurnStart();
-    });
+    return await requestCodexModelWrite(
+      session,
+      "thread/queue/start",
+      { threadId, queuedSubmissionId: id },
+      () => {
+        assertDispatchable();
+        consumeModelPermission("thread/queue/start");
+        beforeTurnStart();
+      },
+      onModelRejection,
+    );
   } catch (error) {
     if (error instanceof CodexRunnerAccountChanged) return abandon(CODEX_AUTH_UNAVAILABLE);
     if (explicitlyRejected(error)) return abandon();

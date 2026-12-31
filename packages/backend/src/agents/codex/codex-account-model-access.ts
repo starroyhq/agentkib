@@ -1016,8 +1016,7 @@ export class CodexAccountModelCatalog {
     };
     if (source.kind === "next-turn" && source.turnMode) await checkTurnMode(catalog);
     validate();
-    const consumed = new Set<string>();
-    const synchronousRefusal = {};
+    const consumed = new Map<string, () => boolean>();
     let confirmedExecution: CodexModelExecutionProof | undefined;
     let acceptedBinding: CodexModelExecutionProof | undefined;
     return {
@@ -1028,10 +1027,11 @@ export class CodexAccountModelCatalog {
       consume: (step: string) => {
         validate();
         if (consumed.has(step)) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
-        consumed.add(step);
+        const writtenCatalog = deliveryCatalog;
+        const basis = {};
+        consumed.set(step, () => !!model && writtenCatalog.refusal(model, basis, "denied"));
       },
-      block: () =>
-        !!model && consumed.size > 0 && catalog.refusal(model, synchronousRefusal, "denied"),
+      reject: (step: string) => consumed.get(step)?.() ?? false,
       refusal: (basis: object, state?: "pending" | "denied") =>
         !!model && consumed.size > 0 && catalog.refusal(model, basis, state),
       acceptTurn: (turnId: string, executionCurrent: () => boolean) => {
@@ -1192,4 +1192,30 @@ export function isCodexAccountModelRejection(error: unknown): boolean {
       [400, -32600, -32602].includes(error.code ?? 0) ? error.message : undefined,
     )
   );
+}
+
+/** Only the native reply to this guarded physical write can deny its model. */
+export async function requestCodexModelWrite(
+  session: Pick<CodexAppServerSession, "request">,
+  method: string,
+  params: unknown,
+  beforeWrite: () => void,
+  onRefusal: ((step: string) => void) | undefined,
+  timeout?: number,
+) {
+  let written = false;
+  try {
+    return await session.request(
+      method,
+      params,
+      () => {
+        beforeWrite();
+        written = true;
+      },
+      timeout,
+    );
+  } catch (error) {
+    if (written && isCodexAccountModelRejection(error)) onRefusal?.(method);
+    throw error;
+  }
 }

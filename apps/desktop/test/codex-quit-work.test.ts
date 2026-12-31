@@ -222,7 +222,7 @@ async function fixture({
   let offerEffort = true;
   let offerTier = true;
   let accountRead: ((timeoutMs: number | undefined) => unknown) | undefined;
-  let queueRejection: { method: string; message: string } | undefined;
+  let queueRejection: { method: string; message: string; after?: string } | undefined;
   let owner: OfflineServer | undefined;
   const sandbox = {
     type: "workspaceWrite",
@@ -372,7 +372,10 @@ async function fixture({
       dispatch?.();
       requests.push({ method, params });
       observeNativeRequest?.(method, params);
-      if (queueRejection?.method === method)
+      if (
+        queueRejection?.method === method &&
+        (!queueRejection.after || requests.at(-2)?.method === queueRejection.after)
+      )
         throw new CodexAppServerError({ code: 400, message: queueRejection.message });
       switch (method) {
         case "config/read":
@@ -710,8 +713,8 @@ async function fixture({
     setAccountRead: (read: typeof accountRead) => {
       accountRead = read;
     },
-    rejectQueueMethod: (method: string, message: string) => {
-      queueRejection = { method, message };
+    rejectQueueMethod: (method: string, message: string, after?: string) => {
+      queueRejection = { method, message, after };
     },
     replaceAccountFile: () => writeFileSync(join(codexHome, "auth.json"), "synthetic credentials"),
     breakCredentialStat: () => symlinkSync("auth.json", join(codexHome, "auth.json"), "file"),
@@ -2737,6 +2740,64 @@ describe("Codex quit continuation through the backend runtime", () => {
       { method: "thread/queue/delete", params: { threadId, queuedSubmissionId: "queued-3" } },
     ]);
   });
+
+  it.each([
+    ["thread/queue/list", "thread/queue/add", false],
+    ["thread/queue/reorder", undefined, false],
+    ["thread/queue/add", undefined, true],
+    ["thread/queue/start", undefined, true],
+  ] as const)(
+    "anchors a synchronous continuation denial to the actual RPC step (%s)",
+    async (method, after, restricted) => {
+      const f = await fixture({ account: "account-a", routing: "routing-a" });
+      await f.enqueueNativeBeforeUpgrade("Queued before upgrade");
+      const original = structuredClone(f.queued);
+      const recovery = await f.interruptWithinHost();
+      const first = f.requests.length;
+      f.rejectQueueMethod(method, "model_not_in_accessible_catalog", after);
+
+      await expect(recovery.resume()).resolves.toBe("unknown");
+      const requests = f.requests.slice(first);
+      const writes = nativeWrites(requests).map(({ method }) => method);
+      expect(writes).toEqual([
+        "thread/resume",
+        "thread/queue/add",
+        ...(method === "thread/queue/reorder" || method === "thread/queue/start"
+          ? ["thread/queue/reorder"]
+          : []),
+        ...(method === "thread/queue/start" ? ["thread/queue/start"] : []),
+      ]);
+      if (after) {
+        expect(requests[requests.findIndex(({ method }) => method === after) + 1]).toMatchObject({
+          method,
+        });
+      }
+      expect(f.queued.filter((item) => item.clientUserMessageId !== recovery.id)).toEqual(original);
+      expect(f.queued.filter((item) => item.clientUserMessageId === recovery.id)).toHaveLength(
+        method === "thread/queue/add" ? 0 : 1,
+      );
+      expect(readControlReceipt(f.data, { requestId: recovery.id, deviceId })).toMatchObject({
+        status: "unknown",
+      });
+
+      const options = await f.before.session({
+        operation: "provider-options",
+        agent: "codex",
+        workspaceId: "workspace",
+      });
+      expect(options).toMatchObject({
+        models: [
+          expect.objectContaining({
+            id: model,
+            availability: restricted
+              ? { available: false, reason: "account-restricted" }
+              : { available: true, verification: "on-use" },
+          }),
+        ],
+      });
+      expect(f.nativeRuns).toEqual(["Original task"]);
+    },
+  );
 
   it.each([
     ["lost native reply", undefined, undefined],

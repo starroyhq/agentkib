@@ -59,7 +59,7 @@ import { within } from "../../files";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
 import { codexObservedTurnOutcome, codexTurnMeta, isCodexTurnEndEvent } from "./codex-turn-end";
 import { codexActivityEvidence } from "./activity-evidence";
-import { CODEX_TURN_START_REJECTED } from "./codex-turn-error";
+import { codexTurnStartRefusal } from "./codex-turn-error";
 import { CodexControlError, codexControlReason, codexControlRefusal } from "./control-reasons";
 import {
   CodexNativeAttachment,
@@ -302,7 +302,7 @@ import {
 } from "./codex-managed-models";
 import {
   CodexAccountModelCatalog,
-  isCodexAccountModelRejection,
+  requestCodexModelWrite,
   type CodexRestartTransfer,
 } from "./codex-account-model-access";
 import { CodexModelTurns, observeCodexTurnAuthorization } from "./codex-model-turn-observation";
@@ -335,7 +335,6 @@ import {
   rejectRetiringRelease,
   releaseInactiveManagedSession,
 } from "./managed-release";
-import { sanitizeSessionText } from "../../session-handoff";
 
 const codexFollowerTextLimit = sessionRouteMessageLimit("codex-follower")!;
 
@@ -912,7 +911,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       nativeSettings,
       observeNativeSettings: () => runner.nativeModelSettings.current(),
       ...runner.modelTurns.hostCallbacks(modelDispatch),
-      onModelRejection: () => this.#blockCodexModel(id, permit.block),
+      onModelRejection: (step) => this.#blockCodexModel(id, () => permit.reject(step)),
       onTurn: (turn) => {
         const activity = runner.bridge.acceptStartedTurn(turn);
         this.#hostQueue.serial.observeTaskStart(id, request.requestId, (origin, itemId) =>
@@ -4803,6 +4802,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       } else {
         const noteModelDispatch = () => dispatchRunner.modelTurns.start(modelDispatch);
         let native: ReturnType<CodexNativeModelSettings["current"]> | undefined;
+        let accountRestricted = false;
+        const onModelRejection = (step: string) => {
+          accountRestricted = true;
+          this.#blockCodexModel(record.id, () => modelPermit?.reject(step) ?? false);
+        };
         try {
           const session = runner.session;
           const verify = (startupProbe?: CodexAccountStartupProbe) =>
@@ -4879,9 +4883,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   () => {
                     quitQueueWritten = true;
                   },
+                  onModelRejection,
                   !!quitResume.modelSource,
                 )
-              : await runner.session.request(
+              : await requestCodexModelWrite(
+                  session,
                   method,
                   params,
                   () => {
@@ -4893,16 +4899,16 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                         exclusive,
                       );
                   },
+                  modelPermit && onModelRejection,
                   workerRestart ? 4_000 : undefined,
                 );
         } catch (error) {
-          const accountRestricted = isCodexAccountModelRejection(error);
-          if (accountRestricted && modelPermit) this.#blockCodexModel(record.id, modelPermit.block);
           runner.modelTurns.discard(modelDispatch);
           if (
             !accountRestricted &&
             (error instanceof CodexQuitQueueManual ||
-              (error instanceof CodexAppServerError &&
+              (!quitQueueWritten &&
+                error instanceof CodexAppServerError &&
                 (error.code === -32600 || error.code === -32601 || error.code === -32602)))
           )
             runner.state.settleTurnDispatch(request.requestId);
@@ -4933,24 +4939,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             runner.state.settleTurnDispatch(request.requestId);
             return refuse(REMOTE_ERROR_CODES.accountRestricted);
           }
-          const reason = CODEX_TURN_START_REJECTED;
-          const nativeError = sanitizeSessionText(error.message, { value: 0 })
-            .trim()
-            .slice(0, 4096);
-          const result = {
-            accepted: false,
-            completed: false,
-            controlOutcome: "not-dispatched",
-            reason,
-            nativeError,
-            // The Project Agent's send tool reports the existing error string.
-            error: nativeError ? `${reason}: ${nativeError}` : reason,
-            sessionId: request.sessionId,
-            requestId: request.requestId,
-            runtimeBootId: this.host.runtimeBootId,
-          };
+          const result = codexTurnStartRefusal(request, this.host.runtimeBootId, error.message);
           finishManagedCommand(this.host.dataDir, request.requestId, result);
-          runner.state.noteTurnStartRejection(nativeError);
+          runner.state.noteTurnStartRejection(result.nativeError);
           const failed = runner.state.snapshot(this.host.runtimeBootId, true);
           this.host.publishConversationEvent?.(request.sessionId, "state", failed, failed);
           return result;
@@ -6348,15 +6339,21 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         dispatch?.();
       };
       const [readRevision, history] = captureCodexHistory(runner);
-      const responseValue = await session
-        .request(method, params, beforeDispatch)
-        .catch((error: unknown) => {
-          const denied = isCodexAccountModelRejection(error);
-          attachment?.rejected(error, denied);
-          if (!denied) throw error;
-          modelPermit.block();
-          throw new Error(REMOTE_ERROR_CODES.accountRestricted);
-        });
+      let denied = false;
+      const responseValue = await requestCodexModelWrite(
+        session,
+        method,
+        params,
+        beforeDispatch,
+        (step) => {
+          denied = true;
+          modelPermit.reject(step);
+        },
+      ).catch((error: unknown) => {
+        attachment?.rejected(error, denied);
+        if (denied) throw new Error(REMOTE_ERROR_CODES.accountRestricted);
+        throw error;
+      });
       if (startingRunner) startingRunner.written = Boolean(fork || nativeId);
       const {
         response,

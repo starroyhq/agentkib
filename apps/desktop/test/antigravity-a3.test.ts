@@ -1483,6 +1483,25 @@ describe("Antigravity Worker assignment", () => {
       const sent = await run.invoke("worker_send", { ...worker, text: "incomplete identity" });
       expect(sent).toMatchObject({ accepted: false, requestId: expect.any(String) });
       expect(claim).toHaveBeenCalledTimes(1);
+      const database = openManagedLedger(f.root)!;
+      try {
+        const command = database
+          .prepare(
+            "SELECT result,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(sent.requestId) as {
+          result: string | null;
+          preservation_state: string;
+          settlement_state: string;
+        };
+        expect(command).toMatchObject({
+          result: null,
+          preservation_state: "not-applicable",
+          settlement_state: "pending",
+        });
+      } finally {
+        database.close();
+      }
       expect(
         await run.invoke("worker_read", { ...worker, requestId: sent.requestId }),
       ).toMatchObject({

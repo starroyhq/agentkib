@@ -8,6 +8,16 @@ import { isProvenAgySendCompletion } from "../managed/submitted-intent-replay";
 
 export type WorkerUnknownState = "unknown-unproven" | "unknown-fenced";
 
+/** The assignment identity required before an unknown result may be preserved. */
+export type WorkerUnknownScope = Readonly<{
+  leadId: string;
+  laneId: string;
+  workerId: string;
+  workspaceId: string;
+  deviceId: string;
+  runtimeBootId: string;
+}>;
+
 type JsonRecord = Record<string, unknown>;
 
 function record(value: string | null): JsonRecord {
@@ -30,7 +40,12 @@ function workerUnknownSince(current: JsonRecord, now: number): number {
   return timestamp(current.unknownSince, now);
 }
 
-function unknownResult(current: JsonRecord, reason: string | undefined, now: number): JsonRecord {
+function unknownResult(
+  current: JsonRecord,
+  reason: string | undefined,
+  now: number,
+  scope?: WorkerUnknownScope,
+): JsonRecord {
   return {
     ...current,
     accepted: false,
@@ -40,7 +55,60 @@ function unknownResult(current: JsonRecord, reason: string | undefined, now: num
     reason: reason || "control-outcome-unconfirmed",
     unknownSince: workerUnknownSince(current, now),
     workerUnknownPreserved: true,
+    ...(scope && { workerUnknownScope: { ...scope } }),
   };
+}
+
+function validScope(scope: WorkerUnknownScope | undefined): scope is WorkerUnknownScope {
+  return (
+    scope !== undefined &&
+    [scope.leadId, scope.laneId, scope.workerId, scope.workspaceId, scope.deviceId].every(
+      (value) => typeof value === "string" && value.length > 0,
+    ) &&
+    scope.runtimeBootId.length > 0
+  );
+}
+
+function dispatchMatchesScope(
+  database: DatabaseSync,
+  requestId: string,
+  scope: WorkerUnknownScope,
+): boolean {
+  const table = database
+    .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
+    .get();
+  if (!table) return false;
+  const columns = database.prepare("PRAGMA table_info(worker_dispatches)").all() as Array<{
+    name?: unknown;
+  }>;
+  if (!columns.some(({ name }) => name === "lane_id")) return false;
+  const row = database
+    .prepare(
+      "SELECT lead_id,lane_id,worker_id,workspace_id,device_id FROM worker_dispatches WHERE request_id=?",
+    )
+    .get(requestId) as
+    | {
+        lead_id?: unknown;
+        lane_id?: unknown;
+        worker_id?: unknown;
+        workspace_id?: unknown;
+        device_id?: unknown;
+      }
+    | undefined;
+  if (
+    !(
+      row?.lead_id === scope.leadId &&
+      row.lane_id === scope.laneId &&
+      row.worker_id === scope.workerId &&
+      row.workspace_id === scope.workspaceId &&
+      row.device_id === scope.deviceId
+    )
+  )
+    return false;
+  const command = database
+    .prepare("SELECT evidence FROM managed_commands WHERE request_id=?")
+    .get(requestId) as { evidence?: string | null } | undefined;
+  return record(command?.evidence ?? null).runtimeBootId === scope.runtimeBootId;
 }
 
 function isSettledTerminal(
@@ -135,7 +203,9 @@ export function preserveWorkerUnknown(
   requestId: string,
   reason?: string,
   now = Date.now(),
+  scope?: WorkerUnknownScope,
 ): { unknownSince: number } | undefined {
+  if (scope !== undefined && !validScope(scope)) return;
   const database = openManagedLedger(dataDir, false, 0);
   if (!database) return;
   try {
@@ -147,7 +217,14 @@ export function preserveWorkerUnknown(
       database.exec("COMMIT");
       return;
     }
-    const next = unknownResult(record(row.result), reason, now);
+    // A production worker_send must prove the durable assignment before its
+    // unknown result can be written back. Request-only writes could preserve a
+    // result from a different lane after reassignment.
+    if (scope && !dispatchMatchesScope(database, requestId, scope)) {
+      database.exec("COMMIT");
+      return;
+    }
+    const next = unknownResult(record(row.result), reason, now, scope);
     database
       .prepare(
         "UPDATE managed_commands SET phase=CASE WHEN phase='dispatched' THEN 'resolved' ELSE phase END, ledger_row_state='resolved', preservation_state='unknown-unproven', settlement_state='withheld', result=? WHERE request_id=?",
@@ -168,26 +245,43 @@ export function hasUnknownWorkerDispatch(
   dataDir: string,
   leadId: string,
   workerId: string,
+  laneId?: string,
 ): boolean {
   return (
     withManagedLedgerReader(
       dataDir,
-      (database) =>
-        database
-          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
-          .get() !== undefined &&
-        database
-          .prepare(
-            "SELECT 1 FROM worker_dispatches WHERE lead_id=? AND worker_id=? AND status='unknown' LIMIT 1",
-          )
-          .get(leadId, workerId) !== undefined,
+      (database) => {
+        if (
+          database
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
+            .get() === undefined
+        )
+          return false;
+        const columns = database.prepare("PRAGMA table_info(worker_dispatches)").all() as Array<{
+          name?: unknown;
+        }>;
+        if (laneId && !columns.some(({ name }) => name === "lane_id")) return false;
+        const lane = laneId ? " AND lane_id=?" : "";
+        const args = laneId ? [leadId, workerId, laneId] : [leadId, workerId];
+        return (
+          database
+            .prepare(
+              `SELECT 1 FROM worker_dispatches WHERE lead_id=? AND worker_id=?${lane} AND status='unknown' LIMIT 1`,
+            )
+            .get(...args) !== undefined
+        );
+      },
       "no-wait",
     ) ?? false
   );
 }
 
 /** Unknown worker debt remains visible even after another writer resolves the command phase. */
-export function hasUnknownWorkerCommand(dataDir: string, sessionId: string): boolean {
+export function hasUnknownWorkerCommand(
+  dataDir: string,
+  sessionId: string,
+  laneId?: string,
+): boolean {
   return (
     withManagedLedgerReader(
       dataDir,
@@ -196,24 +290,69 @@ export function hasUnknownWorkerCommand(dataDir: string, sessionId: string): boo
           .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_commands'")
           .get();
         if (commandTable) {
-          const command = database
+          const commands = database
             .prepare(
-              "SELECT 1 FROM managed_commands WHERE session_id=? AND json_valid(result) AND json_extract(result,'$.workerUnknownPreserved')=1 LIMIT 1",
+              "SELECT result FROM managed_commands WHERE session_id=? AND json_valid(result) AND json_extract(result,'$.workerUnknownPreserved')=1",
             )
-            .get(sessionId);
-          if (command) return true;
+            .all(sessionId) as Array<{ result?: string | null }>;
+          for (const command of commands) {
+            if (!laneId) return true;
+            const scope = record(command.result ?? null).workerUnknownScope;
+            if (!scope || typeof scope !== "object" || Array.isArray(scope)) return true;
+            if ((scope as JsonRecord).laneId === laneId) return true;
+          }
         }
         const dispatchTable = database
           .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_dispatches'")
           .get();
-        return (
-          !!dispatchTable &&
-          database
-            .prepare(
-              "SELECT 1 FROM worker_dispatches WHERE worker_id=? AND status='unknown' LIMIT 1",
-            )
-            .get(sessionId) !== undefined
-        );
+        if (!dispatchTable) return false;
+        const columns = database.prepare("PRAGMA table_info(worker_dispatches)").all() as Array<{
+          name?: unknown;
+        }>;
+        if (!columns.some(({ name }) => name === "lane_id")) return true;
+        const rows = database
+          .prepare("SELECT lane_id FROM worker_dispatches WHERE worker_id=? AND status='unknown'")
+          .all(sessionId) as Array<{ lane_id?: unknown }>;
+        return rows.some(({ lane_id }) => !lane_id || !laneId || lane_id === laneId);
+      },
+      "no-wait",
+    ) ?? false
+  );
+}
+
+/** Pending send/steer fences are scoped to the durable Worker lane. */
+export function hasPendingWorkerCommandForLane(
+  dataDir: string,
+  sessionId: string,
+  laneId: string,
+): boolean {
+  return (
+    withManagedLedgerReader(
+      dataDir,
+      (database) => {
+        const rows = database
+          .prepare(
+            "SELECT request_id,evidence FROM managed_commands WHERE session_id=? AND phase IN ('prepared','dispatched')",
+          )
+          .all(sessionId) as Array<{ request_id?: unknown; evidence?: string | null }>;
+        const dispatchTable = database
+          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_dispatches'")
+          .get();
+        for (const row of rows) {
+          const evidence = record(row.evidence ?? null);
+          if (!row.evidence || !["send", "steer"].includes(String(evidence.operation))) return true;
+          if (!dispatchTable || typeof row.request_id !== "string") return true;
+          const dispatch = database
+            .prepare("SELECT lane_id,worker_id FROM worker_dispatches WHERE request_id=?")
+            .get(row.request_id) as { lane_id?: unknown; worker_id?: unknown } | undefined;
+          if (
+            dispatch?.worker_id !== sessionId ||
+            typeof dispatch.lane_id !== "string" ||
+            dispatch.lane_id === laneId
+          )
+            return true;
+        }
+        return false;
       },
       "no-wait",
     ) ?? false

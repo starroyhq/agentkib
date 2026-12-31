@@ -2512,7 +2512,7 @@ export class OrchestrationService {
       : [];
     const current = revalidate();
     const assigned = current.lanes.find(({ id }) => id === lane.id)!;
-    if (review && this.#dispatches.hasUnknown(lead.sessionId, assigned.sessionId))
+    if (review && this.#dispatches.hasUnknown(lead.sessionId, assigned.sessionId, assigned.id))
       return refuse(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed, {
         outcome: "unknown",
         reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
@@ -2591,6 +2591,15 @@ export class OrchestrationService {
         this.registry.dataDir,
         request.requestId,
         result.reason,
+        Date.now(),
+        {
+          leadId: lead.sessionId,
+          laneId: assigned.id,
+          workerId: assigned.sessionId,
+          workspaceId: assigned.workspaceId,
+          deviceId: lead.deviceId,
+          runtimeBootId: typeof live.runtimeBootId === "string" ? live.runtimeBootId : "",
+        },
       );
       result = {
         ...result,

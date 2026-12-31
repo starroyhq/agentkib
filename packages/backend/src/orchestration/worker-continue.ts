@@ -5,12 +5,14 @@ import {
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
 import { readControlReceipt } from "../control-receipt";
-import { readPendingManagedCommands } from "../managed-ledger";
 import { preserveWorkerOutcome, workerControl } from "../orchestration-tool-results";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "../orchestration-service";
 import { isObject, workerHostQueue, workerStatus } from "../orchestration-worker-state";
-import { hasUnknownWorkerCommand } from "./worker-unknown-preservation";
+import {
+  hasPendingWorkerCommandForLane,
+  hasUnknownWorkerCommand,
+} from "./worker-unknown-preservation";
 
 import type { WorkerEvidenceEvent } from "./worker-role-delivery";
 
@@ -67,9 +69,7 @@ export async function workerContinuation(
     !Number.isSafeInteger(live.revision) ||
     live.reconciliation != null ||
     workerHostQueue(live)?.requiresResume ||
-    readPendingManagedCommands(registry.dataDir, lane.sessionId).some(
-      ({ evidence }) => !evidence || ["send", "steer"].includes(String(evidence.operation)),
-    )
+    hasPendingWorkerCommandForLane(registry.dataDir, lane.sessionId, lane.id)
   )
     return null;
   const start = lane.latestTaskStart;
@@ -195,7 +195,7 @@ export async function dispatchContinuation(
     !workspaceMatches(lane, live)
   )
     return unavailable;
-  if (hasUnknownWorkerCommand(registry.dataDir, worker)) return unknown;
+  if (hasUnknownWorkerCommand(registry.dataDir, worker, lane.id)) return unknown;
   const request = {
     operation: "send",
     sessionId: worker,

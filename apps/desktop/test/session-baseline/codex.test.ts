@@ -65,6 +65,8 @@ class OfflineAppServer extends EventEmitter {
     switch (method) {
       case "model/list":
         return { data: [model("offline-default", true), model("offline-alternate", false)] };
+      case "account/read":
+        return { account: { type: "apiKey" } };
       case "collaborationMode/list":
         return { data: [], nextCursor: null };
       case "thread/queue/list":

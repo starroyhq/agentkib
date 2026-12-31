@@ -64,6 +64,7 @@ input.on('line', (line) => {
   let result;
   switch (request.method) {
     case 'initialize': result = {}; break;
+    case 'account/read': result = { account: { type: 'apiKey' } }; break;
     case 'model/list': result = { data: [{ model: 'offline-model', isDefault: true, supportedReasoningEfforts: [] }] }; break;
     case 'thread/start':
     case 'thread/resume': result = { thread: thread(), cwd, model: 'offline-model', reasoningEffort: null, serviceTier: null,

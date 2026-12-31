@@ -1400,7 +1400,9 @@ export function SessionComposerControls({
       {notice === "notDispatched" &&
         (preparesSettings
           ? nativeModels?.rejectsModel(noticeReason)
-          : noticeReason === "unsupported-model" || noticeReason === "unsupported-effort") && (
+          : noticeReason === "unsupported-model" ||
+            noticeReason === "account-restricted" ||
+            noticeReason === "unsupported-effort") && (
           <div role="status" className="space-y-1 px-1 text-xs leading-5 text-muted-foreground">
             <p>{reason(noticeReason)}</p>
             <Button

@@ -4824,7 +4824,20 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                   workerRestart ? 4_000 : undefined,
                 );
         } catch (error) {
-          if (isCodexAccountModelRejection(error)) throw new Error("unsupported-model");
+          if (isCodexAccountModelRejection(error)) {
+            const reason = "account-restricted" as const;
+            const result = {
+              accepted: false,
+              completed: false,
+              controlOutcome: "not-dispatched" as const,
+              reason,
+              sessionId: request.sessionId,
+              requestId: request.requestId,
+              runtimeBootId: this.host.runtimeBootId,
+            };
+            finishManagedCommand(this.host.dataDir, request.requestId, result);
+            return result;
+          }
           if (
             error instanceof CodexQuitQueueManual ||
             (error instanceof CodexAppServerError &&

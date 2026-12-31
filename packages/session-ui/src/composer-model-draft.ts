@@ -406,7 +406,7 @@ function useComposerModelDraft(scope: DraftScope, actions: DraftActions) {
           publish(visit, {
             draft: visit.draft,
             refusedField: refused
-              ? reason === "unsupported-model"
+              ? reason === "unsupported-model" || reason === "account-restricted"
                 ? "model"
                 : reason === "unsupported-effort"
                   ? "effort"

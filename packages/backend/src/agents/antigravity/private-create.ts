@@ -19,14 +19,10 @@ import {
 } from "./session-lease";
 import type { AntigravitySessionHost } from "./session-host";
 import { readOriginBinding } from "./continuation-eligibility";
+import { assertNewPrivateCreateIdentity } from "./private-create-ledger";
 
 export function privateCreateConfigured(environment: NodeJS.ProcessEnv) {
   return environment.AGENTKIB_ANTIGRAVITY_PRIVATE_ROOT !== undefined;
-}
-
-// Compatibility: Private create admission applies only to origin-backed default bindings.
-export function isPrivateCreateBinding(binding?: ManagedBinding) {
-  return binding?.storageScope === "provider-default" && !!binding.originRequestId;
 }
 
 function inside(root: string, child: string) {
@@ -158,6 +154,17 @@ export async function preparePrivateCreate(host: AntigravitySessionHost, workspa
         ownershipMode: "agentkib-managed",
         originRequestId: request.requestId,
       };
+      if (
+        !withManagedLedgerReader(
+          host.dataDir,
+          (database) => {
+            assertNewPrivateCreateIdentity(database, identity);
+            return true;
+          },
+          "no-wait",
+        )
+      )
+        throw new AcpUndispatchedError("session-unavailable");
       return {
         identity,
         version,
@@ -198,20 +205,4 @@ export function verifyPrivateCreateOrigin(
     origin.cliDatabaseIdentity !== version.cliDatabaseIdentity
   )
     throw new AcpUndispatchedError("session-unavailable");
-}
-
-/** A first prompt may reach the native library before the binding commits. */
-export function assertNoUnboundPrivateCreate(dataDir: string, sessionId: string) {
-  const found = withManagedLedgerReader(dataDir, (database) =>
-    database
-      .prepare(`
-      SELECT 1 FROM managed_commands
-      WHERE json_valid(evidence)
-        AND json_extract(evidence,'$.agyPrivateCreate')=1
-        AND json_extract(evidence,'$.agyCreateSessionId')=?
-      LIMIT 1
-    `)
-      .get(sessionId),
-  );
-  if (found) throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }

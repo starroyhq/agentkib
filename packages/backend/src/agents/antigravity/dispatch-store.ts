@@ -11,11 +11,12 @@ import {
   type AntigravityTrajectoryVersion,
 } from "./antigravity-local-store";
 import { observeAntigravityPromptSource } from "./control-command";
-import { isPrivateCreateBinding } from "./private-create";
+import { needsPrivateCreateProof } from "./private-create-ledger";
 import type { AntigravityRunnerRecord } from "./session-target";
 
 export class AntigravityDispatchStore {
   constructor(
+    private readonly dataDir: string,
     private readonly local: AntigravityLocalStore,
     private readonly shared: (binding?: ManagedBinding) => AntigravityLocalStore | undefined,
     private readonly checkWritable: (
@@ -46,11 +47,13 @@ export class AntigravityDispatchStore {
       );
     };
     let version;
+    let needsOrigin;
     try {
+      needsOrigin = binding && needsPrivateCreateProof(this.dataDir, binding);
       version = (this.shared(binding) ?? this.local).trajectoryVersion(
         nativeId,
         true,
-        requireUniqueCli || isPrivateCreateBinding(binding),
+        requireUniqueCli || needsOrigin,
       );
     } catch (error) {
       throw unavailable(error);
@@ -68,7 +71,13 @@ export class AntigravityDispatchStore {
       throw new AcpUndispatchedError("session-read-only");
     }
     if (version.cli === null && !creating) throw unavailable();
-    if (binding && isPrivateCreateBinding(binding)) this.verifyOrigin(binding, version);
+    if (binding && needsOrigin) {
+      try {
+        this.verifyOrigin(binding, version);
+      } catch (error) {
+        throw unavailable(error);
+      }
+    }
     return version;
   }
 
@@ -130,8 +139,8 @@ export class AntigravityDispatchStore {
     binding: ManagedBinding | undefined,
     baseline: AntigravityTrajectoryVersion,
   ): boolean {
-    if (binding && !isPrivateCreateBinding(binding)) return true;
     try {
+      if (binding && !needsPrivateCreateProof(this.dataDir, binding)) return true;
       this.verifyAttachmentSource(nativeId, binding, baseline, "attached");
       return true;
     } catch (error) {

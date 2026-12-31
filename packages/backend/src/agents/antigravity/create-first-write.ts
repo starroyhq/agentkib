@@ -12,6 +12,8 @@ import {
   type ManagedBinding,
   type ManagedBindingIdentity,
 } from "../../sessions/managed-bindings";
+import { readOriginBindingFrom } from "./continuation-eligibility";
+import { assertNewPrivateCreateIdentity } from "./private-create-ledger";
 import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import { AcpUndispatchedError } from "./antigravity-acp";
 import { isRecord } from "./antigravity-frame-value";
@@ -157,14 +159,14 @@ export function claimAntigravityCreate(
         database.close();
       }
     },
-    dispatch(record: AntigravityRunnerRecord, privateSessionId?: string) {
+    dispatch(record: AntigravityRunnerRecord, privateIdentity?: ManagedBindingIdentity) {
       // The first-write transaction adds the association used to reconcile this prompt.
       const dispatchedEvidence = dispatchAntigravityFirstWrite(
         host.dataDir,
         workspaceId,
         key,
         record,
-        privateSessionId,
+        privateIdentity,
       );
       dispatchedKey = { ...key, evidence: dispatchedEvidence };
     },
@@ -263,7 +265,7 @@ function dispatchAntigravityFirstWrite(
   workspaceId: string,
   key: CreateClaimKey,
   record: AntigravityRunnerRecord,
-  privateSessionId?: string,
+  privateIdentity?: ManagedBindingIdentity,
 ): string {
   const { binding, nativeId, runner } = record;
   const shared = binding?.storageScope === "shared-slot";
@@ -283,10 +285,17 @@ function dispatchAntigravityFirstWrite(
   try {
     database = openManagedLedger(dataDir, false, shared ? 0 : undefined);
     if (!database) throw refuse();
+    if (privateIdentity) {
+      beginManagedLedgerWrite(database);
+      assertNewPrivateCreateIdentity(database, privateIdentity);
+    }
     const cliDatabaseIdentity = record.idleCliVersion.cliDatabaseIdentity;
     let association = JSON.stringify({
       nativeId,
-      ...(privateSessionId && { agyCreateSessionId: privateSessionId, agyPrivateCreate: true }),
+      ...(privateIdentity && {
+        agyCreateSessionId: privateIdentity.sessionId,
+        agyPrivateCreate: true,
+      }),
       ...(cliDatabaseIdentity ? { cliDatabaseIdentity } : {}),
     });
     if (shared && lease) {
@@ -486,7 +495,7 @@ function settleAntigravityCreate(
           cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity
         )
           throw new Error("create-origin-incomplete");
-        database
+        const origin = database
           .prepare(`INSERT INTO managed_session_origins(session_id,create_request_id,native_id,device_id,workspace_id,runtime_boot_id,cli_database_identity,request_fingerprint,claim_id,created_at,origin_state)
           VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
           .run(
@@ -502,10 +511,29 @@ function settleAntigravityCreate(
             Date.now(),
             "accepted-completed",
           );
+        if (privateSettlement && origin.changes !== 1) throw new Error("create-origin-incomplete");
       }
       if (privateSettlement) {
         privateSettlement.verify();
         const binding = registerManagedCreateBinding(database, privateSettlement.identity);
+        const stored = readManagedBindingFrom(database, privateSettlement.identity);
+        const origin = readOriginBindingFrom(
+          database,
+          privateSettlement.identity.sessionId,
+          "private-create",
+        );
+        if (
+          stored.status !== "active" ||
+          !sameManagedBinding(stored.binding, binding) ||
+          !origin ||
+          origin.claimFailureFields.length ||
+          origin.createRequestId !== key.requestId ||
+          origin.nativeId !== binding.nativeId ||
+          origin.workspaceId !== binding.workspaceId ||
+          origin.runtimeBootId !== expectedRuntimeBootId ||
+          origin.cliDatabaseIdentity !== record?.idleCliVersion.cliDatabaseIdentity
+        )
+          throw new Error("create-binding-unverified");
         privateSettlement.verify();
         database.exec("COMMIT");
         privateSettlement.publish(binding);

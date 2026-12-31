@@ -309,13 +309,14 @@ function registerBindingFrom(
     return { status: "conflict" };
 
   const binding = { ...identity, originRequestId: identity.originRequestId ?? null, createdAt };
-  database
+  const { changes } = database
     .prepare(`INSERT INTO managed_bindings (
     session_id, provider, native_id, slot_id, verified_cwd, workspace_id, workspace_root, host_id,
     storage_scope, ownership_mode, created_at, retired_at, origin_request_id)
     VALUES ($sessionId,$provider,$nativeId,$slotId,$verifiedCwd,$workspaceId,$workspaceRoot,$hostId,
       $storageScope,$ownershipMode,$createdAt,NULL,$originRequestId)`)
     .run(binding);
+  if (changes !== 1) return { status: "conflict" };
   return { status: "created", binding: { ...binding, retiredAt: null } };
 }
 

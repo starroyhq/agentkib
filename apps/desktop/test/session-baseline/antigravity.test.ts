@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
+import { renameSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -66,6 +67,7 @@ function fakeAcp(nativeMode = "default") {
   let notify: (frame: Omit<Frame, "jsonrpc">) => void;
   let createNativeSession: (() => string) | undefined;
   let onPrompt: (() => void) | undefined;
+  const terminals = new Map<string, () => void>();
   let promptCapabilities: Record<string, boolean> | undefined;
   const frames: Frame[] = [];
   const config: Record<string, string> = {
@@ -128,10 +130,30 @@ function fakeAcp(nativeMode = "default") {
           answer({ id: frame.id, result: { configOptions: configOptions() } });
         }
       });
-      return new AntigravityAcp(fromAgent, toAgent, options);
+      const client = new AntigravityAcp(fromAgent, toAgent, options);
+      const nextEvent = client.nextEvent.bind(client);
+      let consumed: string | undefined;
+      client.nextEvent = async (timeout) => {
+        if (consumed) {
+          terminals.get(consumed)?.();
+          terminals.delete(consumed);
+          consumed = undefined;
+        }
+        const event = await nextEvent(timeout);
+        if (event?.type === "response" && event.method === "session/prompt")
+          consumed = String(event.id);
+        return event;
+      };
+      return client;
     });
   return {
     frames,
+    finish: (frame: Frame) => {
+      const completed = Promise.withResolvers<void>();
+      terminals.set(String(frame.id), completed.resolve);
+      notify({ id: frame.id, result: { stopReason: "end_turn" } });
+      return completed.promise;
+    },
     notify: (frame: Omit<Frame, "jsonrpc">) => notify(frame),
     setPromptCapabilities: (value: Record<string, boolean> | undefined) => {
       promptCapabilities = value;
@@ -285,7 +307,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         "CREATE TABLE IF NOT EXISTS conversation_summaries(conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)",
       );
       summaries
-        .prepare("INSERT INTO conversation_summaries VALUES(?,?)")
+        .prepare("INSERT OR REPLACE INTO conversation_summaries VALUES(?,?)")
         .run(id, JSON.stringify([pathToFileURL(cwd).href]));
     } finally {
       summaries.close();
@@ -410,10 +432,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         status: 200,
         body: { status: "running", turnId: String(prompt?.id) },
       });
-      acp.notify({ id: prompt?.id, result: { stopReason: "end_turn" } });
-      await vi.waitFor(async () =>
-        expect(await live(newSessionId)).toMatchObject({ status: 200, body: { status: "idle" } }),
-      );
+      await finishPrivateCreate(newSessionId, prompt!);
       const lead = privateLead();
       expect(await lead("lead-assignment-options", { candidateIds: [newSessionId] })).toMatchObject(
         { candidates: [{ sessionId: newSessionId, reason: null }] },
@@ -503,7 +522,15 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   it
     .skipIf(process.platform === "win32")
-    .each(["binding INSERT failure", "binding COMMIT failure", "replaced native store"])(
+    .each([
+      "binding INSERT failure",
+      "binding COMMIT failure",
+      "replaced native store",
+      "origin INSERT ignored",
+      "binding INSERT ignored",
+      "library replaced at commit",
+      "binding changed by trigger",
+    ])(
     "withholds a private create after the prompt when settlement encounters %s",
     async (defect) => {
       await openPrivateBackend();
@@ -512,10 +539,19 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       acp.onCreate(() => newPrivateNativeSession(id));
       let faultArmed = false;
       acp.onPrompt(() => {
-        if (defect !== "replaced native store") {
+        if (defect !== "replaced native store" && defect !== "library replaced at commit") {
           const db = privateLedger(false);
           try {
-            if (defect === "binding INSERT failure") {
+            if (defect === "origin INSERT ignored" || defect === "binding INSERT ignored") {
+              const table =
+                defect === "origin INSERT ignored" ? "managed_session_origins" : "managed_bindings";
+              db.exec(`CREATE TRIGGER ignore_private_insert BEFORE INSERT ON ${table}
+                BEGIN SELECT RAISE(IGNORE); END;`);
+            } else if (defect === "binding changed by trigger") {
+              db.exec(`CREATE TRIGGER change_private_binding AFTER INSERT ON managed_bindings
+                BEGIN UPDATE managed_bindings SET origin_request_id=NULL
+                WHERE session_id=NEW.session_id; END;`);
+            } else if (defect === "binding INSERT failure") {
               db.exec(`CREATE TRIGGER fail_private_binding BEFORE INSERT ON managed_bindings
                 BEGIN SELECT RAISE(ABORT, 'private binding fault'); END;`);
             } else {
@@ -555,6 +591,26 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           return null;
         });
       }
+      if (defect === "library replaced at commit") {
+        const prepare = DatabaseSync.prototype.prepare;
+        vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+          function (this: DatabaseSync, sql) {
+            const statement = prepare.call(this, sql);
+            if (!sql.startsWith("INSERT INTO managed_bindings")) return statement;
+            const run = statement.run.bind(statement);
+            vi.spyOn(statement, "run").mockImplementation((...parameters) => {
+              const result = run(...parameters);
+              expect(result.changes).toBe(1);
+              const file = privateTrajectory(id);
+              renameSync(file, file + ".old");
+              new DatabaseSync(file).close();
+              faultArmed = true;
+              return result;
+            });
+            return statement;
+          },
+        );
+      }
       expect(await host.http("/managed/create", request)).toMatchObject({
         status: 502,
         body: { controlOutcome: "unknown" },
@@ -581,67 +637,272 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
+  const privateTrajectory = (id: string) =>
+    join(root, "private", "home", ".gemini", "antigravity-cli", "conversations", id + ".db");
+
+  async function finishPrivateCreate(session: string, frame: Frame) {
+    // The native reader takes its next event only after applying this response.
+    await acp.finish(frame);
+    expect(await live(session)).toMatchObject({
+      body: { status: "idle", completedTurnId: String(frame.id) },
+    });
+  }
+
+  async function createPrivateSession() {
+    const native = randomUUID();
+    const request = privateRequest();
+    acp.onCreate(() => newPrivateNativeSession(native));
+    const created = await host.http("/managed/create", request);
+    expect(created).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+    const session = String(created.body.sessionId);
+    expect(created.body.sessionId).toEqual(expect.any(String));
+    expect(promptFrames()).toHaveLength(1);
+    await finishPrivateCreate(session, promptFrames()[0]!);
+    return { native, session, requestId: request.requestId };
+  }
+
   it
     .skipIf(process.platform === "win32")
-    .each(["missing origin", "replaced database", "previous runtime"])(
-    "does not assign or send from a private binding with %s",
-    async (defect) => {
+    .each([
+      "missing origin",
+      "replaced database",
+      "previous runtime",
+      "null origin request",
+      "null origin request without origin",
+      "unknown result fingerprint",
+      "missing result fingerprint",
+      "unknown result operation",
+      "unknown evidence fingerprint",
+      "missing evidence fingerprint",
+      "unsupported claim version",
+      "mismatched submitted snapshot",
+    ])("does not assign or send from a private binding with %s", async (defect) => {
+    await openPrivateBackend();
+    const { native, session, requestId } = await createPrivateSession();
+    const lead = privateLead();
+    expect(await lead("lead-assignment-options", { candidateIds: [session] })).toMatchObject({
+      candidates: [{ sessionId: session, reason: null }],
+    });
+    if (defect === "replaced database" || defect.startsWith("null origin request")) {
+      const file = privateTrajectory(native);
+      await rename(file, file + ".old");
+      new DatabaseSync(file).close();
+    }
+    const edits: Record<string, [string, string]> = {
+      "missing origin": ["DELETE FROM managed_session_origins WHERE session_id=?", session],
+      "null origin request": [
+        "UPDATE managed_bindings SET origin_request_id=NULL WHERE session_id=?",
+        session,
+      ],
+      "null origin request without origin": [
+        "UPDATE managed_bindings SET origin_request_id=NULL WHERE session_id=?",
+        session,
+      ],
+      "unknown result fingerprint": [
+        "UPDATE managed_commands SET result=json_set(result,'$.fingerprint','wrong') WHERE request_id=?",
+        requestId,
+      ],
+      "missing result fingerprint": [
+        "UPDATE managed_commands SET result=json_remove(result,'$.fingerprint') WHERE request_id=?",
+        requestId,
+      ],
+      "unknown result operation": [
+        "UPDATE managed_commands SET result=json_set(result,'$.operation','send') WHERE request_id=?",
+        requestId,
+      ],
+      "unknown evidence fingerprint": [
+        "UPDATE managed_commands SET evidence=json_set(evidence,'$.fingerprint','wrong') WHERE request_id=?",
+        requestId,
+      ],
+      "missing evidence fingerprint": [
+        "UPDATE managed_commands SET evidence=json_remove(evidence,'$.fingerprint') WHERE request_id=?",
+        requestId,
+      ],
+      "mismatched submitted snapshot": [
+        "UPDATE managed_commands SET submitted_intent_snapshot=json_set(submitted_intent_snapshot,'$.attemptId','wrong') WHERE request_id=?",
+        requestId,
+      ],
+      "unsupported claim version": [
+        "UPDATE managed_commands SET claim_version=0 WHERE request_id=?",
+        requestId,
+      ],
+    };
+    const edit = edits[defect];
+    if (edit) {
+      const db = privateLedger(false);
+      try {
+        if (defect === "mismatched submitted snapshot")
+          db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
+        expect(db.prepare(edit[0]).run(edit[1]).changes).toBe(1);
+        if (defect === "null origin request without origin")
+          expect(
+            db.prepare("DELETE FROM managed_session_origins WHERE session_id=?").run(session)
+              .changes,
+          ).toBe(1);
+      } finally {
+        db.close();
+      }
+    }
+    if (
+      defect.includes("fingerprint") ||
+      defect === "unknown result operation" ||
+      defect === "mismatched submitted snapshot"
+    )
+      expect(await host.http(`/requests/${requestId}`)).toMatchObject({
+        status: 200,
+        body: { status: "unknown", requestId },
+      });
+    if (defect === "previous runtime" || defect.startsWith("null origin request"))
+      await openPrivateBackend(true);
+    await expect(lead("lead-assign-workers", { workers: [session] })).rejects.toMatchObject({
+      data: { reason: "session-unavailable" },
+    });
+    const before = await live(session);
+    expect(before.body.revision).toEqual(expect.any(Number));
+    expect(
+      await host.http("/send", {
+        sessionId: session,
+        bootId: host.bootId,
+        requestId: randomUUID(),
+        expectedRevision: before.body.revision,
+        text: "Must not reach the native writer",
+      }),
+    ).toMatchObject({ status: 409 });
+    expect(promptFrames()).toHaveLength(1);
+    expect(acp.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it.skipIf(process.platform === "win32").each(["active", "retired", "unsettled"])(
+    "rejects a private native ID with a %s ledger identity before its second prompt",
+    async (state) => {
       await openPrivateBackend();
-      const id = randomUUID();
-      acp.onCreate(() => newPrivateNativeSession(id));
-      const created = await host.http("/managed/create", privateRequest());
-      expect(created).toMatchObject({ status: 200 });
-      const newSessionId = created.body.sessionId;
-      const [first] = promptFrames();
-      expect(first).toBeDefined();
-      acp.notify({ id: first!.id, result: { stopReason: "end_turn" } });
-      await vi.waitFor(async () =>
-        expect(await live(newSessionId)).toMatchObject({ body: { status: "idle" } }),
-      );
-      const lead = privateLead();
-      expect(await lead("lead-assignment-options", { candidateIds: [newSessionId] })).toMatchObject(
-        { candidates: [{ sessionId: newSessionId, reason: null }] },
-      );
-      if (defect === "missing origin") {
+      let native: string;
+      if (state === "unsettled") {
+        const request = privateRequest();
+        native = randomUUID();
+        acp.onCreate(() => newPrivateNativeSession(native));
+        acp.onPrompt(() => {
+          const db = privateLedger(false);
+          try {
+            db.exec(`CREATE TRIGGER interrupt_private_origin BEFORE INSERT ON managed_session_origins
+              BEGIN SELECT RAISE(ABORT,'private-origin-fault'); END;`);
+          } finally {
+            db.close();
+          }
+        });
+        expect(await host.http("/managed/create", request)).toMatchObject({
+          status: 502,
+          body: { controlOutcome: "unknown" },
+        });
+        acp.onPrompt(() => {});
         const db = privateLedger(false);
         try {
           expect(
-            db.prepare("DELETE FROM managed_session_origins WHERE session_id=?").run(newSessionId)
-              .changes,
-          ).toBe(1);
+            db
+              .prepare("SELECT phase,result FROM managed_commands WHERE request_id=?")
+              .get(request.requestId),
+          ).toEqual({ phase: "dispatched", result: null });
+          db.exec("DROP TRIGGER interrupt_private_origin");
         } finally {
           db.close();
         }
-      } else if (defect === "previous runtime") {
-        await openPrivateBackend(true);
       } else {
-        const file = join(
-          root,
-          "private",
-          "home",
-          ".gemini",
-          "antigravity-cli",
-          "conversations",
-          id + ".db",
-        );
-        await rename(file, file + ".old");
-        new DatabaseSync(file).close();
+        const created = await createPrivateSession();
+        native = created.native;
+        if (state === "retired") {
+          const ready = await live(created.session);
+          const deleted = await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+            host: {
+              request: {
+                operation: "delete",
+                sessionId: created.session,
+                requestId: randomUUID(),
+                runtimeBootId: ready.body.runtimeBootId,
+                expectedRevision: ready.body.revision,
+                deviceId: host.deviceId,
+                experimentalEnabled: true,
+              },
+            },
+          });
+          expect(deleted).toMatchObject({ accepted: true, deleted: true });
+          const db = privateLedger();
+          try {
+            expect(
+              db
+                .prepare("SELECT retired_at FROM managed_bindings WHERE session_id=?")
+                .get(created.session),
+            ).toEqual({ retired_at: expect.any(Number) });
+          } finally {
+            db.close();
+          }
+        }
       }
-      await expect(lead("lead-assign-workers", { workers: [newSessionId] })).rejects.toMatchObject({
-        data: { reason: "session-unavailable" },
+      await rm(privateTrajectory(native), { force: true });
+      await openPrivateBackend(true);
+      acp.onCreate(() => newPrivateNativeSession(native));
+      const request = privateRequest();
+      expect(await host.http("/managed/create", request)).toMatchObject({
+        status: 409,
+        body: { controlOutcome: "not-dispatched" },
       });
-      const before = await live(newSessionId);
-      expect(
-        await host.http("/send", {
-          sessionId: newSessionId,
-          bootId: host.bootId,
-          requestId: randomUUID(),
-          expectedRevision: before.body.revision,
-          text: "Must not reach the native writer",
-        }),
-      ).toMatchObject({ status: 409 });
       expect(promptFrames()).toHaveLength(1);
-      expect(acp.spawn).toHaveBeenCalledTimes(1);
+      const db = privateLedger();
+      try {
+        expect(
+          db
+            .prepare("SELECT phase,settlement_state FROM managed_commands WHERE request_id=?")
+            .get(request.requestId),
+        ).toEqual({ phase: "resolved", settlement_state: "rejected" });
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "rechecks a private ledger identity in the first-frame dispatch transaction",
+    async () => {
+      await openPrivateBackend();
+      const native = randomUUID();
+      acp.onCreate(() => newPrivateNativeSession(native));
+      const writer = vi.mocked(AntigravityWriter.prototype.refusal);
+      let samplesAfterSessionNew = 0;
+      let conflictingSession: string | undefined;
+      writer.mockImplementation(async () => {
+        if (
+          acp.frames.some(({ method }) => method === "session/new") &&
+          ++samplesAfterSessionNew === 2
+        ) {
+          const dataDir = join(root, "private", "backend");
+          const store = new BackendStore(join(dataDir, "agentkib.db"));
+          try {
+            conflictingSession = store.sessions.id("antigravity", native);
+            expect(
+              registerManagedBinding(dataDir, {
+                provider: "antigravity",
+                sessionId: conflictingSession,
+                nativeId: native,
+                slotId: null,
+                workspaceId: "workspace",
+                workspaceRoot: workspace,
+                verifiedCwd: workspace,
+                hostId: managedBindingHostId(store.sessions.identitySalt()),
+                storageScope: "provider-default",
+                ownershipMode: "agentkib-managed",
+              }).status,
+            ).toBe("created");
+          } finally {
+            store.close();
+          }
+        }
+        return null;
+      });
+      expect(await host.http("/managed/create", privateRequest())).toMatchObject({
+        status: 409,
+        body: { controlOutcome: "not-dispatched" },
+      });
+      expect(conflictingSession).toEqual(expect.any(String));
+      expect(promptFrames()).toHaveLength(0);
     },
   );
 

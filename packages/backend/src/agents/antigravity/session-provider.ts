@@ -101,13 +101,12 @@ import {
   antigravityWorkerRefusalProbe as refusalProbe,
 } from "./worker-qualification";
 import {
-  assertNoUnboundPrivateCreate,
-  isPrivateCreateBinding,
   preparePrivateCreate,
   privateCreateConfigured,
   privateCreateScope,
   verifyPrivateCreateOrigin,
 } from "./private-create";
+import { assertNoUnboundPrivateCreate, needsPrivateCreateProof } from "./private-create-ledger";
 import { projectAntigravityBinding } from "./binding-catalog";
 type AntigravityExecutor = SessionProviders["antigravity"];
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
@@ -198,6 +197,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     });
     this.#acpEnabled = antigravityAcpEnabled(host.environment);
     this.#dispatchStore = new AntigravityDispatchStore(
+      host.dataDir,
       new AntigravityLocalStore(host.environment),
       (binding) => this.#shared.source(binding),
       (shared, check) => this.#checkWritable(true, shared, check),
@@ -207,8 +207,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       enabled: () => this.acpEnabled,
       runner: (id) => this.#attachments.get(id),
       verifyUnbound: (id) => {
-        if (privateCreateConfigured(host.environment))
-          assertNoUnboundPrivateCreate(host.dataDir, id);
+        assertNoUnboundPrivateCreate(host.dataDir, id);
       },
       checkWritable: (binding, check) =>
         this.#checkWritable(false, binding?.storageScope === "shared-slot", check),
@@ -510,7 +509,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             record!,
             privateBinding?.identity.sessionId,
           );
-          claim.dispatch(record!, privateBinding?.identity.sessionId);
+          claim.dispatch(record!, privateBinding?.identity);
           dispatched = true;
         },
         binding
@@ -1071,7 +1070,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       {
         sessionId: binding?.sessionId,
         defaultLibraryId:
-          !shared && (attachmentVersion || isPrivateCreateBinding(binding))
+          !shared && (attachmentVersion || needsPrivateCreateProof(this.host.dataDir, binding))
             ? version.cliDatabaseIdentity
             : null,
         defaultLibraryLeaseRoot: privateScope?.home,

@@ -226,9 +226,9 @@ function matchesQuotaReceipt(
     hasMalformedCompletionEvidence(result) ||
     (stage === "before-terminal"
       ? result.controlOutcome !== undefined && result.controlOutcome !== "accepted"
-      : result.controlOutcome !== "unknown" &&
-        result.controlOutcome !== "cancelled" &&
-        result.controlOutcome !== "accepted") ||
+      : result.controlOutcome !== "unknown" ||
+        result.completed !== false ||
+        result.completionObserved !== false) ||
     result.status === "not-dispatched" ||
     !matchesFields(result, {
       requestId: claim.requestId,
@@ -250,7 +250,11 @@ function matchesQuotaReceipt(
     ) ||
     !matchesFields(
       result,
-      { requestFingerprint: claim.fingerprint, executionMode: "acp-managed" },
+      {
+        requestFingerprint: claim.fingerprint,
+        executionMode: create ? "acp-managed" : "antigravity-acp-managed",
+        ...(create && { agyFirstPromptWritten: true }),
+      },
       true,
     )
   )
@@ -344,6 +348,18 @@ function matchesQuotaCommandOrigin(
     return (
       claim.sessionId === `antigravity-create:${claim.requestId}` &&
       evidence.agyCreateSessionId === binding.sessionId &&
+      evidence.serialQueueBound === undefined &&
+      evidence.queueProofV1 === undefined &&
+      matchesFields(
+        evidence,
+        {
+          agyFirstPromptWritten: true,
+          requestId: claim.requestId,
+          sessionId: claim.sessionId,
+          deviceId: claim.deviceId,
+        },
+        true,
+      ) &&
       snapshot.source === "antigravity-managed-create" &&
       snapshot.productionEntry === "session-provider.create" &&
       typeof snapshot.text === "string" &&
@@ -375,6 +391,8 @@ function matchesQuotaCommandOrigin(
     evidence.requestId === claim.requestId &&
     evidence.deviceId === claim.deviceId &&
     evidence.sessionId === binding.sessionId &&
+    evidence.agyCreateSessionId === undefined &&
+    (evidence.serialQueueBound === undefined || evidence.serialQueueBound === true) &&
     snapshot.source === "antigravity-managed-control" &&
     snapshot.productionEntry === "session-provider.control" &&
     snapshot.targetIdentity.nativeId === nativeId &&
@@ -405,7 +423,7 @@ export function verifiesHistoricalAntigravityQuota(
   const claim = db
     .prepare(`SELECT request_id AS requestId, session_id AS sessionId, device_id AS deviceId,
       fingerprint, evidence, result, submitted_intent_snapshot AS snapshot
-      FROM managed_commands WHERE request_id=? AND claim_version=1
+      FROM managed_commands WHERE request_id=? AND claim_version=1 AND settlement_state='withheld'
       AND json_extract(evidence,'$.agyPromptTerminal.outcome')='usage-limit'
       AND json_extract(evidence,'$.agyPromptTerminal.at')=?
       AND json_extract(evidence,'$.agyPromptTerminal.rpcId')=?
@@ -529,6 +547,9 @@ export function isOwnedAntigravityQuotaTerminal(
   return (
     result.completed !== true &&
     chain.status === "verified" &&
+    // The older root needs draft bytes to rebuild custody. A durable quota
+    // hold must be verifiable again after dispatch has redacted those bytes.
+    !chain.priorFormatRoot &&
     chain.latestAttempt === claim.requestId
   );
 }

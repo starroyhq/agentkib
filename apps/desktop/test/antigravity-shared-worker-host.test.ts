@@ -17230,7 +17230,11 @@ it("drops the sampled AGY quota before a catch-up report commits if authorizatio
 const quotaEntries = ["create", "direct", "queued"] as const;
 type QuotaEntry = (typeof quotaEntries)[number];
 
-async function startQuotaAttempt(f: ReturnType<typeof fixture>, entry: QuotaEntry) {
+async function startQuotaAttempt(
+  f: ReturnType<typeof fixture>,
+  entry: QuotaEntry,
+  priorQueueReceipt = false,
+) {
   let requestId = randomUUID();
   const created = await f.create(requestId);
   expect(created.accepted).toBe(true);
@@ -17254,9 +17258,41 @@ async function startQuotaAttempt(f: ReturnType<typeof fixture>, entry: QuotaEntr
     });
     return { sessionId, requestId: action.requestId };
   }
-  await expect(f.web.managedControl({ ...action, operation: "queue-add" })).resolves.toMatchObject({
-    accepted: true,
-  });
+  const admission = { ...action, operation: "queue-add" };
+  const added = await f.web.managedControl(admission);
+  expect(added).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+  const queued = added.queuedSubmission as { id: string };
+  if (priorQueueReceipt) {
+    const db = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    let queueKey: string;
+    try {
+      queueKey = String(
+        db
+          .prepare(
+            "SELECT session_id FROM claude_host_states WHERE json_extract(record,'$.work[0].id')=?",
+          )
+          .get(queued.id)?.session_id,
+      );
+    } finally {
+      db.close();
+    }
+    const oldAttempt = randomUUID();
+    seedQueueLedger(
+      f.data,
+      "UPDATE managed_commands SET evidence=json_remove(evidence,'$.queueProofV1','$.queueTailV1'),result=json_set(result,'$.queuedSubmission.requestId',?),fingerprint=? WHERE request_id=?",
+      oldAttempt,
+      scheduledRequestFingerprint(
+        claudeCommandFingerprintInput({ ...admission, serialQueueTarget: queueKey }),
+      ),
+      action.requestId,
+    );
+    seedQueueLedger(
+      f.data,
+      "UPDATE claude_host_states SET record=json_set(record,'$.work[0].requestId',?) WHERE session_id=?",
+      oldAttempt,
+      queueKey,
+    );
+  }
   const [queue] = await f.web.serialScheduleList();
   expect(queue?.next).toBeTruthy();
   requestId = queue!.next!.requestId;
@@ -17285,7 +17321,7 @@ async function startQuotaAttempt(f: ReturnType<typeof fixture>, entry: QuotaEntr
 type QuotaFault = {
   column: "result" | "evidence" | "submitted_intent_snapshot";
   field: string;
-  replacement?: string | number;
+  replacement?: string | number | boolean;
 };
 
 function setQuotaFault(
@@ -17307,9 +17343,9 @@ function setQuotaFault(
             .run(`$.${field}`, requestId)
         : db
             .prepare(
-              `UPDATE managed_commands SET ${column}=json_set(${column},?,?) WHERE request_id=?`,
+              `UPDATE managed_commands SET ${column}=json_set(${column},?,json(?)) WHERE request_id=?`,
             )
-            .run(`$.${field}`, replacement, requestId);
+            .run(`$.${field}`, JSON.stringify(replacement), requestId);
     expect(changed.changes).toBe(1);
   } finally {
     db.close();
@@ -17343,6 +17379,16 @@ const quotaColdFaults = [
     "refused receipt outcome",
     { column: "result", field: "controlOutcome", replacement: "not-dispatched" },
   ],
+  [
+    "accepted receipt outcome",
+    { column: "result", field: "controlOutcome", replacement: "accepted" },
+  ],
+  [
+    "cancelled receipt outcome",
+    { column: "result", field: "controlOutcome", replacement: "cancelled" },
+  ],
+  ["missing completion flag", { column: "result", field: "completionObserved" }],
+  ["contradictory completion flag", { column: "result", field: "completed", replacement: true }],
   [
     "wrong receipt execution mode",
     { column: "result", field: "executionMode", replacement: "other-mode" },
@@ -17380,6 +17426,11 @@ it.each([
       entry: "create",
       label: "wrong creation bridge",
       fault: { column: "evidence", field: "agyCreateSessionId", replacement: "other-session" },
+    },
+    {
+      entry: "create",
+      label: "creation proof denies the first write",
+      fault: { column: "evidence", field: "agyFirstPromptWritten", replacement: false },
     },
     {
       entry: "direct",
@@ -17631,3 +17682,19 @@ it.each(
     expect(f.writes).toHaveLength(frames);
   },
 );
+
+it("keeps a dispatched AGY quota attempt pending when the older queue proof needs the redacted draft", async () => {
+  const f = fixture();
+  const { requestId, sessionId } = await startQuotaAttempt(f, "queued", true);
+  const terminal = observeQuotaTerminal(requestId);
+  const frames = f.writes.length;
+  await f.failPrompt(sessionId, "quota exceeded");
+  expect(await terminal).toMatchObject({ status: "recorded", outcome: "failed" });
+  expect(await f.live(sessionId)).toMatchObject({
+    sendEnabled: false,
+    usageLimit: null,
+    usageLimitPending: true,
+  });
+  expect(f.receipt(requestId)).toMatchObject({ status: "unknown", completionObserved: false });
+  expect(f.writes).toHaveLength(frames);
+});

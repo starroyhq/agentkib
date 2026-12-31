@@ -8,6 +8,7 @@ import type { ConversationEvent } from "../../session-events";
 import { canonicalize, pathIdentity } from "../../paths";
 import { readCodexDocument } from "../../session-document-providers";
 import { TranscriptPathChangedError } from "../../session-history-errors";
+import { sqliteLockFailure } from "../../sqlite-lock-timing";
 import { isSessionLogVersion } from "../../session-log-reader";
 import { currentTask } from "../../task-executor";
 import {
@@ -33,7 +34,18 @@ async function withPlainRollout<T>(
 ): Promise<T> {
   const task = currentTask();
   task?.checkpoint();
-  const plain = await codexRollouts.plain(file, task?.signal);
+  let plain: string;
+  try {
+    plain = await codexRollouts.plain(file, task?.signal);
+  } catch (error) {
+    const lock = sqliteLockFailure(error);
+    if (lock)
+      throw new Error(
+        lock === "busy" ? REMOTE_ERROR_CODES.operationBusy : REMOTE_ERROR_CODES.sessionBusy,
+        { cause: error },
+      );
+    throw error;
+  }
   task?.checkpoint();
   return read(plain);
 }

@@ -16629,3 +16629,36 @@ it("keeps the original AGY prompt fenced on cold read when the quota transaction
     restarted.commands.close();
   }
 }, 20_000);
+
+it("keeps the quota terminal pending after the physical library changes", async () => {
+  const f = fixture();
+  const original = randomUUID();
+  const { sessionId } = await f.create(original);
+  const bound = f.binding(sessionId);
+  if (bound.status !== "active") throw new Error("Expected a bound session");
+  f.replaceTrajectory(bound.binding.nativeId);
+  await f.failPrompt(sessionId, "quota exceeded");
+  await vi.waitFor(async () =>
+    expect(await f.live(sessionId)).toMatchObject({
+      sendEnabled: false,
+      usageLimitPending: true,
+      usageLimit: null,
+    }),
+  );
+  const db = openManagedLedger(f.data)!;
+  try {
+    const row = db
+      .prepare(`SELECT preservation_state,settlement_state FROM managed_commands
+      WHERE request_id=?`)
+      .get(original);
+    expect(row).toMatchObject({
+      preservation_state: "unknown-unproven",
+      settlement_state: "withheld",
+    });
+    expect(
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_usage_limits'").get(),
+    ).toBeUndefined();
+  } finally {
+    db.close();
+  }
+});

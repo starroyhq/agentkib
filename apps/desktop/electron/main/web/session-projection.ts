@@ -99,7 +99,7 @@ export function projectUsageFields(
   device?: WebDevice,
 ) {
   const projected = { ...snapshot };
-  // Paired clients keep the existing reason code until they accept the new agent enum.
+  // Compatibility: Paired clients keep the previous usage limit agent enum.
   if (
     snapshotField(snapshot.usageLimit, "agent") === bundledUsageLimitAgent &&
     device?.id !== "desktop-local"

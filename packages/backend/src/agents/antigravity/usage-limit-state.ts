@@ -152,7 +152,8 @@ function coldPromptUnsettled(
         db
           .prepare(`SELECT 1 FROM managed_commands
         WHERE claim_version=1
-          AND (session_id=? OR json_extract(evidence,'$.agyCreateSessionId')=?)
+          AND (session_id=? OR json_extract(CASE WHEN json_valid(evidence) THEN evidence END,'$.agyCreateSessionId')=?)
+          AND json_valid(evidence)
           AND json_extract(evidence,'$.operation') IN ('create','send')
           AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed'
           AND json_extract(evidence,'$.workspaceId')=?

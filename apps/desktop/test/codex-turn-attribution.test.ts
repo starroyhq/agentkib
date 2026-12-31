@@ -4,6 +4,7 @@ import {
   emptyTurnEvidence,
   inferredTurnRefusal,
   reduceTurnAttribution,
+  type TurnEvidence,
   type TurnReport,
 } from "../../../packages/backend/src/agents/codex/codex-turn-attribution";
 
@@ -91,4 +92,85 @@ it("keeps a contradictory terminal separate from the open request that earned an
   expect(
     reduceTurnAttribution({ ...facts, acknowledgment: { id: active.id, client: [own] } }),
   ).toEqual({ kind: "conflict" });
+});
+
+it("preserves the same facts and verdicts after every next step in a bounded two-round trace", () => {
+  const original = "native-original";
+  const competitor = "native-competitor";
+  const reports = [
+    { kind: "started", id: original, client: [] },
+    { kind: "terminal", id: original, client: [], failed: true, succeeded: false, refusal: 0 },
+    { kind: "error", id: original, refusal: 1 },
+    { kind: "terminal", id: original, client: [own], failed: false, succeeded: true, refusal: 0 },
+    { kind: "terminal", id: original, client: [], failed: true, succeeded: false, refusal: 3 },
+    { kind: "started", id: competitor, client: [] },
+    {
+      kind: "terminal",
+      id: competitor,
+      client: [other],
+      failed: false,
+      succeeded: true,
+      refusal: 0,
+    },
+    { kind: "started", id: competitor, client: [own] },
+  ] satisfies TurnReport[];
+  const acknowledgments = [
+    undefined,
+    { id: original, client: [] },
+    { id: original, client: [own] },
+  ];
+
+  function replay(order: readonly number[]) {
+    const candidates = new Map<string, TurnEvidence>();
+    for (const step of order) {
+      const report = reports[step]!;
+      const row = candidates.get(report.id) ?? emptyTurnEvidence(report.id);
+      accumulateTurnEvidence(row, report);
+      candidates.set(report.id, row);
+    }
+    return candidates;
+  }
+
+  function observe(order: readonly number[]) {
+    const candidates = replay(order);
+    const rows = [...candidates.values()].map((row) => ({
+      ...row,
+      clients: [...row.clients].sort(),
+      refusal: inferredTurnRefusal(row),
+    }));
+    const verdicts = acknowledgments.flatMap((acknowledgment) =>
+      [false, true].flatMap((completeCut) =>
+        [new Set<string>(), new Set([competitor])].map((excluded) =>
+          reduceTurnAttribution({
+            requestId: own,
+            candidates,
+            acknowledgment,
+            excluded,
+            exclusive: true,
+            completeCut,
+            overflowed: false,
+          }),
+        ),
+      ),
+    );
+    return { rows: rows.sort((left, right) => left.id.localeCompare(right.id)), verdicts };
+  }
+
+  const observed = new Map([[0, observe([])]]);
+  const pending = [0];
+  for (const prefix of pending) {
+    const canonical = reports.flatMap((_, index) => (prefix & (1 << index) ? [index] : []));
+    for (let step = 0; step < reports.length; step++) {
+      const successor = prefix | (1 << step);
+      const actual = observe([...canonical, step]);
+      const expected = observed.get(successor);
+      if (expected) {
+        expect(actual, `prefix ${prefix}, next report ${step}`).toEqual(expected);
+      } else {
+        observed.set(successor, actual);
+        pending.push(successor);
+      }
+    }
+  }
+  expect(observed.size).toBe(1 << reports.length);
 });

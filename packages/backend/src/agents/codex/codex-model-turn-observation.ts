@@ -128,11 +128,8 @@ class DispatchedTurn {
     let pendingRefusal = false;
     let unassigned = false;
     for (const turn of this.candidates.values()) {
-      if (
-        !candidate(turn) ||
-        !((inferredTurnRefusal(turn) | (!turn.terminal ? turn.finalRefusal : 0)) & 1)
-      )
-        continue;
+      const reason = turn.terminal ? inferredTurnRefusal(turn) : turn.finalRefusal;
+      if (!candidate(turn) || reason !== 1) continue;
       if (!this.rpcFinished || turn.clients.has(this.requestId) || this.acknowledgment)
         pendingRefusal = true;
       else unassigned = true;

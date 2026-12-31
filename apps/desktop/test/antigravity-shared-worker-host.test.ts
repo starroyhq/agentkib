@@ -6662,13 +6662,7 @@ async function assignedWorker(
     (request, _intent, _interaction, beforeWorkerDispatch) => {
       beforeControl?.();
       return phase.run("control", () =>
-        web.managedControl(
-          request,
-          false,
-          leadAgent === "claude-code"
-            ? delegatedWorkerControlOptions(beforeWorkerDispatch)
-            : { delegated: true, beforeWorkerDispatch },
-        ),
+        web.managedControl(request, false, delegatedWorkerControlOptions(beforeWorkerDispatch)),
       );
     },
   );

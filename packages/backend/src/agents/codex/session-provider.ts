@@ -288,6 +288,7 @@ import {
 import {
   CodexAccountModelCatalog,
   CodexModelTurnObservation,
+  CodexModelExecutionHistory,
   type CodexModelExecutionProof,
   isCodexAccountModelRejection,
 } from "./codex-account-model-access";
@@ -579,7 +580,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   #settingsCatalogNotifications = new Map<string, object>();
   #settingsCatalogScopes = new Set<string>();
   #accountModels = new CodexAccountModelCatalog();
-  #executedModels = new Map<string, CodexModelExecutionProof>();
+  #executedModels = new CodexModelExecutionHistory();
   #settingsCatalogReads = new CodexCatalogCache<
     CodexSettingsCatalog & {
       assertScope: () => void;
@@ -928,16 +929,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   ) {
     return new CodexModelTurnObservation(
       () => this.#blockCodexModel(id, () => catalog.block(model)),
-      () => this.#rememberCodexModelExecution(id, catalog.proveModel(model, cwd)),
+      () => this.#executedModels.remember(id, catalog.proveModel(model, cwd)),
     );
-  }
-
-  #rememberCodexModelExecution(id: string, proof: CodexModelExecutionProof | undefined) {
-    if (!proof) return;
-    this.#executedModels.delete(id);
-    if (this.#executedModels.size >= 256)
-      this.#executedModels.delete(this.#executedModels.keys().next().value!);
-    this.#executedModels.set(id, proof);
   }
 
   #acceptCodexModelTurn(

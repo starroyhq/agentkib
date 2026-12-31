@@ -266,6 +266,15 @@ export type CodexModelExecutionProof = {
   generation: CatalogGeneration;
 };
 
+export class CodexModelExecutionHistory extends Map<string, CodexModelExecutionProof> {
+  remember(id: string, proof: CodexModelExecutionProof | undefined) {
+    if (!proof) return;
+    this.delete(id);
+    if (this.size >= 256) this.delete(this.keys().next().value!);
+    this.set(id, proof);
+  }
+}
+
 export function codexAccountModelRejectionDetails(value: unknown): boolean {
   const data = record(value);
   const nested = record(data?.error);

@@ -81,7 +81,7 @@ import {
   type ManagedControlOptions,
   type ManagedControlRequest,
 } from "./sessions/control-admission";
-import type { LaneObserver } from "./sessions/lane-observer";
+import { createAcpLaneTurnObserver, type LaneObserver } from "./sessions/lane-observer";
 import { ProviderPolicy } from "./sessions/provider-policy";
 import { ProviderPolicyControl } from "./sessions/provider-policy-control";
 import { captureProviderWork, parkProviderWork } from "./sessions/provider-policy-work";
@@ -284,26 +284,12 @@ export class WebReadRequests {
         observeD4Write: this.antigravityD4SessionObservation.writeSink,
         observeD4Root: this.antigravityD4SessionObservation.rootSink,
       },
-      observeTurn: (sessionId) => ({
-        watchActivity: (attemptId) =>
-          this.#observeLane((observer) => observer.watchNativeTurn?.(sessionId, attemptId)),
-        started: (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
-        waiting: (turnId) =>
-          this.#observeLane((observer) => observer.waiting(sessionId, turnId, "awaiting-approval")),
-        ended: (turnId, outcome, durationMs, replyText, endedAt) =>
-          this.#observeLane((observer) =>
-            observer.turnEnded(
-              sessionId,
-              turnId,
-              outcome,
-              durationMs,
-              undefined,
-              replyText,
-              endedAt,
-              true,
-            ),
-          ),
-      }),
+      observeTurn: (sessionId) =>
+        createAcpLaneTurnObserver(
+          sessionId,
+          (notify) => this.#observeLane(notify),
+          (requestId) => this.#observeAcpTaskStart(sessionId, requestId, requestId),
+        ),
       launchRevision: () => providerPolicy.launchRevision("antigravity"),
       admitControl: (request, execute) =>
         this.#managedControlAdmission(request, antigravityManagedControlSchema, execute),
@@ -873,7 +859,16 @@ export class WebReadRequests {
           (direct, execute) => this.#managedControlAdmission(direct, schema, execute),
           (direct, guard) =>
             dispatchAcpSend(
-              (check) => acp.control(direct, check, restrictNativePolicy),
+              (check) =>
+                acp === this.#antigravity
+                  ? this.#antigravity.control(
+                      direct,
+                      check,
+                      restrictNativePolicy,
+                      undefined,
+                      report ? "report" : delegated || beforeWorkerDispatch ? "worker" : "personal",
+                    )
+                  : this.#devin.control(direct, check, restrictNativePolicy),
               guard,
               delegated ? beforeWorkerDispatch : undefined,
               acp === this.#antigravity ? antigravityWorkerDispatch : undefined,

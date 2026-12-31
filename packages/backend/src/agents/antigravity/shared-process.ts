@@ -592,9 +592,9 @@ export class AntigravitySharedProcess {
           return connection.client.prompt(
             id,
             input,
-            (rpc) => {
+            (rpc, generation) => {
               if (!created) this.#assertAttachmentLease(connection);
-              verify?.(rpc);
+              verify?.(rpc, generation);
             },
             source,
           );

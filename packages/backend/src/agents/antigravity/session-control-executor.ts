@@ -1,4 +1,9 @@
 import {
+  captureAntigravityQuotaAuthority,
+  type AntigravityQuotaAuthority,
+  type AntigravityQuotaSendSource,
+} from "./quota-terminal-ownership";
+import {
   acpPromptOutcomeUnknown,
   commitAcpPromptDispatch,
   type AcpDispatchGuard,
@@ -10,7 +15,11 @@ import {
 } from "@agentkib/runtime-protocol";
 import { prepareAcpPrompt, type QueuedAcpDispatch } from "../../acp-prompt-attachments";
 import { dispatchManagedCommand, replayManagedCommand } from "../../managed-ledger";
-import { scheduledControlAuthority } from "../../sessions/control-claim-observation";
+import {
+  scheduledControlAuthority,
+  scheduledQueueTerminalSource,
+  type ScheduledQueueTerminalSource,
+} from "../../sessions/control-claim-observation";
 import { assertActivityAllows } from "../../session-activity";
 import { assertAntigravityBeforeWrite, antigravityControlFailure } from "./dispatch-refusal";
 
@@ -45,6 +54,7 @@ import type { AntigravitySessionSettings } from "./session-settings-store";
 import type { AntigravityTargets } from "./session-target";
 import type { AntigravityBindingDeletion } from "./binding-deletion";
 import type { AntigravitySessionHost, AntigravityControl } from "./session-host";
+import { assertAntigravityQuotaAllowsSend } from "./usage-limit-state";
 
 export type ControlAttachment = {
   target: LookupTarget;
@@ -91,6 +101,18 @@ export async function prepareControl(
   const cached = context.attachments.get(request.sessionId);
   const runner = currentRunner(cached, target);
   const before = runner?.snapshot();
+  const assertQuota = () => {
+    if (request.operation !== "send") return;
+    if (runner?.snapshot().usageLimitPending === true)
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    assertAntigravityQuotaAllowsSend(
+      context.host.dataDir,
+      request.sessionId,
+      target,
+      target.attachmentVersion?.cliDatabaseIdentity ?? cached?.idleCliVersion.cliDatabaseIdentity,
+    );
+  };
+  assertQuota();
   const settings = request.operation === "settings";
   const scopedSettings = settings && request.expectedSettingsScope !== undefined;
   if (scopedSettings && (!runner || cached?.settingsScope !== request.expectedSettingsScope))
@@ -120,7 +142,10 @@ export async function prepareControl(
     target,
     expectedRevision: request.expectedRevision,
     scopedSettings,
-    authorize,
+    authorize: () => {
+      assertQuota();
+      authorize?.();
+    },
   };
   const record = writesIdleSession
     ? await context.runner(request.sessionId, request.operation, attachment)
@@ -151,6 +176,7 @@ export async function executeControl(
   beforeNativeDispatch: AcpDispatchGuard | undefined,
   restrictNativePolicy: boolean,
   queued?: QueuedAcpDispatch,
+  source?: AntigravityQuotaSendSource,
 ) {
   const runtimeBootId = context.host.runtimeBootId;
   const started = performance.now();
@@ -239,6 +265,13 @@ export async function executeControl(
     assertActivityAllows(record.runner.snapshot(), request.operation);
     assertAntigravityBeforeWrite(() => {
       verifyDispatchTarget();
+      if (request.operation === "send")
+        assertAntigravityQuotaAllowsSend(
+          context.host.dataDir,
+          request.sessionId,
+          record,
+          record.idleCliVersion.cliDatabaseIdentity,
+        );
       if (request.operation === "send" || request.operation === "settings")
         context.settings.saved(record.nativeId);
       queued?.verify(request.input ?? []);
@@ -274,6 +307,12 @@ export async function executeControl(
       const retirement = record.runner.retirementRefusal(revision, () =>
         assertAntigravityBeforeWrite(() => {
           verifyDispatchTarget();
+          assertAntigravityQuotaAllowsSend(
+            context.host.dataDir,
+            request.sessionId,
+            record,
+            record.idleCliVersion.cliDatabaseIdentity,
+          );
           beforeNativeDispatch?.();
         }),
       );
@@ -283,11 +322,31 @@ export async function executeControl(
         ? await prepare(record.runner.client["compatibility"]?.promptAttachments)
         : request.text;
       if (prompt === undefined) throw new Error("missing-text");
+      const laneId = observedHistory.currentAssignmentLaneId(
+        context.host.dataDir,
+        request.sessionId,
+      );
       observedHistory.configureInput(
         record.runner,
         context.host.dataDir,
         request.sessionId,
-        observedHistory.currentAssignmentLaneId(context.host.dataDir, request.sessionId),
+        laneId,
+      );
+      let queueTerminal: ScheduledQueueTerminalSource | undefined;
+      let quotaAuthority: AntigravityQuotaAuthority | undefined;
+      const verifyQuotaSource = () =>
+        context.attachments.get(request.sessionId) === record &&
+        context.host.launchRevision?.() === record.launchRevision &&
+        context.host.store.sessions.get(request.sessionId)?.workspace_id === record.workspaceId &&
+        context.dispatchStore.quotaSourceCurrent(record, version.cliDatabaseIdentity);
+      const terminal = historyObserver.antigravityPromptTerminalHandler(
+        context.host.dataDir,
+        identity,
+        record,
+        context.host.runtimeBootId,
+        verifyQuotaSource,
+        () => queueTerminal,
+        () => quotaAuthority,
       );
       await record.runner.send(
         prompt,
@@ -295,18 +354,29 @@ export async function executeControl(
         () => {
           if (restrictNativePolicy) requireInteractiveMode(record.runner);
           beforeDispatch(verify);
+          queueTerminal = scheduledQueueTerminalSource(request.requestId);
+          if (record.binding?.storageScope === "shared-slot")
+            quotaAuthority = captureAntigravityQuotaAuthority(
+              context.host.dataDir,
+              { ...identity, workspaceId: record.workspaceId },
+              source,
+              verifyQuotaSource,
+              queueTerminal,
+            );
           context.dispatchStore.observePromptSource(request.requestId, record);
         },
         {
           requestId: request.requestId,
           accepted: sendAccepted,
           queued,
-          onNativeTerminal: historyObserver.antigravityPromptTerminalHandler(
-            context.host.dataDir,
-            identity,
-            record,
-            context.host.runtimeBootId,
-          ),
+          quotaReportCurrent: (database) =>
+            quotaAuthority?.kind === "worker" && quotaAuthority.current(database),
+          onNativeTerminal: (event) => {
+            const recorded = terminal(event);
+            if (recorded && quotaAuthority?.kind === "worker")
+              record.quotaWorkerAuthority = quotaAuthority;
+            return recorded;
+          },
           onNativeUserMessage: historyObserver.antigravityNativeMessageHandler(
             context.host.dataDir,
             request.sessionId,

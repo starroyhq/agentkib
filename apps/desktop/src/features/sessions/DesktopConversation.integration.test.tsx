@@ -53,6 +53,7 @@ function EmbeddedConversation(props: EmbeddedConversationProps) {
 }
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -394,16 +395,20 @@ describe("desktop embedded conversation", () => {
     expect(mutations()[0][1]).not.toHaveProperty("handoffConfirmed");
     expect(mutations()[0][1]).not.toHaveProperty("handoffFingerprint");
     await waitFor(() => expect(screen.getByRole("textbox", { name: "发送消息" })).toHaveValue(""));
+    state.live = { ...state.live, status: "running", revision: state.live.revision + 1 };
+    act(() => emitLive(3));
     const running = await screen.findByRole("button", {
       name: sessionContinuationCopy("zh-CN").running,
     });
     expect(running).toBeVisible();
+    expect(running.querySelector("svg")).toHaveClass("motion-safe:animate-spin");
     expect(running.closest("[data-session-window-status-slot]")).not.toBeNull();
     expect(vi.mocked(bridge.request).mock.calls.some(([path]) => path === "managed/adopt")).toBe(
       false,
     );
     expect(screen.queryByRole("button", { name: "交给 AgentKib" })).not.toBeInTheDocument();
-    act(() => emitLive(3));
+    state.live = { ...state.live, status: "idle", revision: state.live.revision + 1 };
+    act(() => emitLive(4));
     fireEvent.change(draft, { target: { value: "下一条消息" } });
     await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeEnabled());
     expect(screen.queryByText(/正在发送|上次操作结果尚未确认/)).not.toBeInTheDocument();
@@ -769,7 +774,11 @@ describe("desktop embedded conversation", () => {
       };
       let seq = 0;
       let catalogSeq = 0;
-      const patch = (payload: Partial<Live>) =>
+      const publish = (
+        change:
+          | { type: "state"; payload: Partial<Live> }
+          | { type: "snapshot"; payload: { live: Live } },
+      ) =>
         act(() => {
           seq += 1;
           const event: SessionStreamEvent<Live> = {
@@ -780,14 +789,17 @@ describe("desktop embedded conversation", () => {
             epoch: "epoch",
             seq,
             cursor: `cursor-${seq}`,
-            type: "state",
-            payload,
+            ...change,
           };
           for (const listener of listeners) listener(event);
         });
       return {
         bridge,
-        patch,
+        patch: (payload: Partial<Live>) => publish({ type: "state", payload }),
+        snapshot: (live: Live) => publish({ type: "snapshot", payload: { live } }),
+        setAgent(agent: "codex" | "claude-code") {
+          catalogRow = { ...catalogRow, agent };
+        },
         disconnect: () => act(() => unavailableListeners.forEach((listener) => listener())),
         controlChanged: () => controlListeners.forEach((listener) => listener(initial.sessionId)),
         changeAvailability(availability: "readable" | "metadata-only") {
@@ -2755,21 +2767,304 @@ describe("desktop embedded conversation", () => {
       );
     });
 
+    const toolbarStatus = () =>
+      document.querySelector<HTMLElement>("[data-session-window-status-slot]")!;
+    const toolbarTone = () =>
+      toolbarStatus()
+        .querySelector("[data-connection-tone]")
+        ?.getAttribute("data-connection-tone") ??
+      (toolbarStatus().querySelector("svg.motion-safe\\:animate-spin") ? "spinner" : "none");
+
+    it.each([
+      ["codex-managed", "awaiting-approval", "approval"],
+      ["codex-managed", "waiting-input", "question"],
+      ["claude-managed", "awaiting-approval", "approval"],
+      ["claude-managed", "waiting-input", "question"],
+      ["claude-follower", "awaiting-approval", "approval"],
+      ["claude-follower", "waiting-input", "question"],
+    ] as const)("marks %s %s without a details array", async (executionMode, status, label) => {
+      const { patch } = await open(
+        {
+          ...live(),
+          executionMode,
+          executionLocation: executionMode === "claude-follower" ? "terminal" : "agentkib",
+        },
+        "en-US",
+        false,
+        (fixture) => fixture.setAgent(executionMode === "codex-managed" ? "codex" : "claude-code"),
+      );
+      await act(async () => {});
+      expect(toolbarTone()).toBe("none");
+      patch({ revision: 2, status: "running", turnId: "turn", sendEnabled: false });
+      await waitFor(() => expect(toolbarTone()).toBe("spinner"));
+      patch({ revision: 3, status });
+      await waitFor(() => expect(toolbarTone()).toEqual("warning"));
+      expect(
+        within(toolbarStatus()).getByRole("button", { name: webLayoutCopy["en-US"][label] }),
+      ).toBeVisible();
+      patch({ revision: 4, status: "running" });
+      await waitFor(() => expect(toolbarTone()).toBe("spinner"));
+      patch({ revision: 5, status: "idle", sendEnabled: true });
+      await waitFor(() => expect(toolbarStatus()).toBeEmptyDOMElement());
+    });
+
+    it("gives actionable waits priority over the current Codex compaction", async () => {
+      const { patch } = await open(
+        { ...live(), executionMode: "codex-managed", executionLocation: "agentkib" },
+        "en-US",
+        false,
+        (fixture) => fixture.setAgent("codex"),
+      );
+      await act(async () => {});
+      patch({ revision: 2, activity: "compacting" });
+      await waitFor(() => expect(toolbarTone()).toBe("spinner"));
+      patch({
+        revision: 3,
+        turnId: "turn",
+        approvals: [
+          {
+            requestId: "approve",
+            turnId: "turn",
+            method: "item/commandExecution/requestApproval",
+            availableDecisions: ["allow", "deny"],
+            supported: true,
+          },
+        ],
+      });
+      await waitFor(() => expect(toolbarTone()).toBe("warning"));
+      expect(
+        within(toolbarStatus()).getByRole("button", { name: webLayoutCopy["en-US"].approval }),
+      ).toBeVisible();
+      patch({
+        revision: 4,
+        questions: [
+          {
+            requestId: "question",
+            turnId: "turn",
+            supported: true,
+            questions: [
+              {
+                id: "question",
+                question: "Which fixture option?",
+                options: [{ label: "Option A" }],
+                multiSelect: false,
+                allowCustom: false,
+              },
+            ],
+          },
+        ],
+      });
+      await waitFor(() =>
+        expect(
+          within(toolbarStatus()).getByRole("button", { name: webLayoutCopy["en-US"].question }),
+        ).toBeVisible(),
+      );
+      patch({ revision: 5, approvals: [], questions: [] });
+      await waitFor(() => expect(toolbarTone()).toBe("spinner"));
+      patch({ revision: 6, activity: null });
+      await waitFor(() => expect(toolbarStatus()).toBeEmptyDOMElement());
+    });
+
+    it.each([240, 300])("keeps the first capability read quiet for %s ms", async (duration) => {
+      vi.useFakeTimers();
+      const capabilities = deferred<void>();
+      const capabilityRead = vi.fn();
+      await act(async () => {
+        mountClaude({ ...live(), executionLocation: "agentkib" }, "en-US", false, ({ bridge }) => {
+          const request = vi.mocked(bridge.request);
+          const original = request.getMockImplementation()!;
+          request.mockImplementation(async (path, body) => {
+            if (path.startsWith("managed/capabilities?")) {
+              capabilityRead();
+              await capabilities.promise;
+            }
+            return original(path, body);
+          });
+        });
+      });
+      expect(capabilityRead).toHaveBeenCalled();
+      expect(screen.getByText("Existing Claude history")).toBeVisible();
+      await act(async () => vi.advanceTimersByTimeAsync(duration === 300 ? 299 : duration));
+      expect(toolbarTone()).toBe("none");
+      if (duration === 300) {
+        await act(async () => vi.advanceTimersByTimeAsync(1));
+        expect(toolbarTone()).toBe("spinner");
+        const loading = within(toolbarStatus()).getByRole("button", {
+          name: webLayoutCopy["en-US"].verifying,
+        });
+        expect(loading.querySelector("svg")).toHaveClass("text-muted-foreground");
+      }
+      await act(async () => capabilities.resolve());
+      expect(toolbarStatus()).toBeEmptyDOMElement();
+      await act(async () => vi.advanceTimersByTimeAsync(300));
+      expect(toolbarStatus()).toBeEmptyDOMElement();
+    });
+
+    it.each([200, 503])(
+      "shows confirmed external ownership before the first capability response (%s)",
+      async (status) => {
+        vi.useFakeTimers();
+        const capabilities = deferred<void>();
+        const capabilityRead = vi.fn();
+        const ownerBusy = {
+          ...live(),
+          executionLocation: "external",
+          ownershipReason: "claude-owner-busy",
+          reason: "claude-owner-busy",
+          sendEnabled: false,
+          stopEnabled: false,
+        } satisfies Live;
+        const label = sessionContinuationCopy("en-US").busy("Claude Code");
+        function expectOwnerWarning(at: number) {
+          expect(toolbarTone(), `busy-${at}`).toBe("warning");
+          const mark = within(toolbarStatus()).getByRole("button", { name: label });
+          const dot = mark.querySelector("[data-connection-tone]");
+          expect(dot).toHaveClass("bg-warning");
+          expect(dot).not.toHaveClass("motion-safe:animate-pulse");
+        }
+
+        const { patch } = mountClaude(ownerBusy, "en-US", false, ({ bridge }) => {
+          const request = vi.mocked(bridge.request);
+          const original = request.getMockImplementation()!;
+          request.mockImplementation(async (path, body) => {
+            if (path.startsWith("managed/capabilities?")) {
+              capabilityRead();
+              await capabilities.promise;
+              if (status === 503) return { status, body: { error: "runtime_unavailable" } };
+            }
+            return original(path, body);
+          });
+        });
+        await act(async () => {});
+        expect(capabilityRead).toHaveBeenCalled();
+        expect(screen.getByText("Existing Claude history")).toBeVisible();
+        const initialTone = toolbarTone();
+        const initialLabel =
+          within(toolbarStatus()).queryByRole("button", { name: label }) !== null;
+        await act(async () => vi.advanceTimersByTimeAsync(1_500));
+        expectOwnerWarning(1_500);
+        expect(initialTone, "busy-0").toBe("warning");
+        expect(initialLabel, "busy-0 label").toBe(true);
+        await act(async () => capabilities.resolve());
+        await act(async () => vi.advanceTimersByTimeAsync(2_000));
+        expectOwnerWarning(3_500);
+        patch({
+          revision: 2,
+          executionLocation: null,
+          ownershipReason: null,
+          reason: "",
+          sendEnabled: true,
+        });
+        expect(within(toolbarStatus()).queryByRole("button", { name: label })).toBeNull();
+      },
+    );
+
+    it.each(["both", "top-only", "send-only", "next-503", "old-in-flight", "instant"] as const)(
+      "withdraws external occupancy when the same-revision live snapshot releases it (%s)",
+      async (scenario) => {
+        vi.useFakeTimers();
+        const previous = deferred<void>();
+        const next = deferred<void>();
+        const oldRead = vi.fn();
+        const newRead = vi.fn();
+        const free = {
+          ...live(),
+          revision: 0,
+          runtimeBootId: "runtime",
+          executionLocation: null,
+          ownershipReason: null,
+          sendEnabled: true,
+          stopEnabled: false,
+        } satisfies Live;
+        const occupied = {
+          ...free,
+          executionLocation: "external",
+          ownershipReason: "claude-owner-busy",
+          reason: "claude-owner-busy",
+          sendEnabled: false,
+        } satisfies Live;
+        const label = sessionContinuationCopy("en-US").busy("Claude Code");
+        const badge = () => within(toolbarStatus()).queryByRole("button", { name: label });
+        let released = false;
+        const { snapshot } = mountClaude(occupied, "en-US", false, ({ bridge }) => {
+          const request = vi.mocked(bridge.request);
+          const original = request.getMockImplementation()!;
+          request.mockImplementation(async (path, body) => {
+            if (path.split("?")[0] === "live")
+              return { status: 200, body: released ? free : occupied };
+            if (!path.startsWith("managed/capabilities?")) return original(path, body);
+            const isNew = released;
+            if (isNew) {
+              newRead();
+              await next.promise;
+              if (scenario === "next-503")
+                return { status: 503, body: { error: "runtime_unavailable" } };
+            } else {
+              oldRead();
+              await previous.promise;
+            }
+            return {
+              status: 200,
+              body: {
+                sessionId: free.sessionId,
+                executionMode: free.executionMode,
+                status: free.status,
+                ...(!isNew && scenario !== "send-only" && { reason: occupied.reason }),
+                features: {
+                  send: {
+                    available: isNew,
+                    ...(!isNew && scenario !== "top-only" && { reason: occupied.reason }),
+                  },
+                },
+              },
+            };
+          });
+        });
+        await act(async () => {});
+        expect(oldRead).toHaveBeenCalled();
+        if (scenario !== "old-in-flight") await act(async () => previous.resolve());
+        expect(badge()).toBeVisible();
+        expect(toolbarTone()).toBe("warning");
+        if (scenario === "instant") next.resolve();
+
+        released = true;
+        snapshot(free);
+        const markerAfterRelease = { tone: toolbarTone(), occupied: badge() !== null };
+        await act(async () => {});
+        expect(newRead).toHaveBeenCalled();
+        if (scenario === "old-in-flight") await act(async () => previous.resolve());
+        await act(async () => vi.advanceTimersByTimeAsync(1_500));
+        expect(toolbarTone(), "released+1500ms").not.toBe("warning");
+        expect(badge()).toBeNull();
+        if (scenario !== "instant") {
+          expect(markerAfterRelease.occupied).toBe(false);
+          expect(markerAfterRelease.tone).not.toBe("warning");
+        }
+        await act(async () => next.resolve());
+        expect(toolbarTone()).not.toBe("warning");
+        expect(badge()).toBeNull();
+        if (scenario !== "next-503") expect(toolbarStatus()).toBeEmptyDOMElement();
+
+        if (scenario === "both") {
+          released = false;
+          snapshot(occupied);
+          expect(badge()).toBeVisible();
+          expect(toolbarTone()).toBe("warning");
+        }
+      },
+    );
+
     it("connects the original Claude session without handoff and retains the draft after disconnect", async () => {
       const { bridge, patch } = await open({
         ...live(),
         executionMode: "claude-follower",
         connectionGeneration: "lease-a",
       });
-      expect(
-        await screen.findByRole("button", {
-          name: sessionContinuationCopy("zh-CN").terminalConnected,
-        }),
-      ).toBeVisible();
       expect(screen.queryByRole("button", { name: "交给 AgentKib" })).not.toBeInTheDocument();
       const draft = screen.getByRole("textbox", { name: "发送消息" });
       fireEvent.change(draft, { target: { value: "保留原终端草稿" } });
       await waitFor(() => expect(screen.getByRole("button", { name: "发送" })).toBeEnabled());
+      expect(document.querySelector("[data-session-window-status-slot]")).toBeEmptyDOMElement();
       patch({
         revision: 2,
         status: "unsupported",
@@ -2788,6 +3083,7 @@ describe("desktop embedded conversation", () => {
       const copy = claudeConnectionCopy["zh-CN"];
       const dot = await screen.findByRole("button", { name: copy.lostTitle });
       expect(dot.closest("[data-session-window-status-slot]")).not.toBeNull();
+      expect(dot.querySelector('[data-connection-tone="warning"]')).toHaveClass("bg-warning");
       expect(screen.queryByText(copy.lostTitle)).toBeNull();
       expect(screen.queryByText(copy.lost)).toBeNull();
       dot.focus();
@@ -2853,6 +3149,9 @@ describe("desktop embedded conversation", () => {
       const dot = await screen.findByRole("button", { name: offline });
       await waitFor(() => expect(request).toHaveBeenCalledWith("access", undefined));
       expect(dot.closest("[data-session-window-status-slot]")).not.toBeNull();
+      expect(dot.querySelector('[data-connection-tone="error"]')).toHaveClass(
+        "bg-destructive-icon",
+      );
       expect(screen.queryByText(offline)).toBeNull();
       expect(screen.queryByText(words.error)).toBeNull();
       expect(screen.queryByRole("button", { name: words.retry })).toBeNull();
@@ -2877,7 +3176,10 @@ describe("desktop embedded conversation", () => {
       request.mockClear();
       unavailable = false;
       fireEvent.click(within(popup).getByRole("button", { name: words.retry }));
-      await waitFor(() => expect(send).toBeEnabled());
+      await waitFor(() => {
+        expect(send).toBeEnabled();
+        expect(document.querySelector("[data-session-window-status-slot]")).toBeEmptyDOMElement();
+      });
       expect(
         request.mock.calls.some(([path]) => path.startsWith("live?sessionId=claude-session")),
       ).toBe(true);
@@ -3038,14 +3340,19 @@ describe("desktop embedded conversation", () => {
       async (locale) => {
         const copy = sessionContinuationCopy(locale);
         const { bridge, patch } = await open({ ...live(), executionLocation: "agentkib" }, locale);
-        expect(await screen.findByRole("button", { name: copy.running })).toBeVisible();
-        patch({ revision: 2, executionLocation: null, continuationNotice: "background-ended" });
-        await waitFor(() =>
-          expect(screen.queryByRole("button", { name: copy.running })).toBeNull(),
-        );
+        const editor = screen.getByPlaceholderText(copy.placeholder);
+        fireEvent.change(editor, { target: { value: "Keep this draft" } });
+        const send = await screen.findByRole("button", { name: conversationWords(locale).send });
+        expect(send).toBeEnabled();
+        const status = document.querySelector("[data-session-window-status-slot]");
+        expect(status).toBeEmptyDOMElement();
+        await act(async () => {
+          patch({ revision: 2, executionLocation: null, continuationNotice: "background-ended" });
+        });
+        expect(status).toBeEmptyDOMElement();
         expect(screen.queryByText(copy.backgroundEnded)).not.toBeInTheDocument();
-        expect(screen.queryByRole("button", { name: copy.running })).toBeNull();
-        expect(screen.getByPlaceholderText(copy.placeholder)).toBeEnabled();
+        expect(send).toBeEnabled();
+        expect(editor).toHaveValue("Keep this draft");
         expect(
           vi.mocked(bridge.request).mock.calls.filter(([, body]) => body !== undefined),
         ).toEqual([]);

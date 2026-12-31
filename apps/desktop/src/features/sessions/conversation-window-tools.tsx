@@ -1,10 +1,12 @@
 import { useLayoutEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
-import { managedAgentOf } from "@agentkib/web-client";
+import { agentName } from "@agentkib/agent-identity";
+import { managedAgentOf, type Live } from "@agentkib/web-client";
 import { createPortal } from "react-dom";
-import { PanelRight } from "lucide-react";
+import { LoaderCircle, PanelRight } from "lucide-react";
 import {
   connectionManagementUnavailableReason,
+  isExternalSessionOwnershipReason,
   latestSessionSchedule,
   requestReadStateRefresh,
   resolveSessionProvider,
@@ -12,6 +14,7 @@ import {
   SessionHeaderSchedulingStatus,
   SessionWriterRestartBadge,
   sessionConnectionPanels,
+  sessionContinuationCopy,
   useSessionPlatform,
 } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
@@ -28,6 +31,34 @@ type ToolbarSlots = {
   activity: HTMLElement | null;
 };
 
+type ToolbarMarker = {
+  tone: "error" | "warning" | "running" | "loading";
+  label: string;
+  description?: string;
+};
+
+function pendingAction(live: Live | undefined) {
+  if (!live) return;
+  const pending = (kind: "question" | "approval") =>
+    live.pendingInteractions?.some(
+      (item) => item.kind === kind && item.binding.sessionId === live.sessionId,
+    );
+  if (
+    live.status === "waiting-input" ||
+    live.status === "awaiting-input" ||
+    live.questions?.length ||
+    pending("question")
+  )
+    return "question";
+  if (
+    live.status === "awaiting-approval" ||
+    live.status === "waiting-approval" ||
+    live.approvals?.length ||
+    pending("approval")
+  )
+    return "approval";
+}
+
 /** Keep the controls in their session context while rendering in the window toolbar. */
 export function ConversationWindowTools({
   filesOpen,
@@ -42,7 +73,7 @@ export function ConversationWindowTools({
   const { selected, current, access, capabilities, live, locale } = session;
   const setTerminalOpen = useSessionPanels()?.setTerminalOpen;
   const [slots, setSlots] = useState<ToolbarSlots>({ files: null, status: null, activity: null });
-  const [openStatusFor, setOpenStatusFor] = useState<string>();
+  const [retryingFailure, setRetryingFailure] = useState<ToolbarMarker>();
   const platform = useSessionPlatform();
   const provider = resolveSessionProvider(
     current?.id === selected ? current : undefined,
@@ -94,43 +125,80 @@ export function ConversationWindowTools({
   const reconnecting = session.streamReconnecting && !session.error;
   const restart = reconnecting ? undefined : status.writerRestart;
   const connected = session.online && !reconnecting;
-  const showReconnect = useDelayedBusy(reconnecting, 2000);
-  const banner = sessionConnectionBanner(session);
+  const showReconnect = useDelayedBusy(reconnecting, 2_000);
+  const showLoading = useDelayedBusy(!!status.loading && !reconnecting);
+  const copy = webLayoutCopy[locale];
+  const currentLive = live?.sessionId === selected ? live : undefined;
+  const externalOwner = isExternalSessionOwnershipReason(
+    currentLive?.ownershipReason || currentLive?.reason,
+  );
+  // Capability replies are retained for presentation across reads. An old denial
+  // cannot override the current live release while this read is being verified.
+  const staleOwnerWarning =
+    provider?.connection?.kind === "terminal-bridge" &&
+    status.continuation === "busy" &&
+    !session.capabilitiesCurrent &&
+    currentLive?.sendEnabled === true &&
+    currentLive.executionLocation !== "external" &&
+    !externalOwner;
+  const banner = sessionConnectionBanner({ ...session, live: currentLive });
   const connectionBanner = banner?.connection ? banner : null;
-  const label =
-    reconnecting && openStatusFor !== selected && status.label !== webLayoutCopy[locale].uncertain
-      ? showReconnect
-        ? webLayoutCopy[locale].streamReconnecting
-        : ""
-      : (session.online && connectionBanner?.title) || status.label;
   const requestFailed = !session.online && !session.incompatible && session.error;
-  const description = connectionBanner?.body ?? (requestFailed ? session.t.error : undefined);
+  const restricted =
+    status.tone === "warning" ||
+    (status.tone === "muted" &&
+      (!!status.reason ||
+        !!status.degradation ||
+        status.continuation === "busy" ||
+        status.continuation === "terminal-watch" ||
+        status.continuation === "status-unknown"));
+  const marker = ((): ToolbarMarker | null => {
+    if (requestFailed || (!reconnecting && status.offline && !status.loading))
+      return {
+        tone: "error",
+        label: status.offline && !status.loading ? status.label : copy.offline,
+        description: connectionBanner?.body ?? (requestFailed ? session.t.error : undefined),
+      };
+    if (!session.online && retryingFailure) return retryingFailure;
+    if (reconnecting)
+      return showReconnect ? { tone: "warning", label: copy.streamReconnecting } : null;
+    const waiting = connected ? pendingAction(currentLive) : undefined;
+    if (waiting) return { tone: "warning", label: copy[waiting] };
+    if ((connected && connectionBanner) || (!status.loading && restricted && !staleOwnerWarning))
+      return {
+        tone: "warning",
+        label: (connected && connectionBanner?.title) || status.label,
+        description: connectionBanner?.body,
+      };
+    // The live owner is already known while the capabilities read is still pending.
+    if (
+      connected &&
+      status.loading &&
+      provider?.connection?.kind === "terminal-bridge" &&
+      externalOwner
+    )
+      return {
+        tone: "warning",
+        label: sessionContinuationCopy(locale).busy(agentName(current?.agent)),
+      };
+    if (connected && (currentLive?.status === "running" || currentLive?.activity === "compacting"))
+      return { tone: "running", label: (!staleOwnerWarning && status.label) || copy.running };
+    if (showLoading) return { tone: "loading", label: status.label };
+    return null;
+  })();
   const statusInToolbar = !!(
     selected &&
     current?.id === selected &&
     managedAgentOf(current.agent) &&
     slots.status &&
-    (restart || label || reconnecting)
+    (restart || reconnecting || marker?.label)
   );
   useLayoutEffect(() => {
     onStatusInToolbarChange(statusInToolbar);
   }, [onStatusInToolbarChange, statusInToolbar]);
   if (!selected || current?.id !== selected) return null;
-  const copy = webLayoutCopy[locale];
   const canReconnect =
     !session.online && !session.incompatible && (!!session.live || session.error);
-  const dotTone =
-    !session.online || !!requestFailed || status.offline
-      ? "error"
-      : reconnecting || status.tone === "warning"
-        ? "warning"
-        : "healthy";
-  const dotClass =
-    dotTone === "error"
-      ? "bg-destructive-icon"
-      : dotTone === "warning"
-        ? "bg-warning"
-        : "bg-[var(--green)]";
   return (
     <>
       {slots.status &&
@@ -162,22 +230,26 @@ export function ConversationWindowTools({
       {slots.status &&
         restart &&
         createPortal(<SessionWriterRestartBadge label={restart} />, slots.status)}
-      {slots.status && statusInToolbar && label && !restart
+      {slots.status && statusInToolbar && marker?.label && !restart
         ? createPortal(
-            <Popover.Root
-              key={selected}
-              onOpenChange={(open) => setOpenStatusFor(open ? selected : undefined)}
-            >
+            <Popover.Root key={selected}>
               <Popover.Trigger
                 render={<Button variant="ghost" size="icon-xs" className="size-6 rounded-full" />}
-                aria-label={label}
+                aria-label={marker.label}
                 openOnHover
               >
-                <span
-                  aria-hidden="true"
-                  data-connection-tone={dotTone}
-                  className={`size-2 rounded-full ${dotClass} ${reconnecting || status.loading ? "motion-safe:animate-pulse" : ""}`}
-                />
+                {marker.tone === "running" || marker.tone === "loading" ? (
+                  <LoaderCircle
+                    aria-hidden="true"
+                    className={`size-3 motion-safe:animate-spin ${marker.tone === "running" ? "text-status-running" : "text-muted-foreground"}`}
+                  />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    data-connection-tone={marker.tone}
+                    className={`size-2 rounded-full ${marker.tone === "error" ? "bg-destructive-icon" : "bg-warning"} ${reconnecting ? "motion-safe:animate-pulse" : ""}`}
+                  />
+                )}
               </Popover.Trigger>
               <Popover.Portal>
                 <Popover.Positioner side="bottom" align="start" sideOffset={6} className="z-50">
@@ -185,10 +257,10 @@ export function ConversationWindowTools({
                     initialFocus={(interaction) => interaction === "keyboard"}
                     className="grid min-w-32 max-w-72 gap-2 rounded-lg border bg-popover px-3 py-2.5 text-sm text-popover-foreground shadow-md outline-none"
                   >
-                    <Popover.Title className="font-medium">{label}</Popover.Title>
-                    {!!description && description !== label && (
+                    <Popover.Title className="font-medium">{marker.label}</Popover.Title>
+                    {marker.description && marker.description !== marker.label && (
                       <Popover.Description className="text-xs text-muted-foreground">
-                        {description}
+                        {marker.description}
                       </Popover.Description>
                     )}
                     {canReconnect && (
@@ -198,7 +270,11 @@ export function ConversationWindowTools({
                         className="justify-self-start"
                         onClick={() => {
                           requestReadStateRefresh("desktop-local", selected);
-                          void session.refresh(true, true);
+                          // Keep the already confirmed error and its open details during this read.
+                          if (marker.tone === "error") setRetryingFailure(marker);
+                          void session
+                            .refresh(true, true)
+                            .finally(() => setRetryingFailure(undefined));
                         }}
                       >
                         {session.t.retry}

@@ -74,6 +74,7 @@ on:
       - "packages/backend/src/agents/opencode/import-records*.ts"
       - "packages/backend/src/sessions/opencode-import-*.ts"
       - "packages/backend/src/agents/antigravity/session-lease.ts"
+      - "packages/backend/src/agents/antigravity/usage-limit-state.ts"
       - "packages/backend/src/agents/antigravity/shared-process*.ts"
       - "packages/backend/src/agent-tools.ts"
       - "packages/backend/src/changes.ts"

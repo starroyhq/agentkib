@@ -205,7 +205,6 @@ export {
   composerSendStateCopy,
   type ComposerSendStateCopy,
 } from "./conversation/sessions/composer-send-state-copy";
-export { ComposerSendStatusBar } from "./conversation/sessions/composer-send-status-bar";
 export {
   SessionComposerControls,
   type SessionComposerControlsProps,

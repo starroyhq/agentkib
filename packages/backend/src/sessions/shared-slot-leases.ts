@@ -246,6 +246,20 @@ export function sharedSlotReserved(database: DatabaseSync, slotId: string) {
   );
 }
 
+/** Validate the current owner of a historical slot in the caller's ledger snapshot. */
+export function readSharedSlotOwnerFrom(database: DatabaseSync, slotId: string) {
+  if (!schemaPresent(database)) return null;
+  const owner = database
+    .prepare(
+      "SELECT slot_id AS slotId, auth_base AS authBase FROM managed_shared_slots WHERE slot_id=?",
+    )
+    .get(slotId);
+  if (!owner) return null;
+  const parsed = ownerSchema.safeParse(owner);
+  if (!parsed.success) return invalidEvidence();
+  return readLease(database, parsed.data.authBase);
+}
+
 function isCanonicalAuthBase(authBase: string) {
   try {
     return canonicalize(authBase) === authBase && isDirectory(authBase);
@@ -271,6 +285,18 @@ export function withSharedSlotReader<T>(dataDir: string, read: (database: Databa
     },
     "no-wait",
   );
+}
+
+/** Follow a historical slot to the root's latest lease, including after a slot change. */
+export function readSharedSlotLeaseForSlot(database: DatabaseSync, slotId: string) {
+  if (!schemaPresent(database)) return null;
+  const owner = database
+    .prepare(
+      "SELECT auth_base AS authBase, slot_id AS slotId FROM managed_shared_slots WHERE slot_id=?",
+    )
+    .get(slotId);
+  if (!owner) return null;
+  return readLease(database, ownerSchema.parse(owner).authBase);
 }
 
 /** Read lease evidence. Only explicit cleanup may bypass the target root's directory check. */

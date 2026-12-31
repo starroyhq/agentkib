@@ -128,6 +128,7 @@ export function openManagedLedger(
   dataDir: string,
   create = false,
   busyTimeout = 3000,
+  schemaMode: "migrate" | "prepared" = "migrate",
 ): DatabaseSync | null {
   const file = managedLedgerPath(dataDir);
   const directory = path.dirname(file);
@@ -168,6 +169,12 @@ export function openManagedLedger(
     guardLedgerWrites(database); // The guard can touch a recovering WAL before BEGIN.
     const journal = database.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
     if (journal.journal_mode !== "wal") database.exec("PRAGMA journal_mode = WAL");
+    // A prepared write owner verifies the original schema in its own
+    // transaction. Recreating missing evidence here could erase the conflict.
+    if (schemaMode === "prepared") {
+      registerWriteGuards(database);
+      return database;
+    }
     const columns = commandColumns(database);
     const tables = database
       .prepare(

@@ -1,3 +1,7 @@
+import type { AcpPermission } from "./antigravity-acp";
+import type { AcpId } from "./antigravity-frame-value";
+import { normalizeCliToolCall } from "./antigravity-cli-tool-call";
+import { unambiguousAcpPermissionOption } from "../acp/permission-request";
 import path from "node:path";
 import { acpPermissionLine } from "../acp/permission-request";
 import { isRecord } from "./antigravity-frame-value";
@@ -325,5 +329,86 @@ export function projectPermissionToolCall(
   return {
     value: projected,
     supported: actionVisible && hasAction,
+  };
+}
+
+export type PermissionState = AcpPermission & {
+  id: AcpId;
+  turnId: string;
+  supported: boolean;
+  toolCall: Record<string, unknown>;
+  agentDescription?: string;
+  rejectOnce?: string;
+  availableDecisions: string[];
+  unsupportedReason: string | null;
+};
+export function antigravityPermissionState(
+  id: AcpId,
+  key: string,
+  sessionId: string,
+  turnId: string,
+  request: AcpPermission,
+  cli: boolean,
+): PermissionState {
+  // The tool name in ACP permission frames does not establish the originating MCP endpoint.
+  if (
+    request.options.some(
+      (option) =>
+        !option.name.trim() ||
+        Buffer.byteLength(option.name) > 512 ||
+        !option.kind.trim() ||
+        Buffer.byteLength(option.kind) > 256,
+    )
+  )
+    throw new Error("invalid Antigravity permission presentation");
+  const offered = cli
+    ? ["allow_once", "reject_once"].flatMap(
+        (kind) => unambiguousAcpPermissionOption(request, kind) ?? [],
+      )
+    : request.options;
+  const projected = projectPermissionToolCall(
+    cli ? normalizeCliToolCall(request.toolCall) : request.toolCall,
+    cli,
+  );
+  const toolCall = projected.value ?? { toolCallId: "[unavailable]" };
+  const idSupported =
+    typeof id === "bigint" ? id >= -(1n << 53n) + 1n && id <= (1n << 53n) - 1n : safeWebField(key);
+  const usable = idSupported
+    ? offered.filter(
+        ({ kind, optionId }) =>
+          safeWebField(optionId) && (projected.supported || kind === "reject_once"),
+      )
+    : [];
+  const supported = usable.length > 0;
+  const rejectOnce = unambiguousAcpPermissionOption(request, "reject_once")?.optionId;
+  const options = usable.map(({ optionId, name, kind }) => ({
+    optionId,
+    name: sanitizeHandoffExport(name, "markdown").slice(0, 512),
+    kind: sanitizeHandoffExport(kind, "markdown").slice(0, 256),
+  }));
+  const originalTitle = request.toolCall.title;
+  return {
+    sessionId,
+    options,
+    toolCall,
+    ...(typeof originalTitle === "string" &&
+    originalTitle.trim() &&
+    !originalTitle.includes("\0") &&
+    Buffer.byteLength(originalTitle, "utf8") <= 16 * 1024 &&
+    sanitizeHandoffExport(originalTitle, "markdown") === originalTitle
+      ? { agentDescription: originalTitle }
+      : {}),
+    id,
+    turnId,
+    supported,
+    rejectOnce,
+    unsupportedReason: supported
+      ? null
+      : !projected.supported
+        ? "incomplete-operation-details"
+        : !idSupported
+          ? "unsupported-request-id"
+          : "unsupported-option-id",
+    availableDecisions: usable.map(({ optionId }) => optionId),
   };
 }

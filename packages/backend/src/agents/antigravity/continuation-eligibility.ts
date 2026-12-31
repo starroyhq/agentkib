@@ -7,25 +7,12 @@ import { AcpUndispatchedError } from "./antigravity-acp";
 import type { AntigravityTrajectoryVersion } from "./antigravity-local-store";
 import type { AntigravityRunnerRecord } from "./session-target";
 import { isAgyManagedProfileEvidence } from "../../managed/submitted-intent-replay";
+import { readOriginBinding } from "./create-origin-binding";
 import { traceAntigravityAdmission } from "./admission-trace";
 import { performance } from "node:perf_hooks";
 
 type ContinuationHost = { dataDir: string; launchRevision?(): number | undefined };
 type ContinuationRequest = { sessionId: string; deviceId?: string; runtimeBootId?: string };
-type OriginBinding = {
-  sessionId: string;
-  createRequestId: string;
-  nativeId: string;
-  deviceId: string;
-  workspaceId: string;
-  runtimeBootId: string;
-  cliDatabaseIdentity: string;
-  requestFingerprint: string;
-  claimId: string;
-  originState: string;
-  claimFailureFields: string[];
-};
-
 type LegacyReceipt = {
   deviceId?: string;
   operation?: string;
@@ -144,96 +131,6 @@ export function assertAntigravityShallowContinuation(
     return;
   }
   throw refuse("session-unavailable", ["originBinding"]);
-}
-
-function readOriginBinding(dataDir: string, sessionId: string): OriginBinding | undefined {
-  return (
-    withManagedLedgerReader(dataDir, (database) => {
-      const origin = database
-        .prepare(
-          `SELECT session_id AS sessionId,create_request_id AS createRequestId,native_id AS nativeId,
-             device_id AS deviceId,workspace_id AS workspaceId,runtime_boot_id AS runtimeBootId,
-             cli_database_identity AS cliDatabaseIdentity,request_fingerprint AS requestFingerprint,
-             claim_id AS claimId,origin_state AS originState
-           FROM managed_session_origins WHERE session_id=?`,
-        )
-        .get(sessionId) as OriginBinding | undefined;
-      if (!origin) return undefined;
-      const claim = database
-        .prepare(
-          `SELECT request_id AS requestId,session_id AS sessionId,device_id AS deviceId,
-             fingerprint,phase,evidence,result
-           FROM managed_commands WHERE request_id=? LIMIT 1`,
-        )
-        .get(origin.createRequestId) as
-        | {
-            requestId?: string;
-            sessionId?: string;
-            deviceId?: string;
-            fingerprint?: string;
-            phase?: string;
-            evidence?: string | null;
-            result?: string | null;
-          }
-        | undefined;
-      const claimFailureFields: string[] = [];
-      if (!claim) claimFailureFields.push("createClaim");
-      else {
-        if (claim.requestId !== origin.createRequestId) claimFailureFields.push("createRequestId");
-        if (claim.sessionId !== origin.claimId) claimFailureFields.push("claimId");
-        if (claim.deviceId !== origin.deviceId) claimFailureFields.push("deviceId");
-        if (claim.fingerprint !== origin.requestFingerprint)
-          claimFailureFields.push("requestFingerprint");
-        if (claim.phase !== "resolved") claimFailureFields.push("claimPhase");
-        let evidence: Record<string, unknown> | undefined;
-        try {
-          const parsed = claim.evidence ? JSON.parse(claim.evidence) : undefined;
-          if (parsed && typeof parsed === "object") evidence = parsed as Record<string, unknown>;
-        } catch {
-          claimFailureFields.push("claimEvidence");
-        }
-        if (!evidence) claimFailureFields.push("claimEvidence");
-        else {
-          if (evidence.operation !== "create") claimFailureFields.push("claimOperation");
-          if (evidence.workspaceId !== origin.workspaceId) claimFailureFields.push("workspaceId");
-          if (evidence.runtimeBootId !== origin.runtimeBootId)
-            claimFailureFields.push("runtimeBootId");
-          if (evidence.nativeId !== origin.nativeId) claimFailureFields.push("nativeId");
-          if (evidence.cliDatabaseIdentity !== origin.cliDatabaseIdentity)
-            claimFailureFields.push("cliDatabaseIdentity");
-        }
-        if (!claim.result) claimFailureFields.push("claimResult");
-        else {
-          let result: Record<string, unknown> | undefined;
-          try {
-            const parsed = JSON.parse(claim.result);
-            if (parsed && typeof parsed === "object") result = parsed as Record<string, unknown>;
-          } catch {
-            claimFailureFields.push("claimResult");
-          }
-          if (!result) claimFailureFields.push("claimResult");
-          else {
-            if (result.accepted !== true) claimFailureFields.push("claimAccepted");
-            if (result.completed !== true) claimFailureFields.push("claimCompleted");
-            if (result.completionObserved !== true) claimFailureFields.push("completionObserved");
-            if (result.controlOutcome !== "accepted") claimFailureFields.push("controlOutcome");
-            if (result.requestId !== origin.createRequestId) claimFailureFields.push("requestId");
-            if (result.sessionId !== origin.sessionId) claimFailureFields.push("sessionId");
-            if (result.deviceId !== origin.deviceId) claimFailureFields.push("deviceId");
-            if (result.workspaceId !== origin.workspaceId) claimFailureFields.push("workspaceId");
-            if (result.runtimeBootId !== origin.runtimeBootId)
-              claimFailureFields.push("runtimeBootId");
-            if (result.requestFingerprint !== origin.requestFingerprint)
-              claimFailureFields.push("requestFingerprint");
-            if (result.nativeId !== origin.nativeId) claimFailureFields.push("nativeId");
-            if (result.cliDatabaseIdentity !== origin.cliDatabaseIdentity)
-              claimFailureFields.push("cliDatabaseIdentity");
-          }
-        }
-      }
-      return { ...origin, claimFailureFields };
-    }) ?? undefined
-  );
 }
 
 function hasSyntheticCreateMarker(dataDir: string, sessionId: string) {

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, screen } from "@testing-library/react";
+import { act, cleanup, screen } from "@testing-library/react";
+import { sessionContinuationCopy, webLayoutCopy } from "@agentkib/session-ui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "@/features/sessions/conversation/desktop-reader-test-utils";
 import { ConversationWindowTools } from "./conversation-window-tools";
@@ -24,6 +25,16 @@ function mountToolbar() {
   return { host, status };
 }
 
+function tools() {
+  return (
+    <ConversationWindowTools
+      filesOpen={false}
+      onFilesOpenChange={vi.fn()}
+      onStatusInToolbarChange={vi.fn()}
+    />
+  );
+}
+
 describe("ConversationWindowTools connection status indicator", () => {
   let host: HTMLDivElement;
 
@@ -31,13 +42,31 @@ describe("ConversationWindowTools connection status indicator", () => {
     host = mountToolbar().host;
     doubles.session = {
       selected: "session",
-      current: { id: "session", agent: "claude-code" } as SessionController["current"],
+      current: {
+        id: "session",
+        agent: "claude-code",
+        orchestration: { role: "lead", workers: 1, paused: false },
+      } as SessionController["current"],
       locale: "zh-CN",
       t: { error: "连接失败", retry: "重试" } as SessionController["t"],
       online: true,
       error: undefined,
       streamReconnecting: false,
       controlReady: true,
+      access: {
+        status: "approved",
+        bootId: "boot",
+        csrfToken: "csrf",
+        protocolVersion: 2,
+        experimentalEnabled: true,
+        device: { id: "desktop", name: "Desktop", send: true, approve: true },
+      },
+      capabilities: {
+        sessionId: "session",
+        executionMode: "claude-managed",
+        status: "idle",
+        features: { send: { available: true } },
+      },
       live: {
         sessionId: "session",
         revision: 1,
@@ -53,21 +82,54 @@ describe("ConversationWindowTools connection status indicator", () => {
   afterEach(() => {
     cleanup();
     host.remove();
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
-  it("renders a green healthy dot when the session connection is normal", () => {
-    render(
-      <ConversationWindowTools
-        filesOpen={false}
-        onFilesOpenChange={vi.fn()}
-        onStatusInToolbarChange={vi.fn()}
-      />,
-    );
-    const dot = host.querySelector<HTMLElement>("[data-connection-tone]");
-    expect(dot).not.toBeNull();
-    expect(dot).toHaveAttribute("data-connection-tone", "healthy");
-    expect(dot?.className).toContain("bg-[var(--green)]");
+  it("leaves the Project Agent title slot empty while a healthy local process is idle", () => {
+    doubles.session.live = { ...doubles.session.live!, executionLocation: "agentkib" };
+    render(tools());
+    expect(host.querySelector("[data-session-window-status-slot]")).toBeEmptyDOMElement();
+  });
+
+  it("animates only while the selected session has an actual turn", () => {
+    doubles.session.live = {
+      ...doubles.session.live!,
+      status: "running",
+      executionLocation: "agentkib",
+    };
+    const view = render(tools());
+    const activity = screen.getByRole("button", { name: sessionContinuationCopy("zh-CN").running });
+    expect(activity.querySelector("svg")).toHaveClass("motion-safe:animate-spin");
+    expect(host.querySelector("[data-connection-tone]")).not.toBeInTheDocument();
+
+    doubles.session.live = { ...doubles.session.live!, status: "idle" };
+    view.rerender(tools());
+    expect(host.querySelector("[data-session-window-status-slot]")).toBeEmptyDOMElement();
+  });
+
+  it("shows a muted permission restriction as amber instead of a healthy connection", () => {
+    const access = doubles.session.access!;
+    doubles.session.access = { ...access, device: { ...access.device!, send: false } };
+    render(tools());
+    const warning = screen.getByRole("button", { name: webLayoutCopy["zh-CN"].permissionRequired });
+    expect(warning.querySelector('[data-connection-tone="warning"]')).toHaveClass("bg-warning");
+  });
+
+  it("shows amber only for a sustained reconnect and clears it after recovery", () => {
+    vi.useFakeTimers();
+    doubles.session.streamReconnecting = true;
+    const view = render(tools());
+    act(() => vi.advanceTimersByTime(1_999));
+    expect(host.querySelector("[data-session-window-status-slot]")).toBeEmptyDOMElement();
+
+    act(() => vi.advanceTimersByTime(1));
+    const warning = screen.getByRole("button", { name: webLayoutCopy["zh-CN"].streamReconnecting });
+    expect(warning.querySelector('[data-connection-tone="warning"]')).toHaveClass("bg-warning");
+
+    doubles.session.streamReconnecting = false;
+    view.rerender(tools());
+    expect(host.querySelector("[data-session-window-status-slot]")).toBeEmptyDOMElement();
   });
 
   it("does not show a connection warning for an uncertain operation outcome", () => {
@@ -142,7 +204,7 @@ describe("ConversationWindowTools connection status indicator", () => {
     expect(screen.getByRole("button", { name: "已断线" })).toBeInTheDocument();
   });
 
-  it("shows a manual queue pause and delegation pause alongside quota and connection", () => {
+  it("shows a manual queue pause and delegation pause alongside quota", () => {
     doubles.session.current = {
       ...doubles.session.current!,
       orchestration: { role: "lead", workers: 2, paused: true, reason: "cancelled" },
@@ -171,7 +233,7 @@ describe("ConversationWindowTools connection status indicator", () => {
     expect(screen.getByText("会话队列已暂停")).toBeVisible();
     expect(screen.getByText("项目 Agent 委派已暂停")).toBeVisible();
     expect(screen.getByText("额度已用完")).toBeVisible();
-    expect(host.querySelector("[data-connection-tone]")).toBeInTheDocument();
+    expect(host.querySelector("[data-connection-tone]")).not.toBeInTheDocument();
   });
 
   it("shows a still-held quota after a missed reservation survives restart", () => {
@@ -216,7 +278,7 @@ describe("ConversationWindowTools connection status indicator", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
-  it("renders the quota status next to the connection dot and clears it on session change", () => {
+  it("renders the quota status and clears it on session change", () => {
     doubles.session.live = {
       ...doubles.session.live!,
       status: "idle",
@@ -242,7 +304,7 @@ describe("ConversationWindowTools connection status indicator", () => {
     const status = screen.getByRole("status");
     expect(status).toHaveTextContent(/^额度已用完$/);
     expect(status.closest("[data-session-window-status-slot]")).not.toBeNull();
-    expect(host.querySelector("[data-connection-tone]")).toBeInTheDocument();
+    expect(host.querySelector("[data-connection-tone]")).not.toBeInTheDocument();
 
     doubles.session.live = { ...doubles.session.live!, sessionId: "previous-session" };
     view.rerender(tools());

@@ -1,3 +1,4 @@
+import { projectAntigravityQuota } from "./usage-limit-state";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import type { WorkerReadSnapshot } from "../../orchestration/lane-host";
@@ -107,7 +108,7 @@ export function readAntigravityWorkerSnapshot(
     const current = readableRunner(record, record);
     const pending = unresolvedCommand(host.dataDir, sessionId);
     const unknown = pending === true || existing.status === "outcome-unknown";
-    const live =
+    const snapshot =
       !unknown && (!current || pending === null || queue === null)
         ? null
         : {
@@ -136,6 +137,23 @@ export function readAntigravityWorkerSnapshot(
     } catch {
       return unavailable();
     }
+    const live =
+      snapshot &&
+      projectAntigravityQuota(
+        host.dataDir,
+        sessionId,
+        record,
+        record.idleCliVersion.cliDatabaseIdentity,
+        snapshot,
+        {
+          cold: false,
+          worker: record.quotaWorkerAuthority ?? null,
+          verifySource: () => {
+            verify.source();
+            return true;
+          },
+        },
+      );
     return {
       ...identity,
       live,

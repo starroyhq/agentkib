@@ -726,8 +726,14 @@ it("reports a full stream budget and restores live controls when a slot is relea
   expect(screen.queryByRole("button", { name: labels.stop })).not.toBeInTheDocument();
   // Simulate another connection taking the slot freed when the parked stream is discarded.
   const releaseReplacementSlot = host.holdSubscriptionSlot();
-  await act(async () => vi.advanceTimersByTimeAsync(2000));
-  expect(screen.getByRole("button", { name: reconnecting })).toBeVisible();
+  await act(async () => vi.advanceTimersByTimeAsync(1_999));
+  expect(screen.queryByRole("button", { name: reconnecting })).not.toBeInTheDocument();
+  await act(async () => vi.advanceTimersByTimeAsync(1));
+  const indicator = screen.getByRole("button", { name: reconnecting });
+  expect(indicator).toBeVisible();
+  expect(
+    indicator.querySelector("[data-connection-tone]")?.getAttribute("data-connection-tone"),
+  ).toBe("warning");
   expect(screen.queryByText(reconnecting)).not.toBeInTheDocument();
 
   releaseSlot();

@@ -17,7 +17,6 @@ import {
   REMOTE_ERROR_CODES,
   queueEditIsCrossDevice,
 } from "@agentkib/runtime-protocol";
-import { z } from "zod";
 import {
   ClaudeHostStateStore,
   validClaudeDeviceId,
@@ -83,10 +82,17 @@ import type { ManagedControlRequest } from "./control-admission";
 import type { EffectSourceCheck } from "../managed/effect-permission";
 import { messageText } from "../session-events";
 import { readyForSerialSend, requiresAcpQueue } from "./serial-send-replan";
+import {
+  nativeQueueEmpty,
+  serialProviderQuota,
+  structuredQueueOptions,
+  uploadSupport,
+} from "./serial-queue-provider-state";
 import { queueEvidenceSnapshot } from "./queue-evidence-snapshot";
 import {
   beforeScheduledControlWrite,
   observeControlClaim,
+  observeScheduledQueueTerminal,
   type ObservedClaim,
 } from "./control-claim-observation";
 import {
@@ -151,25 +157,9 @@ type CodexSerialQueue = {
     itemId: string,
   ): void;
 };
-const structuredQueueOptions: Partial<
-  Record<SerialQueueTarget["agent"], { busy: string; nativeQueueEmpty: (live: State) => boolean }>
-> = {
-  "deepseek-harness": {
-    busy: "dsh-idle-prompt-busy",
-    nativeQueueEmpty: (live) => live.queuedCount === 0,
-  },
-};
-const uploadSupport = z.object({
-  attachments: z.object({
-    available: z.literal(true),
-    attachmentKinds: z.object({ image: z.boolean(), files: z.boolean() }),
-  }),
-});
 const sessionForQueueKey = (key: string) =>
   key.slice(SERIAL_QUEUE_PREFIX.length, key.lastIndexOf(":"));
 const heldQueueReason = REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
-const nativeQueueEmpty = (scope: QueueScope, live: State) =>
-  structuredQueueOptions[scope.agent]?.nativeQueueEmpty(live) ?? true;
 const ready = readyForSerialSend;
 /** Durable inputs taken one at a time by a provider's guarded send. */
 export class SerialSessionQueue {
@@ -256,6 +246,7 @@ export class SerialSessionQueue {
   #dispatchReady(scope: QueueScope, live: State, expected?: PersonalQueueRetry): boolean {
     if (this.codex)
       return live.usageLimitPending !== true && (this.codex?.canDispatch?.(live) ?? ready(live));
+    if (serialProviderQuota(executionModes[scope.agent], live)) return false;
     const retry = this.#quotaRetries.get(scope.key);
     if (expected && retry !== expected) return false;
     if (!retry) return ready(live);
@@ -596,7 +587,10 @@ export class SerialSessionQueue {
             heldAgyDraftIds(database, state.work, state.work, serialQueueReceiptScope(scope)),
         }),
         allowsWhilePaused: () => true,
-        requiresQueue: requiresAcpQueue(forceQueue, busy),
+        requiresQueue: requiresAcpQueue(
+          forceQueue,
+          busy || !!serialProviderQuota(executionMode, live),
+        ),
         afterQueue: (state, _paused, database) =>
           recordActivationQueueItem(database, scope, state.work.at(-1)!),
       },
@@ -791,6 +785,7 @@ export class SerialSessionQueue {
         }
         if (request.operation === "queue-resume") {
           return applySerialQueueResume({
+            providerQuota: serialProviderQuota(receipt.executionMode, live, database),
             state,
             codex,
             scope: serialQueueReceiptScope(scope),
@@ -1284,6 +1279,7 @@ export class SerialSessionQueue {
           sendRequest,
           claimed.registered,
         );
+        observeScheduledQueueTerminal(permit, dispatchedAt);
       } catch (error) {
         heldByLead ||=
           error instanceof Error && error.message === REMOTE_ERROR_CODES.delegationPaused;

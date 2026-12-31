@@ -23,9 +23,7 @@ import type { UploadedAttachment } from "@agentkib/web-client";
 import {
   composerAddCopy,
   composerSendStateCopy,
-  ComposerSendStatusBar,
   SendWhileRunningProvider,
-  type ComposerSendPresentation,
   type SendWhileRunning,
   createComposerAttachmentDrafts,
   sessionContinuationCopy,
@@ -163,25 +161,6 @@ const attachment: UploadedAttachment = {
   version: "1",
 };
 
-it("removes the blocked-state dot when the composer draft is empty", () => {
-  const presentation: ComposerSendPresentation = {
-    state: "blocked",
-    substate: "draft-occupied",
-    primaryMode: "send",
-    tone: "amber",
-    label: "Draft is held",
-    delayed: false,
-    showBar: true,
-    showSpinner: false,
-    showDot: true,
-    pulseDot: false,
-  };
-  const view = render(
-    <ComposerSendStatusBar presentation={presentation} hideWhenDraftEmpty={true} />,
-  );
-  expect(view.container.querySelector('[data-slot="composer-send-state"]')).toBeNull();
-});
-
 async function expectUploadedFile(name: string) {
   const row = (await screen.findByText(name)).closest("li")!;
   await waitFor(() => expect(row).not.toHaveAttribute("aria-busy"));
@@ -246,6 +225,16 @@ describe("composer sending shortcuts", () => {
     cleanup();
     localStorage.removeItem("agentkib.send-while-running");
     vi.unstubAllGlobals();
+  });
+
+  it("does not mount a separate status row for an empty blocked draft", () => {
+    doubles.session.sendAdmissionPhase = "workspace";
+    doubles.session.canSend = false;
+    const { form, input } = renderComposer("");
+    expect(input).toHaveValue("");
+    expect(form).toHaveAttribute("data-send-substate", "workspace");
+    expect(form.querySelector('[data-slot="composer-send-state"]')).toBeNull();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 
   it.each([false, true])(

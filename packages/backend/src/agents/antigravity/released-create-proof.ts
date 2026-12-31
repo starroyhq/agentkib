@@ -112,15 +112,14 @@ export function releasedPendingCreate(
   return parsed.data;
 }
 
-export function provesReleasedCreateIndependent(
+export function classifyReleasedCreateDomain(
   candidate: NonNullable<ReturnType<typeof releasedPendingCreate>>,
   target: { nativeId: string; workspaceId: string },
   physicalIdentity: string | null,
+  previousPhysicalIdentity: string | null,
   context: ReleasedCreateContext,
 ) {
   // Both registrations must still exist and name disjoint workspace roots.
-  // A freshly discovered session can be new to the catalog but its trajectory
-  // must independently tie it to the target workspace.
   const sourceRoot = context.workspaceRoot(candidate.workspaceId);
   const targetRoot = context.workspaceRoot(target.workspaceId);
   if (
@@ -129,24 +128,21 @@ export function provesReleasedCreateIndependent(
     withinIdentity(sourceRoot, targetRoot) ||
     withinIdentity(targetRoot, sourceRoot)
   )
-    return false;
+    return "unlocated";
   const current = context.trajectory(target.nativeId);
-  if (
-    !current ||
-    current.physicalIdentity !== physicalIdentity ||
-    !withinIdentity(current.workspace, targetRoot)
-  )
-    return false;
-  if (!candidate.nativeId) return true;
+  if (!current) return "unlocated";
+  if (current.physicalIdentity !== physicalIdentity) return "conflict";
+  if (!withinIdentity(current.workspace, targetRoot)) return "unlocated";
+  if (!candidate.nativeId) return "independent";
 
-  // A dispatch without a saved file identity still has an authentic native
-  // association. Corroborate it on disk, including both workspace and file.
-  const previousNative = candidate.nativeId;
-  if (previousNative.toLowerCase() === target.nativeId.toLowerCase()) return false;
-  const previous = context.trajectory(previousNative);
-  return !!(
-    previous &&
-    withinIdentity(previous.workspace, sourceRoot) &&
-    previous.physicalIdentity !== current.physicalIdentity
-  );
+  // Compare the native summary's trajectory to the earlier physical sample.
+  // A source change during classification cannot borrow the target's origin.
+  const previous = context.trajectory(candidate.nativeId);
+  if (!previous) return "unlocated";
+  if (
+    previous.physicalIdentity === current.physicalIdentity ||
+    previous.physicalIdentity !== previousPhysicalIdentity
+  )
+    return "conflict";
+  return withinIdentity(previous.workspace, sourceRoot) ? "independent" : "unlocated";
 }

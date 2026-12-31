@@ -40,6 +40,7 @@ import * as processHost from "../../../../packages/backend/src/agents/antigravit
 import { ClaudeManagedReadOwner } from "../../../../packages/backend/src/agents/claude/claude-managed-read";
 import { openManagedLedger } from "../../../../packages/backend/src/managed-ledger";
 import { Commands } from "../../../../packages/backend/src/commands";
+import { inspectWorkspace } from "../../../../packages/backend/src/asset-scanner";
 import { LeadReportPumps } from "../../../../packages/backend/src/orchestration/lead-report-pumps";
 import { ensureWorkerDispatchTable } from "../../../../packages/backend/src/orchestration/worker-dispatch-types";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
@@ -261,7 +262,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     reuseData = false,
     enableAcp = true,
     privateRoot?: string,
-    support?: "shared" | "shallow",
+    support?: "shared" | "shallow" | "ordinary",
   ) => {
     const home = join(privateRoot ?? root, "home");
     return startBackend({
@@ -360,7 +361,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   async function openPrivateBackend(
     restart = false,
-    support?: "shared" | "shallow",
+    support?: "shared" | "shallow" | "ordinary",
     keepDevice = false,
   ) {
     if (!keepDevice) await host.dispose();
@@ -1730,7 +1731,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   async function rediscoverPrivateSession(
     native: string,
     session: string,
-    support?: "shallow",
+    support?: "shallow" | "ordinary",
     keepDevice = false,
     target = { workspaceId: "workspace", cwd: workspace },
   ) {
@@ -2889,7 +2890,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
-  async function openReleasedLedger(shape: string) {
+  async function openReleasedLedger(shape: string, support: "shallow" | "ordinary" = "shallow") {
     const data = join(root, "private", "backend");
     const managed = join(data, "codex-managed");
     // Install before starting the backend. Replacing an initialized database
@@ -2898,12 +2899,283 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     const fixture = new URL(`./fixtures/agy-v0.42.3-${shape}-create.sqlite`, import.meta.url);
     const destination = join(managed, "executions.sqlite");
     await copyFile(fixture, destination);
-    await openPrivateBackend(false, "shallow");
+    await openPrivateBackend(false, support);
     return data;
   }
 
+  function registerNeighborWorkspace(data: string, path: string, knownId?: string) {
+    const store = new BackendStore(join(data, "agentkib.db"));
+    try {
+      const plan = store.workspaces.prepareWorkspace("add", path, {
+        agent_homes: [],
+        agentkib_home: null,
+      });
+      const registration = knownId ? { ...plan, id: knownId } : plan;
+      const workspaceId = store.workspaces.addWorkspace(
+        registration,
+        inspectWorkspace(registration.id, path),
+      );
+      expect(store.workspacePath(workspaceId)).toBe(path);
+      return workspaceId;
+    } finally {
+      store.close();
+    }
+  }
+
+  function alterOriginSource() {
+    const db = privateLedger(false);
+    try {
+      expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+      expect(db.prepare("SELECT count(*) AS total FROM managed_session_origins").get()).toEqual({
+        total: 0,
+      });
+      db.exec("DROP TABLE managed_session_origins");
+    } finally {
+      db.close();
+    }
+  }
+
+  it.skipIf(process.platform === "win32").each([
+    ["prepared", "missing source before restart", "send", false],
+    ["pending", "missing source before restart", "send", false],
+    ["prepared", "missing source before frame", "send", false],
+    ["pending", "missing source before frame", "send", false],
+    ["pending", "intact", "settings", true],
+    ["pending", "disappears before frame", "settings", false],
+    ["pending", "aliases before frame", "settings", false],
+    ["pending", "disappears before frame", "send", false],
+  ] as const)(
+    "rechecks released %s with %s before %s",
+    async (shape, fault, operation, allowed) => {
+      const support = operation === "settings" ? "ordinary" : "shallow";
+      const data = await openReleasedLedger(shape, support);
+      const old = privateLedger();
+      let previousId: string;
+      let previousNative: string | undefined;
+      try {
+        const row = old.prepare("SELECT request_id,evidence FROM managed_commands").get()!;
+        previousId = String(row.request_id);
+        previousNative = JSON.parse(String(row.evidence)).nativeId;
+      } finally {
+        old.close();
+      }
+      if (previousNative) newPrivateNativeSession(previousNative);
+      const targetWorkspace = join(root, "private", "other-project");
+      await mkdir(targetWorkspace);
+      const targetWorkspaceId = registerNeighborWorkspace(data, targetWorkspace);
+      const native = newPrivateNativeSession(randomUUID(), targetWorkspace);
+      const store = new BackendStore(join(data, "agentkib.db"));
+      const session = store.sessions.id("antigravity", native);
+      store.close();
+      const original = privateClaimRow(previousId);
+      if (fault === "missing source before restart") alterOriginSource();
+      await rediscoverPrivateSession(native, session, support, false, {
+        workspaceId: targetWorkspaceId,
+        cwd: targetWorkspace,
+      });
+      const ready = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+        operation: "live",
+        sessionId: session,
+        experimentalEnabled: true,
+      })) as SessionProviderResponse<"live">;
+      const requestId = randomUUID();
+      const writes = () =>
+        acp.frames.filter(
+          ({ method }) => method === "session/prompt" || method === "session/set_config_option",
+        );
+      let injected = false;
+      if (fault.endsWith("before frame")) {
+        vi.mocked(AntigravityWriter.prototype.refusal).mockRestore();
+        vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+        const run = Commands.prototype.run;
+        vi.spyOn(Commands.prototype, "run").mockImplementation(
+          async function (this: Commands, program, args, options) {
+            if (program !== "/bin/ps") return run.call(this, program, args, options);
+            if (!injected && privateClaimRow(requestId)?.phase === "prepared") {
+              expect(writes()).toHaveLength(0);
+              if (fault === "missing source before frame") alterOriginSource();
+              else {
+                expect(previousNative).toBeDefined();
+                const old = privateTrajectory(previousNative!);
+                await rename(old, old + ".offline");
+                if (fault === "aliases before frame") await link(privateTrajectory(native), old);
+              }
+              injected = true;
+            }
+            return {
+              bytes: Buffer.from("1 0 /sbin/launchd"),
+              error: "",
+              success: true,
+              truncated: false,
+              exitCode: 0,
+            };
+          },
+        );
+      }
+      const sent = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+        operation,
+        requestId,
+        sessionId: session,
+        deviceId: host.deviceId,
+        runtimeBootId: ready.result.runtimeBootId,
+        expectedRevision: ready.result.revision,
+        experimentalEnabled: true,
+        ...(operation === "settings" ? { permissionMode: "plan" } : { text: "Continue B" }),
+      })) as SessionProviderResponse<"send" | "settings">;
+      expect(injected).toBe(fault.endsWith("before frame"));
+      expect(privateClaimRow(previousId)).toEqual(original);
+      if (fault.startsWith("missing source")) {
+        const check = privateLedger();
+        try {
+          expect(
+            check
+              .prepare("SELECT name FROM sqlite_schema WHERE name='managed_session_origins'")
+              .get(),
+          ).toBeUndefined();
+        } finally {
+          check.close();
+        }
+      }
+      expect(writes()).toHaveLength(Number(allowed));
+      if (allowed) {
+        expect(writes()[0]).toMatchObject({
+          method: "session/set_config_option",
+          params: { sessionId: native, configId: "mode", value: "plan" },
+        });
+        expect(sent.result).toMatchObject({ accepted: true, requestId });
+      } else {
+        expect(sent.result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each([
+    ["independent files", true],
+    ["same file", false],
+    ["same file without summary", false],
+    ["retired directory", true],
+    ["unlocated trajectory", true],
+  ] as const)("honors the settled released origin with %s", async (variant, allowed) => {
+    await openPrivateBackend(false, "shallow");
+    const data = join(root, "private", "backend");
+    const oldWorkspace = join(root, "private", "old-project");
+    await mkdir(oldWorkspace);
+    const fixture = new URL(
+      "./fixtures/agy-v0.42.3-settled-and-late-create.sqlite",
+      import.meta.url,
+    );
+    const source = new DatabaseSync(fixture, { readOnly: true });
+    const origin = source.prepare("SELECT * FROM managed_session_origins").get()!;
+    const resolved = source.prepare("SELECT * FROM managed_commands WHERE phase='resolved'").get()!;
+    const pending = source
+      .prepare("SELECT * FROM managed_commands WHERE phase='dispatched'")
+      .get()!;
+    source.close();
+    const native = String(origin.native_id);
+    const previous = String(JSON.parse(String(pending.evidence)).nativeId);
+    newPrivateNativeSession(native);
+    const store = new BackendStore(join(data, "agentkib.db"));
+    const session = store.sessions.id("antigravity", native);
+    store.close();
+    expect(native).not.toBe(previous);
+    if (variant !== "unlocated trajectory") newPrivateNativeSession(previous, oldWorkspace);
+    if (variant.startsWith("same file")) {
+      await rm(privateTrajectory(previous));
+      await link(privateTrajectory(native), privateTrajectory(previous));
+      expect((await stat(privateTrajectory(previous))).ino).toBe(
+        (await stat(privateTrajectory(native))).ino,
+      );
+      if (variant === "same file without summary") {
+        const summary = new DatabaseSync(
+          join(root, "private", "home", ".gemini", "antigravity-cli", "conversation_summaries.db"),
+        );
+        try {
+          expect(
+            summary
+              .prepare("DELETE FROM conversation_summaries WHERE conversation_id=?")
+              .run(previous.toLowerCase()).changes,
+          ).toBe(1);
+        } finally {
+          summary.close();
+        }
+      }
+    }
+    const { dev, ino } = statSync(privateTrajectory(native), { bigint: true });
+    const physical = `${dev}:${ino}`;
+    const db = openManagedLedger(data, true)!;
+    try {
+      const insert = (
+        table: "managed_commands" | "managed_session_origins",
+        row: typeof origin,
+      ) => {
+        const columns = Object.keys(row);
+        expect(
+          db
+            .prepare(
+              `INSERT INTO ${table}(${columns.join(",")}) VALUES(${columns.map(() => "?").join(",")})`,
+            )
+            .run(...Object.values(row)).changes,
+        ).toBe(1);
+      };
+      // Relocate only B's machine-local session key and physical identity.
+      const previousEvidence = JSON.parse(String(pending.evidence));
+      const previousWorkspace = previousEvidence.workspaceId;
+      expect(previousWorkspace).not.toBe(origin.workspace_id);
+      const snapshot = JSON.parse(String(pending.submitted_intent_snapshot));
+      expect(snapshot.workspaceId).toBe(previousWorkspace);
+      expect(previousEvidence).not.toHaveProperty("cliDatabaseIdentity");
+      // Keep A's request and fingerprint intact, including the released workspace key.
+      registerNeighborWorkspace(data, oldWorkspace, previousWorkspace);
+      insert("managed_commands", pending);
+      insert("managed_commands", {
+        ...resolved,
+        evidence: JSON.stringify({
+          ...JSON.parse(String(resolved.evidence)),
+          cliDatabaseIdentity: physical,
+        }),
+        result: JSON.stringify({
+          ...JSON.parse(String(resolved.result)),
+          sessionId: session,
+          cliDatabaseIdentity: physical,
+        }),
+      });
+      insert("managed_session_origins", {
+        ...origin,
+        session_id: session,
+        cli_database_identity: physical,
+      });
+    } finally {
+      db.close();
+    }
+    if (variant === "retired directory") await rename(oldWorkspace, oldWorkspace + ".retired");
+    const before = [
+      privateClaimRow(String(resolved.request_id)),
+      privateClaimRow(String(pending.request_id)),
+    ];
+    await rediscoverPrivateSession(native, session, "shallow");
+    const ready = await live(session);
+    const response = await host.http("/send", {
+      sessionId: session,
+      bootId: host.bootId,
+      requestId: randomUUID(),
+      expectedRevision: ready.body.revision,
+      text: "Continue the settled B",
+    });
+    expect([
+      privateClaimRow(String(resolved.request_id)),
+      privateClaimRow(String(pending.request_id)),
+    ]).toEqual(before);
+    expect(promptFrames()).toHaveLength(Number(allowed));
+    expect(response.status).toBe(allowed ? 200 : 409);
+    if (allowed) {
+      expect(promptFrames()[0]?.params).toMatchObject({ sessionId: native });
+      await acp.finish(promptFrames()[0]!);
+    }
+  });
+
   it.skipIf(process.platform === "win32").each([
     ["prepared", "independent", true],
+    ["prepared", "old binding columns", true],
     ["prepared", "unlocated target", false],
     ["prepared", "conflicting fingerprint", false],
     ["prepared", "conflicting draft", false],
@@ -2912,6 +3184,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     ["prepared", "linked origin", false],
     ["prepared", "isolated marker", false],
     ["pending", "independent", true],
+    ["pending", "old binding columns", true],
     ["pending", "same native", false],
     ["pending", "unlocated neighbor", false],
     ["pending", "same physical file", false],
@@ -3039,6 +3312,29 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         new Date().toISOString(),
       );
     }
+    if (variant === "old binding columns") {
+      const unrelated = randomUUID();
+      expect(
+        registerManagedBinding(data, {
+          provider: "antigravity",
+          sessionId: store.sessions.id("antigravity", unrelated),
+          nativeId: unrelated,
+          slotId: null,
+          workspaceId: "workspace",
+          workspaceRoot: workspace,
+          verifiedCwd: workspace,
+          hostId: managedBindingHostId(store.sessions.identitySalt()),
+          storageScope: "provider-default",
+          ownershipMode: "agentkib-managed",
+        }).status,
+      ).toBe("created");
+      const ledger = privateLedger(false);
+      try {
+        ledger.exec("ALTER TABLE managed_bindings DROP COLUMN origin_request_id");
+      } finally {
+        ledger.close();
+      }
+    }
     store.close();
     const before = privateClaimRow(requestId);
     await rediscoverPrivateSession(
@@ -3076,6 +3372,20 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       expect(promptFrames().map(({ params }) => params)).toMatchObject([{ sessionId: native }]);
       expect(sent.result).toMatchObject({ accepted: true, requestId: sendId });
       await acp.finish(promptFrames()[0]!);
+      if (variant === "old binding columns") {
+        const ledger = privateLedger();
+        try {
+          expect(
+            ledger
+              .prepare(
+                "SELECT name FROM pragma_table_info('managed_bindings') WHERE name='origin_request_id'",
+              )
+              .get(),
+          ).toBeUndefined();
+        } finally {
+          ledger.close();
+        }
+      }
     } else {
       expect(promptFrames()).toHaveLength(0);
       expect(sent.result).toMatchObject({

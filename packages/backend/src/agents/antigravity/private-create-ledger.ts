@@ -4,9 +4,10 @@ import {
   isAgyManagedProfileEvidence,
   submittedIntentSnapshotIsProven,
 } from "../../managed/submitted-intent-replay";
+import { readManagedLedgerSchemaVersion } from "../../managed/managed-ledger-schema";
 import {
   readManagedBindingFrom,
-  hasOriginRequestId,
+  managedBindingOriginColumn,
   type ManagedBinding,
   type ManagedBindingIdentity,
 } from "../../sessions/managed-bindings";
@@ -18,7 +19,7 @@ import { readCreateOriginSql, readOriginBindingFrom } from "./create-origin-bind
 import { verifiedCreateWithoutPrompt } from "./upgrade-command-candidates";
 import { exactBindingLease } from "./upgrade-command-proof";
 import {
-  provesReleasedCreateIndependent,
+  classifyReleasedCreateDomain,
   releasedPendingCreate,
   type ReleasedCreateContext,
 } from "./released-create-proof";
@@ -166,7 +167,12 @@ function bindingsForTarget(database: DatabaseSync, target: Target) {
 }
 
 function readOrigins(database: DatabaseSync, target: Target, selected?: ManagedBinding) {
-  if (!hasTable(database, "managed_session_origins")) return [];
+  // Compatibility: Unversioned ledgers can predate the origin table.
+  if (!hasTable(database, "managed_session_origins")) {
+    if (readManagedLedgerSchemaVersion(database) !== 0)
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    return [];
+  }
   // Compile the real read even when no row is associated.
   database.prepare(readCreateOriginSql);
   return database
@@ -341,8 +347,9 @@ function hasSettledNeighborOrigin(
 }
 
 function hasCreateRegistration(database: DatabaseSync, row: Command, nativeId?: string) {
+  if (!hasTable(database, "managed_session_origins"))
+    throw new AcpUndispatchedError("control-outcome-unconfirmed");
   if (
-    hasTable(database, "managed_session_origins") &&
     database
       .prepare(`SELECT 1 FROM managed_session_origins
       WHERE create_request_id=? OR claim_id=? OR native_id=? COLLATE NOCASE LIMIT 1`)
@@ -350,8 +357,7 @@ function hasCreateRegistration(database: DatabaseSync, row: Command, nativeId?: 
   )
     return true;
   if (!hasTable(database, "managed_bindings")) return false;
-  // The optional origin column uses the same presence check as the binding reader.
-  const origin = hasOriginRequestId(database) ? "origin_request_id" : "NULL";
+  const origin = managedBindingOriginColumn(database);
   return !!database
     .prepare(`SELECT 1 FROM managed_bindings
     WHERE ${origin}=? OR (provider='antigravity' AND native_id=? COLLATE NOCASE) LIMIT 1`)
@@ -530,37 +536,40 @@ function classifyHistory(
         readRecord(row.intent),
         action.released.runtimeBootId,
       );
-      if (candidate) {
-        if (hasCreateRegistration(database, row, candidate.nativeId)) return "refused";
-        if (
-          provesReleasedCreateIndependent(
+      // Compatibility: An unlocated older create cannot authorize another target.
+      // A unique settled origin only permits its own non-private continuation.
+      const settledNeighbor =
+        authorizedRequest &&
+        evidence &&
+        isAgyManagedProfileEvidence(evidence) &&
+        !Object.hasOwn(evidence, "agyPrivateCreate") &&
+        !Object.hasOwn(evidence, "agyLease") &&
+        !Object.hasOwn(evidence, "agyCreateSessionId") &&
+        row.phase === "dispatched" &&
+        row.ledger_row_state === "dispatched" &&
+        row.settlement_state === "pending" &&
+        row.result === null;
+      if (candidate || settledNeighbor) {
+        const ownFile = physical();
+        const oldFile = currentNative(otherNative) ? trajectory(otherNative) : null;
+        // Current physical association is counterevidence even when the old
+        // workspace or summary has retired, or the target has a settled origin.
+        if (ownFile && oldFile === ownFile) return "refused";
+        if (candidate && hasCreateRegistration(database, row, candidate.nativeId)) return "refused";
+        if (candidate) {
+          const domain = classifyReleasedCreateDomain(
             candidate,
             { nativeId: target.nativeId, workspaceId: target.workspaceId },
-            physical(),
+            ownFile,
+            oldFile,
             action.released,
-          )
-        )
-          continue;
+          );
+          if (domain === "conflict") return "refused";
+          if (domain === "independent") continue;
+        }
+        if (settledNeighbor && ownFile) continue;
       }
     }
-    // Compatibility: An unlocated older create cannot authorize another target.
-    // A unique settled origin only permits its own non-private continuation.
-    if (
-      action.kind === "unbound" &&
-      !action.privateFacility &&
-      authorizedRequest &&
-      evidence &&
-      isAgyManagedProfileEvidence(evidence) &&
-      !Object.hasOwn(evidence, "agyPrivateCreate") &&
-      !Object.hasOwn(evidence, "agyLease") &&
-      !Object.hasOwn(evidence, "agyCreateSessionId") &&
-      row.phase === "dispatched" &&
-      row.ledger_row_state === "dispatched" &&
-      row.settlement_state === "pending" &&
-      row.result === null &&
-      !!physical()
-    )
-      continue;
     return "refused";
   }
   if (history.size) return "refused";

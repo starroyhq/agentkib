@@ -236,7 +236,7 @@ export async function executeControl(
     if (context.deletion.active(request.sessionId)) throw new Error("session-busy");
     if (context.attachments.get(request.sessionId) !== record)
       throw new Error("stale-or-disabled-control");
-    if (request.operation === "send" || record.binding) {
+    if (request.operation === "send" || request.operation === "settings" || record.binding) {
       context.targets.verifyBinding(request.sessionId, record);
       if (record.launchRevision !== context.host.launchRevision?.())
         throw new AcpUndispatchedError("stale-or-disabled-control");

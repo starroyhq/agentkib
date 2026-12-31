@@ -220,7 +220,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             runtimeBootId: host.runtimeBootId,
             workspaceRoot: (workspaceId) => {
               const registered = host.store.workspaces.scopeRegistration(workspaceId);
-              return registered ? pathIdentity(canonicalize(registered)) : null;
+              if (!registered) return null;
+              try {
+                return pathIdentity(canonicalize(registered));
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+                throw error;
+              }
             },
             trajectory: (native) => localStore.defaultTrajectory(native),
           },

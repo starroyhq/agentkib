@@ -1,10 +1,12 @@
 import { useLayoutEffect, useState } from "react";
 import { Popover } from "@base-ui/react/popover";
+import { agentName } from "@agentkib/agent-identity";
 import { managedAgentOf, type Live } from "@agentkib/web-client";
 import { createPortal } from "react-dom";
 import { LoaderCircle, PanelRight } from "lucide-react";
 import {
   connectionManagementUnavailableReason,
+  isExternalSessionOwnershipReason,
   latestSessionSchedule,
   requestReadStateRefresh,
   resolveSessionProvider,
@@ -12,6 +14,7 @@ import {
   SessionHeaderSchedulingStatus,
   SessionWriterRestartBadge,
   sessionConnectionPanels,
+  sessionContinuationCopy,
   useSessionPlatform,
 } from "@agentkib/session-ui";
 import { Button } from "@agentkib/ui/button";
@@ -154,6 +157,17 @@ export function ConversationWindowTools({
         tone: "warning",
         label: (connected && connectionBanner?.title) || status.label,
         description: connectionBanner?.body,
+      };
+    // The live owner is already known while the capabilities read is still pending.
+    if (
+      connected &&
+      status.loading &&
+      provider?.connection?.kind === "terminal-bridge" &&
+      isExternalSessionOwnershipReason(currentLive?.ownershipReason || currentLive?.reason)
+    )
+      return {
+        tone: "warning",
+        label: sessionContinuationCopy(locale).busy(agentName(current?.agent)),
       };
     if (connected && (currentLive?.status === "running" || currentLive?.activity === "compacting"))
       return { tone: "running", label: status.label || copy.running };

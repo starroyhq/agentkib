@@ -2896,6 +2896,65 @@ describe("desktop embedded conversation", () => {
       expect(toolbarStatus()).toBeEmptyDOMElement();
     });
 
+    it.each([200, 503])(
+      "shows confirmed external ownership before the first capability response (%s)",
+      async (status) => {
+        vi.useFakeTimers();
+        const capabilities = deferred<void>();
+        const capabilityRead = vi.fn();
+        const ownerBusy = {
+          ...live(),
+          executionLocation: "external",
+          ownershipReason: "claude-owner-busy",
+          reason: "claude-owner-busy",
+          sendEnabled: false,
+          stopEnabled: false,
+        } satisfies Live;
+        const label = sessionContinuationCopy("en-US").busy("Claude Code");
+        function expectOwnerWarning(at: number) {
+          expect(toolbarTone(), `busy-${at}`).toBe("warning");
+          const mark = within(toolbarStatus()).getByRole("button", { name: label });
+          const dot = mark.querySelector("[data-connection-tone]");
+          expect(dot).toHaveClass("bg-warning");
+          expect(dot).not.toHaveClass("motion-safe:animate-pulse");
+        }
+
+        const { patch } = mountClaude(ownerBusy, "en-US", false, ({ bridge }) => {
+          const request = vi.mocked(bridge.request);
+          const original = request.getMockImplementation()!;
+          request.mockImplementation(async (path, body) => {
+            if (path.startsWith("managed/capabilities?")) {
+              capabilityRead();
+              await capabilities.promise;
+              if (status === 503) return { status, body: { error: "runtime_unavailable" } };
+            }
+            return original(path, body);
+          });
+        });
+        await act(async () => {});
+        expect(capabilityRead).toHaveBeenCalled();
+        expect(screen.getByText("Existing Claude history")).toBeVisible();
+        const initialTone = toolbarTone();
+        const initialLabel =
+          within(toolbarStatus()).queryByRole("button", { name: label }) !== null;
+        await act(async () => vi.advanceTimersByTimeAsync(1_500));
+        expectOwnerWarning(1_500);
+        expect(initialTone, "busy-0").toBe("warning");
+        expect(initialLabel, "busy-0 label").toBe(true);
+        await act(async () => capabilities.resolve());
+        await act(async () => vi.advanceTimersByTimeAsync(2_000));
+        expectOwnerWarning(3_500);
+        patch({
+          revision: 2,
+          executionLocation: null,
+          ownershipReason: null,
+          reason: "",
+          sendEnabled: true,
+        });
+        expect(within(toolbarStatus()).queryByRole("button", { name: label })).toBeNull();
+      },
+    );
+
     it("connects the original Claude session without handoff and retains the draft after disconnect", async () => {
       const { bridge, patch } = await open({
         ...live(),

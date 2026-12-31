@@ -87,6 +87,7 @@ export class CodexHostQueue {
     options: Options,
     private readonly readNative: (id: string) => Promise<NativeQueue>,
     queuedReports?: ConstructorParameters<typeof SerialSessionQueue>[8],
+    pauseDiagnostic?: ConstructorParameters<typeof SerialSessionQueue>[10],
   ) {
     this.serial = new SerialSessionQueue(
       dataDir,
@@ -107,6 +108,8 @@ export class CodexHostQueue {
       undefined,
       options,
       queuedReports,
+      process.env,
+      pauseDiagnostic,
     );
   }
 

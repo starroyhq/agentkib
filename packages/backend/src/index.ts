@@ -303,7 +303,6 @@ import {
 import { SCHEDULE_CHANGED, schedulesMayBeReady } from "@agentkib/runtime-protocol";
 const directMethodSignal = new AbortController().signal;
 export { quitWorkDecisionSchema };
-
 export class TypeScriptBackend {
   #instructionImports = new InstructionImports();
   #store?: BackendStore;
@@ -2445,9 +2444,10 @@ export class TypeScriptBackend {
       case "lead-pause":
         orchestration.pause(sessionId, "user-paused", params.resumeOnMessage === true);
         break;
-      case "lead-resume":
-        orchestration.resume(sessionId, deviceId, authorizedLeadWorkspaces(params), workspaceId);
-        break;
+      case "lead-resume": {
+        const resumeWorkspaces = authorizedLeadWorkspaces(params);
+        return orchestration.resumeRequest(sessionId, deviceId, resumeWorkspaces, workspaceId);
+      }
       case "lead-update": {
         const scope = params.scope;
         if (!scope || typeof scope !== "object" || Array.isArray(scope))

@@ -144,6 +144,11 @@ import {
 export { workerReport } from "./orchestration-report-content";
 import { workerTaskTerminalKey, workerTaskUnknownKey } from "./orchestration-worker-task-recovery";
 import {
+  queuePauseSource,
+  type QueuePauseDiagnostic,
+  type QueueResumeOutcome,
+} from "./sessions/queue-pause-diagnostics";
+import {
   readWorkerSendReceipt,
   refuseWorkerQueueAppendWithoutScope,
   sendReceiptScope,
@@ -353,6 +358,7 @@ export class OrchestrationService {
       sessionId: string,
       assignment: { leadId: string; laneId: string },
     ) => boolean = () => false,
+    readonly pauseDiagnostic?: (sessionId: string, event: QueuePauseDiagnostic) => void,
   ) {
     this.registry = new LeadRegistry(dataDir, bootId, lanes.antigravityAcpEnabled === true);
     this.#workspaceRefusal = workerWorkspaceMismatchForLaneHost(lanes, bootId);
@@ -898,6 +904,57 @@ export class OrchestrationService {
     else this.#kickReports(sessionId, Date.now(), true, true);
     this.#kickReviews();
     return this.registry.get(sessionId)!;
+  }
+
+  resumeResult(
+    sessionId: string,
+    deviceId: string,
+    authorizedWorkspaceIds?: readonly string[],
+    workspaceId?: string,
+  ) {
+    const before = this.registry.get(sessionId);
+    const lead = this.resume(sessionId, deviceId, authorizedWorkspaceIds, workspaceId);
+    const resumeOutcome: QueueResumeOutcome =
+      before?.reason === "authorization-changed" && lead.reason === "authorization-changed"
+        ? "blocked"
+        : lead.paused
+          ? "held"
+          : "applied";
+    const recovery =
+      resumeOutcome === "applied"
+        ? "dispatch-after-turn"
+        : lead.reason === "usage-limit"
+          ? "wait-for-quota"
+          : lead.reason === "authorization-changed"
+            ? "reauthorize"
+            : "resolve-pause";
+    const event: QueuePauseDiagnostic = {
+      scope: "lead",
+      reason: before?.reason ?? lead.reason,
+      source: queuePauseSource(before?.reason ?? lead.reason),
+      queueRevision: lead.revision,
+      pendingReports:
+        lead.pendingReports.length +
+        (lead.reportDeliveries?.filter((report) => this.#enabledReport(lead, report)).length ?? 0),
+      resumeOutcome,
+    };
+    this.pauseDiagnostic?.(sessionId, event);
+    return {
+      lead,
+      resumeOutcome,
+      pauseScope: "lead" as const,
+      reason: lead.reason,
+      recovery,
+    };
+  }
+
+  resumeRequest(
+    sessionId: string,
+    deviceId: string,
+    authorizedWorkspaceIds?: readonly string[],
+    workspaceId?: string,
+  ) {
+    return this.resumeResult(sessionId, deviceId, authorizedWorkspaceIds, workspaceId);
   }
 
   /** Release eligible reports and resume collaboration after a native quota update. */

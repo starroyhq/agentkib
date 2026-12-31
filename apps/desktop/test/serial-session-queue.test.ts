@@ -150,6 +150,7 @@ async function fixture(
     },
   );
   const changed = vi.fn();
+  const diagnostics: Record<string, unknown>[] = [];
   const open = (
     bootId: string,
     reportAuthority: QueuedLeadReportAuthority = {
@@ -170,6 +171,7 @@ async function fixture(
       codex,
       () => reportAuthority,
       { AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS: "1" },
+      (id, event) => diagnostics.push({ sessionId: id, ...event }),
     );
   const queue = open("boot");
   const control =
@@ -219,6 +221,7 @@ async function fixture(
     send,
     requests,
     changed,
+    diagnostics,
     scope: (next: SerialQueueTarget) => {
       target = next;
     },
@@ -1190,7 +1193,20 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expect(f.requests).toEqual([]);
       const reopened = f.open("new-boot");
       expect(await reopened.scheduleList()).toMatchObject([{ paused: true, next: null }]);
-      expect(await f.control(reopened)("queue-resume")).toMatchObject({ accepted: true });
+      expect(await f.control(reopened)("queue-resume")).toMatchObject({
+        accepted: true,
+        resumeOutcome: "applied",
+        pauseScope: "provider",
+        recovery: "dispatch-after-turn",
+      });
+      expect(f.diagnostics.at(-1)).toMatchObject({
+        sessionId: f.sessionId,
+        scope: "provider",
+        source: "recovery",
+        resumeOutcome: "applied",
+        queueRevision: 4,
+        pendingReports: null,
+      });
       const resumed = await f.prepare(reopened);
       expect(resumed.itemId).toBe(first.itemId);
       expect(resumed.permitId).not.toBe(first.permitId);

@@ -120,6 +120,8 @@ import {
   serialQueueReportHeld,
   type SerialQueueReservation,
 } from "./serial-queue-reservation";
+import { recordProviderQueuePause, type QueuePauseDiagnostic } from "./queue-pause-diagnostics";
+import { applySerialQueuePause, applySerialQueueResume } from "./serial-queue-resume";
 type State = Record<string, unknown>;
 type Permit = {
   reservation: SerialQueueReservation;
@@ -196,6 +198,7 @@ export class SerialSessionQueue {
     private readonly codex?: CodexSerialQueue,
     private readonly queuedReports?: () => QueuedLeadReportAuthority | undefined,
     private readonly environment: NodeJS.ProcessEnv = {},
+    private readonly pauseDiagnostic?: (sessionId: string, event: QueuePauseDiagnostic) => void,
   ) {
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
@@ -655,6 +658,7 @@ export class SerialSessionQueue {
     const live = await this.live(scope.sessionId);
     if (this.scope(scope.sessionId)?.key !== scope.key)
       throw new Error("session-workspace-mismatch");
+    const pauseReasonBefore = this.#state(scope)?.reason ?? null;
     const leadGeneration = report
       ? withManagedLedgerReader(this.#store.dataDir, (database) =>
           retainedLeadGeneration(database, scope.sessionId),
@@ -784,28 +788,17 @@ export class SerialSessionQueue {
           return { completed: false, queuedSubmission: submission(item) };
         }
         if (request.operation === "queue-pause") {
-          state.paused = true;
-          state.reason = "user-paused";
-          if (codex)
-            for (const item of state.work) if (item.status === "claimed") item.status = "pending";
-          return {};
+          return applySerialQueuePause(state, codex);
         }
         if (request.operation === "queue-resume") {
-          if (state.work.some(({ status }) => status === "unknown" || status === "dispatched"))
-            throw new Error("control-outcome-unconfirmed");
-          this.#assertNoSerialPreflight(scope);
-          if (
-            !codex &&
-            !serialPendingOriginsVerified(database, state, serialQueueReceiptScope(scope))
-          )
-            return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
-          state.paused = false;
-          state.reason = null;
-          delete state.queueResumeRequired;
-          delete state.userScheduleStopped;
-          for (const item of state.work)
-            if (item.requiresUpgradeResume && !held(item)) delete item.requiresUpgradeResume;
-          return {};
+          return applySerialQueueResume({
+            state,
+            codex,
+            scope: serialQueueReceiptScope(scope),
+            database,
+            held,
+            assertNoSerialPreflight: () => this.#assertNoSerialPreflight(scope),
+          });
         }
         if (request.operation === "queue-reorder") {
           const reordered = serialQueueReorder(
@@ -962,9 +955,17 @@ export class SerialSessionQueue {
       if (request.operation === "queue-pause") this.#releasePermits(scope);
       if (addedItemId && !delegated && !report) this.#retryQuota(scope, live, addedItemId);
     }
+    recordProviderQueuePause(
+      request.operation,
+      result,
+      this.#state(scope)?.paused === true,
+      pauseReasonBefore,
+      typeof live.revision === "number" ? live.revision : null,
+      scope.sessionId,
+      this.pauseDiagnostic,
+    );
     return result;
   }
-
   tryQueuePersonalSend(
     scope: QueueScope,
     admission: PersonalSendAdmission,
@@ -981,7 +982,6 @@ export class SerialSessionQueue {
     return this.#store.tryQueuePersonalSend(scope.key, admission, () => input, {}, boot, scope)
       ?.ack;
   }
-
   #assertNoSerialPreflight(scope: QueueScope) {
     if (
       !this.codex &&
@@ -989,18 +989,15 @@ export class SerialSessionQueue {
     )
       throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
   }
-
   #releasePermit(id: string, permit: Permit): void {
     permit.revoked = true;
     this.#forgetPermit(id, permit);
     this.#store.releaseSerialAttempt(permit.scope, permit.item, !!permit.sending && !this.codex);
   }
-
   #forgetPermit(id: string, permit: Permit) {
     this.#store.releaseSerialReservation(permit.reservation);
     this.#permits.delete(id);
   }
-
   #releasePermits(scope: QueueScope, deviceId?: string): void {
     if (!deviceId) this.#quotaRetries.delete(scope.key);
     for (const [id, permit] of this.#permits)
@@ -1012,7 +1009,6 @@ export class SerialSessionQueue {
       )
         this.#releasePermit(id, permit);
   }
-
   invalidate(deviceId: string, quitting = false): void {
     for (const scope of this.#scopes()) {
       this.#releasePermits(scope, deviceId);

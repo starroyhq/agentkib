@@ -31,6 +31,12 @@ function named(job, name) {
 }
 
 const selectedSha = "needs.preflight.outputs.release_sha";
+const selectedJobs = [
+  "selected-desktop-tests",
+  "selected-safety-tests",
+  "selected-web-tests",
+  "selected-checks",
+];
 const collectorRun = "needs.preflight.outputs.collector_run_id";
 const shouldPublish = "needs.preflight.outputs.should_publish == 'true'";
 const signOnMac = "runner.os == 'macOS' && env.SHOULD_PUBLISH == 'true'";
@@ -54,12 +60,18 @@ test("revision selection grants publication only for a verified version tag on m
     ].includes(pushedTag),
   );
   assert.equal(expression(release.env.REQUESTED_TAG), "inputs.release_tag || ''");
-  assert.equal(expression(preflight.outputs.should_publish), "steps.release.outputs.should_publish");
+  assert.equal(
+    expression(preflight.outputs.should_publish),
+    "steps.release.outputs.should_publish",
+  );
   assert.equal(expression(preflight.outputs.release_sha), "steps.release.outputs.release_sha");
   assert.doesNotMatch(source, /inputs\.(?:should_publish|publish)\b/);
   assert.match(release.run, /release_sha=\$\(git rev-parse 'HEAD\^\{commit\}'\)/);
   assert.match(release.run, /should_publish=false\s+if \[\[ -n "\$release_tag" \]\]; then/);
-  assert.match(release.run, /expected_tag="v\$APP_VERSION"[\s\S]*"\$release_tag" != "\$expected_tag"/);
+  assert.match(
+    release.run,
+    /expected_tag="v\$APP_VERSION"[\s\S]*"\$release_tag" != "\$expected_tag"/,
+  );
   assert.match(
     release.run,
     /tag_sha=\$\(git rev-list -n 1 "refs\/tags\/\$release_tag"\)[\s\S]*"\$tag_sha" != "\$release_sha"/,
@@ -80,20 +92,61 @@ test("revision selection grants publication only for a verified version tag on m
   }
 });
 
-test("full selected-revision tests run independently of quota preparation and packaging", () => {
-  const tests = jobs["selected-tests"];
-  assert.deepEqual([tests.needs].flat(), ["preflight"]);
-  assert.equal(tests.if, undefined);
-  assert.equal(expression(checkout(tests).with.ref), selectedSha);
-  for (const command of ["pnpm test", "pnpm typecheck", "pnpm build"]) {
-    const step = tests.steps.find((item) => item.run?.trim() === command);
-    assert.ok(step, `Missing selected-revision check: ${command}`);
-    assert.equal(step.if, undefined);
-    assert.equal(step["continue-on-error"], undefined);
+test("the selected revision runs the full CI test partition, typecheck and build", async () => {
+  const ci = parseDocument(await readFile(new URL("../workflows/ci.yml", import.meta.url), "utf8"));
+  assert.deepEqual(ci.errors, []);
+  const qualityJobs = ci.toJS().jobs;
+  const testSteps = {
+    "selected-desktop-tests": ["desktop", "Test ordinary desktop shard"],
+    "selected-safety-tests": ["safety", "Test serial safety projects"],
+    "selected-web-tests": ["web", "Test Web"],
+  };
+  for (const id of selectedJobs) {
+    const job = jobs[id];
+    assert.deepEqual([job.needs].flat(), ["preflight"]);
+    assert.equal(job.if, undefined);
+    assert.equal(expression(checkout(job).with.ref), selectedSha);
+    assert.equal(checkout(job).with["persist-credentials"], false);
+    const [qualityId, stepName] = testSteps[id] ?? ["checks"];
+    const qualityJob = qualityJobs[qualityId];
+    assert.equal(job["runs-on"], qualityJob["runs-on"]);
+    assert.equal(job["timeout-minutes"], qualityJob["timeout-minutes"]);
+    assert.deepEqual(job.strategy, qualityJob.strategy);
+    assert.deepEqual(
+      named(job, "Setup quality environment"),
+      named(qualityJob, "Setup quality environment"),
+    );
+    if (qualityId === "desktop" || qualityId === "safety") {
+      assert.deepEqual(
+        named(job, "Build desktop test backend"),
+        named(qualityJob, "Build desktop test backend"),
+      );
+    }
+    if (stepName) {
+      const command = named(qualityJob, stepName).run.trim().split("\n").at(-1);
+      assert.deepEqual(named(job, stepName), { name: stepName, run: command });
+    }
   }
+  const checks = jobs["selected-checks"];
+  assert.deepEqual(named(checks, "Typecheck backend, desktop and Web"), {
+    name: "Typecheck backend, desktop and Web",
+    run: "pnpm typecheck",
+  });
+  assert.deepEqual(named(checks, "Build desktop"), {
+    name: "Build desktop",
+    run: "pnpm build",
+  });
+  const tagHelpers = named(checks, "Test release scripts");
+  assert.equal(expression(tagHelpers.if), `github.sha != ${selectedSha}`);
+  assert.equal(tagHelpers.run, "node --test .github/scripts/*.test.mjs");
   const helpers = jobs["release-helpers"];
   assert.equal(expression(checkout(helpers).with.ref), "github.sha");
-  assert.ok(helpers.steps.some((step) => step.run?.includes("node --test .github/scripts/*.test.mjs")));
+  assert.ok(
+    helpers.steps.some((step) => step.run?.includes("node --test .github/scripts/*.test.mjs")),
+  );
+});
+
+test("quota preparation and packaging stay independent of selected-revision checks", () => {
   const quota = jobs["quota-collectors"];
   assert.deepEqual([quota.needs].flat(), ["preflight"]);
   assert.equal(expression(quota.if), `${collectorRun} == ''`);
@@ -273,7 +326,7 @@ for (const smokeResult of ["success", "failure", "cancelled"]) {
       preflight: "success",
       "quota-collectors": "skipped",
       desktop: "success",
-      "selected-tests": "success",
+      ...Object.fromEntries(selectedJobs.map((id) => [id, "success"])),
       "release-helpers": "success",
       "fedora-x64": "success",
     };
@@ -308,14 +361,17 @@ test("publishing requires successful tests, verified platform packages and an un
   }
   const publish = jobs["publish-release"];
   assert.deepEqual(publish.permissions, { contents: "write" });
-  assert.deepEqual([...publish.needs].sort(), [
-    "desktop",
-    "fedora-x64",
-    "preflight",
-    "release-helpers",
-    "selected-tests",
-    "windows-arm64-signed-smoke",
-  ]);
+  assert.deepEqual(
+    [...publish.needs].sort(),
+    [
+      "desktop",
+      "fedora-x64",
+      "preflight",
+      "release-helpers",
+      ...selectedJobs,
+      "windows-arm64-signed-smoke",
+    ].sort(),
+  );
   assert.equal(
     expression(publish.if),
     [
@@ -325,6 +381,17 @@ test("publishing requires successful tests, verified platform packages and an un
     ].join(" && "),
   );
   assert.equal(expression(checkout(publish).with.ref), selectedSha);
+  const allPassed = Object.fromEntries(publish.needs.map((id) => [id, "success"]));
+  assert.equal(allowsReleaseJob(publish, allPassed), true);
+  for (const id of selectedJobs) {
+    for (const result of ["failure", "cancelled", "skipped"]) {
+      assert.equal(
+        allowsReleaseJob(publish, { ...allPassed, [id]: result }),
+        false,
+        `${id}: ${result}`,
+      );
+    }
+  }
   assert.match(named(publish, "Validate release assets and checksums").run, /sha256sum -c/);
   const metadata = named(publish, "Validate Electron updater metadata").run;
   assert.match(
@@ -388,7 +455,9 @@ test("stable GitHub publication triggers the same serialized COS mirror as manua
   assert.equal(expression(caller.with.tag), "needs.preflight.outputs.release_tag");
   assert.deepEqual(caller.permissions, { contents: "read" });
 
-  const mirror = parseDocument(await readFile(new URL(`../../${caller.uses}`, import.meta.url), "utf8"));
+  const mirror = parseDocument(
+    await readFile(new URL(`../../${caller.uses}`, import.meta.url), "utf8"),
+  );
   assert.deepEqual(mirror.errors, []);
   const workflow = mirror.toJS();
   assert.deepEqual(workflow.on.workflow_call.inputs.tag, { required: true, type: "string" });
@@ -399,10 +468,19 @@ test("stable GitHub publication triggers the same serialized COS mirror as manua
     queue: "max",
   });
   assert.deepEqual(workflow.permissions, { contents: "read" });
-  assert.deepEqual(Object.keys(caller.secrets).sort(), Object.keys(workflow.on.workflow_call.secrets).sort());
-  assert.equal(expression(workflow.jobs.upload.strategy.matrix.option), "fromJSON(needs.preflight.outputs.options)");
+  assert.deepEqual(
+    Object.keys(caller.secrets).sort(),
+    Object.keys(workflow.on.workflow_call.secrets).sort(),
+  );
+  assert.equal(
+    expression(workflow.jobs.upload.strategy.matrix.option),
+    "fromJSON(needs.preflight.outputs.options)",
+  );
   assert.equal(workflow.jobs.upload.strategy["fail-fast"], false);
   assert.deepEqual(workflow.jobs.promote.needs, ["preflight", "upload"]);
   assert.equal(expression(workflow.jobs.promote.if), "needs.upload.result == 'success'");
-  assert.equal(workflow.jobs.upload.env.DESKTOP_MANIFEST, workflow.jobs.promote.env.DESKTOP_MANIFEST);
+  assert.equal(
+    workflow.jobs.upload.env.DESKTOP_MANIFEST,
+    workflow.jobs.promote.env.DESKTOP_MANIFEST,
+  );
 });

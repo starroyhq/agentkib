@@ -1,3 +1,4 @@
+import { delegatedWorkerControlOptions } from "../../../packages/backend/src/orchestration/worker-effect";
 // @vitest-environment node
 import {
   acpWorkerLifetimeCases,
@@ -3920,7 +3921,11 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       {
         control: (value, _intent, _interaction, beforeWorkerDispatch) =>
           terminalLead
-            ? f.web.managedControl(value, false, { delegated: true, beforeWorkerDispatch })
+            ? f.web.managedControl(
+                value,
+                false,
+                delegatedWorkerControlOptions(beforeWorkerDispatch),
+              )
             : f.web.managedControl(value),
         live: () => f.live(),
         observe,

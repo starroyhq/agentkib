@@ -121,7 +121,7 @@ import {
   workerCatalogWithResumeAffiliations,
   workerLaneObservations,
 } from "./orchestration/lane-host";
-import { enterWorkerProvider } from "./orchestration/worker-effect";
+import { delegatedWorkerControlOptions, enterWorkerProvider } from "./orchestration/worker-effect";
 import { watchMacHostRouteRecovery } from "./orchestration/worker-network-recovery";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
@@ -2772,7 +2772,7 @@ export class TypeScriptBackend {
             const request = claudeWorkerControlInput(value);
             return enter(() => this.#claudeSessionProvider!.native(request, beforeDispatch));
           }
-          const options = { delegated: true, beforeWorkerDispatch: beforeDispatch };
+          const options = delegatedWorkerControlOptions(beforeDispatch);
           return this.#withWebRead((owner) => owner.managedControl(value, false, options));
         };
         const source = { kind: "project-agent" as const };

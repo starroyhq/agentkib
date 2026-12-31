@@ -1,3 +1,4 @@
+import { delegatedWorkerControlOptions } from "../../../packages/backend/src/orchestration/worker-effect";
 import * as quotaWrite from "../../../packages/backend/src/agents/antigravity/usage-limit-state";
 import {
   acpWorkerLifetimeCases,
@@ -6661,7 +6662,13 @@ async function assignedWorker(
     (request, _intent, _interaction, beforeWorkerDispatch) => {
       beforeControl?.();
       return phase.run("control", () =>
-        web.managedControl(request, false, { delegated: true, beforeWorkerDispatch }),
+        web.managedControl(
+          request,
+          false,
+          leadAgent === "claude-code"
+            ? delegatedWorkerControlOptions(beforeWorkerDispatch)
+            : { delegated: true, beforeWorkerDispatch },
+        ),
       );
     },
   );

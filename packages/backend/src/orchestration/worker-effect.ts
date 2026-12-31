@@ -193,6 +193,10 @@ export function prepareWorkerDecision(
   };
 }
 
+export function delegatedWorkerControlOptions(source?: EffectSourceCheck) {
+  return { delegated: true, beforeProviderEntry: source, beforeWorkerDispatch: source };
+}
+
 export async function enterWorkerProvider<T>(
   source: EffectSourceCheck | undefined,
   dispatch: () => T,

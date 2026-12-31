@@ -819,7 +819,8 @@ export class WebReadRequests {
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
       const { operation, sessionId } = value;
-      const enter = <T>(invoke: () => T) => enterWorkerProvider(beforeWorkerDispatch, invoke);
+      const enter = <T>(invoke: () => T) =>
+        enterWorkerProvider(options.beforeProviderEntry, invoke);
       const acp = [this.#devin, this.#antigravity].find((candidate) => candidate === provider);
       const serial = this.#serialQueueTarget(sessionId) && isSerialQueueControl(operation);
       const personAcpSend = acp && (operation === "send" || (operation === "queue-add" && serial));
@@ -873,7 +874,7 @@ export class WebReadRequests {
               guard,
               delegated ? beforeWorkerDispatch : undefined,
               acp === this.#antigravity ? antigravityWorkerDispatch : undefined,
-              beforeWorkerDispatch,
+              options.beforeProviderEntry,
             ),
         );
       }

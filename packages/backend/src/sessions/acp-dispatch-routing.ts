@@ -13,8 +13,10 @@ export function dispatchAcpSend(
   ) => Promise<unknown>,
   enter?: EffectSourceCheck,
 ) {
-  const dispatch = (prepare?: () => void) =>
-    enterWorkerProvider(enter, () => send(acpDispatchGuard(prepare, source)));
+  const dispatch = (prepare?: () => void) => {
+    const permission = acpDispatchGuard(prepare, source);
+    return enterWorkerProvider(enter, () => send(permission));
+  };
   return traceWorker && source && guard ? traceWorker(dispatch, guard) : dispatch(guard);
 }
 

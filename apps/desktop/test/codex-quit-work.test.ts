@@ -60,10 +60,30 @@ const writerProbe = vi.hoisted(() => ({
   limit: 0,
   whileClaimed: undefined as (() => boolean) | undefined,
 }));
+const journalProbe = vi.hoisted(() => ({
+  file: "",
+  observed: [] as Array<{ id: string; phase: string; sourceWitness: boolean; history: boolean }>,
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
   return {
     ...fs,
+    renameSync: (
+      from: Parameters<typeof fs.renameSync>[0],
+      to: Parameters<typeof fs.renameSync>[1],
+    ) => {
+      if (to === journalProbe.file) {
+        const saved = JSON.parse(fs.readFileSync(from, "utf8"));
+        for (const { id, phase, sourceWitness, evidence } of saved.entries)
+          journalProbe.observed.push({
+            id,
+            phase,
+            sourceWitness: sourceWitness !== undefined,
+            history: typeof evidence.history === "string",
+          });
+      }
+      fs.renameSync(from, to);
+    },
     lstatSync: (...args: Parameters<typeof fs.lstatSync>) => {
       if (
         args[0] === writerProbe.entry &&
@@ -96,6 +116,8 @@ afterEach(async () => {
     writerProbe.failures = 0;
     writerProbe.limit = 0;
     writerProbe.whileClaimed = undefined;
+    journalProbe.file = "";
+    journalProbe.observed.length = 0;
     vi.restoreAllMocks();
   }
 });
@@ -192,6 +214,8 @@ async function fixture({
   let configuredProvider = initialProvider;
   let planAvailable = plan;
   let offered = true;
+  let offerEffort = true;
+  let offerTier = true;
   let accountRead: ((timeoutMs: number | undefined) => unknown) | undefined;
   let queueRejection: { method: string; message: string } | undefined;
   let owner: OfflineServer | undefined;
@@ -358,12 +382,12 @@ async function fixture({
                   {
                     ...listedCodexModel(model),
                     defaultReasoningEffort: effort,
-                    serviceTiers: [
-                      { id: "fast", name: "Fast", description: "Fixture service tier" },
-                    ],
-                    supportedReasoningEfforts: [
-                      { reasoningEffort: effort, description: "Fixture effort" },
-                    ],
+                    serviceTiers: offerTier
+                      ? [{ id: "fast", name: "Fast", description: "Fixture service tier" }]
+                      : [],
+                    supportedReasoningEfforts: offerEffort
+                      ? [{ reasoningEffort: effort, description: "Fixture effort" }]
+                      : [{ reasoningEffort: "high", description: "Other fixture effort" }],
                   },
                 ],
             nextCursor: null,
@@ -652,6 +676,10 @@ async function fixture({
     },
     removeModelFromCatalog: () => {
       offered = false;
+    },
+    narrowModelCatalog: (field: "effort" | "tier") => {
+      if (field === "effort") offerEffort = false;
+      else offerTier = false;
     },
     setPlanAvailability: (available: boolean) => {
       planAvailable = available;
@@ -1375,10 +1403,11 @@ describe("Codex quit continuation through the backend runtime", () => {
         await f.enqueueNativeBeforeUpgrade("Second witnessed queued item");
       }
       const queued = structuredClone(f.queued);
+      const journal = join(f.data, "quit-work.json");
+      journalProbe.file = journal;
       if (upgrade) await f.before.update();
       else await f.before.quit((await f.before.preview()).ticket);
 
-      const journal = join(f.data, "quit-work.json");
       const text = readFileSync(journal, "utf8");
       const [entry] = JSON.parse(text).entries;
       expect(entry).toMatchObject({
@@ -1415,6 +1444,11 @@ describe("Codex quit continuation through the backend runtime", () => {
       const [settled] = JSON.parse(readFileSync(journal, "utf8")).entries;
       expect(settled).toMatchObject({ id: entry.id, phase: "continued" });
       expect(settled).not.toHaveProperty("sourceWitness");
+      expect(journalProbe.observed.filter(({ id }) => id === entry.id)).toEqual([
+        { id: entry.id, phase: "manual", sourceWitness: true, history: true },
+        { id: entry.id, phase: "claimed", sourceWitness: false, history: true },
+        { id: entry.id, phase: "continued", sourceWitness: false, history: true },
+      ]);
       f.finish();
       if (withQueue) {
         f.finish();
@@ -1581,6 +1615,40 @@ describe("Codex quit continuation through the backend runtime", () => {
     );
   });
 
+  it("checks the witnessed backend on the actual execution connection before attaching", async () => {
+    let changedBackend = false;
+    let journal: string | undefined;
+    const f = await fixture({
+      account: "account-a",
+      routing: "routing-a",
+      observeNativeRequest(method) {
+        if (method !== "config/read" || !journal || changedBackend) return;
+        const [current] = JSON.parse(readFileSync(journal, "utf8")).entries;
+        if (current.phase !== "claimed") return;
+        changedBackend = true;
+        f.changeModelBackend();
+      },
+    });
+    await f.enqueueNativeBeforeUpgrade("First queued");
+    const original = structuredClone(f.queued);
+    await f.before.update();
+    journal = join(f.data, "quit-work.json");
+    const [entry] = JSON.parse(readFileSync(journal, "utf8")).entries;
+    expect(entry.sourceWitness).toMatchObject({ version: 1 });
+    const before = f.requests.length;
+    const after = await f.boot();
+    after.backend.activateQuitWork();
+    expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(
+      openForModelConfirmation(f, entry.id),
+    );
+    expect(changedBackend).toBe(true);
+    expect(nativeWrites(f.requests.slice(before))).toEqual([]);
+    expect(f.queued).toEqual(original);
+    expect(readControlReceipt(f.data, { requestId: entry.id, deviceId })).toMatchObject({
+      found: false,
+    });
+  });
+
   it("stops before adding to the FIFO if the witnessed model disappears after native attach", async () => {
     const f = await fixture({ account: "account-a", routing: "routing-a" });
     await f.enqueueNativeBeforeUpgrade("First queued");
@@ -1719,15 +1787,24 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(f.nativeRuns).toEqual(["Original task"]);
   });
 
-  it.each(["thread/queue/add", "thread/queue/reorder"] as const)(
-    "stops a witnessed native FIFO before its next write when the model disappears after %s",
-    async (withdrawAfter) => {
+  it.each([
+    ["thread/queue/add", "model"],
+    ["thread/queue/reorder", "model"],
+    ["thread/queue/add", "effort"],
+    ["thread/queue/reorder", "effort"],
+    ["thread/queue/add", "tier"],
+    ["thread/queue/reorder", "tier"],
+  ] as const)(
+    "stops a witnessed native FIFO before its next write when %s is followed by loss of %s",
+    async (withdrawAfter, field) => {
       let withdraw = false;
       const f = await fixture({
         account: "account-a",
         routing: "routing-a",
         observeNativeRequest(method) {
-          if (withdraw && method === withdrawAfter) f.removeModelFromCatalog();
+          if (!withdraw || method !== withdrawAfter) return;
+          if (field === "model") f.removeModelFromCatalog();
+          else f.narrowModelCatalog(field);
         },
       });
       await f.enqueueNativeBeforeUpgrade("First queued");

@@ -5991,31 +5991,37 @@ describe("Codex Plan mode", () => {
     expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
   });
 
-  it("carries a successfully executed model in the same account and never offers an unlisted model for a new choice", async () => {
-    const f = fixture();
-    let user = "account-a";
-    f.intercept((method) =>
-      method === "account/read" ? chatgptAccount(user, "workspace-a") : undefined,
-    );
-    expect(await f.send()).toMatchObject({ accepted: true });
-    const resident = f.servers.at(-1)!;
-    resident.complete();
-    expect(await f.live()).toMatchObject({ status: "idle" });
-    f.setModels([listedCodexModel("model-b")]);
-    expect(await control(f, "settings", { model: "model-a" })).toMatchObject({
-      accepted: false,
-      reason: "unsupported-model",
-    });
-    expect(await control(f, "send")).toMatchObject({ accepted: true });
-    expect(f.requests.filter(({ method }) => method === "turn/start").at(-1)?.params).toMatchObject(
-      { model: "model-a" },
-    );
-    resident.complete();
-    expect(await f.live()).toMatchObject({ status: "idle" });
-    user = "account-b";
-    expect(await control(f, "send")).toMatchObject({ accepted: false, reason: "model-unverified" });
-    expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(2);
-  });
+  it.each([undefined, "workspace-a"])(
+    "carries a successfully executed model in the same account and never offers an unlisted model for a new choice (route %s)",
+    async (routing) => {
+      const f = fixture();
+      let user = "account-a";
+      f.intercept((method) =>
+        method === "account/read" ? chatgptAccount(user, routing) : undefined,
+      );
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const resident = f.servers.at(-1)!;
+      resident.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      f.setModels([listedCodexModel("model-b")]);
+      expect(await control(f, "settings", { model: "model-a" })).toMatchObject({
+        accepted: false,
+        reason: "unsupported-model",
+      });
+      expect(await control(f, "send")).toMatchObject({ accepted: true });
+      expect(
+        f.requests.filter(({ method }) => method === "turn/start").at(-1)?.params,
+      ).toMatchObject({ model: "model-a" });
+      resident.complete();
+      expect(await f.live()).toMatchObject({ status: "idle" });
+      user = "account-b";
+      expect(await control(f, "send")).toMatchObject({
+        accepted: false,
+        reason: "model-unverified",
+      });
+      expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(2);
+    },
+  );
 
   it("keeps an unlisted candidate on an incomplete page unverified", async () => {
     const f = fixture();

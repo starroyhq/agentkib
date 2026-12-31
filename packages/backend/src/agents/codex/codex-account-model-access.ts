@@ -244,18 +244,27 @@ export class CodexAccountModelCatalog {
             : availability.reason,
         );
     };
-    const carryProof = (proof: CodexModelExecutionProof | undefined, model: string) => () =>
-      observation.access.cacheable &&
-      proof?.model === model &&
-      proof.generation === observation.generation &&
-      observation.isCurrentGeneration();
-    const proveModel = (model: string): CodexModelExecutionProof | undefined =>
-      observation.isCurrentGeneration() ? { model, generation: observation.generation } : undefined;
+    const carryProof =
+      (proof: CodexModelExecutionProof | undefined, model: string, cwd: string) => () =>
+        proof?.model === model &&
+        proof.cwd === cwd &&
+        (observation.access.cacheable || proof.session.deref() === session) &&
+        proof.generation === observation.generation &&
+        observation.isCurrentGeneration();
+    const proveModel = (model: string, cwd: string): CodexModelExecutionProof | undefined =>
+      observation.isCurrentGeneration()
+        ? { model, cwd, session: new WeakRef(session), generation: observation.generation }
+        : undefined;
     return { ...observation, models, carryProof, proveModel, requireModel, selection };
   }
 }
 
-export type CodexModelExecutionProof = { model: string; generation: CatalogGeneration };
+export type CodexModelExecutionProof = {
+  model: string;
+  cwd: string;
+  session: WeakRef<CodexAppServerSession>;
+  generation: CatalogGeneration;
+};
 
 export function codexAccountModelRejectionDetails(value: unknown): boolean {
   const data = record(value);

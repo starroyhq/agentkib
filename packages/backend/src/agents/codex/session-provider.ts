@@ -583,7 +583,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   #settingsCatalogReads = new CodexCatalogCache<
     CodexSettingsCatalog & {
       assertScope: () => void;
-      selection: (model: string | null | undefined) => ModelAvailability;
+      selection: (
+        model: string | null | undefined,
+        proof?: CodexModelExecutionProof,
+      ) => ModelAvailability;
     }
   >(3);
   #followerSettingsCatalog: CodexFollowerSettingsEvidence;
@@ -876,9 +879,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const model = selected.model;
     if (model) {
       const catalog = await this.#accountModels.read(session, home);
-      const inherited = catalog.carryProof(this.#executedModels.get(id), model);
+      const inherited = catalog.carryProof(this.#executedModels.get(id), model, cwd);
       assertModelAccount = () => catalog.requireModel(model, inherited);
-      modelDispatch = this.#observeCodexModelTurn(id, model, catalog);
+      modelDispatch = this.#observeCodexModelTurn(id, model, cwd, catalog);
     }
     await runner.bridge.flush();
     guard();
@@ -920,11 +923,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
   #observeCodexModelTurn(
     id: string,
     model: string,
+    cwd: string,
     catalog: Awaited<ReturnType<CodexAccountModelCatalog["read"]>>,
   ) {
     return new CodexModelTurnObservation(
       () => this.#blockCodexModel(id, () => catalog.block(model)),
-      () => this.#rememberCodexModelExecution(id, catalog.proveModel(model)),
+      () => this.#rememberCodexModelExecution(id, catalog.proveModel(model, cwd)),
     );
   }
 
@@ -3213,7 +3217,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         available: true,
         executionMode: "codex-managed",
         models,
-        nextTurnModelAvailability: catalog?.selection(record.model),
+        nextTurnModelAvailability: catalog?.selection(
+          record.model,
+          this.#executedModels.get(record.id),
+        ),
         policies: nativePolicy?.policyId === null && !reselectPolicy ? [] : managedPolicyCatalog(),
         collaborationModes,
         revision: record.snapshot?.revision ?? 0,
@@ -3311,7 +3318,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       models,
       nextTurnModelAvailability: selection(
         record.model,
-        record.model ? carryProof(this.#executedModels.get(record.id), record.model) : undefined,
+        record.model
+          ? carryProof(this.#executedModels.get(record.id), record.model, this.#managedCwd(record))
+          : undefined,
       ),
       collaborationModes,
       policies: managedPolicyCatalog(),
@@ -3362,8 +3371,18 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           ...value,
           assertScope: observation.assertScope,
           models: observation.project(value.models),
-          selection: (model: string | null | undefined) =>
-            observation.selection(model, value.models, value.complete),
+          selection: (model: string | null | undefined, proof?: CodexModelExecutionProof) =>
+            observation.selection(
+              model,
+              value.models,
+              value.complete,
+              () =>
+                observation.access.cacheable &&
+                proof?.model === model &&
+                proof?.cwd === cwd &&
+                proof.generation === observation.generation &&
+                observation.isCurrentGeneration(),
+            ),
         };
       });
     const value = await (fresh
@@ -3395,7 +3414,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           nextTurnModelAvailability: selection(
             record.model,
             record.model
-              ? carryProof(this.#executedModels.get(record.id), record.model)
+              ? carryProof(
+                  this.#executedModels.get(record.id),
+                  record.model,
+                  this.#managedCwd(record),
+                )
               : undefined,
           ),
         };
@@ -3425,7 +3448,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       );
       return {
         ...projectWorkerModelCatalog(catalog.models),
-        nextTurnModelAvailability: catalog.selection(record.model),
+        nextTurnModelAvailability: catalog.selection(
+          record.model,
+          this.#executedModels.get(record.id),
+        ),
       };
     } catch {
       return { available: false };
@@ -4881,10 +4907,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           const model = record.model;
           if (method === "turn/start" && model) {
             const catalog = await this.#accountModels.read(session, record.home);
-            const inherited = catalog.carryProof(this.#executedModels.get(record.id), model);
+            const inherited = catalog.carryProof(this.#executedModels.get(record.id), model, cwd);
             catalog.requireModel(model, inherited);
             assertTurnModelAccount = () => catalog.requireModel(model, inherited);
-            modelDispatch = this.#observeCodexModelTurn(record.id, model, catalog);
+            modelDispatch = this.#observeCodexModelTurn(record.id, model, cwd, catalog);
           }
           response =
             quitResume && method === "turn/start" && isObject(params)
@@ -6242,7 +6268,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             const inherited =
               validateModelChoice || stagedModelSettings
                 ? undefined
-                : catalog.carryProof(this.#executedModels.get(record.id), requestedModel);
+                : catalog.carryProof(this.#executedModels.get(record.id), requestedModel, cwd);
             catalog.requireModel(requestedModel, inherited);
             assertModelAccount = () => catalog.requireModel(requestedModel, inherited);
             blockModel = () => catalog.block(requestedModel);

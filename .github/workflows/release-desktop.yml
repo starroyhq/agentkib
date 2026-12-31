@@ -152,10 +152,16 @@ jobs:
           RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
         run: node .release-workflow-source/.github/scripts/select-release-collectors.mjs
 
-  selected-tests:
-    name: Test selected revision
+  # Keep these projects and shards aligned with desktop, safety and web in ci.yml.
+  selected-desktop-tests:
+    name: Selected revision desktop tests (${{ matrix.shard }}/2)
     needs: preflight
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - name: Checkout selected revision
         uses: actions/checkout@v7
@@ -163,39 +169,83 @@ jobs:
           ref: ${{ needs.preflight.outputs.release_sha }}
           persist-credentials: false
 
-      - name: Install Linux desktop dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev \
-            libgtk-3-dev
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+      - name: Setup quality environment
+        uses: ./.github/actions/setup-quality
         with:
-          run_install: false
+          native: "true"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
+      - name: Build desktop test backend
+        run: pnpm --filter @agentkib/desktop backend:build
+
+      - name: Test ordinary desktop shard
+        run: pnpm --filter @agentkib/desktop exec vitest run --project=desktop --shard=${{ matrix.shard }}/2
+
+  selected-safety-tests:
+    name: Selected revision serial filesystem and MCP tests
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout selected revision
+        uses: actions/checkout@v7
         with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
+          ref: ${{ needs.preflight.outputs.release_sha }}
+          persist-credentials: false
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Setup quality environment
+        uses: ./.github/actions/setup-quality
+        with:
+          native: "true"
+
+      - name: Build desktop test backend
+        run: pnpm --filter @agentkib/desktop backend:build
+
+      - name: Test serial safety projects
+        run: pnpm --filter @agentkib/desktop exec vitest run --project=filesystem --project=mcp-latency
+
+  selected-web-tests:
+    name: Selected revision Web tests
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout selected revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.release_sha }}
+          persist-credentials: false
+
+      - name: Setup quality environment
+        uses: ./.github/actions/setup-quality
+
+      - name: Test Web
+        run: pnpm test:web
+
+  selected-checks:
+    name: Selected revision typecheck and build
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout selected revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.preflight.outputs.release_sha }}
+          persist-credentials: false
+
+      - name: Setup quality environment
+        uses: ./.github/actions/setup-quality
+        with:
+          native: "true"
 
       - name: Test release scripts
         if: github.sha != needs.preflight.outputs.release_sha
         run: node --test .github/scripts/*.test.mjs
 
-      - name: Test frontend
-        run: pnpm test
-
-      - name: Typecheck frontend
+      - name: Typecheck backend, desktop and Web
         run: pnpm typecheck
 
-      - name: Build frontend
+      - name: Build desktop
         run: pnpm build
 
   release-helpers:
@@ -860,7 +910,10 @@ jobs:
     name: Publish GitHub Release
     needs:
       - preflight
-      - selected-tests
+      - selected-desktop-tests
+      - selected-safety-tests
+      - selected-web-tests
+      - selected-checks
       - release-helpers
       - desktop
       - fedora-x64
@@ -869,7 +922,9 @@ jobs:
     # prerequisites explicitly so that this skip does not block publication.
     if: >-
       ${{ !cancelled() && needs.preflight.outputs.should_publish == 'true' &&
-        needs.preflight.result == 'success' && needs.selected-tests.result == 'success' &&
+        needs.preflight.result == 'success' && needs.selected-desktop-tests.result == 'success' &&
+        needs.selected-safety-tests.result == 'success' && needs.selected-web-tests.result == 'success' &&
+        needs.selected-checks.result == 'success' &&
         needs.release-helpers.result == 'success' && needs.desktop.result == 'success' &&
         needs.fedora-x64.result == 'success' && needs.windows-arm64-signed-smoke.result == 'success' }}
     runs-on: ubuntu-22.04

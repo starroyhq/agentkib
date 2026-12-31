@@ -20,6 +20,7 @@ function matchesMode(current: unknown, expected: unknown): boolean {
   const observed = current.settings;
   const requested = expected.settings;
   // The CLI replaces null developer instructions with the mode's built-in preset.
+  // Compatibility: Some App Server versions report reasoningEffort.
   return (
     isObject(observed) &&
     isObject(requested) &&

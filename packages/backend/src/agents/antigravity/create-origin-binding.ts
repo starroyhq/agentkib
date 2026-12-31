@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isRecord } from "./antigravity-frame-value";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import {
   failClosedManagedReplay,
@@ -20,6 +21,12 @@ type OriginBinding = {
   claimFailureFields: string[];
 };
 
+export const readCreateOriginSql = `SELECT session_id AS sessionId,create_request_id AS createRequestId,native_id AS nativeId,
+  device_id AS deviceId,workspace_id AS workspaceId,runtime_boot_id AS runtimeBootId,
+  cli_database_identity AS cliDatabaseIdentity,request_fingerprint AS requestFingerprint,
+  claim_id AS claimId,origin_state AS originState
+  FROM managed_session_origins WHERE session_id=?`;
+
 export function readOriginBinding(
   dataDir: string,
   sessionId: string,
@@ -37,15 +44,7 @@ export function readOriginBindingFrom(
   sessionId: string,
   profile?: "private-create",
 ): OriginBinding | undefined {
-  const origin = database
-    .prepare(
-      `SELECT session_id AS sessionId,create_request_id AS createRequestId,native_id AS nativeId,
-         device_id AS deviceId,workspace_id AS workspaceId,runtime_boot_id AS runtimeBootId,
-         cli_database_identity AS cliDatabaseIdentity,request_fingerprint AS requestFingerprint,
-         claim_id AS claimId,origin_state AS originState
-       FROM managed_session_origins WHERE session_id=?`,
-    )
-    .get(sessionId) as OriginBinding | undefined;
+  const origin = database.prepare(readCreateOriginSql).get(sessionId) as OriginBinding | undefined;
   if (!origin) return undefined;
   const claim = database
     .prepare("SELECT * FROM managed_commands WHERE request_id=?")
@@ -56,6 +55,8 @@ export function readOriginBindingFrom(
       })
     | undefined;
   const claimFailureFields: string[] = [];
+  if (origin.originState !== "accepted-completed") claimFailureFields.push("originState");
+  if (!/^\d+:\d+$/.test(origin.cliDatabaseIdentity)) claimFailureFields.push("cliDatabaseIdentity");
   if (!claim) claimFailureFields.push("createClaim");
   else {
     if (claim.request_id !== origin.createRequestId) claimFailureFields.push("createRequestId");
@@ -77,19 +78,22 @@ export function readOriginBindingFrom(
     let evidence: Record<string, unknown> | undefined;
     try {
       const parsed = claim.evidence ? JSON.parse(claim.evidence) : undefined;
-      if (parsed && typeof parsed === "object") evidence = parsed as Record<string, unknown>;
+      if (isRecord(parsed)) evidence = parsed;
     } catch {
       claimFailureFields.push("claimEvidence");
     }
     if (!evidence) claimFailureFields.push("claimEvidence");
     else {
       if (evidence.operation !== "create") claimFailureFields.push("claimOperation");
+      // Compatibility: Released non-private create evidence may omit the real session key.
+      const oldNonPrivate =
+        profile !== "private-create" &&
+        !Object.hasOwn(evidence, "agyPrivateCreate") &&
+        !Object.hasOwn(evidence, "agyCreateSessionId");
       if (
         !isAgyManagedProfileEvidence(evidence) ||
-        (Object.hasOwn(evidence, "agyCreateSessionId") &&
-          evidence.agyCreateSessionId !== origin.sessionId) ||
-        (profile === "private-create" &&
-          (evidence.agyPrivateCreate !== true || evidence.agyCreateSessionId !== origin.sessionId))
+        (!oldNonPrivate && evidence.agyCreateSessionId !== origin.sessionId) ||
+        (profile === "private-create" && evidence.agyPrivateCreate !== true)
       )
         claimFailureFields.push("claimAssociation");
       if (evidence.workspaceId !== origin.workspaceId) claimFailureFields.push("workspaceId");
@@ -103,7 +107,7 @@ export function readOriginBindingFrom(
       let result: Record<string, unknown> | undefined;
       try {
         const parsed = JSON.parse(claim.result);
-        if (parsed && typeof parsed === "object") result = parsed as Record<string, unknown>;
+        if (isRecord(parsed)) result = parsed;
       } catch {
         claimFailureFields.push("claimResult");
       }

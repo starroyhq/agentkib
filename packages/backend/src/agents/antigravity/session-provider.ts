@@ -106,7 +106,7 @@ import {
   privateCreateScope,
   verifyPrivateCreateOrigin,
 } from "./private-create";
-import { assertNoUnboundPrivateCreate, needsPrivateCreateProof } from "./private-create-ledger";
+import { assertNoUnboundPrivateCreate } from "./private-create-ledger";
 import { projectAntigravityBinding } from "./binding-catalog";
 type AntigravityExecutor = SessionProviders["antigravity"];
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
@@ -197,7 +197,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     });
     this.#acpEnabled = antigravityAcpEnabled(host.environment);
     this.#dispatchStore = new AntigravityDispatchStore(
-      host.dataDir,
       new AntigravityLocalStore(host.environment),
       (binding) => this.#shared.source(binding),
       (shared, check) => this.#checkWritable(true, shared, check),
@@ -207,8 +206,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       enabled: () => this.acpEnabled,
       runner: (id) => this.#attachments.get(id),
       verifyUnbound: (id, nativeId) =>
-        assertNoUnboundPrivateCreate(host.dataDir, id, nativeId, this.#strictPrivateCreate(), () =>
-          nativeId ? this.#dispatchStore.version(nativeId, true).cliDatabaseIdentity : null,
+        assertNoUnboundPrivateCreate(
+          host.dataDir,
+          { sessionId: id, nativeId, workspaceId: host.store.sessions.get(id)?.workspace_id },
+          this.#strictPrivateCreate(),
+          (native) =>
+            this.#dispatchStore.version(native, true, undefined, undefined, true)
+              .cliDatabaseIdentity,
+          (native) => host.store.sessions.id("antigravity", native),
         ),
       checkWritable: (binding, check) =>
         this.#checkWritable(false, binding?.storageScope === "shared-slot", check),
@@ -444,7 +449,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               : undefined,
           beforeConfigure: async (id) => {
             await this.#checkWritable(true, useShared);
-            if (privateCreate) pendingPrivate = privateCreate.bind(request, id);
+            if (privateCreate)
+              pendingPrivate = privateCreate.bind(request, id, claim.provePrivatePreflight);
             else if (!useShared) this.#dispatchStore.version(id, true);
           },
         },
@@ -515,11 +521,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             record!,
             privateBinding?.identity.sessionId,
           );
-          claim.dispatch(
-            record!,
-            sessionId,
-            privateBinding && { identity: privateBinding.identity, verify },
-          );
+          claim.dispatch(record!, sessionId, privateBinding && { ...privateBinding, verify });
           dispatched = true;
         },
         binding
@@ -1078,7 +1080,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       {
         sessionId: binding?.sessionId,
         defaultLibraryId:
-          !shared && (attachmentVersion || needsPrivateCreateProof(this.host.dataDir, binding))
+          !shared && (attachmentVersion || binding?.storageScope === "provider-default")
             ? version.cliDatabaseIdentity
             : null,
         defaultLibraryLeaseRoot: privateScope?.home,

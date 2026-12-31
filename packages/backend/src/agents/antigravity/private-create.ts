@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { withManagedLedgerReader } from "../../managed-ledger";
 import {
   managedBindingHostId,
@@ -18,8 +19,7 @@ import {
   AntigravitySessionLease,
 } from "./session-lease";
 import type { AntigravitySessionHost } from "./session-host";
-import { readOriginBinding } from "./create-origin-binding";
-import { assertNewPrivateCreateIdentity } from "./private-create-ledger";
+import { assertPrivateBindingAction } from "./private-create-ledger";
 
 export function privateCreateConfigured(environment: NodeJS.ProcessEnv) {
   return environment.AGENTKIB_ANTIGRAVITY_PRIVATE_ROOT !== undefined;
@@ -128,7 +128,17 @@ export async function preparePrivateCreate(host: AntigravitySessionHost, workspa
     finish: () => {
       if (!transferred) lease.confirmExit();
     },
-    bind(request: { requestId: string; workspaceId: string }, nativeId: string) {
+    bind(
+      request: { requestId: string; workspaceId: string },
+      nativeId: string,
+      provePreflight: (
+        database: DatabaseSync,
+        identity: ManagedBindingIdentity,
+        physicalIdentity: string,
+        sessionKey: (native: string) => string,
+        trajectory: (native: string) => string | null,
+      ) => void,
+    ) {
       if (originalTrajectories.has(nativeId.toLowerCase()))
         throw new AcpUndispatchedError("session-open-elsewhere");
       const version = prove(nativeId);
@@ -154,12 +164,27 @@ export async function preparePrivateCreate(host: AntigravitySessionHost, workspa
         ownershipMode: "agentkib-managed",
         originRequestId: request.requestId,
       };
+      const sessionKey = (id: string) => sessions.id("antigravity", id);
+      const trajectory = (id: string) =>
+        local.trajectoryVersion(id, true, true).cliDatabaseIdentity;
       if (
         !withManagedLedgerReader(
           host.dataDir,
           (database) => {
-            assertNewPrivateCreateIdentity(database, identity, version.cliDatabaseIdentity);
-            return true;
+            database.exec("BEGIN");
+            try {
+              if (!version.cliDatabaseIdentity) return false;
+              provePreflight(
+                database,
+                identity,
+                version.cliDatabaseIdentity,
+                sessionKey,
+                trajectory,
+              );
+              return true;
+            } finally {
+              database.exec("ROLLBACK");
+            }
           },
           "no-wait",
         )
@@ -168,6 +193,8 @@ export async function preparePrivateCreate(host: AntigravitySessionHost, workspa
       return {
         identity,
         version,
+        sessionKey,
+        trajectory,
         verify: (beforePrompt: boolean) => {
           const current = prove(nativeId);
           if (
@@ -186,23 +213,23 @@ export function verifyPrivateCreateOrigin(
   binding: ManagedBinding,
   version: AntigravityTrajectoryVersion,
 ) {
-  const scope = privateCreateScope(host, binding.verifiedCwd);
-  const current = new AntigravityLocalStore(scope.environment).provePrivateWorkspace(
-    binding.nativeId,
-    binding.verifiedCwd,
+  const local = new AntigravityLocalStore(host.environment);
+  assertPrivateBindingAction(
+    host.dataDir,
+    binding,
+    host.runtimeBootId,
+    version.cliDatabaseIdentity,
+    (id) => host.store.sessions.id("antigravity", id),
+    (id) => local.trajectoryVersion(id, true, true).cliDatabaseIdentity,
+    (physicalIdentity) => {
+      const scope = privateCreateScope(host, binding.verifiedCwd);
+      const current = new AntigravityLocalStore(scope.environment).provePrivateWorkspace(
+        binding.nativeId,
+        binding.verifiedCwd,
+      );
+      scope.verify();
+      if (current.cliDatabaseIdentity !== physicalIdentity)
+        throw new AcpUndispatchedError("session-unavailable");
+    },
   );
-  scope.verify();
-  const origin = readOriginBinding(host.dataDir, binding.sessionId, "private-create");
-  if (
-    !origin ||
-    origin.claimFailureFields.length ||
-    origin.originState !== "accepted-completed" ||
-    origin.createRequestId !== binding.originRequestId ||
-    origin.nativeId !== binding.nativeId ||
-    origin.workspaceId !== binding.workspaceId ||
-    origin.runtimeBootId !== host.runtimeBootId ||
-    current.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
-    origin.cliDatabaseIdentity !== version.cliDatabaseIdentity
-  )
-    throw new AcpUndispatchedError("session-unavailable");
 }

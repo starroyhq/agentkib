@@ -1,243 +1,541 @@
 import type { DatabaseSync } from "node:sqlite";
 import { withManagedLedgerReader } from "../../managed-ledger";
+import { isAgyManagedProfileEvidence } from "../../managed/submitted-intent-replay";
 import {
-  hasOriginRequestId,
-  verifyManagedBindingRegistrationSchema,
+  readManagedBindingFrom,
   type ManagedBinding,
   type ManagedBindingIdentity,
 } from "../../sessions/managed-bindings";
+import { sharedSlotReserved } from "../../sessions/shared-slot-leases";
 import { AcpUndispatchedError } from "./antigravity-acp";
-import { readOriginBindingFrom } from "./create-origin-binding";
+import { ANTIGRAVITY_NATIVE_ID_PATTERN } from "./antigravity-local-store";
+import { isRecord } from "./antigravity-frame-value";
+import { readCreateOriginSql, readOriginBindingFrom } from "./create-origin-binding";
+import { verifiedCreateWithoutPrompt } from "./upgrade-command-candidates";
+import { exactBindingLease } from "./upgrade-command-proof";
+
+type Target = { sessionId: string; nativeId?: string; workspaceId?: string };
+type Action =
+  | {
+      kind: "create";
+      target: Required<Target>;
+      physicalIdentity: () => string | null;
+      requestId: string;
+    }
+  | {
+      kind: "unbound";
+      target: Target;
+      physicalIdentity: () => string | null;
+      privateFacility: boolean;
+    }
+  | {
+      kind: "bound";
+      target: Required<Target>;
+      physicalIdentity: () => string | null;
+      binding: ManagedBinding;
+      runtimeBootId: string;
+      verifyPrivateScope: (physicalIdentity: string) => void;
+    };
+
+type Verdict = "allowed" | "resolve-target" | "refused";
+
+type Command = {
+  request_id: string;
+  session_id: string;
+  device_id: string | null;
+  fingerprint: string;
+  claim_version: number;
+  phase: string;
+  evidence: string | null;
+  result: string | null;
+  intent: string | null;
+  ledger_row_state: string | null;
+  preservation_state: string | null;
+  settlement_state: string | null;
+};
 
 function hasTable(database: DatabaseSync, name: string) {
+  const row = database.prepare("SELECT type FROM sqlite_schema WHERE name=?").get(name);
+  if (row && row.type !== "table") throw new Error("invalid-create-evidence-source");
+  return row !== undefined;
+}
+
+function readRecord(serialized: string | null) {
+  if (!serialized) return undefined;
+  try {
+    const value: unknown = JSON.parse(serialized);
+    if (isRecord(value)) return value;
+  } catch {
+    // Classification retains the original row and its other evidence.
+  }
+}
+
+function sameNative(left: unknown, right: unknown) {
   return (
-    database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name) !==
-    undefined
+    typeof left === "string" &&
+    typeof right === "string" &&
+    left.toLowerCase() === right.toLowerCase()
   );
 }
 
-/** A default-library binding, including a tombstone, survives catalog key drift. */
-function hasDefaultBindingAssociation(
-  database: DatabaseSync,
-  sessionId: string,
-  nativeId: string | null,
-  provider: ManagedBindingIdentity["provider"],
-  table: "required" | "optional",
-) {
-  if (table === "required") verifyManagedBindingRegistrationSchema(database);
-  else if (!hasTable(database, "managed_bindings")) {
-    // Compatibility: Ordinary unbound sessions can predate the managed bindings table.
-    return false;
-  }
-  return !!database
-    .prepare(`
-      SELECT 1 FROM managed_bindings
-      WHERE session_id=? OR (provider=? AND storage_scope='provider-default'
-        AND native_id=? COLLATE NOCASE) LIMIT 1
-    `)
-    .get(sessionId, provider, nativeId);
+function currentNative(value: unknown): value is string {
+  return typeof value === "string" && ANTIGRAVITY_NATIVE_ID_PATTERN.test(value);
 }
 
-function hasCreateConflict(
-  database: DatabaseSync,
-  sessionId: string,
-  nativeId: string | null,
-  readPhysicalIdentity?: () => string | null,
-  settledRequestId?: string,
-) {
-  let physicalIdentity: string | null | undefined;
-  database.function("agy_current_physical_identity", { directOnly: true }, () => {
-    if (physicalIdentity === undefined) physicalIdentity = readPhysicalIdentity?.() ?? null;
-    return physicalIdentity;
-  });
+function physicalId(value: unknown): value is string {
+  return typeof value === "string" && /^\d+:\d+$/.test(value);
+}
+
+function hasSameGeneration(candidate: Record<string, unknown>, other: ManagedBinding) {
+  return exactBindingLease(candidate, other) && candidate.agyPrivateCreate === undefined;
+}
+
+function rowsForCreateProof(database: DatabaseSync, target: Target, requestIds: string[]) {
   const columns = new Set(
     database
       .prepare("PRAGMA table_info(managed_commands)")
       .all()
       .map(({ name }) => name),
   );
-  if (!columns.has("evidence")) return false;
   // Compatibility: Old command ledgers may not have an intent snapshot column.
-  const snapshot = columns.has("submitted_intent_snapshot")
-    ? "CASE WHEN json_valid(submitted_intent_snapshot) THEN submitted_intent_snapshot END"
-    : "NULL";
+  const snapshot = columns.has("submitted_intent_snapshot") ? "submitted_intent_snapshot" : "NULL";
   // Compatibility: Legacy command ledgers do not carry a separate settlement state.
-  const outstanding = columns.has("settlement_state")
-    ? "(phase='dispatched' OR settlement_state='withheld')"
-    : "phase='dispatched'";
-
-  // A different physical domain requires both the shared lease and its recorded binding.
-  const otherDomain = hasTable(database, "managed_bindings")
-    ? `EXISTS (
-      SELECT 1 FROM managed_bindings shared
-      WHERE shared.storage_scope='shared-slot'
-        AND shared.native_id=json_extract(evidence,'$.nativeId') COLLATE NOCASE
-        AND shared.slot_id=json_extract(evidence,'$.agyLease.slotId')
-        AND shared.host_id=json_extract(evidence,'$.agyLease.bindingHostId')
-        AND shared.created_at=json_extract(evidence,'$.agyLease.bindingCreatedAt')
-        AND shared.session_id<>$sessionId
-        AND (json_extract(evidence,'$.agyCreateSessionId') IS NULL
-          OR shared.session_id=json_extract(evidence,'$.agyCreateSessionId'))
-        AND (json_extract(receipt,'$.sessionId') IS NULL
-          OR shared.session_id=json_extract(receipt,'$.sessionId'))
-    )`
-    : "0";
-
-  return !!database
-    .prepare(`
-      WITH creates AS (
-        SELECT request_id, session_id, ${outstanding} AS outstanding,
-          CASE WHEN json_valid(evidence) THEN evidence END AS evidence,
-          CASE WHEN json_valid(result) THEN result END AS receipt,
-          ${snapshot} AS intent
-        FROM managed_commands
-      ), associations AS (
-        SELECT request_id, json_type(evidence,'$.agyPrivateCreate') IS NOT NULL AS private_create,
-          coalesce(session_id=$sessionId
-            OR json_extract(evidence,'$.agyCreateSessionId')=$sessionId
-            OR json_extract(receipt,'$.sessionId')=$sessionId
-            OR json_extract(evidence,'$.nativeId')=$nativeId COLLATE NOCASE
-            OR json_extract(receipt,'$.nativeId')=$nativeId COLLATE NOCASE
-            OR CASE WHEN $admission=1 AND outstanding AND length(json_extract(evidence,'$.cliDatabaseIdentity'))>0
-              THEN coalesce(json_extract(evidence,'$.cliDatabaseIdentity')=agy_current_physical_identity(), $nativeId IS NOT NULL)
-              ELSE 0 END, 0) AS direct_match,
-          $admission=1 AND outstanding AND $nativeId IS NOT NULL
-            AND (session_id='antigravity-create:' || request_id
-              OR json_extract(intent,'$.source')='antigravity-managed-create')
-            AND NOT coalesce(length(trim(json_extract(evidence,'$.agyCreateSessionId')))>0,0)
-            AND NOT coalesce(length(trim(json_extract(receipt,'$.sessionId')))>0,0)
-            AND NOT coalesce(length(json_extract(evidence,'$.cliDatabaseIdentity'))>0,0)
-            AS unlocated
-        FROM creates
-        WHERE (session_id GLOB 'antigravity-create:*'
-          OR json_extract(evidence,'$.agyCreateSessionId')=$sessionId
-          OR json_type(evidence,'$.agyPrivateCreate') IS NOT NULL
-          OR (json_extract(evidence,'$.operation')='create'
-            AND json_extract(evidence,'$.executionMode')='antigravity-acp-managed')
-          OR json_extract(intent,'$.source')='antigravity-managed-create')
-        AND NOT (json_type(evidence,'$.agyPrivateCreate') IS NULL AND ${otherDomain})
-      )
-      SELECT 1 FROM associations
-      WHERE (direct_match OR unlocated)
-        AND ($settledRequestId IS NULL OR private_create
-          OR (direct_match AND request_id<>$settledRequestId))
-      LIMIT 1
+  const state = (name: string) => (columns.has(name) ? name : "NULL");
+  const evidence = "CASE WHEN json_valid(evidence) THEN evidence END";
+  const result = "CASE WHEN json_valid(result) THEN result END";
+  const intent = `CASE WHEN json_valid(${snapshot}) THEN ${snapshot} END`;
+  // Bring in every create marker and direct association. JSON errors only
+  // disable that document's lookup keys. They do not exclude the row.
+  return database
+    .prepare(`SELECT request_id,session_id,fingerprint,device_id,claim_version,phase,evidence,result,
+      ${snapshot} AS intent,${state("ledger_row_state")} AS ledger_row_state,
+      ${state("preservation_state")} AS preservation_state,${state("settlement_state")} AS settlement_state
+    FROM managed_commands
+    WHERE session_id GLOB 'antigravity-create:*'
+      OR request_id IN (SELECT value FROM json_each($requests))
+      OR json_extract(${evidence},'$.agyCreateSessionId')=$sessionId
+      OR json_type(${evidence},'$.agyPrivateCreate') IS NOT NULL
+      OR (json_extract(${evidence},'$.operation')='create'
+        AND json_extract(${evidence},'$.executionMode')='antigravity-acp-managed')
+      OR json_extract(${intent},'$.source')='antigravity-managed-create'
+      OR json_extract(${intent},'$.productionEntry')='session-provider.create'
+      OR (json_extract(${result},'$.operation') IN ('create','antigravity-create')
+        AND (json_extract(${result},'$.sessionId')=$sessionId
+          OR json_extract(${result},'$.nativeId')=$nativeId COLLATE NOCASE))
+      OR (json_extract(${evidence},'$.operation')='create'
+        AND (session_id=$sessionId OR json_extract(${evidence},'$.nativeId')=$nativeId COLLATE NOCASE))
+      OR (json_extract(${intent},'$.operation')='create'
+        AND json_extract(${intent},'$.sessionId')= 'antigravity-create:' || request_id)
     `)
-    .get({
-      sessionId,
-      nativeId,
-      admission: Number(readPhysicalIdentity !== undefined),
-      settledRequestId: settledRequestId ?? null,
+    .iterate({
+      sessionId: target.sessionId,
+      nativeId: target.nativeId ?? null,
+      requests: JSON.stringify(requestIds),
+    }) as Iterable<Command>;
+}
+
+function bindingsForTarget(database: DatabaseSync, target: Target) {
+  // Compatibility: Ordinary unbound sessions can predate the managed bindings table.
+  if (!hasTable(database, "managed_bindings")) return [];
+  return database
+    .prepare(`SELECT session_id AS sessionId, provider, host_id AS hostId
+    FROM managed_bindings
+    WHERE session_id=? OR (provider='antigravity' AND native_id=? COLLATE NOCASE)`)
+    .all(target.sessionId, target.nativeId ?? null)
+    .map((row) => {
+      if (
+        row.provider !== "antigravity" ||
+        typeof row.hostId !== "string" ||
+        typeof row.sessionId !== "string"
+      )
+        throw new Error("invalid-create-binding");
+      const binding = readManagedBindingFrom(database, {
+        provider: "antigravity",
+        sessionId: row.sessionId,
+        hostId: row.hostId,
+      });
+      if (!("binding" in binding)) throw new Error("invalid-create-binding");
+      return binding.binding;
     });
 }
 
-function hasCreateOrigin(
+function readOrigins(database: DatabaseSync, target: Target, selected?: ManagedBinding) {
+  if (!hasTable(database, "managed_session_origins")) return [];
+  // Compile the real read even when no row is associated.
+  database.prepare(readCreateOriginSql);
+  return database
+    .prepare(`SELECT session_id AS sessionId,create_request_id AS requestId
+    FROM managed_session_origins WHERE session_id=? OR native_id=? COLLATE NOCASE OR create_request_id=?`)
+    .all(target.sessionId, target.nativeId ?? null, selected?.originRequestId ?? null)
+    .map((row) => {
+      if (typeof row.sessionId !== "string" || typeof row.requestId !== "string")
+        throw new Error("invalid-create-origin");
+      return { sessionId: row.sessionId, requestId: row.requestId };
+    });
+}
+
+function provesOtherSharedDomain(
   database: DatabaseSync,
-  sessionId: string,
-  nativeId: string | null,
-  settledRequestId?: string,
+  row: Command,
+  evidence: Record<string, unknown> | undefined,
+  receipt: Record<string, unknown> | undefined,
+  target: Target,
+  sharedBindings: ManagedBinding[],
 ) {
+  if (!evidence || !isAgyManagedProfileEvidence(evidence)) return false;
+  const shared = sharedBindings.find(
+    (binding) =>
+      binding.sessionId !== target.sessionId &&
+      binding.slotId &&
+      hasSameGeneration(evidence, binding) &&
+      (evidence.agyCreateSessionId === undefined ||
+        evidence.agyCreateSessionId === binding.sessionId) &&
+      (receipt?.sessionId === undefined || receipt.sessionId === binding.sessionId) &&
+      (receipt?.nativeId === undefined || sameNative(receipt.nativeId, binding.nativeId)) &&
+      (binding.originRequestId == null || binding.originRequestId === row.request_id),
+  );
+  if (!shared?.slotId || !sharedSlotReserved(database, shared.slotId)) return false;
+  const epoch = database
+    .prepare(`SELECT current.binding_host_id AS hostId,
+      current.host_instance_id AS hostInstanceId, current.lease_epoch AS leaseEpoch,
+      current.slot_id AS currentSlot
+    FROM managed_shared_slots historical
+    JOIN managed_shared_slot_leases current ON current.auth_base=historical.auth_base
+    WHERE historical.slot_id=?`)
+    .get(shared.slotId);
+  const historical = evidence.agyLease;
+  return (
+    !!epoch &&
+    isRecord(historical) &&
+    epoch.hostId === historical.bindingHostId &&
+    typeof epoch.leaseEpoch === "number" &&
+    typeof historical.leaseEpoch === "number" &&
+    (epoch.leaseEpoch > historical.leaseEpoch ||
+      (epoch.leaseEpoch === historical.leaseEpoch &&
+        epoch.currentSlot === shared.slotId &&
+        epoch.hostInstanceId === historical.hostInstanceId))
+  );
+}
+
+function definitelyDifferentTarget(
+  target: Target,
+  evidence: Record<string, unknown> | undefined,
+  receipt: Record<string, unknown> | undefined,
+  sessionKey: (native: string) => string,
+  savedPhysicalIdentity: unknown,
+  getPhysicalIdentity: () => string | null,
+  otherTrajectory: (native: string) => string | null,
+) {
+  const other = evidence?.nativeId;
+  if (!currentNative(other) || sameNative(other, target.nativeId)) return false;
+  const key = sessionKey(other);
+  if (
+    key === target.sessionId ||
+    (evidence?.agyCreateSessionId !== key && receipt?.sessionId !== key) ||
+    (evidence?.agyCreateSessionId !== undefined && evidence.agyCreateSessionId !== key) ||
+    (receipt?.sessionId !== undefined && receipt.sessionId !== key) ||
+    (receipt?.nativeId !== undefined && !sameNative(receipt.nativeId, other))
+  )
+    return false;
+  if (!target.nativeId) return false;
+  const own = getPhysicalIdentity();
+  const different = otherTrajectory(other);
+  return (
+    !!own &&
+    !!different &&
+    own !== different &&
+    (savedPhysicalIdentity === undefined || savedPhysicalIdentity === different)
+  );
+}
+
+function matchesCurrentBinding(current: ManagedBinding | undefined, selected: ManagedBinding) {
+  return (
+    current?.retiredAt === null &&
+    current.sessionId === selected.sessionId &&
+    current.hostId === selected.hostId &&
+    current.nativeId === selected.nativeId &&
+    current.createdAt === selected.createdAt &&
+    current.workspaceId === selected.workspaceId &&
+    current.workspaceRoot === selected.workspaceRoot &&
+    current.verifiedCwd === selected.verifiedCwd &&
+    current.storageScope === selected.storageScope &&
+    current.ownershipMode === selected.ownershipMode &&
+    (current.originRequestId ?? null) === (selected.originRequestId ?? null)
+  );
+}
+
+function hasSettledNeighborOrigin(database: DatabaseSync, key: string, requestId: string) {
   if (!hasTable(database, "managed_session_origins")) return false;
-  const otherDomain = hasTable(database, "managed_bindings")
-    ? `EXISTS (
-      SELECT 1 FROM managed_bindings shared WHERE shared.session_id=origin.session_id
-        AND shared.storage_scope='shared-slot' AND shared.native_id=origin.native_id COLLATE NOCASE
-        ${hasOriginRequestId(database) ? "AND (shared.origin_request_id IS NULL OR shared.origin_request_id=origin.create_request_id)" : ""}
-    )`
-    : "0";
-  return !!database
-    .prepare(`
-      SELECT 1 FROM managed_session_origins origin
-      WHERE ($settledRequestId IS NULL OR origin.create_request_id<>$settledRequestId)
-        AND (origin.session_id=$sessionId
-          OR (origin.native_id=$nativeId COLLATE NOCASE AND NOT ${otherDomain}))
-      LIMIT 1
-    `)
-    .get({ sessionId, nativeId, settledRequestId: settledRequestId ?? null });
+  const origin = readOriginBindingFrom(database, key);
+  return origin?.createRequestId === requestId && origin.claimFailureFields.length === 0;
 }
 
-function hasPrivateCreateHistory(dataDir: string, sessionId: string, nativeId: string | null) {
-  return (
-    withManagedLedgerReader(
-      dataDir,
-      (database) =>
-        hasCreateOrigin(database, sessionId, nativeId) ||
-        hasCreateConflict(database, sessionId, nativeId),
-      "no-wait",
-    ) === true
-  );
+function classifyHistory(
+  database: DatabaseSync,
+  action: Action,
+  sessionKey: (native: string) => string,
+  trajectory: (native: string) => string | null,
+): Verdict {
+  const { target } = action;
+  const bindings = bindingsForTarget(database, target);
+  const shared = bindings.filter((binding) => binding.storageScope === "shared-slot");
+  const defaults = bindings.filter((binding) => binding.storageScope === "provider-default");
+  const selected = action.kind === "bound" ? action.binding : undefined;
+  if (shared.some((binding) => binding.sessionId === target.sessionId)) return "refused";
+
+  if (selected) {
+    if (defaults.length !== 1 || !matchesCurrentBinding(defaults[0], selected)) return "refused";
+  } else if (defaults.length) return "refused";
+
+  let havePhysical = false;
+  let sampled: string | null = null;
+  const physical = () => {
+    if (!havePhysical) {
+      havePhysical = true;
+      sampled = action.physicalIdentity();
+    }
+    return sampled;
+  };
+  const unresolvedTarget = !target.nativeId;
+  const origins = readOrigins(database, target, selected);
+  const sameOrigin = origins.filter(({ sessionId }) => sessionId === target.sessionId);
+  if (sameOrigin.length > 1 || (sameOrigin.length && action.kind === "create")) return "refused";
+  const origin = sameOrigin.length
+    ? readOriginBindingFrom(
+        database,
+        target.sessionId,
+        action.kind === "bound" ? "private-create" : undefined,
+      )
+    : undefined;
+  let authorizedRequest: string | undefined;
+  if (sameOrigin.length) {
+    if (
+      !origin ||
+      origin.claimFailureFields.length ||
+      (action.kind === "unbound" && action.privateFacility) ||
+      sessionKey(origin.nativeId) !== target.sessionId ||
+      (target.workspaceId !== undefined && origin.workspaceId !== target.workspaceId) ||
+      (target.nativeId &&
+        (origin.nativeId !== target.nativeId || origin.cliDatabaseIdentity !== physical()))
+    )
+      return "refused";
+    if (action.kind === "bound") {
+      const { binding } = action;
+      if (
+        origin.createRequestId !== binding.originRequestId ||
+        origin.workspaceId !== binding.workspaceId ||
+        origin.runtimeBootId !== action.runtimeBootId ||
+        !physical()
+      )
+        return "refused";
+      action.verifyPrivateScope(physical()!);
+    }
+    authorizedRequest = origin.createRequestId;
+  } else if (selected?.originRequestId) return "refused";
+
+  const history = new Set(origins.map((row) => row.requestId));
+  if (selected?.originRequestId) history.add(selected.originRequestId);
+  for (const row of rowsForCreateProof(database, target, [...history])) {
+    if (action.kind === "create" && row.request_id === action.requestId) continue; // exact preimage is proven by the caller
+    const evidence = readRecord(row.evidence);
+    const receipt = readRecord(row.result);
+    const sharedDomain = provesOtherSharedDomain(database, row, evidence, receipt, target, shared);
+    if (sharedDomain) {
+      history.delete(row.request_id);
+      continue;
+    }
+    const direct =
+      row.session_id === target.sessionId ||
+      evidence?.agyCreateSessionId === target.sessionId ||
+      receipt?.sessionId === target.sessionId ||
+      sameNative(evidence?.nativeId, target.nativeId) ||
+      sameNative(receipt?.nativeId, target.nativeId) ||
+      origins.some(({ requestId }) => requestId === row.request_id);
+    const sameFile =
+      physicalId(evidence?.cliDatabaseIdentity) &&
+      !!target.nativeId &&
+      evidence.cliDatabaseIdentity === physical();
+    history.delete(row.request_id);
+    if (row.request_id === authorizedRequest) {
+      if (evidence?.agyPrivateCreate !== undefined && action.kind === "unbound") return "refused";
+      continue;
+    }
+    if (
+      row.phase === "resolved" &&
+      row.ledger_row_state === "resolved" &&
+      row.preservation_state === "not-applicable" &&
+      row.settlement_state === "rejected" &&
+      evidence &&
+      verifiedCreateWithoutPrompt(row, evidence, receipt)
+    )
+      continue;
+    if (direct || sameFile) return "refused";
+
+    // A completed neighbor can corroborate the real key through its receipt.
+    const otherNative = evidence?.nativeId;
+    const otherKey = evidence?.agyCreateSessionId ?? receipt?.sessionId;
+    if (
+      target.nativeId &&
+      currentNative(otherNative) &&
+      typeof otherKey === "string" &&
+      sessionKey(otherNative) === otherKey &&
+      otherKey !== target.sessionId &&
+      !sameNative(otherNative, target.nativeId)
+    ) {
+      if (
+        definitelyDifferentTarget(
+          target,
+          evidence,
+          receipt,
+          sessionKey,
+          evidence?.cliDatabaseIdentity,
+          physical,
+          trajectory,
+        )
+      )
+        continue;
+      // The old file may have been retired normally. Separate, mutually
+      // consistent modern dispatch identities still identify two sessions.
+      if (
+        evidence?.agyCreateSessionId === otherKey &&
+        !receipt &&
+        physicalId(evidence.cliDatabaseIdentity) &&
+        physical() &&
+        evidence.cliDatabaseIdentity !== physical()
+      )
+        continue;
+      if (
+        row.phase === "resolved" &&
+        receipt?.sessionId === otherKey &&
+        sameNative(receipt.nativeId, otherNative) &&
+        receipt.cliDatabaseIdentity === evidence?.cliDatabaseIdentity &&
+        hasSettledNeighborOrigin(database, otherKey, row.request_id)
+      )
+        continue;
+    }
+
+    if (unresolvedTarget) continue;
+    // Compatibility: An unlocated older create cannot authorize another target.
+    // A unique settled origin only permits its own non-private continuation.
+    if (
+      action.kind === "unbound" &&
+      !action.privateFacility &&
+      authorizedRequest &&
+      evidence &&
+      isAgyManagedProfileEvidence(evidence) &&
+      !Object.hasOwn(evidence, "agyPrivateCreate") &&
+      !Object.hasOwn(evidence, "agyLease") &&
+      !Object.hasOwn(evidence, "agyCreateSessionId") &&
+      row.phase === "dispatched" &&
+      row.ledger_row_state === "dispatched" &&
+      row.settlement_state === "pending" &&
+      row.result === null &&
+      !!physical()
+    )
+      continue;
+    return "refused";
+  }
+  if (history.size) return "refused";
+  return unresolvedTarget ? "resolve-target" : "allowed";
 }
 
-// Compatibility: Ordinary default bindings without private create evidence keep their existing admission.
-export function needsPrivateCreateProof(dataDir: string, binding?: ManagedBinding) {
-  return (
-    binding?.storageScope === "provider-default" &&
-    (!!binding.originRequestId ||
-      hasPrivateCreateHistory(dataDir, binding.sessionId, binding.nativeId))
-  );
-}
-
-/** A first prompt may reach the native library before the binding commits. */
-export function assertNoUnboundPrivateCreate(
+function readActionProof(
   dataDir: string,
-  sessionId: string,
-  nativeId: string | undefined,
-  privateFacility: boolean,
-  readPhysicalIdentity: () => string | null,
+  action: Action,
+  sessionKey: (native: string) => string,
+  trajectory: (native: string) => string | null,
 ) {
-  const native = nativeId ?? null;
-  const conflict = withManagedLedgerReader(
+  return withManagedLedgerReader(
     dataDir,
     (database) => {
       database.exec("BEGIN");
       try {
-        if (hasDefaultBindingAssociation(database, sessionId, native, "antigravity", "optional"))
-          return true;
-        let sampledIdentity: string | null | undefined;
-        const physicalIdentity = () => {
-          if (sampledIdentity === undefined) sampledIdentity = readPhysicalIdentity();
-          return sampledIdentity;
-        };
-        // Compatibility: Ordinary and shallow completed creates may have an origin without a managed binding.
-        const origin =
-          !privateFacility && hasTable(database, "managed_session_origins")
-            ? readOriginBindingFrom(database, sessionId)
-            : undefined;
-        if (
-          origin &&
-          (origin.claimFailureFields.length > 0 ||
-            (native &&
-              (origin.nativeId !== native || origin.cliDatabaseIdentity !== physicalIdentity())))
-        )
-          return true;
-        const settledRequestId = origin?.createRequestId;
-        return (
-          hasCreateOrigin(database, sessionId, native, settledRequestId) ||
-          hasCreateConflict(database, sessionId, native, physicalIdentity, settledRequestId)
-        );
+        return classifyHistory(database, action, sessionKey, trajectory);
       } finally {
         database.exec("ROLLBACK");
       }
     },
     "no-wait",
   );
-  if (conflict) throw new AcpUndispatchedError("control-outcome-unconfirmed");
 }
 
-/** Check the prospective session both before configuration and inside dispatch. */
-export function assertNewPrivateCreateIdentity(
-  database: DatabaseSync,
-  {
-    sessionId,
-    provider,
-    nativeId,
-  }: Pick<ManagedBindingIdentity, "sessionId" | "provider" | "nativeId">,
+const refuse = () => new AcpUndispatchedError("control-outcome-unconfirmed");
+
+/** A first prompt may reach the native library before its binding commits. */
+export function assertNoUnboundPrivateCreate(
+  dataDir: string,
+  target: Target,
+  privateFacility: boolean,
+  trajectory: (native: string) => string | null,
+  sessionKey: (native: string) => string,
+) {
+  const decision = readActionProof(
+    dataDir,
+    {
+      kind: "unbound",
+      target,
+      privateFacility,
+      physicalIdentity: () => (target.nativeId ? trajectory(target.nativeId) : null),
+    },
+    sessionKey,
+    trajectory,
+  );
+  if (decision === "allowed" || (!target.nativeId && decision === "resolve-target")) return;
+  // A fresh data root has no ledger before any managed action.
+  if (decision === null && !privateFacility) return;
+  throw refuse();
+}
+
+export function assertPrivateBindingAction(
+  dataDir: string,
+  binding: ManagedBinding,
+  runtimeBootId: string,
   physicalIdentity: string | null,
+  sessionKey: (native: string) => string,
+  trajectory: (native: string) => string | null,
+  verifyPrivateScope: (physicalIdentity: string) => void,
 ) {
   if (
-    hasDefaultBindingAssociation(database, sessionId, nativeId, provider, "required") ||
-    hasCreateOrigin(database, sessionId, nativeId) ||
-    hasCreateConflict(database, sessionId, nativeId, () => physicalIdentity)
+    readActionProof(
+      dataDir,
+      {
+        kind: "bound",
+        target: binding,
+        binding,
+        runtimeBootId,
+        physicalIdentity: () => physicalIdentity,
+        verifyPrivateScope,
+      },
+      sessionKey,
+      trajectory,
+    ) !== "allowed"
   )
-    throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    throw refuse();
+}
+
+/** Both the preflight snapshot and the dispatch transaction adjudicate the same target. */
+export function assertNewPrivateCreateIdentity(
+  database: DatabaseSync,
+  identity: ManagedBindingIdentity,
+  physicalIdentity: string | null,
+  requestId: string,
+  sessionKey: (native: string) => string,
+  trajectory: (native: string) => string | null,
+) {
+  if (
+    !physicalIdentity ||
+    sessionKey(identity.nativeId) !== identity.sessionId ||
+    classifyHistory(
+      database,
+      {
+        kind: "create",
+        target: identity,
+        requestId,
+        physicalIdentity: () => physicalIdentity,
+      },
+      sessionKey,
+      trajectory,
+    ) !== "allowed"
+  )
+    throw refuse();
 }

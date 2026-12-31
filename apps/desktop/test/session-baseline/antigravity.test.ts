@@ -1413,28 +1413,27 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     async () => {
       await openPrivateBackend();
       const original = await leaveUnsettledPrivateCreate();
-      damageCreateClassifiers(original, "none");
-      const associate = (enabled: boolean) => {
+      const targetNative = randomUUID();
+      const store = new BackendStore(join(root, "private", "backend", "agentkib.db"));
+      const targetSession = store.sessions.id("antigravity", targetNative);
+      store.close();
+      const associate = () => {
         const db = privateLedger(false);
         try {
           expect(
             db
               .prepare(
-                enabled
-                  ? "UPDATE managed_commands SET evidence=json_set(evidence,'$.agyCreateSessionId',?) WHERE request_id=?"
-                  : "UPDATE managed_commands SET evidence=json_remove(evidence,'$.agyCreateSessionId') WHERE session_id=? AND request_id=?",
+                "UPDATE managed_commands SET evidence=json_set(evidence,'$.agyCreateSessionId',?) WHERE request_id=?",
               )
-              .run(original.session, original.requestId).changes,
+              .run(targetSession, original.requestId).changes,
           ).toBe(1);
         } finally {
           db.close();
         }
       };
-      associate(false);
-      await rm(privateTrajectory(original.native));
       await openPrivateBackend(true);
       const initialNewFrames = acp.frames.filter(({ method }) => method === "session/new").length;
-      acp.onCreate(() => newPrivateNativeSession(original.native));
+      acp.onCreate(() => newPrivateNativeSession(targetNative));
       let probesAfterNew = 0;
       let restoredAssociation: ReturnType<typeof privateClaimRow>;
       vi.mocked(AntigravityWriter.prototype.refusal).mockImplementation(async () => {
@@ -1442,7 +1441,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           acp.frames.filter(({ method }) => method === "session/new").length > initialNewFrames &&
           ++probesAfterNew === 2
         ) {
-          associate(true);
+          associate();
           restoredAssociation = privateClaimRow(original.requestId);
         }
         return null;
@@ -1881,120 +1880,215 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
-  it
-    .skipIf(process.platform === "win32")
-    .each(["original", "missing", "malformed", "wrong native ID", "independent target"] as const)(
-    "checks the v0.42.3 pending create after upgrade with %s evidence",
-    async (fault) => {
-      await openPrivateBackend(false, "shallow");
-      const independent = fault === "independent target";
-      const targetNative = independent ? randomUUID() : undefined;
-      let independentSession: string | undefined;
-      if (targetNative) {
-        acp.onCreate(() => {
-          nativeSessions = [{ ...nativeSessions[0]!, native_ref: targetNative }];
-          return newPrivateNativeSession(targetNative);
-        });
-        const created = await host.http("/managed/create", privateRequest());
-        expect(created).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
-        independentSession = String(created.body.sessionId);
-        await finishPrivateCreate(independentSession, promptFrames()[0]!);
-      }
-      await backend.close();
-      const fixture = new URL("./fixtures/agy-v0.42.3-pending-create.sqlite", import.meta.url);
-      const source = new DatabaseSync(fixture, { readOnly: true });
-      const original = source.prepare("SELECT * FROM managed_commands").get()!;
-      source.close();
-      const requestId = String(original.request_id);
-      const evidence = JSON.parse(String(original.evidence));
-      const native = String(evidence.nativeId);
-      expect(evidence).not.toHaveProperty("agyCreateSessionId");
-      expect(evidence).not.toHaveProperty("cliDatabaseIdentity");
-      expect(original).toMatchObject({
-        phase: "dispatched",
-        ledger_row_state: "dispatched",
-        settlement_state: "pending",
-        result: null,
-        submitted_intent_snapshot: expect.any(String),
-      });
-      const data = join(root, "private", "backend");
-      const store = new BackendStore(join(data, "agentkib.db"));
-      const session = store.sessions.id("antigravity", native);
-      store.close();
-      const managed = join(data, "codex-managed");
-      await mkdir(managed, { recursive: true });
-      if (independent) {
-        // Preserve the modern target's own origin. The pending row comes
-        // verbatim from the release database, including its frozen snapshot.
-        const destination = privateLedger(false);
-        try {
-          const columns = Object.keys(original);
-          expect(
-            destination
-              .prepare(`INSERT INTO managed_commands(${columns.join(",")})
-              VALUES(${columns.map(() => "?").join(",")})`)
-              .run(...Object.values(original)).changes,
-          ).toBe(1);
-        } finally {
-          destination.close();
-        }
-      } else {
-        await copyFile(fixture, join(managed, "executions.sqlite"));
-      }
-      newPrivateNativeSession(native);
-      const originalFile = await stat(privateTrajectory(native), { bigint: true });
+  async function openReleasedLedger(shape: string) {
+    await openPrivateBackend(false, "shallow");
+    await backend.close();
+    const fixture = new URL(`./fixtures/agy-v0.42.3-${shape}-create.sqlite`, import.meta.url);
+    const data = join(root, "private", "backend");
+    const managed = join(data, "codex-managed");
+    await mkdir(managed, { recursive: true });
+    await copyFile(fixture, join(managed, "executions.sqlite"));
+    return data;
+  }
+
+  it.skipIf(process.platform === "win32").each(
+    (["late file", "same file", "replaced file"] as const).flatMap((physical) =>
+      (["original", "missing", "malformed", "wrong native ID"] as const).map((fault) => ({
+        physical,
+        fault,
+      })),
+    ),
+  )(
+    "classifies a released pending create with $physical and $fault evidence",
+    async ({ physical, fault }) => {
+      const data = await openReleasedLedger(physical === "late file" ? "pending" : "physical");
       const db = privateLedger(false);
+      let requestId: string;
+      let native: string;
       try {
-        if (fault !== "original" && !independent) {
-          if (fault === "missing") delete evidence.nativeId;
-          else evidence.nativeId = fault === "malformed" ? "?" : randomUUID();
+        const original = db.prepare("SELECT * FROM managed_commands").get()!;
+        requestId = String(original.request_id);
+        const evidence = JSON.parse(String(original.evidence));
+        native = String(evidence.nativeId);
+        expect(evidence).not.toHaveProperty("agyCreateSessionId");
+        expect(original).toMatchObject({
+          phase: "dispatched",
+          ledger_row_state: "dispatched",
+          settlement_state: "pending",
+          result: null,
+          submitted_intent_snapshot: expect.any(String),
+        });
+        expect(db.prepare("SELECT count(*) AS n FROM managed_session_origins").get()).toEqual({
+          n: 0,
+        });
+        newPrivateNativeSession(native);
+        if (physical === "late file") {
+          expect(evidence).not.toHaveProperty("cliDatabaseIdentity");
+        } else {
+          expect(evidence.cliDatabaseIdentity).toMatch(/^\d+:\d+$/);
+          // SQLite stores device/inode, which are host-specific. Map only the
+          // captured fixture's physical identity to this isolated trajectory.
+          const { dev, ino } = await stat(privateTrajectory(native), { bigint: true });
+          evidence.cliDatabaseIdentity = `${dev}:${ino}`;
+        }
+        const relocated = { ...original, evidence: JSON.stringify(evidence) };
+        db.prepare("UPDATE managed_commands SET evidence=? WHERE request_id=?").run(
+          relocated.evidence,
+          requestId,
+        );
+        if (fault === "missing") delete evidence.nativeId;
+        if (fault === "malformed") evidence.nativeId = "?";
+        if (fault === "wrong native ID") evidence.nativeId = randomUUID();
+        if (fault !== "original") {
           expect(
             db
               .prepare("UPDATE managed_commands SET evidence=? WHERE request_id=?")
               .run(JSON.stringify(evidence), requestId).changes,
           ).toBe(1);
         }
-        expect(
-          db.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(requestId),
-        ).toEqual({
-          ...original,
-          evidence:
-            fault === "original" || independent ? original.evidence : JSON.stringify(evidence),
+        expect(db.prepare("SELECT * FROM managed_commands").get()).toEqual({
+          ...relocated,
+          evidence: JSON.stringify(evidence),
         });
       } finally {
         db.close();
       }
-      const before = privateClaimRow(requestId);
-      const target = independentSession ?? session;
-      await rediscoverPrivateSession(targetNative ?? native, target, "shallow");
-      const ready = await live(target);
-      const next = randomUUID();
-      const sent = await host.http("/send", {
-        sessionId: target,
-        bootId: host.bootId,
-        requestId: next,
-        expectedRevision: ready.body.revision,
-        text: "Write after upgrading a pending create",
-      });
-      if (independent) {
-        expect(promptFrames().map(({ params }) => params)).toMatchObject([
-          { sessionId: targetNative },
-          { sessionId: targetNative },
-        ]);
-        expect(sent.status).toBe(200);
-        await acp.finish(promptFrames()[1]!);
-      } else {
-        expect(promptFrames()).toHaveLength(0);
-        expect(sent.status).toBe(409);
-        expect(privateClaimRow(next)).toBeUndefined();
+      const trajectory = privateTrajectory(native);
+      if (physical === "replaced file") {
+        await rename(trajectory, trajectory + ".old");
+        await copyFile(trajectory + ".old", trajectory);
+        expect((await stat(trajectory)).ino).not.toBe((await stat(trajectory + ".old")).ino);
       }
-      expect(privateClaimRow(requestId)).toEqual(before);
-      expect(await stat(privateTrajectory(native), { bigint: true })).toMatchObject({
-        dev: originalFile.dev,
-        ino: originalFile.ino,
+      const store = new BackendStore(join(data, "agentkib.db"));
+      const session = store.sessions.id("antigravity", native);
+      store.close();
+      const before = privateClaimRow(requestId);
+      await rediscoverPrivateSession(native, session, "shallow");
+      const ready = await live(session);
+      const requestIdAfter = randomUUID();
+      const sent = await host.http("/send", {
+        sessionId: session,
+        bootId: host.bootId,
+        requestId: requestIdAfter,
+        expectedRevision: ready.body.revision,
+        text: "Continue after upgrading the ledger",
       });
+      expect(promptFrames()).toHaveLength(0);
+      expect(sent.status).toBe(409);
+      expect(privateClaimRow(requestIdAfter)).toBeUndefined();
+      expect(privateClaimRow(requestId)).toEqual(before);
     },
   );
+
+  it.skipIf(process.platform === "win32").each([
+    ["settled", "intact"],
+    ["settled", "wrong key"],
+    ["coexist", "intact"],
+    ["coexist", "wrong key"],
+    ["coexist", "points to target"],
+  ] as const)("checks a released completed origin in %s with %s evidence", async (shape, fault) => {
+    await openPrivateBackend(false, "shallow");
+    const data = join(root, "private", "backend");
+    const store = new BackendStore(join(data, "agentkib.db"));
+    const fixture = new URL(`./fixtures/agy-v0.42.3-${shape}-create.sqlite`, import.meta.url);
+    const source = new DatabaseSync(fixture, { readOnly: true });
+    const db = openManagedLedger(data, true)!;
+    let native: string;
+    let session: string;
+    let requestId: string;
+    let pendingRequestId: string | undefined;
+    try {
+      const origin = source.prepare("SELECT * FROM managed_session_origins").get()!;
+      requestId = String(origin.create_request_id);
+      native = String(origin.native_id);
+      session = store.sessions.id("antigravity", native);
+      newPrivateNativeSession(native);
+      const { dev, ino } = await stat(privateTrajectory(native), { bigint: true });
+      const physical = `${dev}:${ino}`;
+      const published = source.prepare("SELECT * FROM managed_commands ORDER BY rowid").all();
+      const resolved = published.find((row) => row.request_id === requestId)!;
+      expect(resolved).toMatchObject({ phase: "resolved", settlement_state: "completed" });
+      const evidence = JSON.parse(String(resolved.evidence));
+      const receipt = JSON.parse(String(resolved.result));
+      expect(evidence).not.toHaveProperty("agyCreateSessionId");
+      expect(receipt).toMatchObject({
+        sessionId: origin.session_id,
+        nativeId: native,
+        completionObserved: true,
+        cliDatabaseIdentity: origin.cli_database_identity,
+      });
+      // Copy the published records into the production schema. Relocate the
+      // two environment-bound identities before inserting, preserving evidence.
+      const insert = (
+        table: "managed_commands" | "managed_session_origins",
+        row: typeof origin,
+      ) => {
+        const columns = Object.keys(row);
+        expect(
+          db
+            .prepare(`INSERT INTO ${table}(${columns.join(",")})
+          VALUES (${columns.map(() => "?").join(",")})`)
+            .run(...Object.values(row)).changes,
+        ).toBe(1);
+      };
+      insert("managed_session_origins", {
+        ...origin,
+        session_id: session,
+        cli_database_identity: physical,
+      });
+      insert("managed_commands", {
+        ...resolved,
+        evidence: JSON.stringify({
+          ...evidence,
+          cliDatabaseIdentity: physical,
+          ...(fault === "wrong key" && { agyCreateSessionId: "f".repeat(64) }),
+        }),
+        result: JSON.stringify({ ...receipt, sessionId: session, cliDatabaseIdentity: physical }),
+      });
+      const pending = published.find((row) => row.phase === "dispatched");
+      expect(Boolean(pending)).toBe(shape === "coexist");
+      if (pending) {
+        pendingRequestId = String(pending.request_id);
+        const prior = JSON.parse(String(pending.evidence));
+        newPrivateNativeSession(String(prior.nativeId));
+        insert("managed_commands", {
+          ...pending,
+          evidence:
+            fault === "points to target"
+              ? JSON.stringify({ ...prior, nativeId: native })
+              : pending.evidence!,
+        });
+      }
+    } finally {
+      store.close();
+      source.close();
+      db.close();
+    }
+    const original = privateClaimRow(requestId);
+    const pending = pendingRequestId && privateClaimRow(pendingRequestId);
+    await rediscoverPrivateSession(native, session, "shallow");
+    await openPrivateBackend(true, "shallow");
+    const ready = await live(session);
+    const followup = randomUUID();
+    const sent = await host.http("/send", {
+      sessionId: session,
+      bootId: host.bootId,
+      requestId: followup,
+      expectedRevision: ready.body.revision,
+      text: "Continue after upgrading a completed create",
+    });
+    if (fault === "intact") {
+      expect(promptFrames().map(({ params }) => params)).toMatchObject([{ sessionId: native }]);
+      expect(sent.status).toBe(200);
+      await acp.finish(promptFrames()[0]!);
+    } else {
+      expect(promptFrames()).toHaveLength(0);
+      expect(sent.status).toBe(409);
+      expect(privateClaimRow(followup)).toBeUndefined();
+    }
+    expect(privateClaimRow(requestId)).toEqual(original);
+    if (pendingRequestId) expect(privateClaimRow(pendingRequestId)).toEqual(pending);
+  });
 
   function privateClaimRow(requestId: string) {
     const db = privateLedger();
@@ -2182,6 +2276,13 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     ["whole table", "dispatch"],
     ["origin column", "preflight"],
     ["origin column", "dispatch"],
+    ["origin physical column", "preflight"],
+    ["origin physical column", "dispatch"],
+    ["origin table missing", "preflight"],
+    ["origin table missing", "dispatch"],
+    ["origin unique key missing", "preflight"],
+    ["origin unique key missing", "dispatch"],
+    ["harmless extension", "preflight"],
   ])("checks private binding storage %s at %s before the first prompt", async (fault, stage) => {
     await openPrivateBackend();
     const request = privateRequest();
@@ -2199,20 +2300,44 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       }
     };
     let originalColumns: unknown[] = [];
+    const damagesOrigin = fault.startsWith("origin ") && fault !== "origin column";
     const damageBindingSchema = () => {
       expect(bindingColumns()).toEqual(originalColumns);
       const db = privateLedger(false);
       try {
-        db.exec(
-          fault === "whole table"
-            ? "DROP TABLE managed_bindings"
-            : "ALTER TABLE managed_bindings DROP COLUMN origin_request_id",
-        );
+        const ddl = {
+          "whole table": "DROP TABLE managed_bindings",
+          "origin column": "ALTER TABLE managed_bindings DROP COLUMN origin_request_id",
+          "origin physical column":
+            "ALTER TABLE managed_session_origins DROP COLUMN cli_database_identity",
+          "origin table missing": "DROP TABLE managed_session_origins",
+          "origin unique key missing": (
+            db.prepare("SELECT sql FROM sqlite_schema WHERE name='managed_session_origins'").get()
+              ?.sql as string
+          )?.replace("create_request_id TEXT NOT NULL UNIQUE", "create_request_id TEXT NOT NULL"),
+          "harmless extension": "ALTER TABLE managed_session_origins ADD COLUMN extension TEXT",
+        }[fault];
+        expect(ddl).toBeDefined();
+        if (fault === "origin unique key missing") db.exec("DROP TABLE managed_session_origins");
+        db.exec(ddl!);
         injected = true;
       } finally {
         db.close();
       }
     };
+    const prepare = DatabaseSync.prototype.prepare;
+    const originWriteCompilations: { transaction: boolean; frames: number }[] = [];
+    vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+      function (this: DatabaseSync, sql) {
+        if (sql.startsWith("INSERT INTO managed_session_origins")) {
+          originWriteCompilations.push({
+            transaction: this.isTransaction,
+            frames: promptFrames().length,
+          });
+        }
+        return prepare.call(this, sql);
+      },
+    );
     let writerChecksAfterNew = 0;
     let startedNew = false;
     vi.mocked(AntigravityWriter.prototype.refusal).mockImplementation(async () => {
@@ -2229,8 +2354,8 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     const result = await host.http("/managed/create", request);
     expect(acp.frames.filter(({ method }) => method === "session/new")).toHaveLength(1);
     const row = privateClaimRow(request.requestId);
-    if (stage === "none") {
-      expect(injected).toBe(false);
+    if (stage === "none" || fault === "harmless extension") {
+      expect(injected).toBe(stage !== "none");
       expect(result).toMatchObject({ status: 200, body: { completed: true } });
       expect(promptFrames()).toHaveLength(1);
       expect(row).toMatchObject({ phase: "resolved", settlement_state: "completed" });
@@ -2251,13 +2376,22 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       }
     } else {
       expect(injected).toBe(true);
+      if (fault === "origin physical column") {
+        const failedStage = stage === "preflight" ? 0 : 1;
+        expect(
+          originWriteCompilations.at(failedStage),
+          "origin INSERT prepared at the refusal boundary",
+        ).toEqual({ transaction: true, frames: 0 });
+      }
       expect(promptFrames()).toHaveLength(0);
       expect(result).toMatchObject({ status: 409, body: { controlOutcome: "not-dispatched" } });
       expect(writerChecksAfterNew).toBe(stage === "preflight" ? 1 : 2);
       expect(bindingColumns()).toEqual(
         fault === "whole table"
           ? []
-          : originalColumns.filter((name) => name !== "origin_request_id"),
+          : damagesOrigin
+            ? originalColumns
+            : originalColumns.filter((name) => name !== "origin_request_id"),
       );
       expect(row).toMatchObject({
         phase: "resolved",
@@ -2266,9 +2400,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       });
       const db = privateLedger();
       try {
-        expect(db.prepare("SELECT count(*) AS count FROM managed_session_origins").get()).toEqual({
-          count: 0,
-        });
+        if (fault !== "origin table missing")
+          expect(db.prepare("SELECT count(*) AS count FROM managed_session_origins").get()).toEqual(
+            { count: 0 },
+          );
+        else
+          expect(
+            db.prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_session_origins'").get(),
+          ).toBeUndefined();
       } finally {
         db.close();
       }

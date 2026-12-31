@@ -269,7 +269,13 @@ export class CodexModelTurns {
     if (!turnId) throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
     this.assertTurnPosition(turnId);
     const revision = this.#occupancy.revision;
-    return () => this.turnOwnershipSettled() && this.#occupancy.revision === revision;
+    const dispatch = this.#accepted.get(turnId);
+    // The expected stop may clear occupancy. A contradiction about the same
+    // dispatch must still revoke the compound action after that stop.
+    return () =>
+      this.turnOwnershipSettled() &&
+      this.#occupancy.revision === revision &&
+      dispatch?.relationIntact !== false;
   }
 
   turnAccount(turnId: string | null | undefined) {

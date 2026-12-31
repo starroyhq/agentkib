@@ -1851,6 +1851,43 @@ describe("Codex quit continuation through the backend runtime", () => {
     },
   );
 
+  it("rechecks witnessed Plan support after opening the original thread and before starting a turn", async () => {
+    let attached = false;
+    let checking = false;
+    let narrowed = false;
+    const f = await fixture({
+      account: "account-a",
+      routing: "routing-a",
+      plan: true,
+      observeNativeRequest(method, params) {
+        if (!checking) return;
+        if (method === "thread/resume") attached = true;
+        if (attached && method === "thread/queue/list" && params.limit === 100) {
+          narrowed = true;
+          f.setPlanAvailability(false);
+        }
+      },
+    });
+    await f.before.update();
+    const [entry] = JSON.parse(readFileSync(join(f.data, "quit-work.json"), "utf8")).entries;
+    expect(entry.sourceWitness).toMatchObject({ version: 1 });
+    const before = f.requests.length;
+    checking = true;
+    const after = await f.boot();
+    after.backend.activateQuitWork();
+    expect(await after.rpc(RUNTIME_METHODS.quitWorkList)).toEqual(
+      openForModelConfirmation(f, entry.id),
+    );
+    expect(narrowed).toBe(true);
+    expect(nativeWrites(f.requests.slice(before)).map(({ method }) => method)).toEqual([
+      "thread/resume",
+    ]);
+    expect(readControlReceipt(f.data, { requestId: entry.id, deviceId })).toMatchObject({
+      status: "not-dispatched",
+    });
+    expect(f.nativeRuns).toEqual(["Original task"]);
+  });
+
   it("keeps the original witnessed claim after a lost native add reply across a second restart", async () => {
     const f = await fixture({
       account: "account-a",

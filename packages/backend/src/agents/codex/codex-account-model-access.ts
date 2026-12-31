@@ -8,6 +8,7 @@ import {
 } from "./codex-app-server";
 import { codexAccountModelRejection } from "./codex-turn-error";
 import { projectManagedModels, type ManagedModelOption } from "./codex-managed-models";
+import { verifiedCollaborationModes } from "./codex-model-settings";
 import {
   codexQuitModelWitness,
   readCodexQuitBackend,
@@ -886,6 +887,14 @@ export class CodexAccountModelCatalog {
             await fresh.origin(target),
           );
           if (reason) throw new Error(reason);
+          if (target.mode === "plan") {
+            const presets = await session
+              .request("collaborationMode/list", {})
+              .catch(() => undefined);
+            if (!verifiedCollaborationModes(presets).length)
+              throw new Error(REMOTE_ERROR_CODES.nativeCollaborationModesUnavailable);
+            await fresh.recheck();
+          }
         } else await catalog.recheck();
         validate();
       },

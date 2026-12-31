@@ -332,13 +332,13 @@ const locations = {
     ],
   ],
   "agy.settings-write": [
-    ["agents/antigravity/session-provider.ts", "await record.runner.setOptions("],
+    ["agents/antigravity/session-control-executor.ts", "await record.runner.setOptions("],
     [
-      "agents/antigravity/session-provider.ts",
-      "assertAntigravityIdleControl(this.host, request.sessionId, record.binding, identity);",
+      "agents/antigravity/session-control-executor.ts",
+      "assertAntigravityIdleControl(context.host, request.sessionId, record.binding, identity);",
     ],
     [
-      "agents/antigravity/session-provider.ts",
+      "agents/antigravity/session-control-executor.ts",
       "if (current.cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity) {",
     ],
   ],

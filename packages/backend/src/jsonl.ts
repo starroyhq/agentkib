@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "
 /** Snapshot-length streaming keeps native metadata discovery independent of transcript size. */
 export function* jsonLines(
   file: string,
-  options: { bytes: number; lines?: number; rejectOversized?: boolean },
+  options: { bytes: number; lines?: number; rejectOversized?: boolean; damaged?: () => void },
 ): Generator<{ line: number; value: unknown }> {
   if (!lstatSync(file).isFile()) throw new Error("Transcript must be a regular file");
   const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -37,7 +37,9 @@ export function* jsonLines(
                 ),
               );
               yield { line: number, value };
-            } catch {}
+            } catch {
+              options.damaged?.();
+            }
           }
           fragments = [];
           size = 0;

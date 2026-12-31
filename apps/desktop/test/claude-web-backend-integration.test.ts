@@ -432,6 +432,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     let sendAdmissionGate: ((request: Record<string, unknown>) => Promise<void>) | undefined;
     let beforeDeleteRequest: (() => Promise<void>) | undefined;
     let useExactSendProof = false;
+    let useRuntimeHistoryErrors = false;
+    let useRuntimeSessionHistory = false;
 
     async function rpc(method: string, params: unknown = {}): Promise<any> {
       const result = await backend.handleAsync({
@@ -440,7 +442,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         method,
         params,
       });
-      if (result.error) throw new Error(JSON.stringify(result.error));
+      if (result.error) {
+        if (useRuntimeHistoryErrors) throw new RuntimeRequestError(result.error);
+        throw new Error(JSON.stringify(result.error));
+      }
       return result.result;
     }
     async function http(path: string, body?: Record<string, unknown>, identity = cookie) {
@@ -512,6 +517,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         runtimeRequest: async (params) => {
           const request = params as Record<string, unknown>;
           if (request.operation === "send") await sendAdmissionGate?.(request);
+          if (useRuntimeSessionHistory && request.operation === "events")
+            return rpc(RUNTIME_METHODS.sessionRequest, { host: { request } });
           const result = await rpc("web.request", params);
           return useExactSendProof && request.operation === "live"
             ? { ...result, sendAdmissionVersion: undefined }
@@ -695,6 +702,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       sendAdmissionGate = undefined;
       beforeDeleteRequest = undefined;
       useExactSendProof = false;
+      useRuntimeHistoryErrors = false;
+      useRuntimeSessionHistory = false;
       expectUnknownCleanup = false;
       sessionNotifications = undefined;
       const commandRun = Commands.prototype.run;
@@ -3099,6 +3108,35 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         .id as string;
       return { nativeId, sessionId, transcript, terminalTurn };
     }
+
+    it.each(["removed", "corrupt", "rebound"] as const)(
+      "delivers the reason for %s Claude history through desktop RPC and paired HTTP",
+      async (failure) => {
+        const { sessionId, nativeId, transcript, terminalTurn } = await terminalSession();
+        const url = `/events?sessionId=${sessionId}`;
+        expect((await http(url)).body.events.length).toBeGreaterThan(0);
+        if (failure === "removed") rmSync(transcript);
+        else if (failure === "corrupt") writeFileSync(transcript, "{corrupt transcript\n");
+        else writeFileSync(transcript, terminalTurn.replaceAll(nativeId, randomUUID()));
+        const reason = {
+          removed: REMOTE_ERROR_CODES.historyReadMissing,
+          corrupt: REMOTE_ERROR_CODES.transcriptUnreadable,
+          rebound: REMOTE_ERROR_CODES.historySourceOwnerChanged,
+        }[failure];
+        const desktop = await backend.handleAsync({
+          jsonrpc: "2.0",
+          id: randomUUID(),
+          method: "session.events",
+          params: { sessionId },
+        });
+        expect(desktop.error?.data).toMatchObject({ detail: reason });
+        // The desktop transport reconstructs RpcFault as RuntimeRequestError.
+        useRuntimeHistoryErrors = true;
+        useRuntimeSessionHistory = true;
+        expect(await http(url)).toMatchObject({ status: 500, body: { reason } });
+        expect(nativeUserInputs()).toEqual([]);
+      },
+    );
 
     async function checkManagedCommentary(
       sessionId: string,

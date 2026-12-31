@@ -374,12 +374,13 @@ export class SessionPaging {
     imageScope: string = file,
     imageScanBudget?: { remainingBytes: number },
     claudeNativeId?: string,
+    mapOpenError: (error: unknown) => unknown = transcriptOpenError,
   ): Promise<ConversationEventPage> {
     const generation = this.#generation;
     const onOpenFailure = claudeNativeId && this.claudeBlocks.onOpenFailure(imageScope, file);
     const fd = await openSessionLog(file).catch((error) => {
       if (onOpenFailure) onOpenFailure();
-      throw transcriptOpenError(error);
+      throw mapOpenError(error);
     });
     try {
       const blockSource = claudeNativeId
@@ -391,7 +392,11 @@ export class SessionPaging {
           (!(await this.claudeBlocks.verify(blockSource, fd)) ||
             !this.claudeBlocks.remember(blockSource))
         )
-          throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+          throw new Error(
+            cursor === null
+              ? REMOTE_ERROR_CODES.historySourceChanged
+              : REMOTE_ERROR_CODES.transcriptCursorStale,
+          );
       };
       if (generation !== this.#generation)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);

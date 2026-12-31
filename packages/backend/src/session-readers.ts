@@ -19,6 +19,7 @@ import {
 import { CodexSessions, type NativeSessionSource } from "./agents/codex/codex-sessions";
 import type { CodexRolloutProof } from "./agents/codex/codex-rollout-proof";
 import { ClaudeSessions } from "./agents/claude/claude-sessions";
+import { readClaudeHistorySource } from "./sessions/claude-history-errors";
 import { GrokSessions } from "./grok-sessions";
 import { OpenClawSessions } from "./openclaw-sessions";
 import { HermesSessions } from "./hermes-sessions";
@@ -200,7 +201,9 @@ export class SessionReaders {
         this.verifiedCodexSubagentParent(sessionId, nativeId, workspace),
       verifiedClaudeImageSource: (id) => this.verifiedClaudeReadSource(id),
       verifiedClaudeNativeSource: (nativeRef, workspace) => {
-        const source = this.#verifiedClaudeControlSource(nativeRef, workspace);
+        const source = readClaudeHistorySource(() =>
+          this.#verifiedClaudeNativeReadSource(nativeRef, workspace),
+        );
         return { native: source.session, transcript: source.transcript };
       },
     };
@@ -537,7 +540,9 @@ export class SessionReaders {
     count: number,
     retain: boolean,
   ): Promise<ConversationEventPage | null> {
-    const source = this.#verifiedClaudeControlSource(nativeRef, workspace, undefined, false, true);
+    const source = readClaudeHistorySource(() =>
+      this.#verifiedClaudeControlSource(nativeRef, workspace, undefined, false, true),
+    );
     return source
       ? this.#readEvents(source.session, workspace, null, count, source.transcript, retain)
       : null;
@@ -674,7 +679,7 @@ export class SessionReaders {
     return readClaudeSourceInScope(this, id, () => this.#locateClaudeReadSource(id));
   }
 
-  #locateClaudeReadSource(id: string) {
+  #locateClaudeReadSource(id: string, history = false) {
     const summary = this.store.get(id);
     if (!summary) throw new Error("session-unavailable");
     if (summary.agent !== "claude-code" || summary.sidechain)
@@ -687,18 +692,32 @@ export class SessionReaders {
     );
     // A sidechain in the transcript can contradict the index. Use the
     // established verifier in that case to preserve the specific refusal.
-    const listing =
-      target && !target.session.sidechain
-        ? { sessions: [target], incomplete: false }
-        : this.#claude.list(root);
-    const source = listing.sessions.find(
-      (candidate) => this.store.id("claude-code", candidate.session.native_ref) === id,
-    );
+    const lookup = () => {
+      const listing =
+        target && !target.session.sidechain
+          ? { sessions: [target], incomplete: false }
+          : this.#claude.list(root);
+      const source = listing.sessions.find(
+        (candidate) => this.store.id("claude-code", candidate.session.native_ref) === id,
+      );
+      if (source) return { listing, source };
+    };
+    const result = history
+      ? this.#claude.historySource(
+          hint
+            ? (ref) => ref.toLowerCase() === hint.toLowerCase()
+            : (ref) => this.store.id("claude-code", ref) === id,
+          root,
+          lookup,
+        )
+      : lookup();
+    const { source, listing } = result ?? {};
     if (!source) throw new Error("session-unavailable");
     // A deleted worktree leaves only the path its transcript recorded; its history stays readable.
     const directory = recordedDirectory(source.cwd);
     const workspace = directory.path;
     if (!within(workspace, root)) throw new Error("session-workspace-mismatch");
+    if (history) this.#claude.verifyIndexedHistory(source, root);
     const verified = this.#verifiedClaudeControlSource(
       source.session.native_ref,
       workspace,
@@ -722,8 +741,9 @@ export class SessionReaders {
     count: number,
     retain = true,
   ): Promise<ConversationEventPage> {
-    const source = this.verifiedClaudeReadSource(id);
-    return this.#readEvents(
+    const source = readClaudeHistorySource(() => this.#locateClaudeReadSource(id, true));
+    const root = this.store.workspacePath(source.workspaceId);
+    const page = await this.#readEvents(
       source.native,
       source.workspace,
       cursor,
@@ -731,6 +751,26 @@ export class SessionReaders {
       source.transcript,
       retain,
     );
+    const current = this.store.get(id);
+    if (
+      !current ||
+      current.agent !== source.native.agent ||
+      current.sidechain !== source.native.sidechain ||
+      current.workspace_id !== source.workspaceId ||
+      this.store.workspacePath(source.workspaceId) !== root
+    )
+      throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
+    return page;
+  }
+  #verifiedClaudeNativeReadSource(nativeRef: string, workspace: string) {
+    const matches = (ref: string) => ref.toLowerCase() === nativeRef.toLowerCase();
+    const { listing, source } = this.#claude.historySource(matches, workspace, () => {
+      const listing = this.#claude.list(null);
+      const source = listing.sessions.find(({ session }) => matches(session.native_ref));
+      if (source) return { listing, source };
+    });
+    this.#claude.verifyIndexedHistory(source, workspace);
+    return this.#verifiedClaudeControlSource(nativeRef, workspace, { current: listing });
   }
   /** Control needs the directory to exist; a read may name a deleted one by its recorded path. */
   #verifiedClaudeControlSource(
@@ -936,7 +976,9 @@ export class SessionReaders {
         current.workspace_id !== summary.workspace_id ||
         (workspace !== undefined && this.store.workspacePath(current.workspace_id) !== workspace)
       )
-        throw new Error("Conversation metadata is no longer available");
+        throw new Error(
+          reader?.sourceOwnerChangedReason ?? "Conversation metadata is no longer available",
+        );
     };
     if (collection) {
       if (!reader?.resolveCollection) throw new Error("Conversation provider is unavailable");
@@ -1039,8 +1081,8 @@ export class SessionReaders {
       }),
       value,
     );
-    const { native, workspace, transcript } = await this.resolve(sessionId);
-    return this.#readEvents(
+    const { native, workspace, transcript, summary } = await this.resolve(sessionId);
+    const page = await this.#readEvents(
       native,
       workspace,
       cursor ?? null,
@@ -1048,6 +1090,19 @@ export class SessionReaders {
       transcript,
       retainCursor !== false,
     );
+    const sourceOwnerChanged = this.#history.get(native.agent)?.sourceOwnerChangedReason;
+    if (sourceOwnerChanged) {
+      const current = this.store.get(sessionId);
+      if (
+        !current ||
+        current.agent !== native.agent ||
+        current.sidechain !== summary.sidechain ||
+        current.workspace_id !== summary.workspace_id ||
+        this.store.workspacePath(current.workspace_id) !== workspace
+      )
+        throw new Error(sourceOwnerChanged);
+    }
+    return page;
   }
   hasImageReferences(ids: readonly string[]): boolean {
     return this.#paging.hasImageReferences(ids);

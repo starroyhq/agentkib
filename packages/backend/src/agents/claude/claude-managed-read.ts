@@ -317,6 +317,7 @@ import {
   type NoteQuitWorkReason,
 } from "../../sessions/quit-work-result";
 import { readClaudeWorkerEndedTurns } from "./claude-worker-turns";
+import { readClaudeHistorySource } from "../../sessions/claude-history-errors";
 import {
   managedClaudeConfigDirectory,
   isClaudeConfigDirSet,
@@ -6451,11 +6452,10 @@ export class ClaudeManagedReadOwner {
   #mayAwaitFirstTranscript(record: ClaudeRecord): boolean {
     return !record.adopted && !record.forkSourceNativeId && record.fingerprint === null;
   }
-
   async events(id: string, cursor: unknown, limit: unknown, retain = true): Promise<unknown> {
     const record = this.#load(id);
     if (record) {
-      this.#validate(record);
+      readClaudeHistorySource(() => this.#validate(record));
       if (record.fresh || this.#missingHistory.confirmed(record))
         return {
           events: [],

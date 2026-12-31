@@ -32,8 +32,6 @@ export type TurnDispatchFacts = {
   readonly candidates: ReadonlyMap<string, TurnEvidence>;
   readonly excluded: ReadonlySet<string>;
   readonly acknowledgment?: { id: string; client: TurnClient; sequence?: number };
-  readonly exclusive: boolean;
-  readonly completeCut: boolean;
   readonly overflowed: boolean;
 };
 
@@ -74,7 +72,7 @@ export function emptyTurnEvidence(id: string): TurnEvidence {
 
 type Relation =
   | { kind: "missing" | "conflict" }
-  | { kind: "acknowledged" | "correlated" | "exclusive"; id: string };
+  | { kind: "acknowledged" | "correlated"; id: string };
 
 /** Correlation of a physical open step is independent of its terminal and thread occupancy. */
 export function reduceTurnAttribution(facts: TurnDispatchFacts): Relation {
@@ -106,8 +104,6 @@ export function reduceTurnAttribution(facts: TurnDispatchFacts): Relation {
     return { kind: "acknowledged", id: ack.id };
   }
   if (matches.length === 1) return { kind: "correlated", id: matches[0]!.id };
-  if (genuine.length === 1 && unmatched.length === 1 && facts.exclusive && facts.completeCut)
-    return { kind: "exclusive", id: unmatched[0]!.id };
   return { kind: "missing" };
 }
 

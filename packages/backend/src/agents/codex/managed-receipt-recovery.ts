@@ -184,14 +184,15 @@ function retireClosedCodexExecutionReceipts(record: ManagedRecord, context: Cont
     const outcomes = eligible().flatMap(({ requestId, evidence }) => {
       const stop = evidence?.operation === "stop";
       const turnId = typeof evidence?.turnId === "string" ? evidence.turnId : undefined;
-      const prompt = stop
-        ? undefined
-        : codexPromptEvidence(
-            file,
-            nativeId,
-            requestId,
-            evidence?.operation === "steer" ? turnId : undefined,
-          );
+      const prompt =
+        stop || evidence?.attachmentOnly === true
+          ? undefined
+          : codexPromptEvidence(
+              file,
+              nativeId,
+              requestId,
+              evidence?.operation === "steer" ? turnId : undefined,
+            );
       // The retired-writer absence rule cannot settle an explicitly conflicting delivery.
       if (prompt === "conflict") return [];
       const proven = stop ? !!turnId && codexStopRecorded(file, turnId) : prompt === "matched";

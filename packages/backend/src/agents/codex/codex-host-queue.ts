@@ -432,7 +432,7 @@ export class CodexHostQueue {
     flush: () => Promise<void>;
     nativeSettings: ReturnType<CodexNativeModelSettings["current"]>;
     observeNativeSettings: CodexNativeModelSettings["current"];
-    beforeTurnStart?: (exclusiveStep: boolean) => void;
+    beforeTurnStart?: () => void;
     observeTurnReply: (value: unknown) => void;
     confirmTurn: (turn: Record<string, unknown>) => boolean;
     discardTurn: () => void;
@@ -477,7 +477,7 @@ export class CodexHostQueue {
         () => {
           beforeWrite?.();
           if (opensTurn) {
-            beforeTurnStart?.(method === "turn/start" && !hasNativeQueue);
+            beforeTurnStart?.();
             turnDispatched = true;
           }
         },

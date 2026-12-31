@@ -46,8 +46,6 @@ it("reduces all 64 client evidence masks independently of notification folding o
             candidates: new Map([[id, row]]),
             acknowledgment: { id, client: forms[ack]! },
             excluded: new Set<string>(),
-            exclusive: false,
-            completeCut: false,
             overflowed: false,
           };
           expect(reduceTurnAttribution(facts).kind).toBe(verdict);
@@ -73,8 +71,6 @@ it("keeps a contradictory terminal separate from the open request that earned an
       [unrelated.id, unrelated],
     ]),
     excluded: new Set<string>(),
-    exclusive: false,
-    completeCut: false,
     overflowed: false,
   };
   expect(reduceTurnAttribution(facts)).toEqual({ kind: "correlated", id: active.id });
@@ -160,18 +156,14 @@ it("preserves the same facts and verdicts after every next step in a bounded two
       refusal: inferredTurnRefusal(row),
     }));
     const verdicts = acknowledgments.flatMap((acknowledgment) =>
-      [false, true].flatMap((completeCut) =>
-        [new Set<string>(), new Set([competitor])].map((excluded) =>
-          reduceTurnAttribution({
-            requestId: own,
-            candidates,
-            acknowledgment,
-            excluded,
-            exclusive: true,
-            completeCut,
-            overflowed: false,
-          }),
-        ),
+      [new Set<string>(), new Set([competitor])].map((excluded) =>
+        reduceTurnAttribution({
+          requestId: own,
+          candidates,
+          acknowledgment,
+          excluded,
+          overflowed: false,
+        }),
       ),
     );
     return { rows: rows.sort((left, right) => left.id.localeCompare(right.id)), verdicts };

@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { REMOTE_ERROR_CODES, type ModelAvailability } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  type ModelAvailability,
+  type RemoteErrorCode,
+} from "@agentkib/runtime-protocol";
 import {
   CodexAppServerError,
   codexAccountUpdateChangesIdentity,
@@ -10,6 +14,7 @@ import { codexAccountModelRejection } from "./codex-turn-error";
 import { projectManagedModels, type ManagedModelOption } from "./codex-managed-models";
 import { requireCodexTurnMode } from "./codex-model-settings";
 import {
+  CodexQuitEvidencePending,
   codexQuitModelWitness,
   readCodexQuitBackend,
   type CodexQuitModelContext,
@@ -305,11 +310,20 @@ export class CodexAccountModelCatalog {
     const sameTransport = () => sameAccount() && codexCredentialVersion(home) === credentials;
     const sampled = await (
       startup
-        ? readFreshCodexRunnerAccount(session, home, startup, (value) => {
-            const result = accountScope(value);
-            if (result.loggedOut && sameTransport())
-              initial.commit(JSON.stringify([credentials, result.scopeKey]), "signed-out");
-          }).then(accountScope)
+        ? readFreshCodexRunnerAccount(
+            session,
+            home,
+            startup,
+            (value) => {
+              const result = accountScope(value);
+              if (result.loggedOut && sameTransport())
+                initial.commit(JSON.stringify([credentials, result.scopeKey]), "signed-out");
+            },
+            (failure) => {
+              if (startup.quitWitness && failure.reason !== "not-logged-in")
+                throw new CodexQuitEvidencePending(REMOTE_ERROR_CODES.accountUnavailable);
+            },
+          ).then(accountScope)
         : readScope(session)
     ).catch((error: unknown) => {
       if (sameTransport()) initial.fail();
@@ -578,14 +592,29 @@ export class CodexAccountModelCatalog {
       },
       denied: (model: string) => modelRefusal(generation, model) === "denied",
       refusalPending: (model: string) => modelRefusal(generation, model) === "pending",
-      origin: async (target: ModelTarget): Promise<CodexQuitModelOrigin | undefined> => {
+      origin: async (
+        target: ModelTarget,
+        quitWitness = false,
+      ): Promise<CodexQuitModelOrigin | undefined> => {
         if (!access.comparable || credentials === undefined) return;
         const config = configurationStamp(home, target.cwd);
-        if (config === undefined) return;
-        const backend = await readCodexQuitBackend(session, target.cwd).catch(() => undefined);
+        if (config === undefined) {
+          if (quitWitness) throw new CodexQuitEvidencePending();
+          return;
+        }
+        const backend = await readCodexQuitBackend(session, target.cwd).catch(() => {
+          if (quitWitness) throw new CodexQuitEvidencePending();
+        });
         if (!backend) return;
-        await recheck(2_500);
-        if (configurationStamp(home, target.cwd) !== config) return;
+        await recheck(2_500).catch((error: unknown) => {
+          if (quitWitness)
+            throw new CodexQuitEvidencePending(REMOTE_ERROR_CODES.accountUnavailable);
+          throw error;
+        });
+        if (configurationStamp(home, target.cwd) !== config) {
+          if (quitWitness) throw new CodexQuitEvidencePending();
+          return;
+        }
         return { scopedLogin: fingerprint, configuration: JSON.stringify([config, backend]) };
       },
       project,
@@ -632,7 +661,10 @@ export class CodexAccountModelCatalog {
     const snapshot: CatalogSnapshot = await observation
       .readModels()
       .catch(() => ({ models: [], complete: false }));
-    await observation.recheck();
+    await observation.recheck().catch((error: unknown) => {
+      if (startup?.quitWitness) throw new CodexQuitEvidencePending();
+      throw error;
+    });
     return {
       ...observation,
       snapshot,
@@ -806,12 +838,25 @@ export class CodexAccountModelCatalog {
       invalidateCodexSendAccount(session, reason);
       if (codexAccountUpdateChangesIdentity(reason)) this.accountChanged(session);
     });
-    const catalog = await this.read(session, target.home, target.cwd, { startupProbe }, false);
-    const origin = await catalog.origin(target);
-    const reason = this.#compareQuitSource(catalog, target, source, origin);
+    let catalog;
+    try {
+      catalog = await this.read(
+        session,
+        target.home,
+        target.cwd,
+        { startupProbe, quitWitness: true },
+        false,
+      );
+    } catch (error) {
+      if (error instanceof CodexQuitEvidencePending) throw error;
+      if (error instanceof Error && error.message === REMOTE_ERROR_CODES.accountUnavailable)
+        return REMOTE_ERROR_CODES.accountUnavailable;
+      throw new CodexQuitEvidencePending();
+    }
+    const { reason } = await this.#compareQuitSource(catalog, target, source);
     if (reason) return reason;
     const stillCurrent = catalog.retainComparableContinuity();
-    if (!stillCurrent?.()) return REMOTE_ERROR_CODES.modelUnverified;
+    if (!stillCurrent?.()) throw new CodexQuitEvidencePending();
     // Keep the read-only check bound to this login generation after its connection closes.
     // At most the latest check for each session is needed until the execution connection claims it.
     if (this.#verifiedQuitSources.size >= 50) {
@@ -828,21 +873,44 @@ export class CodexAccountModelCatalog {
     this.#verifiedQuitSources.delete(id);
   }
 
-  #compareQuitSource(
-    catalog: ModelProofReader & { snapshot: CatalogSnapshot; isLatest(): boolean },
+  #assertQuitCatalog(
+    catalog: Awaited<ReturnType<CodexAccountModelCatalog["read"]>>,
+    model: string | null | undefined,
+  ) {
+    if (model && catalog.denied(model)) return REMOTE_ERROR_CODES.accountRestricted;
+    if (
+      !model ||
+      !catalog.access.verified ||
+      !catalog.isLatest() ||
+      catalog.refusalPending(model) ||
+      catalog.snapshot.ambiguous?.includes(model) ||
+      (!catalog.snapshot.complete && !catalog.snapshot.models.some(({ id }) => id === model))
+    )
+      throw new CodexQuitEvidencePending();
+  }
+
+  async #compareQuitSource(
+    catalog: Awaited<ReturnType<CodexAccountModelCatalog["read"]>>,
     target: ModelTarget,
     source: CodexQuitModelSource,
-    origin: CodexQuitModelOrigin | undefined,
-  ) {
+  ): Promise<{ origin?: CodexQuitModelOrigin; reason?: RemoteErrorCode }> {
+    const before = this.#assertQuitCatalog(catalog, target.model);
+    if (before) return { reason: before };
+    const origin = await catalog.origin(target, true);
+    const after = this.#assertQuitCatalog(catalog, target.model);
+    if (after) return { reason: after };
     const witness =
       origin &&
       codexQuitModelWitness(origin, target, {
         ...source.context,
         requestId: source.requestId,
       });
-    if (!witness || witness.digest !== source.witness.digest || !catalog.isLatest())
-      return REMOTE_ERROR_CODES.modelUnverified;
-    return this.#refusal(catalog, catalog.snapshot, target, "reattach", true, true);
+    if (!origin || !witness || witness.digest !== source.witness.digest)
+      return { reason: REMOTE_ERROR_CODES.modelUnverified };
+    return {
+      origin,
+      reason: this.#refusal(catalog, catalog.snapshot, target, "reattach", true, true),
+    };
   }
 
   canReopenQuitBinding(target: ModelTarget, turnId: string) {
@@ -937,7 +1005,11 @@ export class CodexAccountModelCatalog {
     restartTransfer?: CodexRestartTransfer,
   ) {
     const { id, model, home, cwd } = target;
-    const catalog = await this.read(session, home, cwd, startup);
+    const accountCheck =
+      quitSource || startup?.startupProbe === "quit-work"
+        ? { ...startup, quitWitness: true }
+        : startup;
+    const catalog = await this.read(session, home, cwd, accountCheck);
     let deliveryCatalog = catalog;
     const action =
       source.kind === "create" ||
@@ -953,16 +1025,16 @@ export class CodexAccountModelCatalog {
     const priorExecution = model === execution?.target.model ? execution : undefined;
     const config = configurationStamp(home, cwd);
     const revision = this.#settingsRevisions.get(id);
-    const origin =
-      quitSource || source.kind === "next-turn"
-        ? await catalog.origin(target).catch(() => undefined)
-        : undefined;
+    let origin: CodexQuitModelOrigin | undefined;
+    if (!quitSource && source.kind === "next-turn")
+      origin = await catalog.origin(target).catch(() => undefined);
     const checkedSource = quitSource && this.#verifiedQuitSources.get(id);
     if (quitSource) {
+      const checked = await this.#compareQuitSource(catalog, target, quitSource);
+      if (checked.reason) throw new Error(checked.reason);
+      origin = checked.origin;
       if (checkedSource?.digest !== quitSource.witness.digest || !checkedSource.stillCurrent())
-        throw new Error(REMOTE_ERROR_CODES.modelUnverified);
-      const reason = this.#compareQuitSource(catalog, target, quitSource, origin);
-      if (reason) throw new Error(reason);
+        throw new CodexQuitEvidencePending();
     }
     const trustedQuitBinding = !!quitSource && source.kind === "reattach";
     const checkTurnMode = async (current: typeof catalog) => {
@@ -971,10 +1043,19 @@ export class CodexAccountModelCatalog {
       await current.recheck();
     };
     const validate = () => {
-      catalog.assertCurrent();
-      deliveryCatalog.assertCurrent();
+      try {
+        catalog.assertCurrent();
+        deliveryCatalog.assertCurrent();
+      } catch (error) {
+        if (accountCheck?.quitWitness) throw CodexQuitEvidencePending.from(error);
+        throw error;
+      }
       if (deliveryCatalog.access.loggedOut && source.kind === "reattach")
         throw new Error(REMOTE_ERROR_CODES.accountUnavailable);
+      if (accountCheck?.quitWitness) {
+        const reason = this.#assertQuitCatalog(deliveryCatalog, model);
+        if (reason) throw new Error(reason);
+      }
       if (!deliveryCatalog.access.verified) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
       if (
         !deliveryCatalog.isLatest() ||
@@ -985,8 +1066,10 @@ export class CodexAccountModelCatalog {
         (action !== "current-turn" &&
           (this.#choices.get(id) !== choice || this.#settingsRevisions.get(id) !== revision)) ||
         this.#bindings.get(id) !== binding
-      )
+      ) {
+        if (accountCheck?.quitWitness) throw new CodexQuitEvidencePending();
         throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+      }
       if (!model) {
         if (
           (source.kind === "create" &&
@@ -1129,17 +1212,12 @@ export class CodexAccountModelCatalog {
       },
       prepareAccountObservation: catalog.prepareAccountObservation,
       recheck: async () => {
-        const fresh = await this.read(session, home, cwd, startup);
+        const fresh = await this.read(session, home, cwd, accountCheck);
         catalog.assertCurrent();
         if (fresh.catalogGeneration !== catalog.catalogGeneration)
           throw new Error(REMOTE_ERROR_CODES.modelUnverified);
         if (quitSource) {
-          const reason = this.#compareQuitSource(
-            fresh,
-            target,
-            quitSource,
-            await fresh.origin(target),
-          );
+          const { reason } = await this.#compareQuitSource(fresh, target, quitSource);
           if (reason) throw new Error(reason);
         }
         await checkTurnMode(fresh);

@@ -7156,7 +7156,8 @@ describe("Codex Plan mode", () => {
     "other-turn",
     "stable-success",
     "contrary-failure",
-    "start-rpc-lost",
+    "start-rpc-lost-unidentified",
+    "start-rpc-lost-with-client",
   ] as const)(
     "r7 keeps delayed completion evidence with the accepted turn (%s)",
     async (scenario) => {
@@ -7164,6 +7165,9 @@ describe("Codex Plan mode", () => {
       const a = chatgptAccount("account-a", "same-workspace");
       let account: unknown = a;
       let nextTurn = "initial-turn";
+      const lost = scenario.startsWith("start-rpc-lost-");
+      const identified = scenario === "start-rpc-lost-with-client";
+      const requestId = randomUUID();
       const denial = {
         status: "failed",
         error: {
@@ -7176,7 +7180,7 @@ describe("Codex Plan mode", () => {
         if (method === "account/read") return account;
         if (method !== "turn/start") return;
         const turn = { id: nextTurn, status: "inProgress" };
-        if (scenario === "start-rpc-lost" && nextTurn === "initial-turn") {
+        if (lost && nextTurn === "initial-turn") {
           server.emit("notification", {
             method: "turn/started",
             params: { threadId: nativeId, turn },
@@ -7185,12 +7189,11 @@ describe("Codex Plan mode", () => {
         }
         return { turn };
       });
-      const requestId = randomUUID();
-      const first = await control(f, "send", { requestId });
+      const before = await f.live();
+      const sendOriginal = () => f.sendWithState(before, { requestId });
+      const first = await sendOriginal();
       expect(first).toMatchObject(
-        scenario === "start-rpc-lost"
-          ? { accepted: false, controlOutcome: "unknown" }
-          : { accepted: true },
+        lost ? { accepted: false, controlOutcome: "unknown" } : { accepted: true },
       );
       const server = f.servers.at(-1)!;
       const finish = (turn: Record<string, unknown> = {}) =>
@@ -7211,9 +7214,17 @@ describe("Codex Plan mode", () => {
       if (scenario === "other-turn") finish({ ...denial, id: "different-turn" });
       else if (scenario === "contrary-failure")
         finish({ status: "failed", error: { message: "server_busy" } });
-      else if (scenario !== "stable-success") finish(denial);
+      else if (scenario !== "stable-success")
+        finish({
+          ...denial,
+          ...(identified && {
+            items: [{ id: "original-input", type: "userMessage", clientId: requestId }],
+          }),
+        });
       await f.live();
-      const blocked = ["late-rejection", "noticed-same", "start-rpc-lost"].includes(scenario);
+      const blocked = ["late-rejection", "noticed-same", "start-rpc-lost-with-client"].includes(
+        scenario,
+      );
       expect(await f.web.sessionProviderOptions("codex")).toMatchObject({
         models: [
           {
@@ -7225,8 +7236,35 @@ describe("Codex Plan mode", () => {
         ],
       });
       expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
-        status: scenario === "start-rpc-lost" ? "unknown" : "accepted",
+        status: lost ? "unknown" : "accepted",
       });
+      if (lost) {
+        expect(await sendOriginal()).toMatchObject({ accepted: false });
+        expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+          status: "unknown",
+        });
+        expect(
+          f.requests.filter(({ method }) => method === "turn/start").map(({ params }) => params),
+        ).toMatchObject([{ clientUserMessageId: requestId }]);
+        const from = f.requests.length;
+        f.setStartThreadId(randomUUID());
+        expect(
+          await f.web.sessionProviderCreate("codex", {
+            workspaceId: "workspace",
+            policyId: "workspace-write-on-request",
+            model: "model-a",
+            requestId: randomUUID(),
+            deviceId: "fixture",
+          }),
+        ).toMatchObject(
+          identified
+            ? { accepted: false, reason: "account-restricted", controlOutcome: "not-dispatched" }
+            : { accepted: true },
+        );
+        expect(
+          f.requests.slice(from).filter(({ method }) => method === "thread/start"),
+        ).toHaveLength(identified ? 0 : 1);
+      }
       if (["stable-success", "contrary-failure", "late-rejection"].includes(scenario)) {
         f.setModels([listedCodexModel("model-b")]);
         nextTurn = "next-turn";

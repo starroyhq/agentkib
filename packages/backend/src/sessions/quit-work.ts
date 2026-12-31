@@ -116,9 +116,14 @@ export interface QuitWorkDependencies {
   beforeDispatch?: (
     entry: Checkpoint,
     note: NoteQuitWorkReason,
-  ) => Promise<"skipped" | "manual-required" | "owner-unverified" | undefined>;
-  dispatch: (entry: Checkpoint, text: string, note: NoteQuitWorkReason) => Promise<QuitWorkOutcome>;
+  ) => Promise<"skipped" | "manual-required" | "owner-unverified" | "model-pending" | undefined>;
+  dispatch: (
+    entry: Checkpoint,
+    text: string,
+    note: NoteQuitWorkReason,
+  ) => Promise<QuitWorkOutcome | "model-pending">;
   receipt: (entry: Checkpoint, note: NoteQuitWorkReason) => QuitWorkOutcome;
+  priorReceipt?: (entry: Checkpoint) => "continued" | "unknown" | undefined;
   report: (entry: Checkpoint, assignment: Assignment, outcome: QuitWorkReportOutcome) => void;
   observeReceipts?: (listener: (requestId: string) => void) => () => void;
   resultsChanged?: () => void;
@@ -137,6 +142,7 @@ export class QuitWork {
     }
   >();
   readonly #verifiedManual = new Map<string, "continue" | "open-session" | "verify-owner">();
+  readonly #pendingModelChecks = new Map<string, RemoteErrorCode>();
   readonly #manualChecks = new WeakMap<Checkpoint, Promise<QuitWorkResult>>();
   readonly #inFlight = new Set<Promise<unknown>>();
   readonly #dispatching = new Set<string>();
@@ -555,6 +561,8 @@ export class QuitWork {
   }
 
   async #readManual(entry: Checkpoint): Promise<QuitWorkResult> {
+    const prior = this.dependencies.priorReceipt?.(entry);
+    if (prior) return this.#finish(entry, prior, this.#resultReason(prior));
     if (entry.nativeQueueCount !== undefined) {
       this.#verifiedManual.set(entry.id, "open-session");
       return { outcome: "manual-required", reason: codes.quitWorkQueueUnconfirmed };
@@ -654,6 +662,8 @@ export class QuitWork {
 
   async #dispatch(entry: Checkpoint): Promise<QuitWorkResult> {
     if (this.#stopping) return { outcome: "skipped", reason: codes.quitWorkPlanUnavailable };
+    const prior = this.dependencies.priorReceipt?.(entry);
+    if (prior) return this.#finish(entry, prior, this.#resultReason(prior));
     const source = automaticSource(entry);
     if (entry.evidence.manualOnly === true && !source) return this.#requireManual(entry);
     const started = performance.now();
@@ -666,6 +676,7 @@ export class QuitWork {
       });
       if (this.#stopping || this.#entries.find(({ id }) => id === entry.id) !== entry)
         return { outcome: "skipped", reason: codes.quitWorkPlanUnavailable };
+      if (preflight === "model-pending") return this.#waitForModel(entry, reason);
       if (preflight === "owner-unverified") return this.#waitForOwner(entry);
       if (preflight === "manual-required") return this.#requireManual(entry, reason);
       if (preflight === "skipped") return this.#finish(entry, preflight, reason);
@@ -682,9 +693,10 @@ export class QuitWork {
       });
     }
     this.#verifiedManual.delete(entry.id);
+    this.#pendingModelChecks.delete(entry.id);
     this.#dispatching.add(entry.id);
     try {
-      let outcome: QuitWorkOutcome;
+      let outcome: QuitWorkOutcome | "model-pending";
       let reason: RemoteErrorCode | undefined;
       try {
         outcome = await this.dependencies.dispatch(
@@ -697,6 +709,15 @@ export class QuitWork {
       } catch {
         recordQuitWorkOutcome("quit-work-dispatch", started, { outcome: "unknown" });
         return await this.#readReceipt(claimed);
+      }
+      if (outcome === "model-pending") {
+        try {
+          // The provider verified that no native write was delivered for this claim.
+          this.#update(claimed, { phase: entry.phase, sourceWitness: source });
+          return this.#waitForModel(entry, reason);
+        } catch {
+          return this.#bookkeepingFailed(claimed, { outcome: "unknown" }, started);
+        }
       }
       const result =
         outcome === "manual-required"
@@ -764,6 +785,14 @@ export class QuitWork {
         ? await this.#manualOutcome(entry, reason)
         : this.#finish(entry, outcome, this.#resultReason(outcome, reason));
     return recordQuitWorkOutcome("quit-work-reconcile", started, result);
+  }
+
+  #waitForModel(
+    entry: Checkpoint,
+    reason: RemoteErrorCode = codes.modelUnverified,
+  ): QuitWorkResult {
+    this.#pendingModelChecks.set(entry.id, reason);
+    return { outcome: "skipped", reason };
   }
 
   #manualOutcome(entry: Checkpoint, reason?: RemoteErrorCode) {
@@ -842,6 +871,9 @@ export class QuitWork {
         resumable: false,
         reason: codes.controlOutcomeUnconfirmed,
       };
+    const pendingModel = this.#pendingModelChecks.get(id);
+    if (pendingModel)
+      return { ...fields, status: "interrupted", resumable: false, reason: pendingModel };
     const action = outcome === "manual" ? this.#verifiedManual.get(id) : undefined;
     const manualReason = action === "verify-owner" ? codes.codexOwnerCheckUnavailable : reason;
     if (action)
@@ -894,6 +926,8 @@ export class QuitWork {
     if (entry && this.#canReconcile(entry)) return this.#reconcile(entry);
     if (entry?.phase === "skipped" && entry.reason)
       return { outcome: "skipped", reason: entry.reason };
+    const pendingModel = this.#pendingModelChecks.get(id);
+    if (pendingModel) return { outcome: "skipped", reason: pendingModel };
     const action = this.#verifiedManual.get(id);
     if (entry?.phase !== "manual" || !action) return { outcome: "skipped" };
     if (action === "verify-owner")

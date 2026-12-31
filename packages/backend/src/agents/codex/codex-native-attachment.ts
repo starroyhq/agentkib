@@ -5,11 +5,12 @@ import {
   type CodexAppServerReader,
   type CodexAppServerSession,
 } from "./codex-app-server";
-import { codexControlRefusal } from "./control-reasons";
+import { CodexControlError, codexControlRefusal } from "./control-reasons";
 import type { CodexModelTurnObservation, CodexModelTurns } from "./codex-model-turn-observation";
 import {
   acknowledgeDispatchedManagedCommand,
   annotateManagedCommand,
+  claimManagedCommand,
   dispatchManagedCommand,
   managedSessionHasUnknownCommands,
   readManagedRecord,
@@ -21,6 +22,8 @@ import { codexWriterLockPath } from "./owner-wait";
 import type { CodexOccupancyPage } from "./codex-turn-occupancy";
 import { canonicalize } from "../../paths";
 import { within } from "../../files";
+import { codexCommandEvidence } from "./native-control-input";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 
 export function attachmentWriterLock(
   home: string,
@@ -200,8 +203,30 @@ export class CodexNativeAttachment {
     return this.#phase === "refused";
   }
 
+  get hasWritePrefix() {
+    return this.unconfirmed || this.#phase === "confirmed";
+  }
+
   pendingReceipt(request: { sessionId: string; requestId: string }, bootId: string) {
     return codexControlRefusal(request, bootId, "control-outcome-unconfirmed", "unknown");
+  }
+
+  claimResume(
+    request: Parameters<typeof codexCommandEvidence>[0],
+    fingerprint: string,
+    workspaceId: string,
+  ) {
+    const evidence = codexCommandEvidence(request, workspaceId);
+    const prior = claimManagedCommand(
+      this.dataDir,
+      this.requestId,
+      request.sessionId,
+      fingerprint,
+      request.deviceId ?? null,
+      evidence,
+    );
+    if (prior) throw new CodexControlError(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+    this.dispatched(evidence);
   }
 
   dispatched(evidence: Record<string, unknown>) {

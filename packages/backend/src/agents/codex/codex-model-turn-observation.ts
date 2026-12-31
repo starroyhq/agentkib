@@ -66,8 +66,6 @@ class DispatchedTurn {
   constructor(
     readonly observation: CodexModelTurnObservation,
     readonly excluded: Set<string>,
-    public completeCut: boolean,
-    public exclusive: boolean,
     readonly maintenance: boolean,
     readonly target: { execution?: () => boolean; refusal: () => boolean },
   ) {
@@ -96,9 +94,6 @@ class DispatchedTurn {
       const clients = report.kind === "error" ? [] : report.client;
       const own = clients.includes(this.requestId);
       if (!own && (previous || clients.length)) {
-        // A proved foreign start does not compete with a named ACK, but it
-        // rules out this writer's one-opening inference when no ACK exists.
-        if (report.kind === "started" || previous?.started) this.exclusive = false;
         const foreign = previous ?? emptyTurnEvidence(report.id);
         this.#accumulate(foreign, report);
         this.foreign.set(report.id, foreign);
@@ -108,7 +103,6 @@ class DispatchedTurn {
             this.foreign.delete(oldest.value);
             this.refusalAt.delete(oldest.value);
           }
-          this.completeCut = false;
         }
         return;
       }
@@ -223,19 +217,9 @@ export class CodexModelTurns {
   #unconfirmedDispatch?: DispatchedTurn;
   #unconfirmedMaintenance = false;
   #maintenanceAcknowledged = false;
-  #affiliationTruncated = false;
   #retentionBlocked = false;
-  #exclusiveWriter = false;
 
-  configureUnnumberedDelivery(exclusiveWriter: boolean) {
-    this.#exclusiveWriter = exclusiveWriter;
-  }
-
-  start(
-    observation: CodexModelTurnObservation | undefined,
-    maintenance = false,
-    exclusiveStep = false,
-  ) {
+  start(observation: CodexModelTurnObservation | undefined, maintenance = false) {
     if (this.#pending) {
       this.#pending.revokeExecution();
       if (this.#pending.maintenance) this.#unconfirmedMaintenance = true;
@@ -243,22 +227,10 @@ export class CodexModelTurns {
     this.#maintenanceAcknowledged = false;
     this.#pending = undefined;
     if (!observation) return;
-    // A later opening on this same writer invalidates only the old inference
-    // that depended on a single opening. Exact old customer evidence still works.
-    for (const prior of this.#unresolved.values()) {
-      if (!prior.exclusive) continue;
-      prior.exclusive = false;
-      prior.flush();
-    }
     const target = observation.captureTarget();
     this.#pending = new DispatchedTurn(
       observation,
       new Set(this.#occupancy.closedIds),
-      !this.#occupancy.truncated && !this.#affiliationTruncated,
-      this.#exclusiveWriter &&
-        exclusiveStep &&
-        this.#occupancy.settled &&
-        !this.#occupancy.openIds.size,
       maintenance,
       target,
     );
@@ -337,7 +309,7 @@ export class CodexModelTurns {
 
   hostCallbacks(observation: CodexModelTurnObservation) {
     return {
-      beforeTurnStart: (exclusive: boolean) => this.start(observation, false, exclusive),
+      beforeTurnStart: () => this.start(observation),
       observeTurnReply: (value: unknown) => this.observeReply(observation, value),
       confirmTurn: (turn: JsonObject) =>
         this.accept(observation, turn, turn.status === "inProgress"),
@@ -457,11 +429,9 @@ export class CodexModelTurns {
       )
         continue;
       map.delete(oldest);
-      this.#affiliationTruncated = true;
       return;
     }
     // Still-referenced evidence cannot be reclaimed. Fail closed for new ambiguous writes.
-    this.#affiliationTruncated = true;
     this.#retentionBlocked = true;
   }
 

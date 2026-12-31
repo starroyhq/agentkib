@@ -217,11 +217,12 @@ import {
 } from "../../session-provider";
 import { validateCodexControl } from "../../sessions/validate/codex";
 import { settingsRevisionMatches } from "../../sessions/validate/settings";
-import { quitWorkReason, type NoteQuitWorkReason } from "../../sessions/quit-work-result";
+import type { NoteQuitWorkReason } from "../../sessions/quit-work-result";
 import {
-  codexExclusiveOpen,
   codexQuitQueue,
+  checkCodexQuitModel,
   CodexQuitQueueManual,
+  codexQuitWithdrawalResult,
   codexQuitSettingsProof,
   CodexQuitRecovery,
   dispatchCodexQuitContinuation,
@@ -230,7 +231,7 @@ import {
   type CodexQuitEvidence,
 } from "./codex-quit-work";
 import type { QuitWorkSource } from "../../sessions/quit-work-source-witness";
-import type { CodexQuitModelSource } from "./codex-quit-model-source";
+import { CodexQuitEvidencePending, type CodexQuitModelSource } from "./codex-quit-model-source";
 import {
   assertCodexRunnerAccount,
   assertCodexSendAccount,
@@ -1604,15 +1605,16 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     writer: (record) => this.#codexWriterOwnership(record, true),
     model: (record, cwd, turn) =>
       this.#accountModels.canReopenQuitBinding({ ...record, cwd }, turn),
-    checkModel: async (record, cwd, source) => {
-      const executable = (await this.#preflight.check()).executable;
-      if (!executable) return REMOTE_ERROR_CODES.modelUnverified;
-      return this.#codex
-        .withSession(executable, cwd, record.home, (server) =>
-          this.#accountModels.checkQuitSource(server, { ...record, cwd }, source, "quit-work"),
-        )
-        .catch((error: unknown) => quitWorkReason(error) ?? REMOTE_ERROR_CODES.modelUnverified);
-    },
+    checkModel: (record, cwd, source) =>
+      checkCodexQuitModel(
+        record,
+        cwd,
+        source,
+        async () => (await this.#preflight.check()).executable,
+        (executable, target, use) =>
+          this.#codex.withSession(executable, target.cwd, target.home, use),
+        this.#accountModels,
+      ),
   });
 
   quitModelPreflight = this.#quitRecovery.preflight;
@@ -1626,7 +1628,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     note?: NoteQuitWorkReason,
     source?: QuitWorkSource,
     checkAssignment?: () => void,
-  ): Promise<"continued" | "skipped" | "unknown" | "manual-required"> {
+  ) {
     return this.#quitRecovery
       .resume(
         requestId,
@@ -1649,20 +1651,28 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           };
           return this.host.runOperation(() =>
             this.host.admitControl(request, async (control, fingerprint) => {
+              const attachment = new CodexNativeAttachment(this.host.dataDir, requestId);
               const runner = await this.#connectCodexForControl(record, control, false, false, {
                 evidence,
                 modelSource,
-                beforeResume,
+                attachment,
+                beforeResume: () => {
+                  beforeResume();
+                  attachment.claimResume(control, fingerprint, record.workspace_id);
+                },
               });
               return this.#codexControl(
                 { ...control, expectedRevision: runner.state.revision },
                 fingerprint,
-                { quitResume: { runner, evidence, checkAssignment, modelSource } },
+                { quitResume: { runner, evidence, checkAssignment, modelSource, attachment } },
               );
             }),
           );
         },
-        () => managedSessionHasUnknownCommands(this.host.dataDir, sessionId),
+        () =>
+          readUnknownManagedCommands(this.host.dataDir, sessionId).some(
+            (command) => command.requestId === requestId,
+          ),
       )
       .finally(() => this.#accountModels.clearQuitSource(sessionId));
   }
@@ -3752,11 +3762,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       requestId?: string;
       modelSource?: CodexQuitModelSource;
       restartTransfer?: CodexRestartTransfer;
+      attachment?: CodexNativeAttachment;
     },
     ticket?: WorkspaceResumeTicket,
     report?: LeadReportDispatch,
     workerAuth?: { startupProbe?: CodexAccountStartupProbe; recheck: () => void },
-    attachment?: CodexNativeAttachment,
+    attachment = resume?.attachment,
   ) {
     const lease = await this.#coldQueueReads.acquireWriterLease(this.host.dataDir, source.id);
     const release = lease.release;
@@ -4001,6 +4012,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         evidence: CodexQuitEvidence;
         checkAssignment?: () => void;
         modelSource?: CodexQuitModelSource;
+        attachment: CodexNativeAttachment;
       };
       report?: LeadReportDispatch;
       beforeDecisionDispatch?: () => void;
@@ -4012,8 +4024,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     let record = readManagedRecords(this.host.dataDir, this.host.store).find(
       (item) => item.id === request.sessionId,
     );
-    let prepared = false;
-    const attachment = new CodexNativeAttachment(this.host.dataDir, request.requestId);
+    let prepared = quitResume !== undefined;
+    const attachment =
+      quitResume?.attachment ?? new CodexNativeAttachment(this.host.dataDir, request.requestId);
     const claim = (workspaceId: string) =>
       claimManagedCommand(
         this.host.dataDir,
@@ -4027,6 +4040,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         },
       );
     const refuse = (reason: string) => {
+      if (quitResume && attachment.hasWritePrefix)
+        return attachment.pendingReceipt(request, this.host.runtimeBootId);
       const result = codexControlRefusal(request, this.host.runtimeBootId, reason);
       finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
@@ -4392,6 +4407,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (workerRestart)
         restart = await captureCodexWorkerRestart(runner, request.turnId, { ...record, cwd });
       if (activityBlocks(snapshot, request.operation)) {
+        if (quitResume && attachment.hasWritePrefix)
+          return attachment.pendingReceipt(request, this.host.runtimeBootId);
         const result = this.host.compactingRejection(request, this.host.runtimeBootId);
         if (prepared) finishManagedCommand(this.host.dataDir, request.requestId, result);
         return result;
@@ -4820,12 +4837,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
               },
               quitResume?.modelSource && modelPermit?.prepareAccountObservation(),
             );
-          const opensTurn = method === "turn/start";
-          const exclusive =
-            opensTurn && !quitResume && (await codexExclusiveOpen(runner, record.native_id!));
-          if (report && opensTurn && runner.queueVerified && !exclusive)
-            throw new Error(REMOTE_ERROR_CODES.sessionBusy);
+          if (report && request.operation === "send" && runner.queueVerified) {
+            const queue = await readManagedQueue(session, record.native_id!, 1);
+            if (!queue.complete || queue.data.length)
+              throw new Error(REMOTE_ERROR_CODES.sessionBusy);
+          }
           callerWait?.assertWaiting();
+          const opensTurn = method === "turn/start";
           const usesNativeModel =
             method === "thread/queue/add" ||
             method === "thread/queue/update" ||
@@ -4898,7 +4916,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
                       dispatchRunner.modelTurns.start(
                         modelDispatch,
                         method === "thread/compact/start",
-                        exclusive,
                       );
                   },
                   modelPermit && onModelRejection,
@@ -5088,22 +5105,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (method === "thread/queue/add") this.#usageLimits.probeQueuedRunnerAccount(runner.session);
       return result;
     } catch (error) {
-      if (quitResume && error instanceof CodexQuitQueueManual) {
-        const result = {
-          accepted: false,
-          completed: false,
-          controlOutcome: "not-dispatched",
-          reason:
-            error.reason === CODEX_AUTH_UNAVAILABLE
-              ? error.reason
-              : REMOTE_ERROR_CODES.quitWorkManualRequired,
-          sessionId: request.sessionId,
-          requestId: request.requestId,
-          runtimeBootId: this.host.runtimeBootId,
-        };
+      if (quitResume && error instanceof CodexQuitQueueManual && error.withdrawalVerified) {
+        const result = codexQuitWithdrawalResult(request, this.host.runtimeBootId, error);
         finishManagedCommand(this.host.dataDir, request.requestId, result);
         return result;
       }
+      if (quitResume && attachment.hasWritePrefix)
+        return attachment.pendingReceipt(request, this.host.runtimeBootId);
       if (attachment.unresolved(request.sessionId, false, !!workerRestart)) {
         if (!workerRestart || this.#managedRunners.get(request.sessionId) === runner) {
           try {
@@ -6266,6 +6274,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           verifiedCollaborationModes(await session.request("collaborationMode/list", {})).length ===
           2;
       } catch (error) {
+        if (quitModelSource && record.mode === "plan")
+          throw new CodexQuitEvidencePending(
+            REMOTE_ERROR_CODES.nativeCollaborationModesUnavailable,
+          );
         if (!session.connected) throw error;
         runner.planVerified = false;
       }
@@ -6501,7 +6513,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           this.#codexRolloutVersion(record, leadAdoption?.transcript),
         );
       runner.nativeModelSettings.assertAttachment(nativeSettings);
-      runner.modelTurns.configureUnnumberedDelivery(Boolean(release));
       history?.(attachedCodexTurnPage(response, nativeThread, method === "thread/start"));
       publishBinding();
       attachment?.confirmed();

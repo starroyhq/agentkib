@@ -1,6 +1,7 @@
 import { REMOTE_ERROR_CODES as codes, type QuitWorkOutcome } from "@agentkib/runtime-protocol";
 import { z } from "zod";
-import { readControlReceipt } from "../control-receipt";
+import { observeControlReceipt, readControlReceipt } from "../control-receipt";
+import { withManagedLedgerReader } from "../managed/managed-ledger-reader";
 import {
   codexQuitConfirmationReason,
   quitWorkReason,
@@ -53,6 +54,29 @@ const quitExecutionModes: ReadonlyMap<string, string> = new Map([
   ["deepseek-harness", "dsh-follower"],
   ["claude-code", "claude-managed"],
 ]);
+
+export function observePriorCodexQuitWork(
+  dataDir: string,
+  { id, sessionId, agent }: { id: string; sessionId: string; agent: string },
+): "continued" | "unknown" | undefined {
+  if (quitExecutionModes.get(agent) !== "codex-managed") return;
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      const { receipt, hasClaim } = observeControlReceipt(database, id, "desktop-local");
+      if (!hasClaim) return;
+      if (
+        !receipt.found ||
+        !("sessionId" in receipt) ||
+        receipt.sessionId !== sessionId ||
+        receipt.operation !== "send" ||
+        receipt.executionMode !== "codex-managed"
+      )
+        return "unknown";
+      if (receipt.status === "accepted") return "continued";
+      if (receipt.status !== "not-dispatched") return "unknown";
+    }) ?? undefined
+  );
+}
 
 export function resolveQuitWorkReceipt(
   dataDir: string,

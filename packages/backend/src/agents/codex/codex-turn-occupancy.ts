@@ -42,7 +42,6 @@ export class CodexTurnOccupancy {
   #closed = new Set<string>();
   #gap = false;
   #overlap = false;
-  #truncated = false;
   #clock = 0;
   #lastEvidence = 0;
   #lastCompletePage = 0;
@@ -53,9 +52,6 @@ export class CodexTurnOccupancy {
   }
   get settled() {
     return !this.#gap && !this.#overlap;
-  }
-  get truncated() {
-    return this.#truncated;
   }
   get openIds(): ReadonlySet<string> {
     return this.#open;
@@ -110,7 +106,6 @@ export class CodexTurnOccupancy {
     if (this.#closed.size > TURN_HISTORY_LIMIT) {
       const first = this.#closed.values().next().value;
       if (first !== undefined) this.#closed.delete(first);
-      this.#truncated = true;
     }
   }
 
@@ -121,7 +116,6 @@ export class CodexTurnOccupancy {
     const fresh = watermark >= this.#lastEvidence;
     const superseded = watermark < this.#lastCompletePage;
     if (superseded) return { closedTurns: [] as string[] };
-    if (page.complete === false || incomplete) this.#truncated = true;
 
     const closedTurns: string[] = [];
     const pageClosed = new Set<string>();

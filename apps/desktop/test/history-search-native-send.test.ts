@@ -1027,8 +1027,13 @@ describe("history references through the real Backend and native protocol", () =
     25_000,
   );
 
-  it.each(["competing opening", "foreign client", "independent confirmation"] as const)(
-    "revisits a weak refusal after a stronger related fact (%s)",
+  it.each([
+    "unidentified",
+    "competing opening",
+    "foreign client",
+    "independent confirmation",
+  ] as const)(
+    "keeps an unnumbered refusal unassigned until the terminal identifies its original dispatch (%s)",
     async (variant) => {
       const f = await fixture("codex", false, "0.177.1", "control-only");
       await f.setNativeCase("account-switch-account-weak-refusal");
@@ -1047,7 +1052,7 @@ describe("history references through the real Backend and native protocol", () =
         (
           await f.local<{ models: { id: string; availability: unknown }[] }>("/managed/options")
         ).body.models.find(({ id }) => id === "other-model")?.availability;
-      expect(await availability()).toEqual({ available: false, reason: "account-restricted" });
+      expect(await availability()).toEqual({ available: true, verification: "on-use" });
       const release = async (event: string) => {
         await f.setNativeCase(`deliver-post-error-${event}`);
         expect(await settings()).toMatchObject({ status: 200 });
@@ -1055,7 +1060,7 @@ describe("history references through the real Backend and native protocol", () =
       if (variant === "competing opening") {
         await release("competing");
         await release("competing-done");
-      } else {
+      } else if (variant !== "unidentified") {
         await release(variant === "foreign client" ? "foreign" : "own");
       }
       const denied = variant === "independent confirmation";
@@ -1071,6 +1076,7 @@ describe("history references through the real Backend and native protocol", () =
         model: "other-model",
       });
       expect(independent.status).toBe(denied ? 409 : 200);
+      expect((await f.local("/send", request)).status).toBe(409);
       expect(await f.receipt(request.requestId)).toMatchObject({ body: { status: "unknown" } });
       expect(
         (await f.mutationFrames()).map(({ method, params }) => [
@@ -1424,7 +1430,7 @@ describe("history references through the real Backend and native protocol", () =
     { variant: "evicted-old", reply: "ack", age: 31, denied: false, idle: false },
     { variant: "evicted-old", reply: "ack", age: 32, denied: false, idle: false },
     { variant: "evicted-with-new", reply: "ack", age: 33, denied: false, idle: false },
-    { variant: "no-client-refusal", reply: "error", denied: true, idle: true },
+    { variant: "no-client-refusal", reply: "error", denied: false, idle: true },
     { variant: "no-client-foreign-start", reply: "error", denied: false, idle: true },
     { variant: "no-client-refusal", reply: "error", age: 33, denied: false, idle: true },
     { variant: "terminal-own", reply: "error", age: 33, denied: true, idle: true },
@@ -1478,7 +1484,12 @@ describe("history references through the real Backend and native protocol", () =
       await select("other-model");
       await f.setNativeCase(`attribution-${variant}:${reply}`);
       const request = await f.input("Run model B with independently observed turn evidence");
+      const beforeSend = (await f.frames()).length;
       const ack = await f.local("/send", request);
+      if (variant === "no-client-refusal")
+        expect((await f.frames()).slice(beforeSend).map(({ method }) => method)).not.toContain(
+          "thread/queue/list",
+        );
       const accepted = expectedAck ?? reply === "ack";
       if (variant.endsWith("-late")) await f.setNativeCase("deliver-attributed-terminal");
       expect(await readSettings()).toMatchObject({ status: 200 });

@@ -131,6 +131,7 @@ async function verifyCodexSendAccount(
   startupProbe?: CodexAccountStartupProbe,
   allowExternal = false,
   acceptObservation?: (value: unknown) => void,
+  noteFailure?: (failure: CodexAccountReadFailure) => void,
 ): Promise<void> {
   const version = codexCredentialVersion(home);
   const cached = verified.get(scope);
@@ -206,6 +207,7 @@ async function verifyCodexSendAccount(
   }
   if (account && account !== "external") {
     invalidateCodexSendAccount(scope);
+    noteFailure?.(account);
     throw new Error(CODEX_AUTH_UNAVAILABLE);
   }
   if (rejectedObservation) throw rejectedObservation.error;
@@ -228,6 +230,7 @@ export async function assertCodexSendAccount(
 export type CodexStartupAccountCheck = {
   startupProbe?: CodexAccountStartupProbe;
   allowExternal?: boolean;
+  quitWitness?: boolean;
 };
 
 export async function readFreshCodexRunnerAccount(
@@ -235,6 +238,7 @@ export async function readFreshCodexRunnerAccount(
   home: string,
   options: CodexStartupAccountCheck,
   note: (value: unknown) => void,
+  noteFailure?: (failure: CodexAccountReadFailure) => void,
 ): Promise<unknown> {
   let observation: unknown;
   await verifyCodexSendAccount(
@@ -248,6 +252,7 @@ export async function readFreshCodexRunnerAccount(
       observation = value;
       note(value);
     },
+    noteFailure,
   );
   return observation;
 }

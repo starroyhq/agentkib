@@ -83,7 +83,11 @@ import {
 import { quitWorkProviderWiring } from "./sessions/quit-work-provider-wiring";
 import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
 import { handleQuitWorkRoute, isQuitWorkRoute } from "./sessions/quit-work-routes";
-import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
+import {
+  observePriorCodexQuitWork,
+  quitWorkSessions,
+  resolveQuitWorkReceipt,
+} from "./sessions/quit-work-sources";
 import { SessionApprovalAuditStore } from "./sessions/approval-audit";
 import {
   approvalAuditDecision,
@@ -1303,6 +1307,7 @@ export class TypeScriptBackend {
           ...quitWorkProviderWiring(withQuitProvider, (id, assignment) =>
             orchestration.canContinueQuitWorker(id, assignment),
           ),
+          priorReceipt: (entry) => observePriorCodexQuitWork(dataDir, entry),
           receipt: (entry, note) =>
             resolveQuitWorkReceipt(dataDir, entry, note, () => {
               claudeProvider.restoreQuitQueue(entry.sessionId, entry.evidence, note);

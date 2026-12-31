@@ -5,7 +5,17 @@ import type {
 } from "../../sessions/quit-work-source-witness";
 import { stableJson } from "../../sessions/control-fingerprint";
 import { observeReadDeliveryDirectory } from "../../sessions/read-delivery-source";
+import { REMOTE_ERROR_CODES, type RemoteErrorCode } from "@agentkib/runtime-protocol";
 import type { CodexAppServerSession } from "./codex-app-server";
+
+export class CodexQuitEvidencePending extends Error {
+  constructor(readonly reason: RemoteErrorCode = REMOTE_ERROR_CODES.modelUnverified) {
+    super(reason);
+  }
+  static from(error: unknown) {
+    return error instanceof CodexQuitEvidencePending ? error : new CodexQuitEvidencePending();
+  }
+}
 
 export type CodexQuitModelOrigin = { scopedLogin: string; configuration: string };
 
@@ -39,7 +49,8 @@ export async function readCodexQuitBackend(session: CodexAppServerSession, cwd: 
     2_500,
   );
   const config = result && typeof result === "object" && "config" in result ? result.config : null;
-  if (!config || typeof config !== "object" || Array.isArray(config)) return;
+  if (!config || typeof config !== "object" || Array.isArray(config))
+    throw new CodexQuitEvidencePending();
   const fields = config as Record<string, unknown>;
   // Native account routing proves the OpenAI endpoint. A custom model backend
   // needs independent evidence about its identity and is outside this witness.

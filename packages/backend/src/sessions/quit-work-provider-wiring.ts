@@ -33,10 +33,14 @@ export function quitWorkProviderWiring(
             )
           : provider.interruptForQuit(sessionId, turnId),
       ),
-    check: async ({ sessionId, agent, evidence, upgrade }, note) =>
-      (await withProvider(agent, (provider) =>
-        provider.checkAfterQuit(sessionId, evidence, note, upgrade),
-      )) ?? false,
+    check: async ({ sessionId, agent, evidence, upgrade, assignment }, note) =>
+      (await withProvider(agent, (provider) => {
+        if ("quitModelPreflight" in provider && !canContinueWorker(sessionId, assignment)) {
+          note(REMOTE_ERROR_CODES.accessChanged);
+          return false;
+        }
+        return provider.checkAfterQuit(sessionId, evidence, note, upgrade);
+      })) ?? false,
     beforeDispatch: (entry, note) =>
       withProvider(entry.agent, (provider) => {
         if (!("quitModelPreflight" in provider)) return;

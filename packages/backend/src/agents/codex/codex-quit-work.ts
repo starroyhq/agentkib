@@ -9,14 +9,21 @@ import {
   type NoteQuitWorkReason,
 } from "../../sessions/quit-work-result";
 import type { QuitWorkSource } from "../../sessions/quit-work-source-witness";
-import type { CodexQuitModelContext, CodexQuitModelSource } from "./codex-quit-model-source";
+import {
+  CodexQuitEvidencePending,
+  type CodexQuitModelContext,
+  type CodexQuitModelSource,
+} from "./codex-quit-model-source";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
-import { isCodexAccountModelRejection, requestCodexModelWrite } from "./codex-account-model-access";
+import {
+  isCodexAccountModelRejection,
+  requestCodexModelWrite,
+  type CodexAccountModelCatalog,
+} from "./codex-account-model-access";
 import { managedTurnMode, managedTurnSettings } from "./managed-policy";
 import { CodexRunnerAccountChanged } from "./codex-runner-credentials";
 import { CODEX_AUTH_UNAVAILABLE, type CodexAccountStartupProbe } from "./codex-send-auth";
 import { readCodexRecoveryQueue } from "./codex-worker-restart";
-import { codexServerVersion, MINIMUM_CODEX_WRITER_VERSION } from "./codex-runtime-preflight";
 import type { ManagedRecord } from "./managed-records";
 
 export const codexQuitEvidence = z.strictObject({
@@ -63,6 +70,30 @@ type QuitRunner = {
   retiring?: boolean;
   state: { nativeId: string | null; status: string; turnsStarted: number };
 };
+
+export async function checkCodexQuitModel(
+  record: ManagedRecord,
+  cwd: string,
+  source: CodexQuitModelSource,
+  executable: () => Promise<string | undefined>,
+  connect: (
+    executable: string,
+    target: ManagedRecord & { cwd: string },
+    run: (server: CodexAppServerSession) => ReturnType<CodexAccountModelCatalog["checkQuitSource"]>,
+  ) => ReturnType<CodexAccountModelCatalog["checkQuitSource"]>,
+  models: CodexAccountModelCatalog,
+) {
+  try {
+    const binary = await executable();
+    if (!binary) throw new CodexQuitEvidencePending();
+    const target = { ...record, cwd };
+    return await connect(binary, target, (server) =>
+      models.checkQuitSource(server, target, source, "quit-work"),
+    );
+  } catch (error) {
+    throw CodexQuitEvidencePending.from(error);
+  }
+}
 
 export class CodexQuitRecovery {
   constructor(
@@ -173,6 +204,8 @@ export class CodexQuitRecovery {
           REMOTE_ERROR_CODES.modelUnverified,
         );
     } catch (error) {
+      if (error instanceof CodexQuitEvidencePending)
+        return quitWorkBlocked("model-pending" as const, note, error.reason);
       return quitWorkBlocked(
         "skipped" as const,
         note,
@@ -200,15 +233,9 @@ export class CodexQuitRecovery {
     const interruption = codexQuitEvidence.safeParse(value).data;
     if (!interruption) return "skipped" as const;
     const modelSource = modelSourceForQuit(source, interruption, upgrade);
-    if (source && (!modelSource || source.requestId !== requestId))
-      return quitWorkBlocked("manual-required" as const, note, REMOTE_ERROR_CODES.modelUnverified);
-    if (interruption.manualOnly && !modelSource)
-      return quitWorkBlocked(
-        "manual-required" as const,
-        note,
-        REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed,
-      );
     try {
+      if (hasUnknown()) return "unknown" as const;
+      checkAssignment?.();
       let readinessReason: ReturnType<typeof quitWorkReason>;
       const ready = this.ready(id, interruption, upgrade, (reason) => {
         readinessReason = reason;
@@ -219,6 +246,18 @@ export class CodexQuitRecovery {
           ? ("manual-required" as const)
           : ("skipped" as const);
       const { record, evidence } = ready;
+      if (source && (!modelSource || source.requestId !== requestId))
+        return quitWorkBlocked(
+          "manual-required" as const,
+          note,
+          REMOTE_ERROR_CODES.modelUnverified,
+        );
+      if (interruption.manualOnly && !modelSource)
+        return quitWorkBlocked(
+          "manual-required" as const,
+          note,
+          REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed,
+        );
       if (!modelSource && !this.canReopen(id, evidence))
         return quitWorkBlocked(
           "manual-required" as const,
@@ -231,10 +270,11 @@ export class CodexQuitRecovery {
         if (!this.ready(id, evidence, false, (code) => (reason = code)))
           throw new Error(reason ?? REMOTE_ERROR_CODES.quitWorkEvidenceChanged);
       };
-      checkAssignment?.();
       return codexQuitSendOutcome(await dispatch(record, evidence, guard, modelSource), note);
     } catch (error) {
       if (hasUnknown()) return "unknown" as const;
+      if (error instanceof CodexQuitEvidencePending)
+        return quitWorkBlocked("model-pending" as const, note, error.reason);
       const reason = quitWorkReason(error);
       const confirmationReason = codexQuitConfirmationReason(reason);
       return quitWorkBlocked(
@@ -301,34 +341,6 @@ export function codexQuitQueue(
     record.native_id,
     managedTurnMode(record),
   );
-}
-
-/** Only a verified empty native queue can exclude an autonomous competing opening. */
-export async function codexExclusiveOpen(
-  runner: { session: CodexAppServerSession; queueVerified: boolean | null },
-  threadId: string,
-) {
-  // Compatibility: Codex 0.147.0 has no native queue for direct-open attribution.
-  if (!runner.queueVerified)
-    return codexServerVersion(runner.session.userAgent) === MINIMUM_CODEX_WRITER_VERSION;
-  try {
-    // The weak inference is optional. Do not give ordinary sending the native
-    // request's full timeout or make a second request when the queue is paged.
-    const queue = await runner.session.request(
-      "thread/queue/list",
-      { threadId, cursor: null, limit: 100 },
-      undefined,
-      650,
-    );
-    return (
-      isObject(queue) &&
-      queue.nextCursor === null &&
-      Array.isArray(queue.data) &&
-      !queue.data.length
-    );
-  } catch {
-    return false;
-  }
 }
 
 export async function interruptedCodexEvidence(
@@ -428,9 +440,29 @@ export class CodexQuitQueueManual extends Error {
     readonly reason:
       | typeof CODEX_AUTH_UNAVAILABLE
       | typeof REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed = REMOTE_ERROR_CODES.quitWorkQueueUnconfirmed,
+    readonly withdrawalVerified = false,
   ) {
     super(reason);
   }
+}
+
+export function codexQuitWithdrawalResult(
+  request: { sessionId: string; requestId: string },
+  runtimeBootId: string,
+  error: CodexQuitQueueManual,
+) {
+  return {
+    accepted: false,
+    completed: false,
+    controlOutcome: "not-dispatched",
+    reason:
+      error.reason === CODEX_AUTH_UNAVAILABLE
+        ? error.reason
+        : REMOTE_ERROR_CODES.quitWorkManualRequired,
+    sessionId: request.sessionId,
+    requestId: request.requestId,
+    runtimeBootId,
+  };
 }
 
 export async function dispatchCodexQuitContinuation(
@@ -522,18 +554,24 @@ export async function dispatchCodexQuitContinuation(
     )
       throw new Error("unconfirmed-queue-mutation");
     if (witnessed) await recheckModel();
-    await session.request("thread/queue/delete", { threadId, queuedSubmissionId: id }, () => {
-      if (!witnessed) return assertSameTarget();
-      assertDispatchable();
-      consumeModelPermission("thread/queue/delete");
-    });
+    const removed = await session.request(
+      "thread/queue/delete",
+      { threadId, queuedSubmissionId: id },
+      () => {
+        if (!witnessed) return assertSameTarget();
+        assertDispatchable();
+        consumeModelPermission("thread/queue/delete");
+      },
+    );
     const after = await queue();
     if (
+      !isObject(removed) ||
+      removed.deleted !== true ||
       !after.complete ||
       after.data.some((row) => row.id === id || row.clientUserMessageId === clientUserMessageId)
     )
       throw new Error("unconfirmed-queue-mutation");
-    throw new CodexQuitQueueManual(reason);
+    throw new CodexQuitQueueManual(reason, true);
   };
   if (!(await matches([...queued, id]))) return abandon();
   await recheckModel();

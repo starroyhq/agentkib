@@ -91,6 +91,7 @@
   "apps/desktop/test/codex-compressed-rollouts.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/codex-follower-stream.test.ts": {"jobs": ["desktop"]},
   "apps/desktop/test/codex-listing-cache.test.ts": {"jobs": ["desktop"]},
+  "apps/desktop/test/codex-quit-work.test.ts": {"jobs": ["desktop", "macos"]},
   "apps/desktop/test/codex-read-delivery-executable.test.ts": {"jobs": ["desktop", "macos"]},
   "apps/desktop/test/codex-read-delivery-settings.test.ts": {"jobs": ["desktop", "macos"]},
   "apps/desktop/test/codex-resume-command.test.ts": {"jobs": ["desktop"]},

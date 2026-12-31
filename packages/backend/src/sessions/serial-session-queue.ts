@@ -2,6 +2,7 @@ import {
   controlRequest,
   refusal,
   scheduleRequest,
+  serialQueueCallerRefusal,
   serialQueueKey,
   serialQueueReorder,
   serialQueueExecutionModes as executionModes,
@@ -68,7 +69,7 @@ import {
   queuedAcpUploadsEnabled,
   queuedUploadBinding,
   queuedUploadDispatch,
-  verifyQueuedUploadAdmission,
+  queuedUploadAdmissionVerifier,
   withdrawQueuedUploads,
 } from "./queued-acp-uploads";
 import { serialQueueMode, serialQueueItemAccess } from "./validate/serial-queue";
@@ -173,6 +174,7 @@ const ready = readyForSerialSend;
 /** Durable inputs taken one at a time by a provider's guarded send. */
 export class SerialSessionQueue {
   #store: ClaudeHostStateStore;
+  readonly #verifyQueuedUploads: ReturnType<typeof queuedUploadAdmissionVerifier>;
   #permits = new Map<string, Permit>();
   #quotaRetries = new Map<string, PersonalQueueRetry>();
   #codexDispatches = new Set<string>();
@@ -200,6 +202,7 @@ export class SerialSessionQueue {
     private readonly environment: NodeJS.ProcessEnv = {},
     private readonly pauseDiagnostic?: (sessionId: string, event: QueuePauseDiagnostic) => void,
   ) {
+    this.#verifyQueuedUploads = queuedUploadAdmissionVerifier(dataDir, environment);
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
       requireQueueConfirmation: true,
       scheduleChanged: (key) => this.changed?.(sessionForQueueKey(key)),
@@ -547,18 +550,6 @@ export class SerialSessionQueue {
     return workerQueuePause(state);
   }
 
-  #admitEnqueue(
-    sessionId: string,
-    request: { requestId: string; deviceId?: string },
-    input: unknown,
-    verifyAcpUploads: boolean,
-    assertEnqueue?: () => void,
-  ) {
-    assertEnqueue?.();
-    if (verifyAcpUploads)
-      verifyQueuedUploadAdmission(this.#store.dataDir, this.environment, sessionId, request, input);
-  }
-
   async tryQueueAcpSend(
     request: ManagedControlRequest,
     fingerprint: string,
@@ -594,7 +585,8 @@ export class SerialSessionQueue {
         )
           throw new Error("invalid-queue-input");
         const input = acpQueueInput(request.input, request.text);
-        this.#admitEnqueue(scope.sessionId, request, input, true, assertEnqueue);
+        assertEnqueue?.();
+        this.#verifyQueuedUploads(scope.sessionId, request, input);
         return { input, requiresAttachments: Array.isArray(input) };
       },
       {
@@ -742,7 +734,9 @@ export class SerialSessionQueue {
             request,
             codex ? "native-app" : acpAdd ? "acp" : structured ? "structured" : "text",
           );
-          this.#admitEnqueue(scope.sessionId, request, input, acpAdd, assertEnqueue);
+          const noCaller = serialQueueCallerRefusal(assertEnqueue);
+          if (noCaller) return noCaller;
+          if (acpAdd) this.#verifyQueuedUploads(scope.sessionId, request, input);
           const id = randomUUID();
           const item: ClaudeHostWork = {
             id,

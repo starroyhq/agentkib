@@ -283,6 +283,7 @@ import {
 } from "./codex-managed-models";
 import type { LaneObserver } from "../../sessions/lane-observer";
 import { refuseAbandonedLeadCaller } from "../../orchestration/caller-wait";
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import type { CodexWorkerSendOptions } from "../../orchestration/lane-host";
 import type {
   DeferredCodexSendOwner,
@@ -910,11 +911,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     beforeControlDispatch?: () => void,
   ) {
     return this.host.runOperation(async () => {
-      const enqueue = () => {
+      const enqueue = () =>
         this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy);
-        if (value.operation === "queue-add") beforeControlDispatch?.();
-      };
-      const queued = this.#hostQueue.control(value, false, enqueue, report);
+      const queued = this.#hostQueue.control(value, false, enqueue, report, beforeControlDispatch);
       if (queued) return queued;
       const result = this.host.admitControl(value, (request, fingerprint) =>
         this.#codexControl(request, fingerprint, {
@@ -999,10 +998,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     if (value.operation !== "steer" && value.operation !== "queue-add")
       throw new Error("stale-or-disabled-control");
     return this.host.runOperation(async () => {
-      const queued = this.#hostQueue.control(value, true, () => {
-        this.#assertHostQueueEnqueue(String(value.sessionId), false);
-        beforeWorkerDispatch?.();
-      });
+      const queued = this.#hostQueue.control(
+        value,
+        true,
+        () => this.#assertHostQueueEnqueue(String(value.sessionId), false),
+        undefined,
+        beforeWorkerDispatch,
+      );
       return (
         queued ??
         this.host.admitControl(value, (request, fingerprint) =>
@@ -4115,7 +4117,18 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           codexCommandEvidence(request, source.workspace_id),
         );
         if (prior) return prior;
-        const resumed = this.#ownerWait.resume(waiting, restrictNativePolicy);
+        let resumed: boolean;
+        try {
+          resumed = this.#ownerWait.resume(
+            waiting,
+            restrictNativePolicy,
+            callerWait?.assertWaiting,
+          );
+        } catch (error) {
+          if (!(error instanceof LeadCallerAbandonedError)) throw error;
+          // This is the new attempt's receipt. The original wait and its request stay paused.
+          return refuse(error.reason);
+        }
         const receipt = resumed
           ? result
           : {

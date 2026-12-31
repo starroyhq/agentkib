@@ -25,10 +25,9 @@ import { WebSocket } from "ws";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import {
-  CLAUDE_BRIDGE_CLI_VERSION,
-  CLAUDE_BRIDGE_PLUGIN_VERSION,
-  CLAUDE_BRIDGE_PROTOCOL,
-  CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
+  DSH_BRIDGE_PATHS,
+  DSH_BRIDGE_PLUGIN_VERSION,
+  DSH_BRIDGE_PROTOCOL,
   PROJECT_AGENT_MAX_WORKERS,
   PROJECT_AGENT_URGENT_TODO,
   REMOTE_ERROR_CODES,
@@ -37,7 +36,6 @@ import {
   RUNTIME_METHODS,
   SCOPE_CHANGED_NOTIFICATION,
   sessionProviderCapabilities,
-  type ClaudeBridgeSnapshot,
   type ScopeStamp,
 } from "@agentkib/runtime-protocol";
 import {
@@ -46,6 +44,9 @@ import {
   type ConversationItem,
   type SessionStreamEvent,
 } from "@agentkib/conversation-state";
+import { post as postDshBridge } from "../../../packages/dsh-bridge-plugin/client.js";
+import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { projectAgentResponseError } from "../electron/main/web/project-agent-response-error";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
@@ -70,6 +71,7 @@ import { readCatalogCheckoutFacts } from "../../../packages/backend/src/git-chec
 import {
   claimManagedCommand,
   openManagedLedger,
+  withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
@@ -80,7 +82,7 @@ import { MacOwnedProcessTree } from "../../../packages/backend/src/mac-owned-pro
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendTaskError } from "../../../packages/backend/src/task-executor";
 import conversationBlockReplay from "../../../packages/runtime-protocol/test/fixtures/conversation-block-replay.json";
-import { requestClaudeBridge } from "./fixtures/claude-bridge";
+import { connectRuntimeClaudeTerminal } from "./fixtures/claude-bridge";
 import { claudeRelayEnabled, startClaudeRelay } from "./fixtures/claude-relay-harness";
 import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 
@@ -3346,94 +3348,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       25_000,
     );
 
-    async function connectTerminal(sessionId: string, nativeId: string) {
-      const local = (operation: string, params: Record<string, unknown> = {}) =>
-        rpc("claude.managed", {
-          operation,
-          sessionId,
-          deviceId: "agentkib-local-owner",
-          ...params,
-        });
-      const { challenge } = await local("bridge-challenge");
-      const { socketPath, ticket } = JSON.parse(Buffer.from(challenge, "base64url").toString());
-      const identity = {
-        protocol: CLAUDE_BRIDGE_PROTOCOL,
-        nativeId,
-        cwd: workspace,
-        cliVersion: CLAUDE_BRIDGE_CLI_VERSION,
-        instanceId: randomUUID(),
-        pluginVersion: CLAUDE_BRIDGE_PLUGIN_VERSION,
-        nativeCapabilities: {
-          version: 1 as const,
-          available: [...CLAUDE_BRIDGE_REQUIRED_CAPABILITIES],
-        },
-      };
-      const bridge = async (path: string, payload: object, token?: string) => {
-        const { status, body } = await requestClaudeBridge(socketPath, path, payload, token);
-        expect(status, `${path}: ${body.error ?? ""}`).toBe(200);
-        return body;
-      };
-      const {
-        bindingId,
-        leaseId: initialLeaseId,
-        token,
-      } = await bridge("/v1/pair", {
-        ...identity,
-        ticket,
-      });
-      let leaseId = initialLeaseId;
-      let instanceId = identity.instanceId;
-      const postRaw = (path: string, payload: object) =>
-        requestClaudeBridge(
-          socketPath,
-          path,
-          { bindingId, leaseId, nativeId, cwd: workspace, instanceId, ...payload },
-          token,
-        );
-      const post = async (path: string, payload: object) => {
-        const { status, body } = await postRaw(path, payload);
-        expect(status, `${path}: ${body.error ?? ""}`).toBe(200);
-        return body;
-      };
-      const snapshot: ClaudeBridgeSnapshot = {
-        ...identity,
-        revision: 0,
-        currentTurnId: null,
-        status: "idle",
-        waiting: null,
-        model: "fixture-model",
-        messages: [],
-        toolItems: [],
-        streamText: "",
-        usage: null,
-        outbox: [],
-        capabilities: {
-          read: true,
-          send: true,
-          steer: true,
-          queue: true,
-          stop: true,
-          approve: false,
-          answer: false,
-        },
-      };
-      await post("/v1/events", { events: [{ seq: 1, event: { type: "snapshot", snapshot } }] });
-      const reconnect = async () => {
-        instanceId = randomUUID();
-        const reconnected = await bridge(
-          "/v1/reconnect",
-          { ...identity, bindingId, instanceId },
-          token,
-        );
-        expect(reconnected.bindingId).toBe(bindingId);
-        expect(reconnected.leaseId).not.toBe(leaseId);
-        leaseId = reconnected.leaseId;
-        await post("/v1/events", {
-          events: [{ seq: 1, event: { type: "snapshot", snapshot: { ...snapshot, instanceId } } }],
-        });
-      };
-      return { local, post, postRaw, snapshot, reconnect };
-    }
+    const connectTerminal = (sessionId: string, nativeId: string) =>
+      connectRuntimeClaudeTerminal(rpc, workspace, sessionId, nativeId);
 
     async function exitedTerminalForSend(assigned = false, observeWhileConnected = false) {
       const { nativeId, sessionId } = await terminalSession();
@@ -4286,6 +4202,148 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect((await terminal.local("lead-status")).lead).toMatchObject({
             paused: active,
             reason: active ? "usage-limit" : null,
+          });
+        } finally {
+          clock.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each([35_000, 35_001])(
+      "preserves the upstream terminal refusal through DSH prompt delivery at age %s ms",
+      async (age) => {
+        const { sessionId, nativeId } = await terminalSession();
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        try {
+          const terminal = await connectTerminal(sessionId, nativeId);
+          await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+          const discovery = JSON.parse(
+            readFileSync(
+              join(environment.HOME!, ".agentkib", "dsh-bridge", "discovery-v1.json"),
+              "utf8",
+            ),
+          );
+          const post = (route: string, body: object) =>
+            postDshBridge(discovery.socketPath, route, body);
+          const { token } = await post(DSH_BRIDGE_PATHS.register, {
+            key: discovery.key,
+            protocol: DSH_BRIDGE_PROTOCOL,
+            pluginVersion: DSH_BRIDGE_PLUGIN_VERSION,
+            dshVersion: "0.2.3-alpha.3",
+            runtimeId: randomUUID(),
+            pid: process.pid,
+            services: {
+              sessionController: true,
+              sessionQuery: true,
+              approvals: true,
+              questions: true,
+            },
+          });
+          const target = "native-dsh-worker";
+          await post(DSH_BRIDGE_PATHS.report, {
+            token,
+            sessions: [
+              {
+                sessionId: target,
+                cwd: workspace,
+                title: "DSH Worker",
+                updatedAt: start,
+                running: false,
+                live: true,
+                blank: false,
+                parentSessionId: null,
+                origin: null,
+              },
+            ],
+            states: [
+              {
+                sessionId: target,
+                live: true,
+                status: "idle",
+                turn: null,
+                cursor: -1,
+                queue: [],
+                streamText: "",
+                streamTruncated: false,
+                pending: 0,
+              },
+            ],
+          });
+          const store = new BackendStore(join(data, "agentkib.db"));
+          const worker = store.sessions.id("deepseek-harness", target);
+          store.close();
+          expect(await terminal.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+            lead: { sessionId, paused: false },
+          });
+          const entered = Promise.withResolvers<void>();
+          const original = DshBridge.prototype.request;
+          vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
+            this: DshBridge,
+            ...args
+          ) {
+            const pending = original.apply(this, args);
+            if (args[0].sessionId === worker && args[0].operation === "send") entered.resolve();
+            return pending;
+          });
+          const text = "Deliver this DSH prompt only for a live Lead";
+          const pending = terminal.postRaw("/v1/lead-call", {
+            name: "worker_send",
+            input: { worker: "worker-1", text },
+          });
+          await expect(
+            Promise.race([entered.promise.then(() => "DSH"), pending.then(() => "early reply")]),
+          ).resolves.toBe("DSH");
+          const active = age === 35_000;
+          clock.mockReturnValue(start + age);
+          expect(await terminal.local("bridge-status")).toMatchObject({ connected: active });
+          if (!active) clock.mockReturnValue(start + 34_990);
+          const poll = await post(DSH_BRIDGE_PATHS.poll, { token });
+          expect(poll.commands).toHaveLength(active ? 1 : 0);
+          if (active) {
+            expect(poll.commands[0]).toMatchObject({
+              type: "prompt",
+              sessionId: target,
+              content: [expect.objectContaining({ type: "text", text })],
+            });
+            await post(DSH_BRIDGE_PATHS.result, {
+              token,
+              commandId: poll.commands[0].commandId,
+              ok: true,
+              value: { ok: true },
+            });
+          }
+          const result = await pending;
+          expect(result.status).toBe(200);
+          const reply = JSON.parse(result.body.text);
+          const receipt = readControlReceipt(data, {
+            requestId: reply.requestId,
+            deviceId: "agentkib-local-owner",
+          });
+          expect.soft(reply).toMatchObject({
+            accepted: active,
+            controlOutcome: active ? "accepted" : "not-dispatched",
+            ...(!active && { reason: "lead-unavailable" }),
+          });
+          const card = withManagedLedgerReader(data, (db) =>
+            db
+              .prepare("SELECT status,reason FROM worker_dispatches WHERE request_id=?")
+              .get(reply.requestId),
+          );
+          expect(card).toMatchObject(
+            active
+              ? { status: "sent", reason: null }
+              : {
+                  status: "not-dispatched",
+                  reason: "lead-unavailable",
+                },
+          );
+          expect(receipt).toMatchObject({
+            sessionId: worker,
+            status: active ? "accepted" : "not-dispatched",
+            ...(!active && {
+              ack: { reason: "lead-unavailable", controlOutcome: "not-dispatched" },
+            }),
           });
         } finally {
           clock.mockRestore();

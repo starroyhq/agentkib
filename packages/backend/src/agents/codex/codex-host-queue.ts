@@ -260,6 +260,7 @@ export class CodexHostQueue {
     delegated: boolean,
     assertEnqueue: () => void,
     report?: LeadReportDispatch,
+    beforeQueueAdd?: () => void,
   ) {
     if (
       typeof value.sessionId !== "string" ||
@@ -302,7 +303,16 @@ export class CodexHostQueue {
         this.serial.control(request, delegated, report, undefined, assertEnqueue, prefix),
       );
     }
-    return this.serial.control(request, delegated, report, undefined, assertEnqueue);
+    // Only account admission can reject here. A lost caller is settled with the
+    // queue receipt inside the transaction, without appending an item.
+    const admit =
+      beforeQueueAdd && request.operation === "queue-add"
+        ? () => {
+            assertEnqueue();
+            beforeQueueAdd();
+          }
+        : assertEnqueue;
+    return this.serial.control(request, delegated, report, undefined, admit);
   }
 
   generation(id: string) {

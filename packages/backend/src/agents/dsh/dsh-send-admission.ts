@@ -1,3 +1,5 @@
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
+import { workerToolReason } from "../../orchestration-tool-results";
 import type { DshBridgeCommand } from "@agentkib/runtime-protocol";
 import {
   personalSendAdmission,
@@ -11,6 +13,14 @@ export type DshPersonalSendQueue = (
 
 export const dshRefusal = (error: string | undefined) =>
   error === "session/writer-held" ? "dsh-session-in-use" : error;
+
+export function dshUndelivered(type: DshBridgeCommand["type"], error: unknown) {
+  const reason =
+    error instanceof LeadCallerAbandonedError || type === "answer"
+      ? workerToolReason(error)
+      : undefined;
+  return { ok: false as const, error: reason ?? "not-dispatched" };
+}
 
 export function queueDshPlainSend(
   queue: DshPersonalSendQueue | undefined,

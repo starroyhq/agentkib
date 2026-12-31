@@ -1,3 +1,4 @@
+import { LeadCallerAbandonedError } from "./lead-caller-abandoned";
 import type { ServerResponse } from "node:http";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { recordLocalRuntimeTrace } from "../local-runtime-activity";
@@ -11,12 +12,6 @@ export type LeadCallerWait = {
   assertSource?(): void;
   settle(): void;
 };
-
-export class LeadCallerAbandonedError extends Error {
-  constructor() {
-    super(REMOTE_ERROR_CODES.leadUnavailable);
-  }
-}
 
 export function createLeadCallerWait(isAbandoned?: () => boolean): LeadCallerWait {
   const started = performance.now();

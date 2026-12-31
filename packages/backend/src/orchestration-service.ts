@@ -2568,7 +2568,9 @@ export class OrchestrationService {
               beforeDispatch?.();
             }),
           );
-        return this.lanes.control(request, undefined, undefined, beforeDispatch);
+        return beforeDispatch
+          ? this.lanes.control(request, undefined, undefined, beforeDispatch)
+          : this.lanes.control(request);
       },
     );
     let result = controlResult;

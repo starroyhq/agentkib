@@ -32,6 +32,9 @@ import {
   CodexAppServerSession,
   CodexAppServerTimeout,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import { CodexDesktopFollower } from "../../../packages/backend/src/agents/codex/desktop-follower";
+import { ManagedCodexEventBridge } from "../../../packages/backend/src/agents/codex/managed-codex-event-bridge";
+import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
@@ -40,6 +43,7 @@ import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import {
   deleteManagedSessionRecord,
+  observeManagedCommandResolutions,
   readManagedRecord,
   saveManagedRecord,
   withManagedLedgerReader,
@@ -47,9 +51,13 @@ import {
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { hasUnknownWorkerDispatch } from "../../../packages/backend/src/orchestration/worker-unknown-preservation";
+import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { LeadResumeGuards } from "../../../packages/backend/src/orchestration/lead-resume-guard";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
+import { captureReadDeliveryWriteOwner } from "../../../packages/backend/src/sessions/read-delivery-write";
 import { openReadDeliveryService } from "../../../packages/backend/src/sessions/read-delivery-service";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
@@ -57,6 +65,7 @@ import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { ConversationHub } from "../electron/main/conversation-hub";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
 import { WebAccessService } from "../electron/main/web/service";
+import { connectRuntimeClaudeTerminal } from "./fixtures/claude-bridge";
 import { pairProtectedLead } from "./fixtures/paired-protected-lead-resume";
 
 type Body = Record<string, unknown>;
@@ -477,13 +486,15 @@ async function fixture({
       notify,
     );
     let closed = false;
-    cleanups.push(async () => {
+    const close = async () => {
       try {
         if (!closed) await backend.closeAsync();
       } finally {
+        closed = true;
         closeOwner();
       }
-    });
+    };
+    cleanups.push(close);
     const rpc = async <T = Body>(method: string, params: Body = {}) => {
       const response = await backend.handleAsync({
         jsonrpc: "2.0",
@@ -512,6 +523,7 @@ async function fixture({
     };
     return {
       backend,
+      close,
       rpc,
       session,
       control,
@@ -569,6 +581,8 @@ async function fixture({
     },
     before,
     data,
+    home,
+    lock,
     workspace,
     workerExecutionRoot,
     sessionId,
@@ -702,6 +716,90 @@ async function fixture({
   };
 }
 
+async function codexWorkerTerminalLead(f: Awaited<ReturnType<typeof fixture>>) {
+  const nativeId = randomUUID();
+  const project = join(f.home, ".claude", "projects", f.workspace.replace(/[^a-zA-Z0-9]/g, "-"));
+  mkdirSync(project, { recursive: true });
+  const user = randomUUID();
+  const rows = [
+    { type: "user", uuid: user, parentUuid: null, message: { role: "user", content: "Setup" } },
+    {
+      type: "assistant",
+      uuid: randomUUID(),
+      parentUuid: user,
+      message: {
+        role: "assistant",
+        model: "fixture-model",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "Ready" }],
+      },
+    },
+  ];
+  writeFileSync(
+    join(project, nativeId + ".jsonl"),
+    rows
+      .map((row) =>
+        JSON.stringify({
+          sessionId: nativeId,
+          cwd: f.workspace,
+          timestamp: new Date().toISOString(),
+          ...row,
+        }),
+      )
+      .join("\n") + "\n",
+  );
+  writeFileSync(join(f.data, "preferences.json"), JSON.stringify({ session_index_enabled: true }));
+  let runtime = f.before;
+  const indexed = await runtime.rpc<Array<{ id: string }>>("workspace.refreshSessions", {
+    workspaceId: "workspace",
+    force: true,
+  });
+  const store = new BackendStore(join(f.data, "agentkib.db"));
+  const leadId = store.sessions.id("claude-code", nativeId);
+  store.close();
+  expect(indexed).toContainEqual(expect.objectContaining({ id: leadId }));
+  const terminal = await connectRuntimeClaudeTerminal(
+    (method, params) => runtime.rpc(method, params),
+    f.workspace,
+    leadId,
+    nativeId,
+  );
+  const openTools = () =>
+    terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+  await openTools();
+  expect(await terminal.local("lead-assign-workers", { workers: [f.sessionId] })).toMatchObject({
+    lead: { sessionId: leadId, paused: false },
+  });
+  const send = async (text: string) => {
+    const result = await terminal.postRaw("/v1/lead-call", {
+      name: "worker_send",
+      input: { worker: "worker-1", text, title: "Terminal task" },
+    });
+    expect(result.status).toBe(200);
+    return JSON.parse(result.body.text) as {
+      accepted: boolean;
+      reason?: string;
+      requestId: string;
+      controlOutcome: string;
+      status?: string;
+    };
+  };
+  return {
+    get runtime() {
+      return runtime;
+    },
+    leadId,
+    terminal,
+    send,
+    restart: async () => {
+      await runtime.close();
+      runtime = await f.boot();
+      await terminal.reconnect();
+      await openTools();
+    },
+  };
+}
+
 async function recoverQuitReport(f: Awaited<ReturnType<typeof fixture>>) {
   await f.before.quit((await f.before.preview()).ticket);
   const journalPath = join(f.data, "quit-work.json");
@@ -721,6 +819,254 @@ async function recoverQuitReport(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe("Codex quit continuation through the backend runtime", () => {
+  describe.skipIf(process.platform !== "darwin")(
+    "terminal Lead dispatch against a Codex Worker",
+    () => {
+      it.each([
+        "no second send",
+        "at deadline",
+        "expired",
+        "rollback",
+        "expired after accepted",
+      ] as const)(
+        "binds the Codex same-text restart to the new caller: %s",
+        async (mode) => {
+          const f = await fixture({ affiliationOwner: true });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          const start = Date.now();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+          const wait = () =>
+            withManagedLedgerReader(f.data, (db) =>
+              db
+                .prepare(
+                  "SELECT boot_id,request_id,delivering FROM codex_owner_wait WHERE session_id=?",
+                )
+                .get(f.sessionId),
+            );
+          const receipt = (requestId: string) =>
+            readControlReceipt(f.data, {
+              deviceId: "agentkib-local-owner",
+              requestId,
+            });
+          const task = "Resume this Worker only with a live terminal lease";
+          const reached = Promise.withResolvers<void>();
+          const proceed = Promise.withResolvers<void>();
+          try {
+            await host.restart();
+            const release = acquirePortableFileLease(f.lock);
+            cleanups.push(release);
+            const original = await host.send(task);
+            expect(original).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+            const paused = wait();
+            const originalReceipt = receipt(original.requestId);
+            const sent = f.starts.length;
+            await host.restart();
+            expect(wait()).toEqual(paused);
+            const readOwner = captureReadDeliveryWriteOwner(f.data);
+            expect(readOwner?.current()).toBe(true);
+            const active = mode === "at deadline" || mode === "expired after accepted";
+            let reopened = false;
+            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+            if (mode !== "no second send") {
+              const matches = CodexOwnerWait.prototype.matchesPausedSend;
+              const live = CodexDesktopFollower.prototype.live;
+              let matching = false;
+              vi.spyOn(CodexOwnerWait.prototype, "matchesPausedSend").mockImplementation(function (
+                this: CodexOwnerWait,
+                ...args
+              ) {
+                matching = matches.apply(this, args);
+                return matching;
+              });
+              vi.spyOn(CodexDesktopFollower.prototype, "live").mockImplementation(async function (
+                this: CodexDesktopFollower,
+                ...args
+              ) {
+                if (matching && args[0].id === f.sessionId) {
+                  reached.resolve();
+                  await proceed.promise;
+                }
+                return live.apply(this, args);
+              });
+              const pending = host.send(task);
+              try {
+                await expect(
+                  Promise.race([
+                    reached.promise.then(() => "live"),
+                    pending.then(() => "early reply"),
+                  ]),
+                ).resolves.toBe("live");
+                clock.mockReturnValue(start + (active ? 35_000 : 35_001));
+                expect(await host.terminal.local("bridge-status")).toMatchObject({
+                  connected: active,
+                });
+                if (mode === "rollback") clock.mockReturnValue(start + 34_990);
+              } finally {
+                proceed.resolve();
+              }
+              const attempt = await pending;
+              reopened = attempt.accepted;
+              expect(attempt.requestId).not.toBe(original.requestId);
+              expect.soft(attempt.accepted).toBe(active);
+              if (active) expect(wait()?.boot_id).not.toBe(paused?.boot_id);
+              else {
+                expect
+                  .soft(attempt)
+                  .toMatchObject({ controlOutcome: "not-dispatched", reason: "lead-unavailable" });
+                expect.soft(receipt(attempt.requestId)).toMatchObject({
+                  status: "not-dispatched",
+                  sessionId: f.sessionId,
+                  ack: { reason: "lead-unavailable" },
+                });
+              }
+            }
+
+            expect
+              .soft(readOwner?.current(), "delivery remains available after refusing")
+              .toBe(true);
+            if (mode === "expired after accepted") {
+              clock.mockReturnValue(start + 35_001);
+              expect(await host.terminal.local("bridge-status")).toMatchObject({
+                connected: false,
+              });
+            }
+            const settled = Promise.withResolvers<void>();
+            const unsubscribe = observeManagedCommandResolutions(f.data, (id) => {
+              if (id === original.requestId && receipt(id)?.ack?.status === "sent")
+                settled.resolve();
+            });
+            try {
+              release();
+              await vi.advanceTimersByTimeAsync(2_000);
+              if (reopened) await settled.promise;
+            } finally {
+              unsubscribe();
+            }
+            const delivered = f.starts.slice(sent);
+            if (active) {
+              expect(delivered).toHaveLength(1);
+              expect(JSON.stringify(delivered[0]?.input)).toContain(task);
+              expect(receipt(original.requestId)?.ack).toMatchObject({ status: "sent" });
+            } else {
+              expect.soft(delivered).toEqual([]);
+              expect.soft(wait()).toEqual(paused);
+              expect(receipt(original.requestId)).toEqual(originalReceipt);
+            }
+          } finally {
+            proceed.resolve();
+            vi.useRealTimers();
+            clock.mockRestore();
+          }
+        },
+        25_000,
+      );
+
+      it.each([
+        "at deadline",
+        "expired at entry",
+        "expired before append",
+        "rollback before append",
+      ] as const)(
+        "settles the protected Codex queue attempt without a phantom task: %s",
+        async (mode) => {
+          const f = await fixture();
+          const host = await codexWorkerTerminalLead(f);
+          const start = Date.now();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+          const reached = Promise.withResolvers<void>();
+          const proceed = Promise.withResolvers<void>();
+          const atEntry = mode === "expired at entry";
+          const active = mode === "at deadline";
+          const control = SerialSessionQueue.prototype.control;
+          const snapshot = ManagedCodexEventBridge.prototype.snapshot;
+          let entered = false;
+          let held = false;
+          const limit = async () => {
+            held = true;
+            reached.resolve();
+            await proceed.promise;
+          };
+          vi.spyOn(SerialSessionQueue.prototype, "control").mockImplementation(async function (
+            this: SerialSessionQueue,
+            ...args
+          ) {
+            if (!entered) {
+              entered = true;
+              if (atEntry) await limit();
+            }
+            return control.apply(this, args);
+          });
+          vi.spyOn(ManagedCodexEventBridge.prototype, "snapshot").mockImplementation(
+            async function (this: ManagedCodexEventBridge, ...args) {
+              const value = await snapshot.apply(this, args);
+              if (entered && !held) await limit();
+              return value;
+            },
+          );
+          try {
+            const starts = f.starts.length;
+            const pending = host.send("Queue this only with a live terminal lease");
+            try {
+              await expect(
+                Promise.race([
+                  reached.promise.then(() => "queue"),
+                  pending.then(() => "early reply"),
+                ]),
+              ).resolves.toBe("queue");
+              clock.mockReturnValue(start + (active ? 35_000 : 35_001));
+              expect(await host.terminal.local("bridge-status")).toMatchObject({
+                connected: active,
+              });
+              if (mode === "rollback before append") clock.mockReturnValue(start + 34_990);
+            } finally {
+              proceed.resolve();
+            }
+            const result = await pending;
+            const queue = await host.runtime.session({
+              operation: "queue-list",
+              sessionId: f.sessionId,
+            });
+            const card = withManagedLedgerReader(f.data, (db) =>
+              db
+                .prepare("SELECT status,reason FROM worker_dispatches WHERE request_id=?")
+                .get(result.requestId),
+            );
+            const receipt = readControlReceipt(f.data, {
+              deviceId: "agentkib-local-owner",
+              requestId: result.requestId,
+            });
+            const registry = new LeadRegistry(f.data, "observe");
+            const lane = registry.get(host.leadId)?.lanes[0];
+            if (!lane) throw new Error("Expected the real registered Worker lane");
+            expect(f.starts).toHaveLength(starts);
+            expect.soft(queue.data).toHaveLength(active ? 1 : 0);
+            expect.soft(result.controlOutcome).toBe(active ? "accepted" : "not-dispatched");
+            expect.soft(receipt).toMatchObject({
+              sessionId: f.sessionId,
+              status: active ? "accepted" : "not-dispatched",
+            });
+            expect.soft(card).toEqual({
+              status: active ? "queued" : "not-dispatched",
+              reason: active ? null : "lead-unavailable",
+            });
+            expect
+              .soft(hasUnknownWorkerDispatch(f.data, host.leadId, f.sessionId, lane.id))
+              .toBe(false);
+            if (!active) {
+              expect(result.reason).toBe("lead-unavailable");
+              expect.soft(receipt?.ack).toMatchObject({ reason: "lead-unavailable" });
+              expect(registry.pendingWorkerTaskRequestIds(host.leadId, lane.id)).toEqual([]);
+            }
+          } finally {
+            proceed.resolve();
+            clock.mockRestore();
+          }
+        },
+      );
+    },
+  );
+
   describe.each(["resume-if-paused", "reauthorize-if-paused"] as const)("%s", (action) => {
     it.each([
       ["workspace", false, "retarget then restore"],

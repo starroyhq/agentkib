@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { LeadCallerAbandonedError } from "../../orchestration/caller-wait";
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import { bindWorkerDispatchQueueItem } from "../../orchestration/worker-dispatch-ledger";
 import { appendSessionQueueInput } from "../../sessions/queue-personal-send";

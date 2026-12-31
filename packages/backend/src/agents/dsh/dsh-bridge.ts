@@ -63,7 +63,8 @@ import {
 } from "./dsh-idle-admission";
 import { nativeTurn, turnIdOf } from "./dsh-turn-id";
 import { dshActivityCatalog, dshSubagentCatalog } from "./dsh-catalog";
-import { dshRefusal, queueDshPlainSend, type DshPersonalSendQueue } from "./dsh-send-admission";
+import { dshRefusal, dshUndelivered, queueDshPlainSend } from "./dsh-send-admission";
+import type { DshPersonalSendQueue } from "./dsh-send-admission";
 import { controlView, dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
 import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/serial-queue-input";
 import { queueMigrationWire } from "./dsh-queue-migration-wire";
@@ -84,7 +85,6 @@ import type { DshLocalTurnCheckpoint } from "./dsh-local-history";
 import type { DshWriterStatus } from "./dsh-writer";
 import type { DshHistoryImportBridge, DshHistoryImportContext } from "./history-import";
 import { pathIdentity } from "../../paths";
-import { workerToolReason } from "../../orchestration-tool-results";
 import { workerToolReadOnly } from "../../orchestration-tools";
 import { bridgeWorkerReadReply } from "../../orchestration/worker-read-delivery";
 import { callDshProjectAgent, type DshProjectAgentBridge } from "./dsh-project-agent-bridge";
@@ -4871,8 +4871,7 @@ export class DshBridge {
               waiter.onDelivered?.();
             } catch (error) {
               clearTimeout(waiter.timer);
-              const reason = command.type === "answer" ? workerToolReason(error) : undefined;
-              waiter.settle({ ok: false, error: reason ?? "not-dispatched" });
+              waiter.settle(dshUndelivered(command.type, error));
               return false;
             }
             waiter.delivered = true;

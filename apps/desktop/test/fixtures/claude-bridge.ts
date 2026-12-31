@@ -3,7 +3,13 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:f
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import type { ClaudeBridgeSnapshot } from "@agentkib/runtime-protocol";
+import {
+  CLAUDE_BRIDGE_CLI_VERSION,
+  CLAUDE_BRIDGE_PLUGIN_VERSION,
+  CLAUDE_BRIDGE_PROTOCOL,
+  CLAUDE_BRIDGE_REQUIRED_CAPABILITIES,
+  type ClaudeBridgeSnapshot,
+} from "@agentkib/runtime-protocol";
 import { expect, vi } from "vitest";
 import {
   ClaudeBridge,
@@ -48,6 +54,101 @@ export function requestClaudeBridge(
     req.on("error", reject);
     req.end(JSON.stringify(value));
   });
+}
+
+export async function connectRuntimeClaudeTerminal<T extends Record<string, unknown>>(
+  rpc: (method: string, params: Record<string, unknown>) => Promise<T>,
+  workspace: string,
+  sessionId: string,
+  nativeId: string,
+) {
+  const local = (operation: string, params: Record<string, unknown> = {}) =>
+    rpc("claude.managed", {
+      operation,
+      sessionId,
+      deviceId: "agentkib-local-owner",
+      ...params,
+    });
+  const { challenge } = await local("bridge-challenge");
+  if (typeof challenge !== "string") throw new Error("Expected a terminal bridge challenge");
+  const { socketPath, ticket } = JSON.parse(Buffer.from(challenge, "base64url").toString());
+  const identity = {
+    protocol: CLAUDE_BRIDGE_PROTOCOL,
+    nativeId,
+    cwd: workspace,
+    cliVersion: CLAUDE_BRIDGE_CLI_VERSION,
+    instanceId: randomUUID(),
+    pluginVersion: CLAUDE_BRIDGE_PLUGIN_VERSION,
+    nativeCapabilities: {
+      version: 1 as const,
+      available: [...CLAUDE_BRIDGE_REQUIRED_CAPABILITIES],
+    },
+  };
+  const bridge = async (path: string, payload: object, token?: string) => {
+    const { status, body } = await requestClaudeBridge(socketPath, path, payload, token);
+    expect(status, `${path}: ${body.error ?? ""}`).toBe(200);
+    return body;
+  };
+  const {
+    bindingId,
+    leaseId: initialLeaseId,
+    token,
+  } = await bridge("/v1/pair", {
+    ...identity,
+    ticket,
+  });
+  let leaseId = initialLeaseId;
+  let instanceId = identity.instanceId;
+  const postRaw = (path: string, payload: object) =>
+    requestClaudeBridge(
+      socketPath,
+      path,
+      { bindingId, leaseId, nativeId, cwd: workspace, instanceId, ...payload },
+      token,
+    );
+  const post = async (path: string, payload: object) => {
+    const { status, body } = await postRaw(path, payload);
+    expect(status, `${path}: ${body.error ?? ""}`).toBe(200);
+    return body;
+  };
+  const snapshot: ClaudeBridgeSnapshot = {
+    ...identity,
+    revision: 0,
+    currentTurnId: null,
+    status: "idle",
+    waiting: null,
+    model: "fixture-model",
+    messages: [],
+    toolItems: [],
+    streamText: "",
+    usage: null,
+    outbox: [],
+    capabilities: {
+      read: true,
+      send: true,
+      steer: true,
+      queue: true,
+      stop: true,
+      approve: false,
+      answer: false,
+    },
+  };
+  await post("/v1/events", { events: [{ seq: 1, event: { type: "snapshot", snapshot } }] });
+  const reconnect = async () => {
+    instanceId = randomUUID();
+    const reconnected = await bridge(
+      "/v1/reconnect",
+      { ...identity, bindingId, instanceId },
+      token,
+    );
+    expect(reconnected.bindingId).toBe(bindingId);
+    expect(reconnected.leaseId).not.toBe(leaseId);
+    leaseId = reconnected.leaseId;
+    await post("/v1/events", {
+      events: [{ seq: 1, event: { type: "snapshot", snapshot: { ...snapshot, instanceId } } }],
+    });
+  };
+  return { local, post, postRaw, snapshot, reconnect };
 }
 
 export function createClaudeBridgeFixture(cleanups: Array<() => Promise<void>>) {

@@ -14,6 +14,7 @@ import {
   commitReadDeliveryFacts,
   writeReadDeliveryFacts,
 } from "../../sessions/read-delivery-write";
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import { pathIdentity } from "../../paths";
 import type { ManagedRecord } from "./managed-records";
@@ -278,7 +279,7 @@ export class CodexOwnerWait {
     return removed;
   }
 
-  resume(entry: StoredWait, restrictNativePolicy = false): boolean {
+  resume(entry: StoredWait, restrictNativePolicy = false, beforeResume?: () => void): boolean {
     if (entry.delivering || this.deps.canDeliver(entry) !== "ready") return false;
     const { request, bootId, delivering: _delivering, ...fields } = entry;
     const resumed = {
@@ -286,23 +287,28 @@ export class CodexOwnerWait {
       request,
       restrictNativePolicy: entry.restrictNativePolicy || restrictNativePolicy,
     };
-    const saved = this.#withTable(false, (db) =>
-      this.#writeQueueFact(
-        request.sessionId,
-        () =>
-          db
-            .prepare(
-              "UPDATE codex_owner_wait SET boot_id=?,entry=? WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
-            )
-            .run(
-              this.deps.bootId,
-              JSON.stringify(resumed),
-              request.sessionId,
-              request.requestId,
-              bootId,
-            ).changes === 1,
-      ),
-    );
+    let refusal: LeadCallerAbandonedError | undefined;
+    const saved = this.#withTable(false, (db) => {
+      const update = db.prepare(
+        "UPDATE codex_owner_wait SET boot_id=?,entry=? WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
+      );
+      const encoded = JSON.stringify(resumed);
+      return this.#writeQueueFact(request.sessionId, () => {
+        try {
+          beforeResume?.();
+        } catch (error) {
+          if (!(error instanceof LeadCallerAbandonedError)) throw error;
+          // No write ran. Settle the read-delivery section before raising the refusal.
+          refusal = error;
+          return false;
+        }
+        return (
+          update.run(this.deps.bootId, encoded, request.sessionId, request.requestId, bootId)
+            .changes === 1
+        );
+      });
+    });
+    if (refusal) throw refusal;
     if (!saved) return false;
     this.#arm(resumed, POLL_MS);
     this.#changed(request.sessionId);

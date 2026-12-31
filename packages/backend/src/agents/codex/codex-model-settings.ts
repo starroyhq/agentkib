@@ -197,12 +197,44 @@ function nativeModelKey(settings: NativeModelTarget) {
   ]);
 }
 
+function settingsModel(value: Record<string, unknown>) {
+  const model = boundedText(value.model, 256);
+  const mode = value.collaborationMode;
+  if (!model || (mode != null && !isObject(mode))) return;
+  const nested = mode?.settings;
+  if (
+    nested !== undefined &&
+    (!isObject(nested) || (Object.hasOwn(nested, "model") && nested.model !== model))
+  )
+    return;
+  return model;
+}
+
 /** Observe changes synchronously, before the event bridge's asynchronous state update. */
 export class CodexNativeModelSettings {
   #lastObserved?: string | null;
   #pendingMalformed = false;
   #revision = 0;
   #known: Record<string, unknown> = {};
+  #modelEvidence: Record<string, unknown> = {};
+  #reportedModel?: string;
+  #modelRevision = 0;
+
+  #recordModelEvidence(reported: unknown, complete: boolean) {
+    this.#modelEvidence = isObject(reported)
+      ? complete
+        ? { model: reported.model, collaborationMode: reported.collaborationMode }
+        : {
+            model: Object.hasOwn(reported, "model") ? reported.model : this.#modelEvidence.model,
+            collaborationMode: Object.hasOwn(reported, "collaborationMode")
+              ? reported.collaborationMode
+              : this.#modelEvidence.collaborationMode,
+          }
+      : {};
+    const model = settingsModel(this.#modelEvidence);
+    if (model !== this.#reportedModel) this.#modelRevision++;
+    this.#reportedModel = model;
+  }
 
   notification(threadId: string | null, event: unknown) {
     if (
@@ -214,9 +246,11 @@ export class CodexNativeModelSettings {
     )
       return;
     const reported = event.params.threadSettings;
+    const complete =
+      isObject(reported) && Object.hasOwn(reported, "model") && Object.hasOwn(reported, "effort");
+    this.#recordModelEvidence(reported, complete);
     try {
       if (!isObject(reported)) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
-      const complete = Object.hasOwn(reported, "model") && Object.hasOwn(reported, "effort");
       const next = complete ? reported : { ...this.#known, ...reported };
       const observed = nativeModelKey(nativeModelSettings(next));
       // A partial notification can incrementally change intact settings, but cannot confirm
@@ -246,6 +280,20 @@ export class CodexNativeModelSettings {
     };
   }
 
+  observeModel(model: string | null | undefined) {
+    const revision = this.#modelRevision;
+    const previous = this.#reportedModel;
+    // Account denials target the model. Changes in effort, mode and tier do not
+    // break that evidence; a model change or ambiguity before the refusal does.
+    return () =>
+      !!model &&
+      !!previous &&
+      (this.#modelRevision === revision ||
+        (previous !== model &&
+          this.#reportedModel === model &&
+          this.#modelRevision === revision + 1));
+  }
+
   observeExecution(target: NativeModelTarget) {
     const revision = this.#revision;
     const previous = this.#lastObserved;
@@ -263,6 +311,7 @@ export class CodexNativeModelSettings {
     if (this.#lastObserved !== undefined && this.#lastObserved !== attachment)
       throw new Error(REMOTE_ERROR_CODES.modelUnverified);
     if (isObject(value)) this.#known = value;
+    this.#recordModelEvidence(value, true);
     this.#lastObserved = attachment;
   }
 }

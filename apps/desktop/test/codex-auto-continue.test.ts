@@ -3984,6 +3984,9 @@ describe("a Codex Project Agent's thread", () => {
       {
         control: (value) => f.web.managedControl(value),
         live: (id) => provider.workerLive(id, true),
+        projectAgentPlatform: "darwin",
+        restart: (request, beforeDispatch) =>
+          f.web.sessionProviders.restartWorker("codex", request, beforeDispatch),
         ...(deferredSend && {
           deferCodexSend: (...args: Parameters<typeof provider.deferCodexSend>) =>
             provider.deferCodexSend(...args),
@@ -4022,6 +4025,164 @@ describe("a Codex Project Agent's thread", () => {
     };
     return { call, deviceId, lead, leadId };
   }
+
+  it.each([
+    "before-ack",
+    "after-ack",
+    "after-ack-with-selection",
+    "at-interrupt-write",
+    "account-change-at-write",
+    "after-interrupt-write",
+    "stable",
+    "sequential",
+    "other-thread",
+  ] as const)("keeps Worker restart tied to one native turn (%s)", async (scenario) => {
+    const f = fixture(true);
+    f.setServerUserAgent("agentkib/0.167.0 (Mac OS 26.0.0; arm64) fixture");
+    const initialTurn = randomUUID();
+    const otherTurn = randomUUID();
+    const started = (turnId: string, threadId = nativeId) => ({
+      method: "turn/started",
+      params: { threadId, turn: { id: turnId, status: "inProgress" } },
+    });
+    f.intercept((method, params, server) => {
+      if (method === "turn/start") {
+        server.emit("notification", started(scenario === "before-ack" ? otherTurn : initialTurn));
+        return { turn: { id: initialTurn, status: "inProgress" } };
+      }
+      if (method === "turn/interrupt") {
+        server.complete({ id: params.turnId, status: "interrupted" });
+        if (scenario === "after-interrupt-write") {
+          server.emit("notification", started(otherTurn));
+          server.complete({ id: otherTurn });
+        }
+        return {};
+      }
+      if (method === "thread/queue/list") return { data: [], nextCursor: null };
+    });
+    const requestId = randomUUID();
+    expect(await f.send({ requestId })).toMatchObject(
+      scenario === "before-ack"
+        ? { accepted: false, controlOutcome: "unknown" }
+        : { accepted: true },
+    );
+    const { call, deviceId, lead, leadId } = await workerSettingsFixture(f);
+    if (scenario === "after-ack-with-selection")
+      expect(await f.send({ operation: "settings", model: "model-a" })).toMatchObject({
+        accepted: true,
+      });
+    const server = f.servers.at(-1)!;
+    if (scenario === "sequential") server.complete({ id: initialTurn });
+    if (scenario === "other-thread") server.emit("notification", started(otherTurn, randomUUID()));
+    if (scenario.startsWith("after-ack") || scenario === "sequential")
+      server.emit("notification", started(otherTurn));
+    if (scenario === "at-interrupt-write" || scenario === "account-change-at-write")
+      f.beforeNativeDispatch((method) => {
+        if (method !== "turn/interrupt") return;
+        server.emit(
+          "notification",
+          scenario === "at-interrupt-write"
+            ? started(otherTurn)
+            : { method: "account/updated", params: { reason: "unknown" } },
+        );
+      });
+    const expectedTurn =
+      scenario === "before-ack" || scenario.startsWith("after-ack") || scenario === "sequential"
+        ? otherTurn
+        : initialTurn;
+    expect(await f.live()).toMatchObject({ turnId: expectedTurn, stopEnabled: true });
+    const before = f.requests.length;
+    const result = await call("worker_restart");
+    const nativeWrites = f.requests
+      .slice(before)
+      .filter(({ method }) => ["turn/interrupt", "thread/resume"].includes(method));
+    const accepted = ["stable", "sequential", "other-thread"].includes(scenario);
+    const wrote = accepted || scenario === "after-interrupt-write";
+    expect(nativeWrites).toEqual([
+      ...(wrote
+        ? [{ method: "turn/interrupt", params: { threadId: nativeId, turnId: expectedTurn } }]
+        : []),
+      ...(accepted
+        ? [{ method: "thread/resume", params: expect.objectContaining({ threadId: nativeId }) }]
+        : []),
+    ]);
+    expect(result).toMatchObject(
+      accepted
+        ? { accepted: true, controlOutcome: "accepted" }
+        : {
+            accepted: false,
+            reason:
+              scenario === "before-ack" || wrote
+                ? "control-outcome-unconfirmed"
+                : "model-unverified",
+          },
+    );
+    const restart = lead.status(leadId)?.records.filter(({ kind }) => kind === "restart");
+    expect(restart ?? []).toHaveLength(wrote ? 1 : 0);
+    expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
+      status: scenario === "before-ack" ? "unknown" : "accepted",
+    });
+  });
+
+  it.each(["unchanged", "other-thread", "conflicting", "completed-replacement"] as const)(
+    "checks current-turn position again at the actual steer write (%s)",
+    async (scenario) => {
+      const f = fixture(true);
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const live = await f.live();
+      expect(live).toMatchObject({ turnId: "new-turn", status: "running" });
+      const replacement = randomUUID();
+      let reached = false;
+      f.beforeNativeDispatch((method, server) => {
+        if (method !== "turn/steer") return;
+        reached = true;
+        if (scenario === "unchanged") return;
+        if (scenario === "completed-replacement") server.complete();
+        server.emit("notification", {
+          method: "turn/started",
+          params: {
+            threadId: scenario === "other-thread" ? randomUUID() : nativeId,
+            turn: { id: replacement, status: "inProgress" },
+          },
+        });
+        if (scenario === "completed-replacement") server.complete({ id: replacement });
+      });
+      const requestId = randomUUID();
+      const before = f.requests.length;
+      const result = await f.sendWithState(live, {
+        operation: "steer",
+        turnId: live.turnId,
+        requestId,
+      });
+      expect(reached).toBe(true);
+      const allowed = scenario === "unchanged" || scenario === "other-thread";
+      expect(f.requests.slice(before).filter(({ method }) => method === "turn/steer")).toEqual(
+        allowed
+          ? [
+              {
+                method: "turn/steer",
+                params: expect.objectContaining({
+                  expectedTurnId: live.turnId,
+                  clientUserMessageId: requestId,
+                }),
+              },
+            ]
+          : [],
+      );
+      expect(result).toMatchObject(
+        allowed
+          ? { accepted: true }
+          : {
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason: "model-unverified",
+            },
+      );
+      expect(readControlReceipt(f.root, { requestId, deviceId: "fixture" })).toMatchObject({
+        status: allowed ? "accepted" : "not-dispatched",
+      });
+    },
+  );
 
   it("keeps the first cold account change when the catalog fence sees the original account again", async () => {
     const f = fixture();
@@ -7147,7 +7308,9 @@ describe("Codex Plan mode", () => {
               additionalDetails: "model_not_in_accessible_catalog",
             },
           });
-        await f.live();
+        else server.complete();
+        const live = await f.live();
+        if (scenario !== "other turn") expect(live.status).toBe("idle");
       } finally {
         preset.resolve({
           data: [
@@ -16240,6 +16403,112 @@ describe("a managed Codex turn that meets the usage limit", () => {
       owner === "host" ? 0 : 1,
     );
   });
+
+  it.each([
+    "unique",
+    "absent",
+    "conflicting",
+    "start-lost",
+    "malformed-add",
+    "auto-start",
+  ] as const)(
+    "settles a hosted input with unique native history at the first check (%s)",
+    async (evidence) => {
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.167.0");
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      expect(await f.send()).toMatchObject({ accepted: true });
+      for (const text of ["First hosted input", "Next hosted input"])
+        expect(await f.send({ operation: "queue-add", text })).toMatchObject({ accepted: true });
+      f.servers.at(-1)!.complete();
+      const [row] = await provider.ownerWaitScheduleList();
+      const { itemId, requestId, deviceId } = row!.next!;
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId,
+        requestId,
+        deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      let added = false;
+      f.intercept((method, params, server) => {
+        if (method === "thread/queue/add") {
+          expect(params.clientUserMessageId).toBe(requestId);
+          added = true;
+          if (evidence === "auto-start") {
+            server.emit("notification", {
+              method: "turn/started",
+              params: { threadId: nativeId, turn: { id: "first", status: "inProgress" } },
+            });
+            return { queuedSubmission: { id: "our-native-item", clientUserMessageId: requestId } };
+          }
+          if (evidence === "malformed-add") return {};
+          if (evidence !== "start-lost") return new Error("lost add response");
+          return { queuedSubmission: { id: "our-native-item", clientUserMessageId: requestId } };
+        }
+        if (method === "thread/queue/start") return new Error("lost start response");
+        if (method === "thread/queue/delete") return { deleted: false };
+        if (added && method === "thread/queue/list") return { data: [], nextCursor: null };
+        if (added && method === "thread/read")
+          return {
+            thread: {
+              id: nativeId,
+              cwd: f.workspace,
+              status: { type: "idle" },
+              turns: (evidence === "conflicting" ? ["first", "second"] : ["first"]).map((id) => ({
+                id,
+                itemsView: "full",
+                status: evidence === "auto-start" ? "inProgress" : "completed",
+                items: [
+                  {
+                    id: randomUUID(),
+                    type: "userMessage",
+                    clientId: evidence === "absent" ? randomUUID() : requestId,
+                    content: [{ type: "text", text: "First hosted input" }],
+                  },
+                ],
+              })),
+            },
+          };
+      });
+      const from = f.requests.length;
+      const accepted = evidence !== "absent" && evidence !== "conflicting";
+      expect(
+        await provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+        }),
+      ).toMatchObject({ accepted, controlOutcome: accepted ? "accepted" : "unknown" });
+      expect(
+        await f.web.managedQueueList({ operation: "queue-list", sessionId: row!.sessionId }),
+      ).toMatchObject({
+        paused: !accepted,
+        data: [
+          ...(!accepted ? [{ id: itemId, requestId, status: "unknown" }] : []),
+          { text: "Next hosted input", status: "pending" },
+        ],
+      });
+      expect(
+        f.requests
+          .slice(from)
+          .filter(({ method }) => ["thread/queue/add", "thread/queue/start"].includes(method))
+          .map(({ method }) => method),
+      ).toEqual(["thread/queue/add", ...(evidence === "start-lost" ? ["thread/queue/start"] : [])]);
+      expect(await f.live()).toMatchObject(
+        evidence === "auto-start"
+          ? { status: "running", turnId: "first" }
+          : { status: "idle", turnId: null },
+      );
+    },
+  );
 
   it("keeps a lost native add fenced until a new writer can read the same thread", async () => {
     const f = fixture();

@@ -2,6 +2,8 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
 import type { ModelAvailability } from "@agentkib/runtime-protocol";
+import { precheckedCodexDefaults, type CollaborationModeOption } from "./codex-model-settings";
+import { managedPolicyCatalog } from "./managed-policy";
 
 export type ManagedModelOption = {
   id: string;
@@ -13,6 +15,13 @@ export type ManagedModelOption = {
   serviceTiers: string[];
   serviceTierOptions?: { id: string; name?: string; description?: string }[];
   availability?: ModelAvailability;
+};
+
+export type CodexSettingsCatalog = {
+  models: ManagedModelOption[];
+  complete: boolean;
+  ambiguous?: string[];
+  collaborationModes: CollaborationModeOption[];
 };
 
 export function projectWorkerModelCatalog(models?: ManagedModelOption[]) {
@@ -64,4 +73,27 @@ export function projectManagedModels(value: unknown): ManagedModelOption[] {
       };
     })
     .filter((model) => model.id.length > 0);
+}
+
+export function projectCodexProviderOptions(models: ManagedModelOption[], nativePlan: boolean) {
+  const serviceTiers = new Map(
+    models.flatMap((model) =>
+      (model.serviceTierOptions ?? []).map((tier) => [tier.id, tier] as const),
+    ),
+  );
+  return {
+    available: true,
+    executionMode: "codex-managed",
+    models: models.map(({ serviceTiers: serviceTierIds, serviceTierOptions, ...model }) => ({
+      ...model,
+      serviceTierIds,
+      serviceTiers: serviceTierOptions,
+    })),
+    serviceTiers: [...serviceTiers.values()],
+    defaults: precheckedCodexDefaults(models),
+    policies: managedPolicyCatalog(),
+    nativePlan,
+    // The goal methods are required by the minimum supported Codex writer protocol.
+    nativeGoals: true,
+  };
 }

@@ -697,6 +697,11 @@ async function fixture({
     },
     notifyAccountUpdate: () =>
       owner!.emit("notification", { method: "account/updated", params: { reason: "unknown" } }),
+    notifyNativeTurn: (turn: string, thread: string) =>
+      owner!.emit("notification", {
+        method: "turn/started",
+        params: { threadId: thread, turn: { id: turn, status: "inProgress", items: [] } },
+      }),
     notifyNativeModel: (target: string, thread: string) =>
       owner!.emit("notification", {
         method: "thread/settings/updated",
@@ -1607,6 +1612,28 @@ describe("Codex quit continuation through the backend runtime", () => {
     expect(nativeWrites(f.requests.slice(before))).toEqual([]);
   });
 
+  it.each(["same-thread", "other-thread"] as const)(
+    "only interrupts upgrade work with an attributable native turn (%s)",
+    async (source) => {
+      const f = await fixture({ account: "account-a", routing: "routing-a" });
+      const turn = randomUUID();
+      f.notifyNativeTurn(turn, source === "same-thread" ? threadId : randomUUID());
+      const live = await f.before.session({
+        operation: "live",
+        sessionId: f.sessionId,
+        experimentalEnabled: true,
+      });
+      expect(live).toMatchObject({ turnId: source === "same-thread" ? turn : f.firstTurn });
+      const before = f.requests.length;
+      await f.before.update();
+      expect(f.requests.slice(before).filter(({ method }) => method === "turn/interrupt")).toEqual(
+        source === "same-thread"
+          ? []
+          : [{ method: "turn/interrupt", params: { threadId, turnId: f.firstTurn } }],
+      );
+    },
+  );
+
   it.each(["stable", "other-thread", "target-round-trip"] as const)(
     "preserves the original upgrade work without minting a witness from a changed native target (%s)",
     async (change) => {
@@ -2340,7 +2367,8 @@ describe("Codex quit continuation through the backend runtime", () => {
           .filter(({ method }) => method === "thread/queue/add")
           .map(({ params }) => params.clientUserMessageId),
       ).toEqual(entries.map(({ requestId }) => requestId));
-      expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toHaveLength(2);
+      // The native runtime already started each exact submission before the add reply.
+      expect(f.requests.filter(({ method }) => method === "thread/queue/start")).toEqual([]);
     },
   );
 

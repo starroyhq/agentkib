@@ -388,6 +388,7 @@ export class CodexHostQueue {
     observeNativeSettings,
     beforeTurnStart,
     confirmTurn,
+    discardTurn,
     onModelRejection,
     onTurn,
     idle,
@@ -409,12 +410,14 @@ export class CodexHostQueue {
     nativeSettings: ReturnType<CodexNativeModelSettings["current"]>;
     observeNativeSettings: CodexNativeModelSettings["current"];
     beforeTurnStart?: () => void;
-    confirmTurn: (turnId: string) => boolean;
+    confirmTurn: (turnId: string, running: boolean) => boolean;
+    discardTurn: () => void;
     onModelRejection?: () => void;
     onTurn: (turn: { id: string; status: unknown }) => void;
     idle: () => boolean;
   }) {
     let dispatched = false;
+    let turnDispatched = false;
     const checkNativeSettings = () => nativeSettings.recheck();
     const begin = () => {
       attempt.beforeWrite();
@@ -423,14 +426,16 @@ export class CodexHostQueue {
       dispatched = true;
     };
     const started = (id: string, turn: Record<string, unknown>) => {
-      if (!confirmTurn(id))
+      // When add lost its reply, only an exact history proof can reach accepted without
+      // a native start frame. It settles delivery without granting an execution binding.
+      if (turnDispatched && !confirmTurn(id, turn.status === "inProgress"))
         return {
           accepted: false,
           controlOutcome: "unknown",
           reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
         };
       attempt.started(id);
-      onTurn({ id, status: turn.status });
+      if (turnDispatched) onTurn({ id, status: turn.status });
       if (state.lastTurnId === id || codexTurnMeta(turn)) state.settleTurnDispatch(requestId);
       return { accepted: true, controlOutcome: "accepted" };
     };
@@ -443,7 +448,10 @@ export class CodexHostQueue {
           args[1],
           () => {
             beforeWrite?.();
-            if (method === "turn/start" || method === "thread/queue/start") beforeTurnStart?.();
+            if (method === "turn/start" || method === "thread/queue/start") {
+              beforeTurnStart?.();
+              turnDispatched = true;
+            }
             written = true;
           },
           args[3],
@@ -473,6 +481,7 @@ export class CodexHostQueue {
           },
         );
       } catch (error) {
+        if (turnDispatched) discardTurn();
         if (
           dispatched &&
           !isCodexAccountModelRejection(error) &&
@@ -482,8 +491,10 @@ export class CodexHostQueue {
           state.settleTurnDispatch(requestId);
         throw error;
       }
-      if (!isObject(response) || !isObject(response.turn) || typeof response.turn.id !== "string")
+      if (!isObject(response) || !isObject(response.turn) || typeof response.turn.id !== "string") {
+        discardTurn();
         throw new Error("control-outcome-unconfirmed");
+      }
       return started(response.turn.id, response.turn);
     }
     await ensureCodexHostQueueSettings(
@@ -539,6 +550,7 @@ export class CodexHostQueue {
       },
     });
     if (result.outcome === "accepted") return started(result.turnId, result.turn);
+    if (turnDispatched) discardTurn();
     if (result.outcome === "not-dispatched") {
       if (dispatched) state.settleTurnDispatch(requestId);
       attempt.refused();

@@ -844,6 +844,8 @@ export class CodexAccountModelCatalog {
     const choice = this.#choices.get(id);
     let acceptedChoice = choice;
     const binding = this.#bindings.get(id);
+    const execution = this.#executions.get(id);
+    const priorExecution = model === execution?.target.model ? execution : undefined;
     const config = configurationStamp(home, cwd);
     const revision = this.#settingsRevisions.get(id);
     const origin =
@@ -911,6 +913,7 @@ export class CodexAccountModelCatalog {
     let confirmedExecution: CodexModelExecutionProof | undefined;
     let acceptedBinding: CodexModelExecutionProof | undefined;
     return {
+      model,
       models: catalog.models,
       consume: (step: string) => {
         validate();
@@ -940,6 +943,37 @@ export class CodexAccountModelCatalog {
         if (current === (acceptedBinding ?? binding)) this.#bindings.delete(id);
         if (acceptedBinding && this.#acceptedTurns.get(id)?.proof === acceptedBinding)
           this.#acceptedTurns.delete(id);
+      },
+      invalidateRefusalSource: () => {
+        const changedBinding = this.#bindings.get(id);
+        let invalidated = false;
+        if (changedBinding && changedBinding === (acceptedBinding ?? binding)) {
+          this.#bindings.delete(id);
+          invalidated = true;
+        }
+        if (acceptedBinding && this.#acceptedTurns.get(id)?.proof === acceptedBinding)
+          this.#acceptedTurns.delete(id);
+        if (acceptedBinding && this.#quitBindings.get(id)?.proof === acceptedBinding)
+          this.#quitBindings.delete(id);
+        const existingChoice = this.#choices.get(id);
+        if (
+          source.kind === "next-turn" &&
+          existingChoice &&
+          existingChoice === acceptedChoice &&
+          this.#settingsRevisions.get(id) === revision
+        ) {
+          this.#choices.delete(id);
+          invalidated = true;
+        }
+        const existingExecution = this.#executions.get(id);
+        if (
+          existingExecution &&
+          (existingExecution === confirmedExecution || existingExecution === priorExecution)
+        ) {
+          this.#executions.delete(id);
+          invalidated = true;
+        }
+        return invalidated;
       },
       prepareBinding: (bound: ModelTarget, staged: boolean, pendingMode?: string | null) => {
         validate();

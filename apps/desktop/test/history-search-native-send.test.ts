@@ -52,12 +52,63 @@ const frame = (value) => process.stdout.write(JSON.stringify(value) + '\n');
 const thread = () => ({ id, cwd, turns: [], status: { type: 'idle' } });
 const originalTurn = { id: '01900000-0000-7000-8000-000000000001', status: 'inProgress', items: [] };
 const otherTurn = { ...originalTurn, id: '01900000-0000-7000-8000-000000000002' };
+const thirdTurn = { ...originalTurn, id: '01900000-0000-7000-8000-000000000003' };
+const fourthTurn = { ...originalTurn, id: '01900000-0000-7000-8000-000000000004' };
+const queued = [];
+const withQueuedInput = (turn, index) => ({
+  ...turn, items: [{ type: 'userMessage', id: 'queue-item-' + index, clientId: queued[index],
+    content: [{ type: 'text', text: 'Queued ' + index }] }],
+});
+const advanceQueue = (phase) => {
+  const second = withQueuedInput(otherTurn, 0);
+  const third = withQueuedInput(thirdTurn, 1);
+  const fourth = { ...fourthTurn };
+  const complete = (turn) => notifyTurn('turn/completed', { ...turn, status: 'completed' });
+  if (phase === 'settle-third') { complete(third); return; }
+  if (phase === 'advance-after-later-end') { notifyTurn('turn/started', fourth); return; }
+  complete(originalTurn);
+  notifyTurn('turn/started', second);
+  if (phase === 'other-thread') {
+    frame({ method: 'turn/started', params: { threadId: 'different-thread', turn: third } });
+    return;
+  }
+  if (phase === 'single') return;
+  if (phase === 'in-order') complete(second);
+  notifyTurn('turn/started', third);
+};
 const notifyTurn = (method, turn) => frame({ method, params: { threadId: id, turn } });
 const notifySettings = (model, threadId = id, nested = model) => frame({
   method: 'thread/settings/updated',
   params: { threadId, threadSettings: { model, effort: null, serviceTier: null,
     collaborationMode: { mode: 'default', settings: { model: nested, reasoning_effort: null } } } },
 });
+function observeRefusal(variant) {
+  const terminal = () => {
+    const busy = variant === 'busy';
+    const turn = variant === 'wrong-turn' ? otherTurn : originalTurn;
+    notifyTurn('turn/completed', { ...turn, status: 'failed', error: {
+      message: busy ? 'server_busy' : 'Model is unavailable',
+      codexErrorInfo: busy ? 'serverOverloaded' : 'modelNotFound',
+      additionalDetails: busy ? null : 'model_not_in_accessible_catalog',
+    } });
+  };
+  const settings = (effort = null, serviceTier = null, mode = 'default') => frame({
+    method: 'thread/settings/updated', params: {
+      threadId: variant === 'other-thread' ? 'different-thread' : id,
+      threadSettings: { model: 'offline-model', effort, serviceTier,
+        collaborationMode: { mode, settings: { model: 'offline-model', reasoning_effort: effort } },
+      },
+    },
+  });
+  if (variant === 'terminal-first') terminal();
+  if (variant === 'model' || variant === 'model-next-choice') notifySettings('other-model');
+  else if (variant === 'model-conflict') notifySettings('offline-model', id, 'other-model');
+  else if (variant === 'tier') settings(null, 'priority');
+  else if (variant === 'mode') settings(null, null, 'plan');
+  else if (!['stable', 'next-choice'].includes(variant)) settings('high');
+  settings();
+  if (variant !== 'terminal-first') terminal();
+}
 const input = readline.createInterface({ input: process.stdin });
 input.on('close', () => {
   if (process.env.FIXTURE_DELAY_EXIT === '1') setTimeout(() => {
@@ -72,13 +123,34 @@ input.on('line', (line) => {
   let result;
   switch (request.method) {
     case 'initialize': result = {}; break;
-    case 'account/read':
+    case 'account/read': {
+      const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
+      if (mode.startsWith('complete-target-')) {
+        const variant = mode.slice('complete-target-'.length);
+        if (variant === 'unchanged') notifySettings('offline-model');
+        else if (variant === 'other-thread') notifySettings('other-model', 'different-thread');
+        else if (variant === 'nested-conflict') notifySettings('offline-model', id, 'other-model');
+        else notifySettings('other-model');
+        if (variant === 'returned') notifySettings('offline-model');
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'narrowed');
+        notifyTurn('turn/completed', { ...originalTurn, status: variant === 'failed' ? 'failed' : 'completed' });
+      }
+      if (mode.startsWith('refusal-')) {
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
+        observeRefusal(mode.slice('refusal-'.length));
+      }
       if (fs.readFileSync(process.env.FIXTURE_MODE, 'utf8') === 'report-late-turn') {
         fs.writeFileSync(process.env.FIXTURE_MODE, 'respond');
         notifyTurn('turn/started', originalTurn);
       }
+      const fifo = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
+      if (fifo.startsWith('advance-fifo-')) {
+        fs.writeFileSync(process.env.FIXTURE_MODE, 'respond');
+        advanceQueue(fifo.slice('advance-fifo-'.length));
+      }
       result = { account: { type: 'apiKey' }, requiresOpenaiAuth: true };
       break;
+    }
     case 'model/list': {
       const mode = fs.readFileSync(process.env.FIXTURE_MODE, 'utf8');
       const models = mode === 'narrowed' ? ['other-model'] : mode === 'offer-other' ? ['offline-model', 'other-model'] : ['offline-model'];
@@ -107,17 +179,9 @@ input.on('line', (line) => {
         }
         return;
       }
-      if (mode.startsWith('target-')) {
+      if (mode === 'target-wait') {
         notifyTurn('turn/started', originalTurn);
         frame({ id: request.id, result: { turn: originalTurn } });
-        if (mode === 'target-wait') return;
-        if (mode === 'target-unchanged') notifySettings('offline-model');
-        else if (mode === 'target-other-thread') notifySettings('other-model', 'different-thread');
-        else if (mode === 'target-nested-conflict') notifySettings('offline-model', id, 'other-model');
-        else notifySettings('other-model');
-        if (mode === 'target-returned') notifySettings('offline-model');
-        fs.writeFileSync(process.env.FIXTURE_MODE, 'narrowed');
-        notifyTurn('turn/completed', { ...originalTurn, status: mode === 'target-failed' ? 'failed' : 'completed' });
         return;
       }
       if (mode === 'terminal-restrict' || mode === 'terminal-busy') {
@@ -141,7 +205,9 @@ input.on('line', (line) => {
           data: { error: { subreason: mode === 'queue-denied' ? 'model_not_in_accessible_catalog' : 'server_busy' } } } });
         return;
       }
-      result = { queuedSubmission: { id: 'offline-queued', clientUserMessageId: p.clientUserMessageId, input: p.input } };
+      queued.push(p.clientUserMessageId);
+      result = { queuedSubmission: { id: 'offline-queued-' + queued.length,
+        clientUserMessageId: p.clientUserMessageId, input: p.input } };
       break;
     }
     case 'thread/queue/list': result = { data: [], nextCursor: null }; break;
@@ -442,6 +508,65 @@ async function fixture(agent: "codex" | "claude-code" = "codex", delayExit = fal
 }
 
 describe("history references through the real Backend and native protocol", () => {
+  it.each(["single", "in-order", "other-thread", "overlap", "end-later-first"] as const)(
+    "authorizes live FIFO input only with a unique current native turn (%s)",
+    async (phase) => {
+      const f = await fixture();
+      await f.setNativeCase("target-wait");
+      const first = await f.input("Open the managed turn");
+      expect(await f.local("/send", first)).toMatchObject({ status: 200 });
+      const queue = [];
+      for (const text of ["First queued message", "Second queued message"]) {
+        const entry = { ...(await f.input(text)), turnId: (await f.live()).turnId };
+        expect(await f.local("/codex/queue-add", entry)).toMatchObject({ status: 200 });
+        queue.push(entry.requestId);
+      }
+      const advance = async (event: string) => {
+        await f.setNativeCase(`advance-fifo-${event}`);
+        expect(await f.local(`/managed/settings?sessionId=${first.sessionId}`)).toMatchObject({
+          status: 200,
+        });
+      };
+      await advance(phase);
+      if (phase === "end-later-first") {
+        await advance("settle-third");
+        expect(await f.live()).toMatchObject({ status: "idle" });
+        await advance("advance-after-later-end");
+      }
+      const expectedTurn =
+        phase === "single" || phase === "other-thread"
+          ? "2"
+          : phase === "end-later-first"
+            ? "4"
+            : "3";
+      const turnId = `01900000-0000-7000-8000-00000000000${expectedTurn}`;
+      expect(await f.live()).toMatchObject({ status: "running", turnId });
+      const steer = { ...(await f.input("Follow the currently reported turn")), turnId };
+      const allowed = phase !== "overlap" && phase !== "end-later-first";
+      expect(await f.local("/codex/steer", steer)).toMatchObject({ status: allowed ? 200 : 409 });
+      expect(await f.local("/codex/steer", steer)).toMatchObject({ status: allowed ? 200 : 409 });
+      const frames = await f.mutationFrames();
+      expect(frames.map(({ method }) => method)).toEqual([
+        "turn/start",
+        "thread/queue/add",
+        "thread/queue/add",
+        ...(allowed ? ["turn/steer"] : []),
+      ]);
+      expect(frames.slice(1, 3).map(({ params }) => params.clientUserMessageId)).toEqual(queue);
+      if (allowed)
+        expect(frames.at(-1)?.params).toMatchObject({
+          expectedTurnId: turnId,
+          clientUserMessageId: steer.requestId,
+        });
+      for (const requestId of [first.requestId, ...queue])
+        expect(await f.receipt(requestId)).toMatchObject({ body: { status: "accepted" } });
+      expect(await f.receipt(steer.requestId)).toMatchObject({
+        body: { status: allowed ? "accepted" : "not-dispatched" },
+      });
+    },
+    25_000,
+  );
+
   it.each(["same", "conflicting", "completed", "late"] as const)(
     "keeps native turn ownership separate from the original receipt (%s)",
     async (variant) => {
@@ -505,11 +630,15 @@ describe("history references through the real Backend and native protocol", () =
     "only continues an unlisted model after success on the same operative target (%s)",
     async (variant) => {
       const f = await fixture();
-      await f.setNativeCase(`target-${variant}`);
+      await f.setNativeCase("target-wait");
       const first = await f.input("Establish the original model target");
       expect(await f.local("/send", first)).toMatchObject({
         status: 200,
         body: { accepted: true },
+      });
+      await f.setNativeCase(`complete-target-${variant}`);
+      expect(await f.local(`/managed/settings?sessionId=${first.sessionId}`)).toMatchObject({
+        status: 200,
       });
       expect(await f.live()).toMatchObject({ status: "idle" });
       const next = await f.input("Check independent evidence for reusing the model");
@@ -525,6 +654,90 @@ describe("history references through the real Backend and native protocol", () =
       );
       expect(starts.every((row) => row.params.model === "offline-model")).toBe(true);
       expect(await f.receipt(first.requestId)).toMatchObject({ body: { status: "accepted" } });
+    },
+    25_000,
+  );
+
+  it.each([
+    "stable",
+    "effort",
+    "tier",
+    "mode",
+    "busy",
+    "other-thread",
+    "terminal-first",
+    "model",
+    "model-conflict",
+    "next-choice",
+    "model-next-choice",
+    "wrong-turn",
+  ] as const)(
+    "keeps a model-level refusal separate from execution continuity (%s)",
+    async (variant) => {
+      const f = await fixture();
+      await f.setNativeCase("target-wait");
+      const original = await f.input("A model request whose outcome is recorded separately");
+      expect(await f.local("/send", original)).toMatchObject({
+        status: 200,
+        body: { accepted: true },
+      });
+      expect(await f.live()).toMatchObject({ status: "running" });
+      const choosesNewModel = variant === "next-choice" || variant === "model-next-choice";
+      const ambiguous =
+        variant === "model" || variant === "model-conflict" || variant === "model-next-choice";
+      if (choosesNewModel) {
+        await f.setNativeCase("offer-other");
+        const { historyReferences: _references, text: _text, ...settings } = await f.input();
+        expect(
+          await f.local("/codex/settings", { ...settings, model: "other-model" }),
+        ).toMatchObject({
+          status: 200,
+          body: { accepted: true },
+        });
+      }
+      await f.setNativeCase(`refusal-${variant}`);
+      await f.local(`/managed/settings?sessionId=${original.sessionId}`);
+      const wrongTurn = variant === "wrong-turn";
+      expect(await f.live()).toMatchObject({ status: wrongTurn ? "running" : "idle" });
+      expect(await f.receipt(original.requestId)).toMatchObject({ body: { status: "accepted" } });
+      const restricted = !ambiguous && variant !== "busy" && !wrongTurn;
+      expect(await f.local("/managed/options")).toMatchObject({
+        status: 200,
+        body: {
+          models: [
+            {
+              id: "offline-model",
+              availability: restricted
+                ? { available: false, reason: "account-restricted" }
+                : { available: true, verification: "on-use" },
+            },
+            { id: "other-model", availability: { available: true, verification: "on-use" } },
+          ],
+        },
+      });
+      const next = await f.input("Send the next draft using the selected model");
+      const canSend = variant === "busy" || choosesNewModel;
+      if (!wrongTurn) {
+        expect(await f.local("/send", next)).toMatchObject(
+          canSend
+            ? { status: 200, body: { accepted: true } }
+            : {
+                status: 409,
+                body: {
+                  error: restricted ? "account-restricted" : "model-unverified",
+                  controlOutcome: "not-dispatched",
+                },
+              },
+        );
+        expect(await f.receipt(next.requestId)).toMatchObject({
+          body: { status: canSend ? "accepted" : "not-dispatched" },
+        });
+      }
+      const starts = (await f.mutationFrames()).filter(({ method }) => method === "turn/start");
+      expect(starts.map(({ params }) => [params.model, params.clientUserMessageId])).toEqual([
+        ["offline-model", original.requestId],
+        ...(canSend ? [[choosesNewModel ? "other-model" : "offline-model", next.requestId]] : []),
+      ]);
     },
     25_000,
   );

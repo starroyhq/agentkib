@@ -1,6 +1,10 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { setTimeout as delay } from "node:timers/promises";
 import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
 import type { CodexAppServerSession } from "./codex-app-server";
+import type { CodexModelTurns } from "./codex-model-turn-observation";
+import type { CodexRunnerCredentials } from "./codex-runner-credentials";
+import { captureCodexSendAccountGeneration } from "./codex-send-auth";
 import type { EndedTurn } from "./codex-external-turns";
 import {
   MINIMUM_CODEX_WRITER_VERSION,
@@ -60,6 +64,21 @@ export async function restartCodexWorker(
           reason: error instanceof Error ? error.message : "control-preflight-rejected",
         };
   }
+}
+
+export function captureCodexWorkerRestart(
+  runner: {
+    modelTurns: CodexModelTurns;
+    session: CodexAppServerSession;
+    credentials: CodexRunnerCredentials;
+  },
+  turnId: string | null | undefined,
+): () => boolean {
+  const sameTurn = runner.modelTurns.captureTurnOwnership(turnId);
+  const sameAccount = captureCodexSendAccountGeneration(runner.session);
+  const current = () => sameTurn() && sameAccount() && !runner.credentials.changed();
+  if (!current()) throw new Error(REMOTE_ERROR_CODES.modelUnverified);
+  return current;
 }
 
 export async function runExclusiveCodexWorkerRestart(

@@ -62,6 +62,65 @@ function dispatchFixture(dataDir: string, worker = lane) {
   return { lead: registry.get(leadId)!, ledger: new WorkerDispatchLedger(registry) };
 }
 
+it.each(["codex", "devin", "deepseek-harness"] as const)(
+  "keeps the %s provider generation independent from the host boot in strict admission",
+  (agent) => {
+    const dataDir = mkdtempSync(join(tmpdir(), `ak-dispatch-${agent}-generation-`));
+    const providerLane = { ...lane, agent };
+    const registry = new LeadRegistry(dataDir, "registry-boot");
+    registry.registerWorkers(
+      leadId,
+      () => [providerLane],
+      null,
+      () => ({
+        sessionId: leadId,
+        deviceId: "desktop",
+        createdAt: lane.createdAt,
+        paused: false,
+        reason: null,
+        scope: { workspaceIds: [lane.workspaceId], policies: [], maxLanes: 1, maxAutoTurns: 1 },
+      }),
+    );
+    const lead = registry.get(leadId)!;
+    const ledger = new WorkerDispatchLedger(registry, undefined, true);
+    try {
+      const request = {
+        requestId: randomUUID(),
+        operation: "send" as const,
+        text: `${agent} generation`,
+        sessionId: providerLane.sessionId,
+        deviceId: lead.deviceId,
+        laneId: providerLane.id,
+        workspaceId: providerLane.workspaceId,
+        runtimeBootId: `${agent}-connection-generation`,
+      };
+      const remember = ledger.registerTask(
+        lead,
+        providerLane,
+        request,
+        undefined,
+        request.text.length,
+        undefined,
+      );
+      expect(remember).toBeDefined();
+      remember!();
+      const database = openManagedLedger(dataDir, false)!;
+      try {
+        expect(
+          database
+            .prepare("SELECT request_id FROM worker_dispatches WHERE request_id=?")
+            .get(request.requestId),
+        ).toEqual({ request_id: request.requestId });
+      } finally {
+        database.close();
+      }
+    } finally {
+      ledger.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  },
+);
+
 const requestId = "b03ed6f8-9328-464e-98d6-dd39a32b77ba";
 const forwardedId = "c08064e7-66e8-4303-bb7f-4d23910f821e";
 function result(

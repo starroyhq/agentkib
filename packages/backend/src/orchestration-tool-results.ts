@@ -25,6 +25,7 @@ import type { LaneHost } from "./orchestration-service";
 import { workerToolReadOnly } from "./orchestration-tools";
 import { isObject } from "./orchestration-worker-state";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
+import { WorkerDispatchAdmissionRefusal } from "./orchestration/worker-send-admission";
 import {
   matchesWorkerControlReceipt,
   observeWorkerControlReceipt,
@@ -283,7 +284,13 @@ export function workerControlResult(
   let reasonDetail = workerToolReason(ack.reasonDetail);
   if (ack.controlOutcome === REMOTE_CONTROL_OUTCOMES.unknown || ack.outcome === "unknown") {
     phase = REMOTE_CONTROL_OUTCOMES.unknown;
-  } else if (ack.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched) {
+  } else if (
+    ack.controlOutcome === REMOTE_CONTROL_OUTCOMES.notDispatched ||
+    // Only ordinary sends have a fresh host-generated number at this boundary.
+    (reply instanceof WorkerDispatchAdmissionRefusal &&
+      request.source === "worker-send" &&
+      controlRequestFingerprint(request.requestId) !== undefined)
+  ) {
     phase = REMOTE_CONTROL_OUTCOMES.notDispatched;
   } else if (ack.accepted === true) {
     phase = "accepted";

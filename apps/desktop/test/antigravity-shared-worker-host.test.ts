@@ -1074,11 +1074,12 @@ async function admissionFleet(f: ReturnType<typeof fixture>, counts: number[]) {
   });
   const orchestration = new OrchestrationService(
     f.data,
-    provider.host.runtimeBootId,
+    "fixture-orchestration-boot",
     {
       session,
       projectAgentPlatform: "darwin",
       antigravityAcpEnabled: true,
+      acpWorkerRuntimeBootId: () => f.web.runtimeBootId,
       workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
       managed: async () => true,
       events: async () => [],
@@ -4315,6 +4316,302 @@ it.each(["session-busy", "stale-or-disabled-control"] as const)(
   },
 );
 
+it("binds the AGY Worker send to the provider generation through managedControl", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  const assignment = fleet.orchestration.registry.leadOfLane(sessionId);
+  const { runtimeBootId } = await f.live(sessionId);
+  expect(runtimeBootId).not.toBe(fleet.orchestration.registry.bootId);
+  expect(assignment?.lane).toMatchObject({
+    sessionId,
+    workspaceId,
+  });
+  const writesBeforeSend = f.writes.length;
+  const managedControl = vi.spyOn(f.web, "managedControl");
+  const dispatch = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Provider generation production chain",
+  });
+  const receipt = JSON.parse(dispatch.text) as {
+    accepted?: boolean;
+    requestId?: string;
+    controlOutcome?: string;
+  };
+  expect(receipt).toMatchObject({ accepted: true, requestId: expect.any(String) });
+  const requestId = receipt.requestId!;
+  expect(managedControl).toHaveBeenCalledTimes(1);
+  const promptFrames = f.writes
+    .slice(writesBeforeSend)
+    .filter(({ method }) => method === "session/prompt");
+  expect(promptFrames).toHaveLength(1);
+  const expectNonEmpty = (value: unknown, label: string): asserts value is string => {
+    expect(typeof value, `${label} type`).toBe("string");
+    expect((value as string).length, `${label} non-empty`).toBeGreaterThan(0);
+  };
+
+  const database = openManagedLedger(f.data, false)!;
+  try {
+    const dispatchRow = database
+      .prepare(
+        `SELECT request_id,lead_id,lane_id,worker_id,workspace_id,device_id,operation,status
+         FROM worker_dispatches WHERE request_id=?`,
+      )
+      .get(requestId) as
+      | {
+          request_id: string;
+          lead_id: string;
+          lane_id: string;
+          worker_id: string;
+          workspace_id: string;
+          device_id: string;
+          operation: string;
+          status: string;
+        }
+      | undefined;
+    expect(dispatchRow).toMatchObject({
+      request_id: requestId,
+      lead_id: lead,
+      lane_id: assignment!.lane.id,
+      worker_id: sessionId,
+      workspace_id: workspaceId,
+      device_id: deviceId,
+      operation: "send",
+      status: expect.any(String),
+    });
+    for (const field of [
+      "request_id",
+      "lead_id",
+      "lane_id",
+      "worker_id",
+      "workspace_id",
+      "device_id",
+    ] as const)
+      expectNonEmpty(dispatchRow?.[field], `dispatch ${field}`);
+
+    const command = database
+      .prepare(
+        `SELECT request_id,session_id,device_id,fingerprint,phase,evidence
+         FROM managed_commands WHERE request_id=?`,
+      )
+      .get(requestId) as
+      | {
+          request_id: string;
+          session_id: string;
+          device_id: string;
+          fingerprint: string;
+          phase: string;
+          evidence: string;
+        }
+      | undefined;
+    expect(command).toMatchObject({
+      request_id: requestId,
+      session_id: sessionId,
+      device_id: deviceId,
+      fingerprint: expect.any(String),
+      phase: expect.any(String),
+      evidence: expect.any(String),
+    });
+    const evidence = JSON.parse(command!.evidence) as Record<string, unknown>;
+    for (const [field, value] of Object.entries({
+      requestId,
+      sessionId,
+      deviceId,
+      workspaceId,
+      runtimeBootId,
+      operation: "send",
+    })) {
+      expectNonEmpty(value, field);
+      expectNonEmpty(evidence[field], `evidence ${field}`);
+      expect(evidence[field], `evidence ${field}`).toEqual(value);
+    }
+    expectNonEmpty(command!.fingerprint, "command fingerprint");
+  } finally {
+    database.close();
+  }
+
+  const storedReceipt = f.receipt(requestId) as Record<string, unknown> | null;
+  expect(storedReceipt).toMatchObject({ found: true, requestId, sessionId });
+  expect(storedReceipt?.requestId).toBe(requestId);
+  expect(receipt.controlOutcome).toBe("accepted");
+});
+
+it("refuses a persisted Worker provider mismatch before registration or a native frame", async () => {
+  const f = fixture();
+  const fleet = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = fleet.groups[0]!;
+  fleet.orchestration.registry.update(lead, (record) => {
+    record.lanes[0]!.agent = "devin";
+  });
+  expect(fleet.orchestration.registry.leadOfLane(sessionId)?.lane.agent).toBe("devin");
+  const writes = [...f.writes];
+  const register = vi.spyOn(WorkerDispatchLedger.prototype, "registerTask");
+
+  const reply = await fleet.orchestration.call(lead, "worker_send", {
+    worker: "worker-1",
+    text: "Do not route with a mismatched provider",
+  });
+
+  expect.soft(JSON.parse(reply.text)).toMatchObject({
+    accepted: false,
+    reason: "worker-assignment-changed",
+    controlOutcome: "not-dispatched",
+  });
+  expect.soft(register).not.toHaveBeenCalled();
+  expect(f.writes).toEqual(writes);
+});
+
+it.each([
+  { scenario: "unchanged request" },
+  {
+    scenario: "stale runtimeBootId",
+    patch: { runtimeBootId: "stale-runtime-boot" },
+    reason: "stale-or-disabled-control",
+  },
+  {
+    scenario: "missing sessionId",
+    omitSessionId: true,
+    reason: "worker-assignment-changed",
+  },
+  {
+    scenario: "mismatched laneId",
+    patch: { laneId: "wrong-lane" },
+    reason: "worker-assignment-changed",
+  },
+  {
+    scenario: "mismatched workspaceId",
+    patch: { workspaceId: "wrong-workspace" },
+    reason: "worker-assignment-changed",
+  },
+  {
+    scenario: "different host generation",
+    hostRuntime: "different-host-generation",
+    reason: "stale-or-disabled-control",
+  },
+  {
+    scenario: "missing host generation",
+    hostRuntime: undefined,
+    reason: "stale-or-disabled-control",
+  },
+])("classifies $scenario at the real worker_send admission boundary", async (input) => {
+  const f = fixture();
+  const { orchestration, provider, groups } = await admissionFleet(f, [1]);
+  const {
+    lead,
+    workers: [sessionId],
+  } = groups[0]!;
+  const { lane } = orchestration.registry.leadOfLane(sessionId)!;
+  const { runtimeBootId } = await f.live(sessionId);
+  expect(orchestration.lanes.acpWorkerRuntimeBootId?.()).toBe(runtimeBootId);
+  const hostRuntime = "hostRuntime" in input ? vi.fn(() => input.hostRuntime) : undefined;
+  if (hostRuntime) orchestration.lanes.acpWorkerRuntimeBootId = hostRuntime;
+
+  const original = WorkerDispatchLedger.prototype.registerTask;
+  const registration = vi
+    .spyOn(WorkerDispatchLedger.prototype, "registerTask")
+    .mockImplementation(function (this: WorkerDispatchLedger, ...args) {
+      const [lead, worker, request, ...rest] = args;
+      const amended = { ...request, ...input.patch };
+      if (input.omitSessionId) delete amended.sessionId;
+      return original.call(this, lead, worker, amended, ...rest);
+    });
+  const remember = vi.spyOn(orchestration.registry, "rememberWorkerTask");
+  const control = vi.spyOn(f.web, "managedControl");
+  const baselineFrames = f.writes.length;
+  const baselineLaunches = f.launches();
+  const ledgerCounts = () => {
+    const db = openManagedLedger(f.data, false)!;
+    try {
+      return ["orchestration_worker_tasks", "worker_dispatches", "managed_commands"].map((table) =>
+        db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)
+          ? db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()?.count
+          : 0,
+      );
+    } finally {
+      db.close();
+    }
+  };
+  const before = ledgerCounts();
+
+  const reply = JSON.parse(
+    (
+      await orchestration.call(lead, "worker_send", {
+        worker: "worker-1",
+        text: "Admission identity",
+      })
+    ).text,
+  );
+  expect(reply.requestId).toEqual(expect.stringMatching(/.+/));
+  expect(registration).toHaveBeenCalledOnce();
+  const receiptRequest = registration.mock.calls[0]![2];
+  expect(receiptRequest).toMatchObject({
+    requestId: reply.requestId,
+    sessionId,
+    deviceId,
+    laneId: lane.id,
+    workspaceId,
+    runtimeBootId,
+  });
+  if (hostRuntime) expect(hostRuntime).toHaveBeenCalledOnce();
+  const readReceipt = async () =>
+    JSON.parse(
+      (
+        await orchestration.call(lead, "worker_read", {
+          worker: "worker-1",
+          requestId: reply.requestId,
+        })
+      ).text,
+    ).receipt;
+  const dispatchFrames = f.writes.slice(baselineFrames);
+
+  if (!input.reason) {
+    expect(reply).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+    expect(remember).toHaveBeenCalledOnce();
+    expect(control).toHaveBeenCalledOnce();
+    expect(dispatchFrames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+    expect(await readReceipt()).toMatchObject({
+      requestId: reply.requestId,
+      controlOutcome: "accepted",
+    });
+    return;
+  }
+
+  expect(remember).not.toHaveBeenCalled();
+  expect(control).not.toHaveBeenCalled();
+  expect(dispatchFrames).toEqual([]);
+  expect(f.launches()).toBe(baselineLaunches);
+
+  expect
+    .soft(reply)
+    .toMatchObject({ accepted: false, reason: input.reason, controlOutcome: "not-dispatched" });
+  expect.soft(reply).not.toHaveProperty("unknownSince");
+  expect.soft(orchestration.registry.get(lead)?.records).toContainEqual(
+    expect.objectContaining({
+      requestId: reply.requestId,
+      laneId: lane.id,
+      kind: "send",
+      outcome: "refused",
+    }),
+  );
+  expect
+    .soft(await readReceipt())
+    .toMatchObject({ requestId: reply.requestId, controlOutcome: "not-dispatched" });
+  orchestration.lanes.workerReads = {
+    antigravity: (...args) => provider.workerReadSnapshot(...args),
+  };
+  expect(await readReceipt()).toMatchObject({
+    requestId: reply.requestId,
+    controlOutcome: "not-dispatched",
+  });
+  expect(ledgerCounts()).toEqual(before);
+});
+
 it("fails closed when the real Worker dispatch request is removed", async () => {
   const f = fixture();
   const fleet = await admissionFleet(f, [1]);
@@ -5278,6 +5575,7 @@ it.each(["paused", "clear", "retired"] as const)(
         {
           projectAgentPlatform: "darwin",
           antigravityAcpEnabled: true,
+          acpWorkerRuntimeBootId: () => web.runtimeBootId,
           workerReads: { antigravity: (...args) => provider.workerReadSnapshot(...args) },
           session,
           workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
@@ -6230,6 +6528,7 @@ async function assignedWorker(
       session,
       projectAgentPlatform: "darwin",
       antigravityAcpEnabled: true,
+      acpWorkerRuntimeBootId: () => web.runtimeBootId,
       workspaces: () => [{ id: workspaceId, name: "Synthetic" }],
       managed: async () => true,
       events: async () => [],
@@ -8519,6 +8818,7 @@ it.each([
         {
           projectAgentPlatform: "darwin",
           antigravityAcpEnabled: true,
+          acpWorkerRuntimeBootId: () => web.runtimeBootId,
           workerReads: { antigravity: (...args) => provider.workerReadSnapshot(...args) },
           workerRecovery: { antigravity: (...args) => provider.recheckAssignedWorker(...args) },
           session: (id) =>

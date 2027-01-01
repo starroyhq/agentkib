@@ -2,12 +2,14 @@
 import "@testing-library/jest-dom/vitest";
 import { useLayoutEffect } from "react";
 import { act, cleanup, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   WebClient,
   type Access,
   type ConversationClientBridge,
+  type ConversationCatalog,
   type ConversationEventPage,
   type Live,
   type SessionStreamHandlers,
@@ -60,9 +62,29 @@ async function mountDesktopConversation(
   sessionIds: readonly string[] = ["first", "second"],
   accessOverrides: Partial<Access> = {},
   agent: "claude-code" | "antigravity" = "claude-code",
+  observeDirectory = false,
 ) {
   const streams = new Map<string, SessionStreamHandlers>();
   const closeStream = vi.fn<(id: string) => void>();
+  const catalog: ConversationCatalog = {
+    indexEnabled: true,
+    complete: true,
+    sessions: sessionIds.map((sessionId) => ({
+      id: sessionId,
+      agent,
+      workspace_id: "workspace",
+      availability: "readable",
+      archived: false,
+      sidechain: false,
+    })),
+  };
+  let receiveCatalog: ((value: ConversationCatalog) => void) | undefined;
+  const observeCatalog = (receive: NonNullable<typeof receiveCatalog>) => {
+    receiveCatalog = receive;
+    return () => {
+      receiveCatalog = undefined;
+    };
+  };
   const bridge: ConversationClientBridge = {
     async request<Result>(path: string) {
       const operation = path.split("?")[0];
@@ -79,17 +101,7 @@ async function mountDesktopConversation(
               ...accessOverrides,
             }
           : operation === "catalog"
-            ? {
-                indexEnabled: true,
-                sessions: sessionIds.map((sessionId) => ({
-                  id: sessionId,
-                  agent,
-                  workspace_id: "workspace",
-                  availability: "readable",
-                  archived: false,
-                  sidechain: false,
-                })),
-              }
+            ? catalog
             : operation === "events"
               ? page(`${id} history`)
               : operation === "live"
@@ -111,7 +123,11 @@ async function mountDesktopConversation(
   const currentRef: { current: SessionController | undefined } = { current: undefined };
 
   function Harness() {
-    const controller = useSessionController({ client, embedded: true });
+    const controller = useSessionController({
+      client,
+      embedded: true,
+      observeCatalog: observeDirectory ? observeCatalog : undefined,
+    });
     useLayoutEffect(() => {
       currentRef.current = controller;
     });
@@ -190,6 +206,15 @@ async function mountDesktopConversation(
     disconnect,
     openFirstOnline,
     bannerText,
+    publishExternalTurn: (externalTurn: ConversationCatalog["sessions"][number]["externalTurn"]) =>
+      act(() => {
+        receiveCatalog!({
+          ...catalog,
+          sessions: catalog.sessions.map((row) =>
+            row.id === "first" ? { ...row, externalTurn } : row,
+          ),
+        });
+      }),
   };
 }
 
@@ -222,29 +247,96 @@ it("renders the selected desktop session's ACP plan and replaces it on live upda
     "step",
   );
 
+  const user = userEvent.setup();
+  const summary = screen.getByText("1/3").closest("summary")!;
+  const panel = summary.parentElement!;
+  expect(panel).toHaveAttribute("open");
+  await user.click(summary);
+  expect(panel).not.toHaveAttribute("open");
+
   const completed = { id: "report", text: "Verification finished", status: "completed" } as const;
   host.emit(2, "state", {
     revision: 3,
     planProgress: { turnId, currentStepId: null, steps: [completed] },
   });
   expect(screen.queryByText("Run targeted tests")).toBeNull();
+  expect(screen.getByText("1/1").closest("details")).toBe(panel);
+  expect(panel).not.toHaveAttribute("open");
+  await user.click(screen.getByText("1/1"));
   expect(screen.getByText(completed.text)).toBeVisible();
   host.emit(3, "state", { revision: 4, status: "idle", turnId: null });
   expect(screen.getByText(completed.text)).toBeVisible();
+  await user.click(screen.getByText("1/1"));
+  expect(panel).not.toHaveAttribute("open");
 
   host.emit(4, "state", { revision: 5, status: "running", turnId: "next-turn" });
   expect(screen.queryByText(completed.text)).toBeNull();
   host.emit(5, "state", { revision: 6, planProgress: { ...plan, turnId: "next-turn" } });
   expect(screen.getByText("Run targeted tests")).toBeVisible();
-  host.emit(6, "state", { revision: 7, planProgress: null });
+  host.emit(6, "state", {
+    revision: 7,
+    planProgress: { ...plan, turnId: "next-turn", truncated: true },
+  });
+  expect(screen.getByText("部分计划内容未显示")).toBeVisible();
+  expect(screen.queryByText("1/3")).toBeNull();
+  host.emit(7, "state", {
+    revision: 8,
+    planProgress: { turnId: "next-turn", currentStepId: null, steps: [] },
+  });
+  expect(screen.queryByText("本轮计划")).toBeNull();
+  host.emit(8, "state", { revision: 9, planProgress: { ...plan, turnId: "next-turn" } });
+  expect(screen.getByText("Run targeted tests")).toBeVisible();
+  host.emit(9, "state", { revision: 10, planProgress: null });
   expect(screen.queryByText("Run targeted tests")).toBeNull();
 
-  host.emit(7, "state", { revision: 8, planProgress: { ...plan, turnId: "next-turn" } });
+  host.emit(10, "state", { revision: 11, planProgress: { ...plan, turnId: "next-turn" } });
   expect(screen.getByText("Run targeted tests")).toBeVisible();
   await act(async () => {
     await host.controller().choose("second");
   });
   expect(screen.queryByText("Run targeted tests")).toBeNull();
+});
+
+it("withdraws the previous Claude plan when an external turn takes over", async () => {
+  const host = await mountDesktopConversation(["first"], {}, "claude-code", true);
+  await host.openFirstOnline();
+  const managedPlan: NonNullable<Live["planProgress"]> = {
+    turnId: "managed-turn",
+    currentStepId: null,
+    steps: [{ id: "managed-step", text: "Earlier managed task", status: "completed" }],
+  };
+  host.emit(1, "state", {
+    revision: 2,
+    status: "running",
+    turnId: managedPlan.turnId,
+    planProgress: managedPlan,
+  });
+  expect(screen.getByText("Earlier managed task")).toBeVisible();
+  host.emit(2, "state", { revision: 3, status: "idle", turnId: null });
+  expect(screen.getByText("Earlier managed task")).toBeVisible();
+  host.emit(3, "state", {
+    revision: 4,
+    executionLocation: "external",
+    ownershipReason: "owner-opened-elsewhere",
+  });
+  host.publishExternalTurn({ status: "running", startedAt: "2027-01-01T00:00:00.000Z" });
+
+  expect(screen.getByRole("status")).toHaveAttribute("data-session-turn-status", "running");
+  expect(host.controller().live?.planProgress).toEqual(managedPlan);
+  expect(screen.queryByText("Earlier managed task")).toBeNull();
+
+  host.emit(4, "state", {
+    revision: 5,
+    status: "running",
+    turnId: "external-turn",
+    planProgress: {
+      turnId: "external-turn",
+      currentStepId: "external-step",
+      steps: [{ id: "external-step", text: "Verified new task", status: "in_progress" }],
+    },
+  });
+  expect(screen.getByText("Verified new task")).toBeVisible();
+  expect(screen.queryByText("Earlier managed task")).toBeNull();
 });
 
 describe("session online sustained-evidence degradation (desktop)", () => {

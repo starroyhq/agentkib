@@ -1,6 +1,7 @@
 import { ChevronRight, CircleCheck, CircleDashed, CircleDot, ListTodo } from "lucide-react";
 import type { Live } from "@agentkib/web-client";
 import type { ComposerModelLocale } from "./composer-model-copy";
+import type { sessionTurnStatus } from "./session-turn-status";
 
 const planCopy = {
   "zh-CN": {
@@ -35,27 +36,36 @@ const planCopy = {
 
 const stepIcon = { completed: CircleCheck, in_progress: CircleDot, pending: CircleDashed };
 
+export function planForSessionTurn(
+  live: Pick<Live, "planProgress" | "status" | "turnId"> | undefined,
+  active: ReturnType<typeof sessionTurnStatus>,
+) {
+  const plan = live?.planProgress;
+  if (!live || !plan?.steps.length) return;
+  // A retained idle plan belongs to the last local turn. External activity
+  // can be known to the transcript before the provider publishes a new plan.
+  if (live.status === "idle") {
+    if (active || (live.turnId && live.turnId !== plan.turnId)) return;
+  } else if (active?.turnId !== plan.turnId || live.turnId !== plan.turnId) return;
+  return plan;
+}
+
 export function SessionPlanProgressPanel({
-  live,
+  plan,
   locale,
 }: {
-  live?: Pick<Live, "planProgress" | "status" | "turnId">;
+  plan: NonNullable<Live["planProgress"]>;
   locale: ComposerModelLocale;
 }) {
-  const plan = live?.planProgress;
-  if (!live || !plan?.steps.length) return null;
-  // An idle snapshot can retain the last turn's plan until the next send clears it.
-  if (live.turnId ? live.turnId !== plan.turnId : live.status !== "idle") return null;
-
   const copy = planCopy[locale];
   const completed = plan.steps.filter((step) => step.status === "completed").length;
   return (
     <details
       key={plan.turnId}
       open
-      className="group mx-auto w-full max-w-3xl rounded-lg border border-border bg-background text-xs"
+      className="group mx-auto min-h-0 max-h-48 w-full max-w-3xl overflow-y-auto overscroll-contain rounded-lg border border-border bg-background text-xs"
     >
-      <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-3 py-2 font-medium focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
+      <summary className="sticky top-0 z-1 flex cursor-pointer list-none items-center gap-2 rounded-lg bg-background px-3 py-2 font-medium focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden [@container_session-plan-space_(max-height:5rem)]:static [@container_session-plan-space_(max-height:5rem)]:py-0.5 [@container_session-plan-space_(max-height:5rem)]:leading-tight">
         <ChevronRight
           aria-hidden="true"
           className="size-3.5 text-muted-foreground group-open:rotate-90"
@@ -68,7 +78,7 @@ export function SessionPlanProgressPanel({
           </span>
         )}
       </summary>
-      <ol role="list" className="max-h-40 space-y-0.5 overflow-y-auto overscroll-contain px-2 pb-2">
+      <ol role="list" className="space-y-0.5 px-2 pb-2">
         {plan.steps.map(({ id, text, status }) => {
           const Icon = stepIcon[status];
           return (

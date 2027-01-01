@@ -83,13 +83,15 @@ export async function* completeClaudeTail(
         filled,
         block.length - filled,
         start + filled,
+        start === 0
+          ? (count) => observer?.observeOpeningBytes(0, block.subarray(0, filled + count))
+          : undefined,
       );
       if (!bytesRead) {
         if (checkBudget) throw new Error("Incomplete Claude model evidence read");
         return;
       }
       filled += bytesRead;
-      if (start === 0) observer?.observeOpeningBytes(0, block.subarray(0, filled));
     }
     // An unfinished newer prompt could otherwise make an older completion look current.
     if (end === size && block.at(-1) !== 10) {

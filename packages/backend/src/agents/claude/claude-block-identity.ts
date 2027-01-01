@@ -30,6 +30,9 @@ const CLAUDE_SCOPE_READ_BUDGET = (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * CLAUDE_
 const CLAUDE_APPEND_PROBE_BUDGET =
   (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * SESSION_LOG_APPEND_PROBE_BUDGET;
 export const CLAUDE_TRANSCRIPT_READ_BUDGET = CLAUDE_SCOPE_READ_BUDGET + CLAUDE_APPEND_PROBE_BUDGET;
+// Rebinding reserves another opening witness and one pair of append probes.
+export const CLAUDE_SOURCE_REOPEN_READ_BUDGET =
+  CLAUDE_SOURCE_HEAD_BYTES + SESSION_LOG_APPEND_PROBE_BUDGET;
 
 function sign(...parts: string[]): string {
   return createHmac("sha256", secret)
@@ -113,18 +116,22 @@ async function nativeSource(
   read: ClaudeLogRead,
   log: SessionLogSnapshot,
   stat: BigIntStats,
+  preparingPage = false,
 ): Promise<ClaudeOpeningRecord | undefined> {
   const size = Math.min(Number(stat.size), CLAUDE_SOURCE_HEAD_BYTES);
   const buffer = Buffer.allocUnsafe(size);
   let filled = 0;
   let opening: ClaudeOpeningRecord | undefined;
   while (filled < size) {
-    const { bytesRead } = await log.readCurrent(buffer, filled, size - filled, filled);
+    const { bytesRead } = await log.readCurrent(buffer, filled, size - filled, filled, (count) => {
+      const end = filled + count;
+      opening ??= completeClaudeOpening(buffer.subarray(0, end));
+      if (!opening) return;
+      if (end < size) read.observePartialOpening(opening);
+      else read.observeOpening(opening, preparingPage);
+    });
     if (!bytesRead) return;
     filled += bytesRead;
-    if (opening) continue;
-    opening = completeClaudeOpening(buffer.subarray(0, filled));
-    if (opening && filled < size) read.observePartialOpening(opening);
   }
   return opening ?? { fingerprint: "record-unavailable", recordUnverified: true };
 }
@@ -153,7 +160,7 @@ export class ClaudeBlockSources {
     const generation = await log.generation();
     const opening = read.proved(generation)
       ? read.opening
-      : await nativeSource(read, log, generation.stat);
+      : await nativeSource(read, log, generation.stat, true);
     if (!opening) {
       await log.pathStat();
       throw staleClaudeLog();

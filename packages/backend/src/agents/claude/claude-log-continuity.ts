@@ -14,6 +14,8 @@ import {
   type ClaudeSourceObservation,
 } from "../../sessions/claude-source-observation";
 
+type ObservePageBytes = (position: number, bytes: Buffer) => void;
+
 const MAX_SOURCES = 128;
 let slotOrder = 0;
 
@@ -28,6 +30,7 @@ type Lineage = {
   versionConflictThrough: number;
   pageVersion: number;
   pageInvalidations?: Set<() => void>;
+  observePageBytes?: ObservePageBytes;
   opening?: ClaudeOpeningRecord;
   proof?: ClaudeLogProof;
   cursors: number;
@@ -282,6 +285,24 @@ export class ClaudeLogRead implements SessionLogObserver {
     return this.current() && this.#pageVersion === this.#lineage.pageVersion;
   }
 
+  capturePageByteObserver(): ObservePageBytes {
+    const lineage = this.#lineage;
+    const version = this.#pageVersion;
+    return (position, bytes) => {
+      if (this.attached() && this.slot.lineage === lineage && lineage.pageVersion === version)
+        lineage.observePageBytes?.(position, bytes);
+    };
+  }
+
+  watchPageBytes(listener: ObservePageBytes): () => void {
+    if (!this.pagesCurrent()) throw staleClaudeLog();
+    const lineage = this.#lineage;
+    lineage.observePageBytes = listener;
+    return () => {
+      if (lineage.observePageBytes === listener) lineage.observePageBytes = undefined;
+    };
+  }
+
   onPageInvalidated(listener: () => void): () => void {
     if (!this.pagesCurrent()) throw staleClaudeLog();
     const listeners = (this.#lineage.pageInvalidations ??= new Set());
@@ -362,7 +383,13 @@ export class ClaudeLogContinuity {
             sample: (location, take) => read.sample(location, take, true),
             assertCurrent() {},
             observeOpeningBytes: (position, prefix) => read.observeOpeningBytes(position, prefix),
+            capturePageByteObserver: () => read.capturePageByteObserver(),
           };
+        },
+        capturePageByteObserver(stat) {
+          if (!current() || !sameSessionLogSource(bound, stat)) return;
+          const read = new ClaudeLogRead(lineage.file, slot, lineage, false, current, () => {});
+          return read.capturePageByteObserver();
         },
         stat(location, stat) {
           if (!current()) return;

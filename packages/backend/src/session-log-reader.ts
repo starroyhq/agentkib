@@ -34,6 +34,7 @@ export type SessionLogObserver = {
   assertCurrent(): void;
   observeOpeningBytes(position: number, prefix: Buffer): void;
   observeContentConflict?(): void;
+  capturePageByteObserver?(): ObserveLogRead | undefined;
 };
 
 type GenerationObservation = { generation: SessionLogGeneration; observed: BigIntStats };
@@ -61,6 +62,7 @@ export interface SessionLogSnapshot {
     offset: number,
     length: number,
     position: number,
+    observeOpening?: (bytesRead: number) => void,
   ): Promise<{ bytesRead: number }>;
   compareCachedRead(): ObserveLogRead;
   close(): Promise<void>;
@@ -229,14 +231,15 @@ class SessionLog {
         throw new Error("transcript replaced while opening");
       const byteUse = captureByteUse(this.#epochs);
       const bytesCurrent = byteUse.current;
-      const version = this.#select(fd, opened, observer);
+      const observePageBytes = observer?.capturePageByteObserver?.();
+      const version = this.#select(fd, opened, observer, observePageBytes);
       const stat = (options?: { bigint: true }) => (options ? descriptorStat() : fd.stat());
       const observeGeneration = async () => {
         await version.ready;
         const current = await pathStat();
         observer?.assertCurrent();
         if (!bytesCurrent() || !sameSessionLogSource(opened, current)) return;
-        const selected = this.#select(fd, current, observer);
+        const selected = this.#select(fd, current, observer, observePageBytes);
         await selected.ready;
         // Keep the actual post-probe sample, even when it differs.
         const observed = selected === version ? current : await pathStat();
@@ -261,6 +264,13 @@ class SessionLog {
         read: async (buffer, offset, length, position, observeRead) => {
           if (released) throw new Error("transcript read after close");
           await version.ready;
+          const observePhysical =
+            observeRead && observePageBytes
+              ? (position: number, bytes: Buffer) => {
+                  observePageBytes(position, bytes);
+                  observeRead(position, bytes);
+                }
+              : (observePageBytes ?? observeRead);
           let filled = 0;
           while (filled < length) {
             const at = position + filled;
@@ -275,7 +285,7 @@ class SessionLog {
               count,
               observer,
               () => byteUse.reuse(version.reuse),
-              observeRead,
+              observePhysical,
             );
             part.copy(buffer, offset + filled);
             filled += part.length;
@@ -283,9 +293,14 @@ class SessionLog {
           }
           return { bytesRead: filled };
         },
-        readCurrent: async (buffer, offset, length, position) => {
+        readCurrent: async (buffer, offset, length, position, observeOpening) => {
           if (released) throw new Error("transcript read after close");
-          return fd.read(buffer, offset, length, position);
+          const result = await fd.read(buffer, offset, length, position);
+          if (result.bytesRead) {
+            observeOpening?.(result.bytesRead);
+            observePageBytes?.(position, buffer.subarray(offset, offset + result.bytesRead));
+          }
+          return result;
         },
         compareCachedRead: () => {
           const compared = this.#version;
@@ -319,7 +334,12 @@ class SessionLog {
     await handle?.then((fd) => fd.close()).catch(() => {});
   }
 
-  #select(fd: FileHandle, stat: BigIntStats, observer?: SessionLogObserver): Version {
+  #select(
+    fd: FileHandle,
+    stat: BigIntStats,
+    observer?: SessionLogObserver,
+    observePageBytes?: ObserveLogRead,
+  ): Version {
     const previous = this.#version;
     if (previous && sameVersion(previous.stat, stat)) return previous;
     // A snapshot's file version can be checked after the byte reader is evicted.
@@ -348,6 +368,7 @@ class SessionLog {
         const compareProbe =
           (expected: Block): ObserveLogRead =>
           (position, bytes) => {
+            observePageBytes?.(position, bytes);
             const offset = position - expected.position;
             if (!bytes.equals(expected.bytes.subarray(offset, offset + bytes.length)))
               observer?.observeContentConflict?.();

@@ -49,6 +49,7 @@ import { bindHistoryDelivery } from "./sessions/history-delivery";
 import { TurnSummaryProjection } from "./session-turn-summary";
 import { MAX_IMAGE_RECORD_BYTES, SessionImages } from "./session-images";
 import {
+  CLAUDE_SOURCE_REOPEN_READ_BUDGET,
   CLAUDE_TRANSCRIPT_READ_BUDGET,
   ClaudeBlockSources,
   type ClaudeBlockSource,
@@ -90,6 +91,7 @@ type PageGeneration = {
   windows: Set<RetainedWindow>;
   dependencies: Set<PageDependency>;
   stopWatching?: () => void;
+  stopObservingBytes?: () => void;
 };
 type PageDependency = {
   read: ClaudeLogRead;
@@ -192,18 +194,27 @@ async function readExactAsync(
   const buffer = Buffer.allocUnsafe(count);
   let filled = 0;
   const observeRead =
+    fingerprint &&
     observeWindow &&
     ((position: number, bytes: Buffer) =>
       observeWindow({ position, bytes }, true, fingerprint === true));
   while (filled < count) {
     const compareCache = fresh && observeRead ? fd.compareCachedRead() : undefined;
     const { bytesRead } = fresh
-      ? await fd.readCurrent(buffer, filled, count - filled, position + filled)
-      : await fd.read(buffer, filled, count - filled, position + filled, observeRead);
+      ? await fd.readCurrent(
+          buffer,
+          filled,
+          count - filled,
+          position + filled,
+          position === 0
+            ? (bytesRead) =>
+                read?.observeOpeningBytes(position, buffer.subarray(0, filled + bytesRead))
+            : undefined,
+        )
+      : await fd.read(buffer, filled, count - filled, position + filled, observeRead || undefined);
     if (!bytesRead) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     filled += bytesRead;
     if (fresh) {
-      if (position === 0) read?.observeOpeningBytes(position, buffer.subarray(0, filled));
       compareCache?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled));
       observeRead?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled));
     }
@@ -516,6 +527,7 @@ export class SessionPaging {
           ? this.claudeBlocks.preparePageSource(read, claudeNativeId, handle)
           : undefined;
       let fd = await open();
+      let pagingContext = context;
       try {
         const originalScope = read?.scope;
         const publishedVersion = read?.hasPublishedVersion(fd.opened);
@@ -533,6 +545,11 @@ export class SessionPaging {
           prepared = await preparePageSource(fd);
           if (prepared?.source.scope !== preparedScope || !fd.bytesCurrent())
             throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+          pagingContext = {
+            ...context,
+            claudeSourceReadBytes:
+              (context.claudeSourceReadBytes ?? 0) + CLAUDE_SOURCE_REOPEN_READ_BUDGET,
+          };
         }
         if (read) dependency = this.#capturePageDependency(read, fd.bytesCurrent);
         if (input && input.dependency?.page !== dependency?.page)
@@ -550,7 +567,7 @@ export class SessionPaging {
             cursor,
             limit,
             format,
-            context,
+            pagingContext,
             retain,
             imageScope,
             imageScanBudget,
@@ -776,7 +793,6 @@ export class SessionPaging {
               physical,
               retainWindow,
               cursor !== null || retain,
-              fd.invalidateBytes,
             )
         : undefined;
     // The first stat must describe the exact descriptor version that supplied the block identities.
@@ -1042,6 +1058,9 @@ export class SessionPaging {
         dependencies: new Set(),
       };
       current.stopWatching = read.onPageInvalidated(() => this.#retirePageGeneration(current));
+      current.stopObservingBytes = read.watchPageBytes((position, bytes) => {
+        this.#observePageBytes(current, read, { position, bytes });
+      });
       this.#pageGenerations.set(scope, current);
       page = current;
     }
@@ -1084,13 +1103,22 @@ export class SessionPaging {
     };
   }
 
+  #observePageBytes(page: PageGeneration, read: ClaudeLogRead, window: FingerprintWindow): void {
+    // The producer has already bound these physical bytes to this S/E. A
+    // rejected delivery may still carry a contradiction about that generation.
+    for (const previous of page.windows) {
+      if (!windowsConflict(previous, window)) continue;
+      read.invalidatePages();
+      return;
+    }
+  }
+
   #observePageWindow(
     dependency: PageDependency,
     window: FingerprintWindow,
     physical: boolean,
     retainWindow: boolean,
     foreground: boolean,
-    invalidateBytes: () => void,
   ): void {
     if (!this.#pageDependencyCurrent(dependency) || !window.bytes.length) return;
     const { page } = dependency;
@@ -1102,9 +1130,8 @@ export class SessionPaging {
         window.position + window.bytes.length,
       );
       if (end <= start) continue;
-      if (windowsConflict(previous, window)) {
-        if (physical) this.#invalidatePageGeneration(dependency, invalidateBytes);
-        else dependency.versionRejected = true;
+      if (!physical && windowsConflict(previous, window)) {
+        dependency.versionRejected = true;
         return;
       }
       if (retainWindow) {
@@ -1192,6 +1219,7 @@ export class SessionPaging {
 
   #dropPageGeneration(page: PageGeneration): void {
     page.stopWatching?.();
+    page.stopObservingBytes?.();
     if (this.#pageGenerations.get(page.scope) === page) this.#pageGenerations.delete(page.scope);
   }
 

@@ -1,3 +1,6 @@
+import { canonicalize, lexicalPathIdentity } from "../../paths";
+import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
+import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { BackendStore } from "../../store";
@@ -79,4 +82,53 @@ export async function reconcileDevinWorkerRestart(
     host.store.sessions.get(sessionId)?.workspace_id === workspaceId &&
     retireWorkerRestartLease(host.dataDir, lease)
   );
+}
+
+export function devinWorkerRestartRefusal(reason: string): WorkerRestartResult {
+  return { accepted: false, controlOutcome: "not-dispatched", reason };
+}
+
+export async function projectDevinWorkerRestart(
+  run: () => Promise<unknown>,
+): Promise<WorkerRestartResult> {
+  try {
+    const result = await run();
+    if (!result || typeof result !== "object" || Array.isArray(result))
+      return devinWorkerRestartRefusal("worker-restart-failed");
+    const outcome = result as Partial<WorkerRestartResult>;
+    if (outcome.accepted === true) return { accepted: true, controlOutcome: "accepted" };
+    const reason = typeof outcome.reason === "string" ? outcome.reason : "worker-restart-failed";
+    if (outcome.controlOutcome === "unknown")
+      return { accepted: false, controlOutcome: "unknown", reason };
+    return devinWorkerRestartRefusal(reason);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "worker-restart-failed";
+    if (reason === "control-outcome-unconfirmed")
+      return { accepted: false, controlOutcome: "unknown", reason };
+    return devinWorkerRestartRefusal(reason);
+  }
+}
+
+export function devinRestartWorkspaceCurrent(
+  host: { store: BackendStore; serialQueueTarget(id: string): SerialQueueTarget | undefined },
+  { sessionId, workspaceId }: Pick<WorkerRestartRequest, "sessionId" | "workspaceId">,
+  record: { workspaceId: string; runner: { workspace: string } },
+  nativeId: string,
+): boolean {
+  const target = host.serialQueueTarget(sessionId);
+  if (
+    target?.agent !== "devin" ||
+    target.workspaceId !== workspaceId ||
+    record.workspaceId !== workspaceId ||
+    host.store.sessions.id("devin", nativeId) !== sessionId
+  )
+    return false;
+  try {
+    return (
+      lexicalPathIdentity(canonicalize(host.store.workspacePath(workspaceId))) ===
+      lexicalPathIdentity(record.runner.workspace)
+    );
+  } catch {
+    return false;
+  }
 }

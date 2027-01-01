@@ -18,11 +18,13 @@ import { isHeldAgyDraft } from "../../sessions/agy-legacy-queue-hold";
 import { freezeQueuedProof } from "../../sessions/queue-private-evidence";
 import {
   serialQueuePrefix,
+  serialQueueCallerRefusal,
   type SerialQueuePreparation,
   type SerialQueueScope,
 } from "../../sessions/serial-queue-requests";
 import {
   assertSerialQueueScope,
+  captureDshQueuedReportEffect,
   serialQueueBinding,
   serialQueueWorkerTask,
   usesNativeSerialSchedule,
@@ -57,6 +59,8 @@ import {
   type LeadReportTransferState,
 } from "../../orchestration/lead-report-transfer-types";
 import type { LeadReportOptions, QueuedReportRouting } from "../../report-delivery";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { captureCodexQueueWorkerEffect } from "../../sessions/codex-queue-worker-effect";
 import { randomUUID } from "node:crypto";
 import {
   claudeCommandFingerprintInput,
@@ -339,6 +343,11 @@ export class ClaudeHostStateStore {
     return state;
   }
 
+  readableQueueForDrain(sessionId: string) {
+    const state = this.peek(sessionId, "no-wait");
+    if (state && !claudeScheduleBlocksWork(state, "queue")) return state;
+  }
+
   observeTaskStart(sessionId: string, requestId: string, notify?: TaskStartObserver): void {
     observeScheduledStart(this, sessionId, requestId, notify);
   }
@@ -502,7 +511,15 @@ export class ClaudeHostStateStore {
 
   serialCommand(scope: SerialQueueScope, ...command: HostQueueCommand): Record<string, unknown> {
     assertSerialQueueScope(scope);
-    return this.#command(scope.key, command, scope);
+    try {
+      return this.#command(scope.key, command, scope);
+    } catch (error) {
+      if (command[0].operation !== "queue-add") throw error;
+      const refused = serialQueueCallerRefusal(error);
+      // The rejected write has rolled back; record only its original receipt.
+      command[2] = () => refused;
+      return this.#command(scope.key, command, scope);
+    }
   }
   #command(sessionId: string, command: HostQueueCommand, scope?: SerialQueueScope) {
     const currentBoot = hostQueueBoot(this.scheduling.currentSerialQueueBoot, scope, this.bootId);
@@ -651,12 +668,14 @@ export class ClaudeHostStateStore {
    * Queues a report for a lead, sent as its own turn once the lead is idle, on behalf of the
    * device that made it a lead. Reports not yet picked up are sent as one message.
    */
+  /* write-port: claude-host-report-queue */
   addReport(
     sessionId: string,
     deviceId: string,
     text: string,
     reportId?: string,
     options?: LeadReportOptions,
+    source?: EffectSourceCheck,
   ): boolean {
     if (!validClaudeDeviceId(deviceId) || !text.trim()) throw new Error("invalid-report");
     const requestId = options?.requestId ?? reportId;
@@ -683,7 +702,6 @@ export class ClaudeHostStateStore {
         );
         if (previous) return previous.merged === true;
       }
-      state.revision++;
       const merged = enqueueLeadReport(
         state,
         database,
@@ -694,7 +712,9 @@ export class ClaudeHostStateStore {
         undefined,
         options?.independent,
         options?.standalone,
+        source,
       );
+      state.revision++;
       if (requestId && fingerprint)
         finishControlReceiptInTransaction(database, {
           requestId,
@@ -822,53 +842,77 @@ export class ClaudeHostStateStore {
   }
 
   claim(sessionId: string, itemId: string, deviceId: string) {
+    return this.claimWith(sessionId, itemId, deviceId, (item) => item);
+  }
+
+  claimWith<T>(
+    sessionId: string,
+    itemId: string,
+    deviceId: string,
+    capture: (item: ClaudeHostWork, database: DatabaseSync) => T,
+  ): T {
     if (sessionId.startsWith(serialQueuePrefix)) throw new Error("invalid-schedule-request");
     return this.#update(sessionId, (state, database) => {
       const item = this.#scheduledClaim(database, sessionId, state, itemId, deviceId);
       item.status = "claimed";
-      return structuredClone(item);
+      return capture(structuredClone(item), database);
     });
   }
 
   reserveSerial(scope: SerialQueueScope, request: SerialQueuePreparation) {
     assertSerialQueueScope(scope);
     const target = usesNativeSerialSchedule(scope) ? undefined : serialQueueBinding(scope);
-    const { item, frozenProof, workerTaskRequestId } = this.#transaction(
-      scope.key,
-      (state, database) => {
-        const item = scheduledWorkToClaim(
-          state,
-          request.itemId,
-          request.deviceId,
-          () => this.#firstQueue(database, state, { key: scope.key, scope: target }),
-          this.#scheduleConditions(database, scope.key),
-        );
-        assertSerialQueueCandidate(database, state, item, target);
-        const frozenProof = target && freezeQueuedProof(database, item, target);
-        const permit = this.#reservations.authorizePreparation(
-          database,
-          request,
-          scope,
-          item,
-          state,
-        );
-        item.status = "claimed";
-        state.revision++;
-        return {
-          item: structuredClone(item),
-          permit,
-          frozenProof,
-          workerTaskRequestId: serialQueueWorkerTask(database, scope, item),
-        };
-      },
-      undefined,
-      false,
-      ({ permit }) => ({ action: "claim", itemId: request.itemId, request, permit }),
-    );
+    const { item, frozenProof, workerTaskRequestId, reportEffect, workerEffect } =
+      this.#transaction(
+        scope.key,
+        (state, database) => {
+          const item = scheduledWorkToClaim(
+            state,
+            request.itemId,
+            request.deviceId,
+            () => this.#firstQueue(database, state, { key: scope.key, scope: target }),
+            this.#scheduleConditions(database, scope.key),
+          );
+          assertSerialQueueCandidate(database, state, item, target);
+          const frozenProof = target && freezeQueuedProof(database, item, target);
+          const permit = this.#reservations.authorizePreparation(
+            database,
+            request,
+            scope,
+            item,
+            state,
+          );
+          const reportEffect = captureDshQueuedReportEffect(
+            this.dataDir,
+            database,
+            scope,
+            item,
+            this.scheduling.queuedReports?.(),
+          );
+          const workerTaskRequestId = serialQueueWorkerTask(database, scope, item);
+          item.status = "claimed";
+          state.revision++;
+          return {
+            item: structuredClone(item),
+            permit,
+            frozenProof,
+            reportEffect,
+            workerTaskRequestId,
+            workerEffect: target
+              ? undefined
+              : captureCodexQueueWorkerEffect(this.dataDir, database, scope, workerTaskRequestId),
+          };
+        },
+        undefined,
+        false,
+        ({ permit }) => ({ action: "claim", itemId: request.itemId, request, permit }),
+      );
     return {
       item,
       frozenProof,
       workerTaskRequestId,
+      workerEffect,
+      reportEffect,
       ...this.#reservations.add(scope, request, item, workerTaskRequestId),
     };
   }

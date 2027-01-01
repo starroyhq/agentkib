@@ -11,6 +11,7 @@ import {
 } from "../managed/managed-write-epoch";
 import { REMOTE_CONTROL_OUTCOMES, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { DatabaseSync } from "node:sqlite";
+import type { EffectSourceCheck } from "../managed/effect-permission";
 import { capturePersonStop } from "./person-stop";
 import {
   claimManagedCommand,
@@ -35,8 +36,8 @@ export function bindControlReceipt(dataDir: string, requestId: string, fingerpri
     claim(sessionId: string, deviceId: string | null, evidence: Record<string, unknown>) {
       return claimManagedCommand(dataDir, requestId, sessionId, fingerprint, deviceId, evidence);
     },
-    dispatch: () => {
-      dispatchManagedCommand(dataDir, requestId);
+    dispatch: (assertSource?: EffectSourceCheck) => {
+      dispatchManagedCommand(dataDir, requestId, assertSource);
       personStopped?.();
     },
     finish: (result: Record<string, unknown>) => finishManagedCommand(dataDir, requestId, result),

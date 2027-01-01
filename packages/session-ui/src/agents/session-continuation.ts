@@ -30,6 +30,17 @@ export function sessionContinuationRegistration(agent: string | undefined) {
     : undefined;
 }
 
+const occupancyReasons = new Set([
+  "codex-owner-busy",
+  "claude-owner-busy",
+  "claude-background-session-running",
+  "owner-opened-elsewhere",
+]);
+
+export function tracksContinuationOccupancy(reason: string | undefined) {
+  return reason !== undefined && occupancyReasons.has(reason);
+}
+
 export function sessionResumeCommandLoader(
   agent: string | undefined,
   { local }: { local: boolean },

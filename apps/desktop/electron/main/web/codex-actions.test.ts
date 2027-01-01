@@ -316,6 +316,43 @@ it("projects queue contents without host paths", async () => {
   });
 });
 
+it.each([
+  "cancelled",
+  "user-paused",
+  "restart-confirmation-required",
+  "usage-limit",
+  "authorization-changed",
+  "control-outcome-unconfirmed",
+  undefined,
+])("preserves the scoped host pause reason %s on paired routes", async (reason) => {
+  await pair({ advancedControl: true });
+  runtime.mockImplementation(async (input) => {
+    if ((input as { operation: string }).operation === "queue-list") {
+      return {
+        sessionId: "session",
+        paused: true,
+        requiresResume: true,
+        reason: reason ?? "/private/host-only/error",
+        data: [{ id: "retained", input: [{ type: "text", text: "Retained input" }] }],
+      };
+    }
+    return runtimeHandler(input);
+  });
+  for (const path of ["/codex/queue", "/managed/queue"]) {
+    const response = await http(path + "?sessionId=session");
+    expect(response).toMatchObject({
+      status: 200,
+      data: {
+        sessionId: "session",
+        paused: true,
+        requiresResume: true,
+        data: [{ text: "Retained input" }],
+      },
+    });
+    expect(response.data.reason).toBe(reason);
+  }
+});
+
 it("preserves the Antigravity archive marker in desktop and paired queue results", async () => {
   agent = "antigravity";
   executionMode = "acp-managed";

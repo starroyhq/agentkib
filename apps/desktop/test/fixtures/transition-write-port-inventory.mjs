@@ -9,8 +9,6 @@ const requireWeb = createRequire(new URL("../../../web/package.json", import.met
 const { parseSync } = await import(pathToFileURL(requireWeb.resolve("vite")));
 const backend = "packages/backend/src";
 
-export { parseSync, importedNames, property, unwrap, walk };
-
 // Inventory protected product state, including writes introduced in new modules.
 const collections = new Set([
   "reportDeliveries",
@@ -151,6 +149,64 @@ function* sources(directory) {
   }
 }
 
+export function backendTransitionFiles(sourceRoot = root) {
+  const directory = resolve(sourceRoot, backend);
+  return Array.from(sources(directory), (file) => relative(directory, file).replaceAll("\\", "/"));
+}
+
+export function readBackendTransitionFile(file) {
+  return readFileSync(resolve(root, backend, file), "utf8");
+}
+
+export { callName, importedNames, parseSync, property, unwrap, walk };
+
+/**
+ * This one forwarded reset stays on the same draft supplied by LeadRegistry.update.
+ * Other delegate calls still require their own physical write registration.
+ */
+function isLeadCounterDraftEdge(program, enclosing, node, parents, source) {
+  const [callback, mutation, statement, body, resume, binding] = parents.slice(-6).reverse();
+  const literal = (entry) => normalize(source.slice(entry.start, entry.end));
+  if (
+    !callback ||
+    callback.type !== "ArrowFunctionExpression" ||
+    callback.body !== node ||
+    !mutation ||
+    literal(mutation) !== 'mutateLeadReport(lead, "resetCount", () => clearLeadAutoTurns(lead))' ||
+    mutation.arguments[2] !== callback ||
+    statement?.expression !== mutation ||
+    resume?.type !== "ArrowFunctionExpression" ||
+    resume.body !== body ||
+    resume.params.length !== 1 ||
+    resume.params[0].name !== "lead" ||
+    binding?.id?.name !== "resume" ||
+    binding.init !== resume
+  )
+    return false;
+  const imported = (module, name) =>
+    program.body.some(
+      (entry) =>
+        entry.type === "ImportDeclaration" &&
+        entry.source.value === module &&
+        entry.specifiers.some(
+          ({ imported, local }) => imported?.name === name && local.name === name,
+        ),
+    );
+  return (
+    imported("./orchestration/lead-auto-turns", "clearLeadAutoTurns") &&
+    imported("./orchestration/lead-report-commit", "mutateLeadReport") &&
+    enclosing.body.body.some(
+      (entry) =>
+        entry.type === "VariableDeclaration" &&
+        entry.declarations.some(
+          ({ init }) =>
+            init?.type === "CallExpression" &&
+            literal(init) === "this.registry.update(sessionId, resume, undefined, assertSource)",
+        ),
+    )
+  );
+}
+
 export function findTransitionWritePorts(file, source) {
   const { program, errors } = parseSync(file, source);
   if (errors.length) throw new Error(`${file}: ${errors[0].message}`);
@@ -242,14 +298,22 @@ export function findTransitionWritePorts(file, source) {
         reportProjectionSql.test(sql) ||
         workerDispatchSql.test(sql) ||
         (restrictedCommandSink && commandSql.test(sql)));
+    const nativeDelegate =
+      file === "agents/antigravity/antigravity-acp.ts" &&
+      call === "writeFrame" &&
+      receiver?.type === "ThisExpression" &&
+      unwrap(node.callee).property?.type === "PrivateIdentifier";
     const nativeWrite =
-      file.endsWith("/antigravity/antigravity-acp.ts") &&
       call === "write" &&
-      property(receiver) === "writer";
+      ((file === "agents/antigravity/antigravity-acp.ts" && property(receiver) === "writer") ||
+        (file === "agents/acp/frame-write.ts" &&
+          receiver?.type === "Identifier" &&
+          receiver.name === "writer"));
     if (
       draftMutation ||
       sqlMutation ||
       nativeWrite ||
+      nativeDelegate ||
       reportCalls.has(call) ||
       (queueCalls.has(call) && (call !== "finishManagedCommand" || restrictedCommandSink))
     ) {
@@ -257,9 +321,14 @@ export function findTransitionWritePorts(file, source) {
       const fn = [...parents].reverse().find((entry) => entry.type === "FunctionDeclaration");
       const owner = member?.key?.name ?? fn?.id?.name ?? "<module>";
       // Match the sink, not the callback's entire implementation.
-      const callback = node.arguments?.find(localScope);
+      const callback = nativeDelegate ? undefined : node.arguments?.find(localScope);
       const expression = source.slice(node.start, callback?.start ?? node.end);
       const enclosing = member?.value ?? fn ?? program;
+      const leadCounterDraft =
+        file === "orchestration-service.ts" &&
+        owner === "userSpoke" &&
+        call === "clearLeadAutoTurns" &&
+        isLeadCounterDraftEdge(program, enclosing, node, parents, source);
       ports.push({
         file,
         owner,
@@ -268,7 +337,13 @@ export function findTransitionWritePorts(file, source) {
         column: node.start - source.lastIndexOf("\n", node.start - 1),
         start: node.start,
         end: node.end,
-        kind: sqlMutation ? "sql" : nativeWrite ? "native" : draftMutation ? "draft" : "delegate",
+        kind: sqlMutation
+          ? "sql"
+          : nativeWrite
+            ? "native"
+            : draftMutation || leadCounterDraft
+              ? "draft"
+              : "delegate",
         first: enclosing.start ?? 0,
         last: enclosing.end,
       });
@@ -282,12 +357,16 @@ function normalize(expression) {
 }
 
 export function auditTransitionWritePorts(
-  read = (file) => readFileSync(resolve(root, backend, file), "utf8"),
-  { diagnosticOnly = false } = {},
+  read = readBackendTransitionFile,
+  {
+    diagnosticOnly = false,
+    files = backendTransitionFiles(),
+    expected = transitionWritePorts,
+  } = {},
 ) {
   const entries = new Map();
   const key = ({ file, owner, expression }) => JSON.stringify([file, owner, normalize(expression)]);
-  for (const row of transitionWritePorts) {
+  for (const row of expected) {
     const id = key(row);
     if (!["permit", "pure", "removed"].includes(row.disposition) || !row.evidence)
       throw new Error(`Missing write-port disposition or evidence: ${id}`);
@@ -298,8 +377,7 @@ export function auditTransitionWritePorts(
   const missing = [];
   const ports = [];
   const missingPermits = [];
-  for (const path of sources(resolve(root, backend))) {
-    const file = relative(resolve(root, backend), path).replaceAll("\\", "/");
+  for (const file of files) {
     const source = read(file);
     for (const { first, last, ...port } of findTransitionWritePorts(file, source)) {
       const occurrences = entries.get(key(port));

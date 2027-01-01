@@ -556,7 +556,12 @@ describe("composer send four-state presentation", () => {
           status: "idle",
           executionMode: "claude-managed",
           sendEnabled: true,
-          schedule: { paused: true, reason: pauseReason, revision: 2 },
+          schedule: {
+            paused: true,
+            reason: pauseReason,
+            revision: 2,
+            workerQueueRequiresResume: true,
+          },
         };
         doubles.session.capabilities = {
           ...doubles.session.capabilities!,
@@ -611,6 +616,35 @@ describe("composer send four-state presentation", () => {
         expectMountedState(form, "queue", "queue-paused");
         expect(primaryButton()).toHaveAttribute("data-kind", "resume");
       }
+    });
+
+    it("keeps normal resume hidden for an upgrade hold also labelled cancelled", async () => {
+      doubles.session.current = { ...doubles.session.current!, agent: "claude-code" };
+      doubles.session.live = {
+        ...doubles.session.live!,
+        status: "idle",
+        executionMode: "claude-managed",
+        schedule: {
+          paused: true,
+          reason: "cancelled",
+          revision: 2,
+          workerQueueRequiresResume: false,
+        },
+      };
+      doubles.session.capabilities!.features["stop-pauses-queue"] = { available: true };
+      doubles.session.capabilities!.features["queue-resume"] = { available: true };
+      doubles.session.client!.sessionQueue = vi.fn().mockResolvedValue({
+        sessionId: "session",
+        paused: true,
+        requiresResume: true,
+        reason: "cancelled",
+        data: [{ id: "q1", status: "pending", text: "Saved across upgrade" }],
+      });
+      const view = renderComposer("");
+      expect(await screen.findByText("Saved across upgrade")).toBeVisible();
+      expect(view.primaryButton()).not.toHaveAttribute("data-kind", "resume");
+      fireEvent.keyDown(view.input, { key: "Enter" });
+      expect(doubles.runSessionAction).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -872,6 +906,7 @@ describe("composer send four-state presentation", () => {
           sessionId: string;
           paused: boolean;
           requiresResume: boolean;
+          reason: "user-paused";
           data: { id: string; status: "pending"; text: string }[];
         }>();
         doubles.session.client!.sessionQueue = vi.fn(() => list.promise);
@@ -881,6 +916,7 @@ describe("composer send four-state presentation", () => {
             sessionId: "session",
             paused: true,
             requiresResume: true,
+            reason: "user-paused",
             data: [{ id: "q1", status: "pending", text: "待发旧项" }],
           });
           await list.promise;
@@ -1440,7 +1476,12 @@ describe("composer send four-state presentation", () => {
           turnId: undefined,
           sendEnabled: true,
           stopEnabled: false,
-          schedule: { paused: true, reason: "cancelled", revision: 4 },
+          schedule: {
+            paused: true,
+            reason: "cancelled",
+            revision: 4,
+            workerQueueRequiresResume: true,
+          },
         },
         capabilities: {
           ...doubles.session.capabilities!,

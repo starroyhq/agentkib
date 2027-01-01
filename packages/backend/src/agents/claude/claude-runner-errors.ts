@@ -1,8 +1,16 @@
+import type { RemoteErrorCode } from "@agentkib/runtime-protocol";
 import { ClaudeProtocolError, ClaudeTurnFailure } from "./claude-frame-policy";
 
 export class ClaudeUndispatchedError extends Error {
   constructor(message = "session-compacting") {
     super(message);
+  }
+}
+
+/** The guard refused before this Worker effect entered its native write primitive. */
+export class ClaudeWorkerSourceRefused extends ClaudeUndispatchedError {
+  constructor(readonly reason: RemoteErrorCode) {
+    super(reason);
   }
 }
 
@@ -45,4 +53,28 @@ export function logClaudeRunnerDiagnostics(
   } catch {
     // A log line must never change what happens to the frame.
   }
+}
+
+export function assertClaudeUserWritePermission(
+  firstTurn: boolean,
+  terminalHandover: boolean | undefined,
+  wroteUserMessage: boolean,
+  expected: string | null,
+  observed: string | null,
+): void {
+  const resumesTerminal = terminalHandover && !wroteUserMessage;
+  const auto = expected === "auto" && !wroteUserMessage;
+  if (
+    (firstTurn || resumesTerminal || auto) &&
+    expected !== null &&
+    (auto || observed !== null) &&
+    observed !== expected
+  )
+    throw new ClaudeUndispatchedError(
+      resumesTerminal
+        ? "claude-terminal-handover-permission-unconfirmed"
+        : auto
+          ? "unsupported-permission-mode"
+          : "create-permission-unconfirmed",
+    );
 }

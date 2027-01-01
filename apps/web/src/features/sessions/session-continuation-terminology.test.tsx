@@ -50,7 +50,7 @@ const wording = [
     queue: "待发队列",
     terminalTitle: "连接终端",
     resumeQueue: "恢复",
-    queueRecovery: "排队已暂停",
+    queueRecovery: "会话队列已暂停",
     legacy:
       /^(交给 AgentKib|交还原客户端|执行管理|待交接|由 AgentKib 执行|已交还原客户端|已连接原会话|仅查看历史|恢复执行|连接原 Claude 终端|管理原终端连接)$/,
   },
@@ -72,7 +72,7 @@ const wording = [
     queue: "待發佇列",
     terminalTitle: "連接終端",
     resumeQueue: "恢復",
-    queueRecovery: "佇列已暫停",
+    queueRecovery: "會話佇列已暫停",
     legacy:
       /^(交給 AgentKib|交還原客戶端|執行管理|待交接|由 AgentKib 執行|已交還原客戶端|已連接原對話|僅查看歷史|恢復執行|連接原 Claude 終端機|管理原終端機連線)$/,
   },
@@ -97,7 +97,7 @@ const wording = [
     queue: "Queued messages",
     terminalTitle: "Connect terminal",
     resumeQueue: "Resume",
-    queueRecovery: "Queue paused",
+    queueRecovery: "Session queue paused",
     legacy:
       /^(Hand over to AgentKib|Return to original client|Execution management|Handoff required|Executed by AgentKib|Returned to original client|Connected to original session|History only|Resume execution|Connect original Claude terminal|Manage original terminal connection)$/,
   },
@@ -121,7 +121,7 @@ const wording = [
     queue: "送信待ちキュー",
     terminalTitle: "ターミナルに接続",
     resumeQueue: "再開",
-    queueRecovery: "キュー一時停止",
+    queueRecovery: "セッションキュー一時停止",
     legacy:
       /^(AgentKib に引き渡す|元のクライアントに戻す|実行管理|引き継ぎ待ち|AgentKib が実行|元のクライアントに返却済み|元の会話に接続済み|履歴の閲覧のみ|実行を再開|元の Claude ターミナルに接続|元のターミナル接続を管理)$/,
   },
@@ -570,7 +570,9 @@ describe("visible session continuation terminology", () => {
       fireEvent.click(screen.getByRole("button", { name: "Inspect session actions" }));
       const actions = await screen.findByRole("dialog");
       expect(await within(actions).findByText(expected.queueRecovery)).toBeVisible();
-      expect(within(actions).getByRole("button", { name: expected.resumeQueue })).toBeDisabled();
+      expect(
+        within(actions).queryByRole("button", { name: expected.resumeQueue }),
+      ).not.toBeInTheDocument();
       expectNoExecutionHandoff(expected.locale, actions);
       expect(session.runSessionAction).not.toHaveBeenCalled();
     },

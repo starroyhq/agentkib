@@ -1,4 +1,7 @@
 import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { assertEffectSources, type EffectEpoch, type EffectSourceCheck } from "./effect-permission";
+
+type FinishChange = ReturnType<EffectEpoch["beginChange"]>;
 
 type Connection = {
   epoch: number;
@@ -6,6 +9,9 @@ type Connection = {
   insert: StatementSync;
   exists: StatementSync;
   checks: { survives: () => boolean; verify: () => void }[];
+  effects: { survives: () => boolean; source: EffectSourceCheck; prepare?: () => void }[];
+  changes: { survives: () => boolean; epochs: readonly EffectEpoch[] }[];
+  committing: Map<EffectEpoch, FinishChange>;
   savepoints: string[];
   root: "begin" | "savepoint" | null;
 };
@@ -47,6 +53,9 @@ export function installManagedWriteEpoch(
     epoch: 0,
     nextMarker: 0,
     checks: [],
+    effects: [],
+    changes: [],
+    committing: new Map(),
     savepoints: [],
     root: null,
     insert: prepare("INSERT INTO temp.managed_write_markers(id) VALUES(?)"),
@@ -54,9 +63,13 @@ export function installManagedWriteEpoch(
   };
   let refreshing = false;
   let guardsComplete = false;
-  function resetRoot() {
+  function resetRoot(outcome: Parameters<FinishChange>[0] = "unknown") {
+    for (const finish of state.committing.values()) finish(outcome);
+    state.committing.clear();
     state.epoch++;
     state.checks = [];
+    state.effects = [];
+    state.changes = [];
     state.savepoints = [];
     state.root = null;
     exec("DELETE FROM temp.managed_write_markers");
@@ -105,15 +118,23 @@ export function installManagedWriteEpoch(
     const named = kind === "SAVEPOINT" || kind === "RELEASE" || kind === "ROLLBACK";
     const name = named ? savepointName(sql) : undefined;
     const index = name === undefined ? -1 : state.savepoints.lastIndexOf(name);
-    if (
+    const committing =
       previous &&
       (kind === "COMMIT" ||
         kind === "END" ||
-        (kind === "RELEASE" && state.root !== "begin" && index <= 0))
-    ) {
+        (kind === "RELEASE" && state.root !== "begin" && index <= 0));
+    if (committing) {
       // An applied effect survives every child operation except a rollback of its
       // marker. A failed COMMIT that leaves the transaction open keeps its checks.
       for (const check of state.checks) if (check.survives()) check.verify();
+      const effects = state.effects.filter((effect) => effect.survives());
+      const changes = state.changes
+        .filter((change) => change.survives())
+        .flatMap(({ epochs }) => epochs);
+      for (const effect of effects) effect.prepare?.();
+      assertEffectSources(effects.map((effect) => effect.source));
+      for (const epoch of changes)
+        if (!state.committing.has(epoch)) state.committing.set(epoch, epoch.beginChange());
     }
     let ran = false;
     try {
@@ -122,7 +143,10 @@ export function installManagedWriteEpoch(
       return result;
     } finally {
       const current = database.isTransaction;
-      if (previous && !current) resetRoot();
+      if (previous && !current)
+        resetRoot(
+          ran && committing ? "committed" : ran && kind === "ROLLBACK" ? "rolled-back" : "unknown",
+        );
       if (ran && current) {
         if (!previous) {
           state.epoch++;
@@ -131,6 +155,16 @@ export function installManagedWriteEpoch(
         if (kind === "SAVEPOINT" && name !== undefined) state.savepoints.push(name);
         if ((kind === "RELEASE" || kind === "ROLLBACK") && index >= 0)
           state.savepoints.length = index + (kind === "ROLLBACK" ? 1 : 0);
+        if (kind === "ROLLBACK" && state.committing.size) {
+          const remaining = new Set(
+            state.changes.filter((change) => change.survives()).flatMap(({ epochs }) => epochs),
+          );
+          for (const [epoch, finish] of state.committing) {
+            if (remaining.has(epoch)) continue;
+            finish("rolled-back");
+            state.committing.delete(epoch);
+          }
+        }
       }
       if (!previous && current && couldOpenWrite(sql, kind)) ensureGuards();
     }
@@ -259,4 +293,39 @@ export function captureManagedWriteEffect(database: DatabaseSync): () => boolean
 export function requireManagedWriteOnCommit(database: DatabaseSync, verify: () => void): void {
   const survives = captureManagedWriteEffect(database);
   connections.get(database)!.checks.push({ survives, verify });
+}
+
+/** Check before the first change and retain its source through the outer commit. */
+export function stageEffectPermission(
+  database: DatabaseSync,
+  source: EffectSourceCheck,
+  prepare?: () => void,
+): void {
+  const { state, survives } = captureMarker(database);
+  assertEffectSources([source]);
+  state.effects.push({ survives, source, prepare });
+}
+
+/** Publish changed host facts at SQLite's root commit, before post-commit callbacks. */
+export function stageEffectEpochChanges(
+  database: DatabaseSync,
+  epochs: readonly EffectEpoch[],
+): void {
+  if (!epochs.length) return;
+  const { state, survives } = captureMarker(database);
+  state.changes.push({ survives, epochs });
+}
+
+/** Run a prepared statement only after checking its source. Root commit checks it again. */
+export function applyManagedEffect<T>(
+  database: DatabaseSync,
+  source: EffectSourceCheck | undefined,
+  apply: () => T,
+): T {
+  if (source) stageEffectPermission(database, source);
+  return apply();
+}
+
+export function hasStagedEffectPermissions(database: DatabaseSync): boolean {
+  return (connections.get(database)?.effects.length ?? 0) > 0;
 }

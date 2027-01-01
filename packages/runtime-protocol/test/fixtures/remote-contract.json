@@ -67,6 +67,20 @@
       "pairingMode": "code",
       "experimentalEnabled": false
     },
+    "approvedWithProjectAgentResumeGuard": {
+      "status": "approved",
+      "protocolVersion": 2,
+      "projectAgentResumeGuardVersion": 1,
+      "device": {
+        "send": true,
+        "approve": true,
+        "id": "example-device",
+        "name": "Example phone"
+      },
+      "csrfToken": "example-csrf",
+      "bootId": "example-boot",
+      "pairingMode": "code"
+    },
     "approvedWithMessageTextLimit": {
       "status": "approved",
       "protocolVersion": 2,
@@ -102,6 +116,28 @@
       "pairingMode": "code",
       "experimentalEnabled": true
     }
+  },
+  "projectAgentResumeGuard": {
+    "status": {
+      "resumeGuardVersion": 1,
+      "lead": {
+        "sessionId": "example-lead",
+        "paused": true,
+        "reason": "user-paused",
+        "resumeGuard": {
+          "version": 1,
+          "pauseId": "c9c25310-3109-422e-b534-a5c94cf3119d",
+          "context": "658d5f32658d5f32658d5f32658d5f32658d5f32658d5f32658d5f32658d5f32"
+        }
+      }
+    },
+    "resume": {
+      "operation": "resume-if-paused",
+      "sessionId": "example-lead",
+      "expectedPauseId": "c9c25310-3109-422e-b534-a5c94cf3119d",
+      "expectedContext": "658d5f32658d5f32658d5f32658d5f32658d5f32658d5f32658d5f32658d5f32"
+    },
+    "conflict": { "error": "stale_state" }
   },
   "projectAgentOverview": {
     "withAdmissionRetry": {

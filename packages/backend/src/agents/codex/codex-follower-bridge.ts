@@ -1,3 +1,5 @@
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import {
   CODEX_FOLLOWER_READ_MODEL_SETTINGS,
   CODEX_FOLLOWER_UPDATE_THREAD_SETTINGS,
@@ -340,8 +342,11 @@ export class CodexFollowerBridge {
     params: JsonRecord,
     expectedRevision: number,
     onDispatch: () => void,
+    beforeWrite?: EffectSourceCheck,
   ): Promise<unknown> {
-    return this.#enqueue(() => this.#mutate(method, params, expectedRevision, onDispatch));
+    return this.#enqueue(() =>
+      this.#mutate(method, params, expectedRevision, onDispatch, beforeWrite),
+    );
   }
 
   async #mutate(
@@ -349,6 +354,7 @@ export class CodexFollowerBridge {
     params: JsonRecord,
     expectedRevision: number,
     onDispatch: () => void,
+    beforeWrite?: EffectSourceCheck,
   ): Promise<unknown> {
     const state = await this.#observeLive();
     state.assertMutationAllowed(method, params, expectedRevision);
@@ -369,6 +375,12 @@ export class CodexFollowerBridge {
         () => {
           state.assertMutationAllowed(method, params, expectedRevision);
           onDispatch();
+        },
+        combineEffectSources(beforeWrite, () => {
+          if (this.selectedState !== state || state.revision !== expectedRevision)
+            throw new LeadCallerAbandonedError();
+        }),
+        () => {
           dispatched = true;
           this.#markMutationDispatched(state);
         },

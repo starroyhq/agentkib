@@ -1,3 +1,5 @@
+import type { EffectSourceCheck } from "./managed/effect-permission";
+import { stageEffectPermission } from "./managed/managed-write-epoch";
 import {
   authorizeQueueEvidenceWrite,
   dispatchManagedCommandInTransaction,
@@ -72,6 +74,7 @@ import {
   ageManagedReceipts,
 } from "./sessions/managed-receipt-retention";
 import * as managedLedgerSchema from "./managed/managed-ledger-schema";
+import { installManagedAffiliationEpochs } from "./sessions/managed-affiliation-epoch";
 
 function commandColumns(database: DatabaseSync): Set<string> {
   return new Set(
@@ -262,6 +265,22 @@ export function pruneManagedCommandReceipts(dataDir: string, now = Date.now()): 
   if (!database) return 0;
   try {
     return ageManagedReceipts(database, now);
+  } finally {
+    database.close();
+  }
+}
+
+/** Establish the managed affiliation baseline during writable runtime initialization. */
+export function initializeManagedAffiliationEpochs(dataDir: string): void {
+  const database = openManagedLedger(dataDir);
+  if (!database) return;
+  try {
+    beginManagedLedgerWrite(database);
+    installManagedAffiliationEpochs(database);
+    database.exec("COMMIT");
+  } catch (error) {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    throw error;
   } finally {
     database.close();
   }
@@ -638,6 +657,7 @@ function nativeIdFromStoredRecord(value: unknown): string | undefined {
 export function dispatchManagedCommand(
   dataDir: string,
   requestId: string,
+  source?: EffectSourceCheck,
   verifyAuthority?: (database: DatabaseSync) => void,
 ): void {
   const database = openManagedLedger(dataDir);
@@ -645,7 +665,7 @@ export function dispatchManagedCommand(
   try {
     beginManagedLedgerWrite(database);
     verifyAuthority?.(database);
-    dispatchManagedCommandInTransaction(database, requestId);
+    dispatchManagedCommandInTransaction(database, requestId, source);
     const session = database
       .prepare("SELECT session_id FROM managed_commands WHERE request_id=?")
       .get(requestId);
@@ -678,10 +698,15 @@ export function acknowledgeDispatchedManagedCommand(
   dataDir: string,
   requestId: string,
   evidence: Record<string, unknown>,
+  source?: EffectSourceCheck,
 ): void {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
+    if (source) {
+      beginManagedLedgerWrite(database);
+      stageEffectPermission(database, source);
+    }
     const changed = updateCommandEvidencePreservingQueue(
       database,
       requestId,
@@ -689,6 +714,7 @@ export function acknowledgeDispatchedManagedCommand(
       "dispatched",
     );
     if (changed !== 1) throw new Error("control-ledger-not-dispatched");
+    if (source) database.exec("COMMIT");
   } finally {
     database.close();
   }

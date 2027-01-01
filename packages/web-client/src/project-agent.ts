@@ -1,6 +1,7 @@
 import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
+  REMOTE_FEATURE_VERSIONS,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT,
   REMOTE_PROJECT_AGENT_TEAM_TEMPLATE_CONTRACT as TEAM,
   type ProjectAgentTeamCoverInput,
@@ -9,11 +10,17 @@ import {
   REMOTE_REQUEST_PATH,
 } from "@agentkib/runtime-protocol";
 import { ApiError } from "./api-error";
+
+export function isProjectAgentResumeGuardVersion(value: unknown): value is 1 {
+  return value === REMOTE_FEATURE_VERSIONS.projectAgentResumeGuardVersion;
+}
+
 export {
   REMOTE_ERROR_CONTRACT,
   REMOTE_WORKER_ROLE_CONTRACT,
   parseRemoteErrorCode,
   projectAgentRoleReason,
+  parseProjectAgentResumeGuard,
 } from "@agentkib/runtime-protocol";
 export type {
   ProjectAgentExecutionSide,
@@ -22,6 +29,8 @@ export type {
   ProjectAgentReviewSummary,
   ProjectAgentRoleAvailability,
   ProjectAgentRoleReason,
+  ProjectAgentResumeGuard,
+  ProjectAgentProtectedResumeInput,
   ProjectAgentWorkerAction,
   ProjectAgentTeamCoverInput,
   ProjectAgentTeamOverview,
@@ -51,6 +60,8 @@ import type {
   ProjectAgentWorkerContinuation,
   ProjectAgentAutoTurnWarning,
   ProjectAgentTeamOverview,
+  ProjectAgentResumeGuard,
+  ProjectAgentProtectedResumeInput,
 } from "@agentkib/runtime-protocol";
 
 /** A session's part in delegation (docs/agents/project-agent.md). */
@@ -92,7 +103,7 @@ export type {
   ProjectAgentAssignWorkersInput,
 } from "@agentkib/runtime-protocol";
 
-export interface ManageProjectAgentInput {
+interface UnguardedProjectAgentInput {
   sessionId: string;
   operation:
     | "designate"
@@ -109,6 +120,8 @@ export interface ManageProjectAgentInput {
   /** Required for worker-role; null clears the role. */
   role?: WorkerRoleInput | null;
 }
+
+export type ManageProjectAgentInput = UnguardedProjectAgentInput | ProjectAgentProtectedResumeInput;
 
 export interface ContinueProjectAgentWorkerInput extends ProjectAgentWorkerContinuation {
   operation: "continue-worker";
@@ -151,6 +164,8 @@ export interface ProjectAgentStatus {
   lead: ProjectAgentState | null;
   capable?: boolean;
   eligibility?: ProjectAgentLeadEligibility;
+  resumeGuardVersion?: 1;
+  resumeOutcome?: "applied" | "held" | "blocked";
 }
 
 export type ProjectAgentAssignWorkersResult = ProjectAgentStatus & {
@@ -227,6 +242,8 @@ export interface ProjectAgentState {
   team?: ProjectAgentTeamOverview;
   paused: boolean;
   terminalReportPause?: "checking" | "confirmed";
+  /** One witness for the currently presented pause, available only to an authorized caller. */
+  resumeGuard?: ProjectAgentResumeGuard;
   /** The host will resume delegation once recovery completes. */
   recovering?: true;
   reason: string | null;

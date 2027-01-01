@@ -9,6 +9,9 @@ import {
   codexWriterBusy,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 
+import { EffectNotEntered } from "../../../packages/backend/src/managed/effect-port";
+import { LeadCallerAbandonedError } from "../../../packages/backend/src/orchestration/lead-caller-abandoned";
+
 const { spawn, tree } = vi.hoisted(() => ({
   spawn: vi.fn(),
   tree: { terminate: vi.fn(), close: vi.fn() },
@@ -163,6 +166,29 @@ describe("Codex app-server dispatch cleanup", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each([false, true])(
+    "rechecks the source after dispatch recording (expired=%s)",
+    async (expired) => {
+      const f = await fixture();
+      const dispatch = vi.fn(() => {
+        vi.setSystemTime(expired ? 35_001 : 35_000);
+      });
+      vi.setSystemTime(34_990);
+      const result = f.session.request("turn/start", {}, dispatch, undefined, (clock) => {
+        if (clock!.wall > 35_000) throw new Error("lead-unavailable");
+      });
+      if (expired) {
+        await expect.soft(result).rejects.toThrow("lead-unavailable");
+        expect(f.frames).toEqual([]);
+      } else {
+        await expect(result).resolves.toEqual({ accepted: true });
+        expect(f.frames).toMatchObject([{ method: "turn/start" }]);
+      }
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
   it("still rejects a dispatched request at the native response timeout", async () => {
     const f = await fixture();
     f.setRespond(false);
@@ -176,6 +202,41 @@ describe("Codex app-server dispatch cleanup", () => {
     expect(vi.getTimerCount()).toBe(0);
     f.setRespond(true);
     await expect(f.session.request("thread/read", {})).resolves.toEqual({ accepted: true });
+  });
+
+  it("keeps a decision refusal distinct from an error after stdin receives the reply", async () => {
+    const f = await fixture();
+    const reason = new LeadCallerAbandonedError();
+    const reply = { decision: "accept" };
+    const authorize = () => {
+      throw reason;
+    };
+    expect(() => f.session.respond(65, reply, authorize)).toThrow(LeadCallerAbandonedError);
+    expect(f.frames).toEqual([]);
+
+    const write = f.child.stdin.write;
+    vi.spyOn(f.child.stdin, "write").mockImplementationOnce(function (...args) {
+      Reflect.apply(write, this, args);
+      throw reason;
+    });
+    expect(() => f.session.respond(65, reply)).toThrow("control-outcome-unconfirmed");
+    expect(f.frames).toEqual([{ id: 65, result: reply }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not classify a report from inside stdin.write as a prewrite lock refusal", async () => {
+    const f = await fixture();
+    const write = f.child.stdin.write;
+    vi.spyOn(f.child.stdin, "write").mockImplementationOnce(function (...args) {
+      Reflect.apply(write, this, args);
+      throw new EffectNotEntered(Object.assign(new Error("database is locked"), { errcode: 5 }));
+    });
+
+    await expect(f.session.request("turn/start", {})).rejects.toThrow(
+      "control-outcome-unconfirmed",
+    );
+    expect(f.frames).toMatchObject([{ method: "turn/start" }]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("cleans up an unwritten request when stdin.write throws", async () => {

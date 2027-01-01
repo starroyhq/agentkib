@@ -1,3 +1,6 @@
+import type { EffectSourceCheck } from "../managed/effect-permission";
+import type { CodexFollowerControlSelection } from "./follower-approval-selection";
+import { enterWorkerProvider } from "../orchestration/worker-effect";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import {
@@ -128,10 +131,38 @@ export type ApplyManagedControl<Request = z.infer<typeof managedControlSchema>> 
 
 export type ManagedControlOptions = {
   delegated?: boolean;
-  beforeWorkerDispatch?: () => void;
+  /** The LaneHost authorizes Provider entry separately from the provider's native write. */
+  beforeProviderEntry?: EffectSourceCheck;
+  beforeWorkerDispatch?: EffectSourceCheck;
+  codexFollowerSelection?: CodexFollowerControlSelection;
   beforePersonSend?: () => void;
   report?: LeadReportDispatch;
 };
+
+export function controlManagedSerialQueue(
+  queue: SerialSessionQueue,
+  value: Record<string, unknown>,
+  blocksQueueAdd: Parameters<SerialSessionQueue["control"]>[3],
+  {
+    delegated,
+    report,
+    beforeProviderEntry,
+    beforeWorkerDispatch,
+    beforePersonSend,
+  }: ManagedControlOptions,
+) {
+  return enterWorkerProvider(beforeProviderEntry, () =>
+    queue.control(
+      value,
+      delegated,
+      report,
+      blocksQueueAdd,
+      beforeWorkerDispatch ?? beforePersonSend,
+      undefined,
+      beforeWorkerDispatch,
+    ),
+  );
+}
 
 export function managedControlEffects(
   value: Record<string, unknown>,

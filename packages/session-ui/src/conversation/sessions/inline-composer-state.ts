@@ -168,7 +168,7 @@ export function useInlineComposerState({
   const {
     stopPausesQueue,
     composerOwnsQueueRecovery,
-    showResumePrimary,
+    showResumePrimary: resumeAvailable,
     snapshotFresh,
     settledWithoutResume,
     activeSnapshot,
@@ -186,6 +186,7 @@ export function useInlineComposerState({
     draftEmpty,
     writeLockLabel,
   });
+  const showResumePrimary = resumeAvailable && !blocksQueueResume;
   const reportInlineRecovery = useContext(InlineQueueRecoveryContext);
   useLayoutEffect(() => {
     if (!composerOwnsQueueRecovery || !reportInlineRecovery) return;

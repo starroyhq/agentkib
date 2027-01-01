@@ -12,7 +12,8 @@ import { quitWorkBlocked, type NoteQuitWorkReason } from "../../sessions/quit-wo
 import { withProviderCapabilities } from "../../sessions/providers";
 import { isSessionOperation, sessionQuerySchema } from "../../sessions/routing";
 import { validateDeepSeekHarnessControl } from "../../sessions/validate/deepseek-harness";
-import { isDshHostQueueOperation } from "./dsh-host-queue";
+import type { LeadReportDispatch } from "../../message-lead-reports";
+import { isDshHostQueueOperation, type DshQueueOrigin } from "./dsh-host-queue";
 import type { DshBridge } from "./dsh-bridge";
 
 type NativeRequest = (value: Record<string, unknown>) => Promise<unknown>;
@@ -42,7 +43,7 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
     ) => void,
     private readonly hostQueue?: (
       value: Record<string, unknown> & { sessionId: string },
-      delegated?: boolean,
+      origin: DshQueueOrigin,
     ) => Promise<unknown>,
   ) {
     for (const [operation, native] of bridge?.sessionOperations ?? []) {
@@ -105,7 +106,8 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
       throw new Error("session-unavailable");
     if (operation === "send" && value.allowQueue === true) {
       const { allowQueue: _allowQueue, ...direct } = value;
-      const result = await (this.#requestHostQueue({ ...value, sessionId }) ?? native(direct));
+      const result = await (this.#requestHostQueue({ ...value, sessionId }, { kind: "person" }) ??
+        native(direct));
       if (result && typeof result === "object" && "accepted" in result && result.accepted === true)
         this.notePersonControl?.(sessionId, operation);
       return result;
@@ -115,31 +117,55 @@ export class DshSessionProvider implements SessionProvider, TypedSessionProvider
       value,
       () =>
         (operation === "stop"
-          ? this.hostQueue?.({ ...value, sessionId })
-          : this.#requestHostQueue({ ...value, sessionId })) ?? native(value),
+          ? this.hostQueue?.({ ...value, sessionId }, { kind: "person" })
+          : this.#requestHostQueue({ ...value, sessionId }, { kind: "person" })) ?? native(value),
       (id) => this.notePersonControl?.(id, "stop", true),
     );
   }
 
-  #requestHostQueue(value: Record<string, unknown> & { sessionId: string }, delegated = false) {
+  #requestHostQueue(
+    value: Record<string, unknown> & { sessionId: string },
+    origin: DshQueueOrigin,
+  ) {
     const operation = String(value.operation);
     if (
       isDshHostQueueOperation(operation) ||
       operation === "capabilities" ||
       (operation === "send" && value.allowQueue === true)
     )
-      return this.hostQueue?.(value, delegated);
+      return this.hostQueue?.(value, origin);
   }
 
   orchestrationRequest(
     value: Record<string, unknown> & { sessionId: string },
-    delegated = false,
+    delegated: boolean,
     beforeDecisionDispatch?: () => void,
   ) {
     if (!this.bridge) throw new Error("dsh-bridge-unavailable");
+    if (typeof delegated !== "boolean") return this.bridge.delegatedRequest(value, undefined);
+    if (delegated && typeof beforeDecisionDispatch !== "function")
+      return this.bridge.delegatedRequest(value, beforeDecisionDispatch);
     return (
-      this.#requestHostQueue(value, delegated) ??
-      this.bridge.request(value, undefined, beforeDecisionDispatch)
+      this.#requestHostQueue(
+        value,
+        delegated ? { kind: "delegated", source: beforeDecisionDispatch } : { kind: "person" },
+      ) ??
+      (delegated
+        ? this.bridge.delegatedRequest(value, beforeDecisionDispatch)
+        : this.bridge.request(value))
+    );
+  }
+
+  reportRequest(
+    value: Record<string, unknown> & { sessionId: string },
+    report: LeadReportDispatch | undefined,
+  ) {
+    if (!this.bridge) throw new Error("dsh-bridge-unavailable");
+    if (typeof report?.beforeDispatch !== "function")
+      return this.bridge.delegatedRequest(value, undefined);
+    return (
+      this.#requestHostQueue(value, { kind: "report", report }) ??
+      this.bridge.delegatedRequest(value, () => report.beforeDispatch())
     );
   }
 

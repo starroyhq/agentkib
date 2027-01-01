@@ -18,7 +18,10 @@ import {
   codexWriterLockPath,
   type OwnerWaitEntry,
 } from "../../../packages/backend/src/agents/codex/owner-wait";
-import { replayManagedCommand } from "../../../packages/backend/src/managed-ledger";
+import {
+  openManagedLedger,
+  replayManagedCommand,
+} from "../../../packages/backend/src/managed-ledger";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 
 type OwnerWaitDependencies = ConstructorParameters<typeof CodexOwnerWait>[0];
@@ -33,15 +36,15 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(options: Pick<OwnerWaitDependencies, "captureAffiliation"> = {}) {
   const dataDir = mkdtempSync(path.join(tmpdir(), "agentkib-owner-wait-"));
   roots.push(dataDir);
   const home = path.join(dataDir, "codex");
   mkdirSync(path.join(home, "thread-writer-locks"), { recursive: true });
 
   const send = vi.fn();
-  const deliver = vi.fn<OwnerWaitDependencies["deliver"]>(async (_entry, beforeDispatch) => {
-    beforeDispatch();
+  const deliver = vi.fn<OwnerWaitDependencies["deliver"]>(async (_entry, dispatch) => {
+    dispatch.markBusinessDispatch(dispatch.source);
     send();
     return { status: "sent", interveningExternalTurns: false };
   });
@@ -49,7 +52,7 @@ function fixture() {
   const report = vi.fn<OwnerWaitDependencies["report"]>();
   const changed = vi.fn<(sessionId: string) => void>();
   const open = (bootId: string) =>
-    new CodexOwnerWait({ dataDir, bootId, deliver, canDeliver, report, changed });
+    new CodexOwnerWait({ dataDir, bootId, deliver, canDeliver, report, changed, ...options });
   const ownerWait = open("first-boot");
   const nativeId = randomUUID();
   const parentId = randomUUID();
@@ -139,6 +142,18 @@ describe("Codex owner wait", () => {
     expect(
       replayManagedCommand(f.dataDir, f.entry.request.requestId, f.entry.request.requestId),
     ).toEqual(acknowledged);
+    const database = openManagedLedger(f.dataDir)!;
+    try {
+      expect(
+        database
+          .prepare(
+            "SELECT waiting.device_id AS waiting, command.device_id AS receipt FROM codex_owner_wait waiting JOIN managed_commands command USING(request_id) WHERE waiting.session_id=?",
+          )
+          .get(f.entry.request.sessionId),
+      ).toEqual({ waiting: f.entry.request.deviceId, receipt: f.entry.request.deviceId });
+    } finally {
+      database.close();
+    }
     const duplicate = { ...f.entry, request: { ...f.entry.request, requestId: randomUUID() } };
     expect(f.accept(duplicate)).toBeUndefined();
     expect(
@@ -169,11 +184,11 @@ describe("Codex owner wait", () => {
     const f = fixture();
     writeFileSync(f.lock, "");
     const leftBehind = statSync(f.lock);
-    f.deliver.mockImplementation(async (entry, beforeDispatch) => {
+    f.deliver.mockImplementation(async (entry, dispatch) => {
       // Taking the lock in the fake native resume also proves that the probe released it.
       const release = acquirePortableFileLease(entry.lock);
       try {
-        beforeDispatch();
+        dispatch.markBusinessDispatch(dispatch.source);
         f.send();
         return { status: "sent", interveningExternalTurns: false };
       } finally {
@@ -219,10 +234,10 @@ describe("Codex owner wait", () => {
     const f = fixture();
     const preflight = Promise.withResolvers<void>();
     const refused = vi.fn();
-    f.deliver.mockImplementation(async (_entry, beforeDispatch) => {
+    f.deliver.mockImplementation(async (_entry, dispatch) => {
       await preflight.promise;
       try {
-        beforeDispatch();
+        dispatch.markBusinessDispatch(dispatch.source);
       } catch (error) {
         refused(error);
         return { status: "refused", reason: "codex-owner-wait-cancelled" };
@@ -245,8 +260,8 @@ describe("Codex owner wait", () => {
   it("does not cancel a dispatch that has crossed the write boundary", async () => {
     const f = fixture();
     const sent = Promise.withResolvers<void>();
-    f.deliver.mockImplementation(async (_entry, beforeDispatch) => {
-      beforeDispatch();
+    f.deliver.mockImplementation(async (_entry, dispatch) => {
+      dispatch.markBusinessDispatch(dispatch.source);
       await sent.promise;
       return { status: "sent", interveningExternalTurns: true };
     });
@@ -285,8 +300,8 @@ describe("Codex owner wait", () => {
   it("does not retry an interrupted dispatch and can dismiss its unknown receipt", async () => {
     const f = fixture();
     const pending = Promise.withResolvers<void>();
-    f.deliver.mockImplementation(async (_entry, beforeDispatch) => {
-      beforeDispatch();
+    f.deliver.mockImplementation(async (_entry, dispatch) => {
+      dispatch.markBusinessDispatch(dispatch.source);
       await pending.promise;
       return { status: "sent", interveningExternalTurns: false };
     });
@@ -307,6 +322,113 @@ describe("Codex owner wait", () => {
     expect(f.deliver).toHaveBeenCalledTimes(1);
     expect(f.report).not.toHaveBeenCalled();
   });
+
+  it.each(["same pending attempt", "already delivering"] as const)(
+    "settles a Worker owner wait with lost affiliation only while unwritten (%s)",
+    async (state) => {
+      let markExistingAttempt = () => {};
+      const f = fixture({
+        captureAffiliation() {
+          if (state === "already delivering") markExistingAttempt();
+          return { registered: false, check() {} };
+        },
+      });
+      const worker: NonNullable<OwnerWaitEntry["worker"]> = {
+        leadId: "fixture-lead",
+        laneId: "fixture-lane",
+        sessionId: f.entry.request.sessionId,
+        workspaceId: f.entry.workspaceId,
+        deviceId: f.entry.request.deviceId!,
+      };
+      const accepted = f.accept({ ...f.entry, worker });
+      expect(accepted).toMatchObject({ status: "waiting-for-owner" });
+      expect(f.read()).toMatchObject({ request: f.entry.request, delivering: false });
+      markExistingAttempt = () => {
+        const database = openManagedLedger(f.dataDir)!;
+        try {
+          expect(
+            database
+              .prepare(
+                "UPDATE codex_owner_wait SET delivering=1 WHERE session_id=? AND request_id=?",
+              )
+              .run(f.entry.request.sessionId, f.entry.request.requestId).changes,
+          ).toBe(1);
+        } finally {
+          database.close();
+        }
+      };
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      const { requestId } = f.entry.request;
+      const receipt = replayManagedCommand(f.dataDir, requestId, requestId);
+      expect(f.deliver).not.toHaveBeenCalled();
+      if (state === "same pending attempt") {
+        expect(f.read()).toBeUndefined();
+        expect(receipt).toMatchObject({
+          requestId,
+          controlOutcome: "not-dispatched",
+          reason: "worker-not-assigned",
+        });
+        expect(f.report).toHaveBeenCalledExactlyOnceWith(
+          { ...f.entry, worker },
+          { status: "refused", reason: "worker-not-assigned" },
+        );
+      } else {
+        expect(f.read()).toMatchObject({ request: f.entry.request, delivering: true });
+        expect(receipt).toEqual(accepted);
+        expect(f.report).not.toHaveBeenCalled();
+      }
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(f.deliver).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["lost source", "proved unwritten", "lost acknowledgement"] as const)(
+    "applies the business mark and rearms only the same unwritten owner wait (%s)",
+    async (outcome) => {
+      const f = fixture();
+      const accepted = f.accept();
+      expect(accepted).toMatchObject({ status: "waiting-for-owner" });
+      const { requestId } = f.entry.request;
+      const receipt = () => replayManagedCommand(f.dataDir, requestId, requestId);
+      f.deliver.mockImplementationOnce(async (_entry, dispatch) => {
+        expect(f.read()).toMatchObject({ request: f.entry.request, delivering: false });
+        if (outcome === "lost source") {
+          expect(() =>
+            dispatch.markBusinessDispatch(() => {
+              throw new Error("source unavailable");
+            }),
+          ).toThrow("source unavailable");
+          expect(f.read()).toMatchObject({ request: f.entry.request, delivering: false });
+          return { status: "held" };
+        }
+        dispatch.markBusinessDispatch(dispatch.source);
+        expect(f.read()).toMatchObject({ request: f.entry.request, delivering: true });
+        if (outcome === "proved unwritten") return { status: "held" };
+        f.send();
+        return { status: "unknown", reason: "control-outcome-unconfirmed" };
+      });
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      if (outcome === "lost acknowledgement") {
+        expect(f.read()).toBeUndefined();
+        expect(receipt()).toMatchObject({ requestId, controlOutcome: "unknown" });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(f.send).toHaveBeenCalledTimes(1);
+        expect(f.deliver).toHaveBeenCalledTimes(1);
+        expect(f.report).not.toHaveBeenCalled();
+      } else {
+        expect(receipt()).toEqual(accepted);
+        expect(f.read()).toMatchObject({ request: f.entry.request, delivering: false });
+        expect(f.send).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(4_000);
+        expect(f.deliver).toHaveBeenCalledTimes(2);
+        expect(f.send).toHaveBeenCalledTimes(1);
+        expect(f.read()).toBeUndefined();
+        expect(receipt()).toMatchObject({ requestId, status: "sent" });
+      }
+    },
+  );
 
   it("reports a definitive refusal and does not attempt a second delivery", async () => {
     const f = fixture();
@@ -373,7 +495,7 @@ describe("Codex owner wait", () => {
         ...remote,
         restrictNativePolicy: true,
       },
-      expect.any(Function),
+      expect.objectContaining({ source: undefined, markBusinessDispatch: expect.any(Function) }),
     );
     expect(f.send).toHaveBeenCalledTimes(1);
     expect(f.ownerWait.scheduleList()).toEqual([]);
@@ -384,10 +506,10 @@ describe("Codex owner wait", () => {
     const remote = { ...f.entry, request: { ...f.entry.request, deviceId: "paired-device" } };
     const preflight = Promise.withResolvers<void>();
     const rejected = vi.fn();
-    f.deliver.mockImplementation(async (_entry, beforeDispatch) => {
+    f.deliver.mockImplementation(async (_entry, dispatch) => {
       await preflight.promise;
       try {
-        beforeDispatch();
+        dispatch.markBusinessDispatch(dispatch.source);
         f.send();
       } catch (error) {
         rejected(error);
@@ -449,7 +571,10 @@ describe("Codex owner wait", () => {
     expect(f.read()).toBeUndefined();
     expect(f.ownerWait.read(other.request.sessionId)?.request).toEqual(other.request);
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(f.deliver).toHaveBeenCalledExactlyOnceWith(other, expect.any(Function));
+    expect(f.deliver).toHaveBeenCalledExactlyOnceWith(
+      other,
+      expect.objectContaining({ source: undefined, markBusinessDispatch: expect.any(Function) }),
+    );
     expect(f.send).toHaveBeenCalledTimes(1);
   });
 });

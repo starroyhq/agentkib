@@ -488,9 +488,11 @@ export function SessionSendQueue({
     live,
     capabilities,
     queue,
-    queueActionAllowed: stopPausesQueue
-      ? queueResumeAccessGranted(panel, access)
-      : queueActionGranted(panel, "resume", access),
+    queueActionAllowed:
+      !blocksOutcome?.("queue-resume") &&
+      (stopPausesQueue
+        ? queueResumeAccessGranted(panel, access)
+        : queueActionGranted(panel, "resume", access)),
     readError: !queueWrite,
     requireExperimental: stopPausesQueue,
   });
@@ -503,7 +505,7 @@ export function SessionSendQueue({
     !error &&
     schedule?.reason !== "released" &&
     live?.state?.lease.reason !== "takeover-unconfirmed" &&
-    (resumeQueue || (!queuePaused && queueActionAvailable("pause")));
+    (resumeQueue || (!queuePaused && schedule?.paused !== true && queueActionAvailable("pause")));
   const reportInlineRecovery = useContext(InlineQueueRecoveryContext);
   const inlineRecovery =
     !stopPausesQueue && ((resumeQueue && toggleQueue) || (hasActiveRows && retryRead));
@@ -650,7 +652,7 @@ export function SessionSendQueue({
       {hasRows && queuePaused && (
         <>
           {released ? " · " : ""}
-          {agentCopy.queuePaused}
+          {agentCopy.sessionQueuePaused}
         </>
       )}
     </p>
@@ -705,7 +707,7 @@ export function SessionSendQueue({
           ? schedule?.paused !== false &&
             !retryRead &&
             (queuePaused || (schedule?.paused === true && schedule.reason !== "released"))
-          : showResume);
+          : queuePaused || schedule?.paused === true);
   const showRowNumbers = stopPausesQueue || showBay;
   let activeRowNumber = 0;
   return (

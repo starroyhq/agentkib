@@ -163,6 +163,30 @@ it("does not attempt another transport write if the first write throws after beg
   expect(next).not.toHaveBeenCalled();
 });
 
+it("cannot authorize a changed queue pause reason from the returned read object", async () => {
+  const observed = {
+    sessionId,
+    data: [],
+    paused: true,
+    requiresResume: true,
+    reason: "authorization-changed",
+  };
+  const { delivery, readWithoutDelivery, prepare } = fixture(
+    (target) => ({ ...currentReply(target), result: observed }),
+    "queue",
+  );
+  await delivery.read(request("queue"), readWithoutDelivery, true);
+  const response = new LocalConversationResponse();
+  delivery.stage(response, () => {});
+  observed.reason = "user-paused";
+  expect(() =>
+    bindStagedReadProjection(response, 200, prepareConversationJson(response, observed, false)),
+  ).toThrow(expect.objectContaining(denied));
+  expect(prepare).not.toHaveBeenCalled();
+  expect(() => stagedReadResponse(response)).toThrow(expect.objectContaining(denied));
+  delivery.close();
+});
+
 it("hands off the prepared projection independently of later in-memory response state", async () => {
   const { delivery, readWithoutDelivery } = fixture();
   const projected = { sessionId, features: {} };

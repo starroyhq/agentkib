@@ -1,3 +1,8 @@
+import {
+  useQueueResumeFeedback,
+  type QueueResumeHold,
+  type QueueResumeObservation,
+} from "./queue-resume-feedback";
 import { subscribeSessionInvalidation } from "@agentkib/conversation-state";
 import { nextQueueObservationOrder } from "./queue-read-order";
 import {
@@ -54,9 +59,21 @@ import { useSessionPlatform } from "../../session-platform";
 import { resolveSessionProvider } from "../../session-provider";
 import { nativeAppControlsSession } from "../../agents/codex/settings-ownership";
 import { composerSettingsStatus } from "./composer-layout-copy";
-import { OperationDisclosure, OperationGroup, OperationRow } from "./operation-layout";
+import {
+  OperationCopy,
+  OperationDisclosure,
+  OperationGroup,
+  OperationRow,
+} from "./operation-layout";
+import { sessionQueueRecoveryCopy } from "./session-unavailable-slot";
 import { blockedWhileCompacting } from "./session-activity";
-import { sessionStopPausesQueue, nextInlineQueueReadVersion } from "./inline-queue-state";
+import {
+  latestSessionSchedule,
+  personStoppedQueue,
+  sessionStopPausesQueue,
+  nextInlineQueueReadVersion,
+} from "./inline-queue-state";
+import { queuePauseReason, type QueueResumeIntent } from "./queue-pause-recovery";
 import { sessionAgentCopy } from "./session-agent-copy";
 import { archiveQueueCopy } from "./archive-queue-copy";
 import {
@@ -109,6 +126,12 @@ type SessionToolsSession = {
   access?: Access | null;
   live?: Live;
   refresh(manual: boolean): Promise<unknown>;
+  notice?: string;
+  noticeSource?: string;
+  noticeReason?: string;
+  queueResumeObservation?: QueueResumeObservation;
+  queueResumeHold?: QueueResumeHold;
+  clearQueueResumeNotice?: (observation: QueueResumeObservation) => void;
   settingsNotice?: {
     status: "writing" | "uncertain" | "notDispatched";
     reason?: string;
@@ -460,6 +483,13 @@ export function SessionTools({
     queueGeneration,
     queueAuthority,
   ]);
+  const schedule = latestSessionSchedule(selected, live, capabilities);
+  const queueFeedback = useQueueResumeFeedback({
+    session,
+    live,
+    schedule,
+    grant: currentQueue?.grant,
+  });
   if (!current || !provider?.operations.execution) return null;
   const turnActive = !!sessionTurnStatus(selected, live, current.externalTurn);
   const observedSettings =
@@ -468,12 +498,24 @@ export function SessionTools({
       : undefined;
   const activeModelSettings = activeSettingsEvidence(live, capabilities, observedSettings);
   const effectiveOperation = operation || archiveSubmitting;
-  function enabled(action: SessionAction, fields?: ActionFields) {
+  const pauseReason = queuePauseReason(
+    selected,
+    schedule,
+    queue,
+    personStoppedQueue(selected, live, capabilities),
+  );
+  const resumeRefusal = queueFeedback.refusal;
+  function enabled(
+    action: SessionAction,
+    fields?: ActionFields,
+    intent: QueueResumeIntent = "manual",
+  ) {
     return !!(
       access?.experimentalEnabled &&
       !busy &&
       !effectiveOperation &&
       !session.blocksOutcome?.(action) &&
+      (action !== "queue-resume" || pauseReason === intent) &&
       (action === "settings"
         ? !turnActive ||
           (fields
@@ -507,9 +549,13 @@ export function SessionTools({
     ...(modelsInOperations && { settings: copy.settings }),
     attachments: copy.attachment,
   };
-  async function run(action: SessionAction, fields: ActionFields = {}): Promise<boolean> {
-    const bound = bindQueueAction(action, currentQueue?.grant, fields) ?? fields;
-    if (!queueWriteAllowed(action, bound, selected, client) || !enabled(action, fields))
+  async function run(
+    action: SessionAction,
+    fields: ActionFields = {},
+    intent: QueueResumeIntent = "manual",
+  ): Promise<boolean> {
+    const bound = bindQueueAction(action, currentQueue?.grant, fields, intent) ?? fields;
+    if (!queueWriteAllowed(action, bound, selected, client) || !enabled(action, fields, intent))
       return false;
     setOperation(true);
     try {
@@ -632,7 +678,16 @@ export function SessionTools({
     }
     return loadQueueRef.current ? loadQueueRef.current() : Promise.resolve({ status: "failed" });
   };
-  const queuePaused = queue?.requiresResume === true || queue?.paused === true;
+  const queuePaused =
+    schedule?.paused === true || queue?.requiresResume === true || queue?.paused === true;
+  const recoveryReason = resumeRefusal ?? (pauseReason === "manual" ? undefined : pauseReason);
+  const queueRecovery =
+    recoveryReason &&
+    sessionQueueRecoveryCopy(
+      locale,
+      recoveryReason,
+      live?.sessionId === selected ? live : undefined,
+    );
   const queuePauseAction = queuePaused ? "resume" : "pause";
   // A follower write requires a fresh privileged settings read from the current owner.
   const followerModelReadOnly = nativeAppControlsSession(live, selected);
@@ -864,10 +919,11 @@ export function SessionTools({
                       role="status"
                       className="rounded-full bg-muted px-2 py-1 text-xs text-muted-foreground"
                     >
-                      {agentCopy.queuePaused}
+                      {agentCopy.sessionQueuePaused}
                     </span>
                   )}
-                  {!queueReleased &&
+                  {(!queuePaused || pauseReason === "manual") &&
+                    !queueReleased &&
                     !stopPausesQueue &&
                     actionButton(
                       `queue-${queuePauseAction}`,
@@ -880,6 +936,43 @@ export function SessionTools({
                           : !queuePaused && activeQueueItems.length > 0),
                       "sm",
                     )}
+                </OperationRow>
+              )}
+              {queueRecovery && !queueBlocked && !queueReleased && (
+                <OperationRow className="flex-wrap gap-2">
+                  <OperationCopy title={queueRecovery.label}>{queueRecovery.hint}</OperationCopy>
+                  {queueRecovery.confirm && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={
+                        !currentQueue?.grant?.isCurrent() ||
+                        !activeQueueItems.some((item) => item.status !== "dispatched") ||
+                        !enabled("queue-resume", undefined, "restart")
+                      }
+                      onClick={() => void run("queue-resume", {}, "restart")}
+                    >
+                      {queueRecovery.confirm}
+                    </Button>
+                  )}
+                  {queueRecovery.check && !queueRecovery.confirm && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!online || busy || operation}
+                      onClick={async () => {
+                        setOperation(true);
+                        try {
+                          await refresh(true);
+                          await refreshDialogQueueReadOnly();
+                        } finally {
+                          setOperation(false);
+                        }
+                      }}
+                    >
+                      {queueRecovery.check}
+                    </Button>
+                  )}
                 </OperationRow>
               )}
               {queueError && (

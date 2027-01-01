@@ -22,6 +22,8 @@ export interface CodexQueue {
   data: SessionQueueItem[];
   paused?: boolean;
   requiresResume?: boolean;
+  /** Host reason for the pause, when supported on this read route. */
+  reason?: string;
   /** Retired items with unconfirmed delivery, excluded from the dispatch order. */
   unconfirmedItemIds?: string[];
 }

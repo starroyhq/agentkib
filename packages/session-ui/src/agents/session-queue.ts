@@ -11,6 +11,7 @@ import {
   type SessionQueue,
   type SessionQueueAction,
   type SessionQueueItem,
+  type SessionSchedule,
 } from "@agentkib/web-client";
 import type { InteractionLocale } from "../interaction-model";
 import { claudeCodeQueuePanel } from "./claude-code/queue-panel";
@@ -18,6 +19,19 @@ import { codexQueuePanel } from "./codex/queue-panel";
 import { deepSeekHarnessQueuePanel } from "./deepseek-harness/queue-panel";
 
 export type SessionQueuePanelAgent = LiveSessionAgent;
+
+export function hasPersonStopQueueEvidence(
+  live: Live | undefined,
+  capabilities: SessionCapabilities | undefined,
+  schedule: SessionSchedule | undefined,
+) {
+  const mode = live?.executionMode ?? capabilities?.executionMode;
+  // Claude also reports "cancelled" for a queue held through an upgrade.
+  return (
+    mode !== undefined &&
+    (mode !== "claude-managed" || schedule?.workerQueueRequiresResume === true)
+  );
+}
 
 export type QueuePanelDescriptor = {
   connection?: NonNullable<SessionProviderDeclaration["connection"]>["kind"];

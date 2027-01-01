@@ -18,6 +18,8 @@ node packages/runtime-protocol/scripts/generate-remote-contract.mjs --dart-outpu
 
 人工停止随带的宿主队列暂停由会话能力 `features["stop-pauses-queue"].available` 声明。只在值为 `true` 时收起独立的手动暂停入口。恢复入口要求提供方在 `capabilities.provider.queue.actions` 登记 `resume`，且现有 `features["queue-resume"].available` 为 `true`。显示主按钮 ▶ 还须确认会话已空闲、队列已暂停。能力缺席、为 `false` 或暂时无法读取时，保留现有入口和判断。支持的宿主在人工停止派发时同步暂停有待发项的宿主队列，使用 `cancelled`，已有更强的暂停原因时沿用原原因。恢复沿用 `queue-resume`。旧客户端仍可调用 `queue-pause`。原生待发队列继续遵循原生行为。 [共享样例](../../packages/runtime-protocol/test/fixtures/queue-pause-on-person-stop.json)
 
+已配对的 `/codex/queue` 和 `/managed/queue` 在宿主明确给出暂停原因时，返回可选的顶层 `reason`。它随同一次队列读取的 `sessionId`、`paused`、`requiresResume` 交付，只携带已知的暂停语义。旧宿主缺少此字段时，客户端需要从同一个会话的调度快照核实原因；原因仍缺失时只能重新核验。
+
 Codex 的宿主待发队列在运行器回收或宿主重启后仍可读取和恢复。交还有待发项的托管会话会获得 `host-queue-pending` 和 `not-dispatched`，先处理待发项再发新请求。
 
 路由声明中的 `lan` 表示该方法允许通过局域网跨源预检，实际请求仍受鉴权、授权及传输限制。`control` 表示使用控制协议及回执。IPC 和 WebSocket 各自有更窄的放行规则。
@@ -136,6 +138,16 @@ Claude 的原生用户行可带 `clientUserMessageId`（原请求 UUID），历�
 支持渲染 Claude Code「summary」的客户端在会话历史 `/events`、子会话历史 `/subagent/events` 和详情 `/stream` 上声明 `claudeUpdates=1`。桌面 IPC 订阅使用第四个参数 `true`，历史使用同一查询参数。对端 TLS 历史在既有 `accepts.eventKinds` 中追加 `claude-update-summary`，并保留 `agent-message`。切换能力时重新读取历史、建立新订阅。
 
 已落盘的可见摘要是 `kind: "agent-message"`、`message_phase: "commentary"`、`claude_update_summary: true` 的独立行。旧客户端未声明能力时省略这些行，沿用原游标。若某条摘要独立作为流事件发出，旧客户端收到同序号的空失效帧。新客户端接旧宿主时，字段可缺席。摘要使用已完成的原生记录，终端流与托管流上的思考增量不提供正文。 [共享样例](../../packages/runtime-protocol/test/fixtures/claude-visible-updates.json)
+
+## 项目 Agent 委派的暂停恢复
+
+配对 `/access` 的可选 `projectAgentResumeGuardVersion: 1` 表示桌面桥和当前运行时都支持有条件恢复。`lead-status` 在支持时附 `resumeGuardVersion: 1`。获准操作、且宿主能核实当前暂停时，`lead.resumeGuard` 附 `version: 1`、`pauseId` 和不透明的 `context`。客户端在呈现恢复入口时绑定原字段，点击后的重读只用于撤销已经失效的入口。
+
+`POST /managed/project-agent` 接受独立的 `resume-if-paused`（解除手动暂停）和 `reauthorize-if-paused`（明确重新授权），必带 `sessionId`、`expectedPauseId` 和 `expectedContext`。两个动作分别映射至桌面 IPC 和运行时的 `lead-resume-if-paused`、`lead-reauthorize-if-paused`。暂停凭据须原样回传，失配返回 HTTP 409 `stale_state` 或 IPC 的 `result.error = stale_state`。只有宿主提交的 `resumeOutcome: "applied"` 表示恢复成功，之后重新读取状态。响应未知时只读回，重新提交需要重新呈现并由用户确认。
+
+两个受保护动作都经 `session.request` 的宿主信封发送。恢复涉及项目 Agent 与完整的委派成员集，因此使用多目标操作，单会话 scope 无法表达它。旧 RPC 入口拒绝这两个新操作。桌面桥缺少正式入口时省略协商字段。
+
+配对客户端须同时识别 `/access.projectAgentResumeGuardVersion` 和状态响应的 `resumeGuardVersion` 才能使用凭证。任一声明缺失或版本不支持时，仍可读取暂停状态并提示升级。请求受保护操作失败后，禁止回落无凭据的 `resume`。受支持的旧客户端继续用既有 `resume` 入口。取消旧入口须由主控单独批准，并同步通知仍调用该入口的配对客户端。
 
 ## 配对设备指派 Worker
 

@@ -7,6 +7,8 @@ import {
 import { alternateFollowUpShortcut } from "../preferences/send-while-running";
 import type { sendAdmissionPhase } from "./session-send-admission";
 import { composerSendStateCopy } from "./composer-send-state-copy";
+import { latestSessionSchedule } from "./inline-queue-state";
+import { usageLimitContinueAt, usageLimitTime } from "../../usage-limit-copy";
 
 export type SendAdmissionPhase = ReturnType<typeof sendAdmissionPhase>;
 
@@ -239,6 +241,39 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
 
   const selectedLive = live?.sessionId === selected ? live : undefined;
   const selectedCapabilities = capabilities?.sessionId === selected ? capabilities : undefined;
+  const selectedSchedule = latestSessionSchedule(selected, selectedLive, selectedCapabilities);
+  const pauseReason = selectedSchedule?.paused === true ? selectedSchedule.reason : undefined;
+  const quotaContinueAt = usageLimitContinueAt(selectedLive?.usageLimit);
+  const queuePausedDraftLabel =
+    pauseReason === "usage-limit"
+      ? quotaContinueAt !== null
+        ? `Waiting for quota · ${usageLimitTime(input.locale, quotaContinueAt)}`
+        : input.locale === "zh-CN"
+          ? "等待额度恢复"
+          : input.locale === "zh-Hant"
+            ? "等待額度恢復"
+            : input.locale === "ja-JP"
+              ? "利用枠の回復待ち"
+              : "Waiting for quota"
+      : pauseReason === "authorization-changed"
+        ? input.locale === "zh-CN"
+          ? "需要重新授权"
+          : input.locale === "zh-Hant"
+            ? "需要重新授權"
+            : input.locale === "ja-JP"
+              ? "再認証が必要です"
+              : "Authorization required"
+        : pauseReason === "control-outcome-unconfirmed" ||
+            pauseReason === "scheduled-input-unconfirmed"
+          ? input.locale === "zh-CN"
+            ? "需要核对未确认操作"
+            : input.locale === "zh-Hant"
+              ? "需要核對未確認操作"
+              : input.locale === "ja-JP"
+                ? "未確認の操作を確認してください"
+                : "Check the unconfirmed operation"
+          : copy.queuePausedDraft;
+  const queuePausedEmptyLabel = queuePausedDraftLabel;
   const pauseState: QueuePauseEvidence = queuePauseState ?? (queuePaused ? "paused" : "active");
   const shortcut = alternateFollowUpShortcut(isMacOS);
   const shortQueueAction =
@@ -484,7 +519,7 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
   // State only the verified pause/resume fact; never promise that typing queues when idle
   // non-serial composers dispatch directly to `send` on Enter.
   if (showResumePrimary) {
-    return queue("queue-paused", copy.queuePausedEmpty, {
+    return queue("queue-paused", queuePausedEmptyLabel, {
       primaryMode: "send",
       tone: "amber",
     });
@@ -543,7 +578,7 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
         });
       }
       if (pauseState === "paused") {
-        return queue("queue-paused", copy.queuePausedDraft, {
+        return queue("queue-paused", queuePausedDraftLabel, {
           primaryMode: "queue-add",
           tone: "amber",
           hint: alternateHint,
@@ -587,7 +622,7 @@ export function resolveComposerSendState(input: ComposerSendStateInput): Compose
       const primaryQueueAvailable = runningAction === "queue-add" && queueAddGranted;
       if (primaryQueueAvailable) {
         if (pauseState === "paused") {
-          return queue("queue-paused", copy.queuePausedDraft, {
+          return queue("queue-paused", queuePausedDraftLabel, {
             primaryMode: "queue-add",
             tone: "amber",
           });

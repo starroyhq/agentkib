@@ -140,7 +140,7 @@ export class WorkspaceStore {
     if (!workspace) throw new Error("Workspace does not exist");
     this.#writeRegistry(() => {
       this.#run(
-        "INSERT OR REPLACE INTO excluded_workspaces(canonical_path, created_at) VALUES (?, ?)",
+        "INSERT INTO excluded_workspaces(canonical_path, created_at) VALUES (?, ?) ON CONFLICT(canonical_path) DO UPDATE SET created_at=excluded.created_at",
         String(workspace.canonical_path),
         storedTime(utcNow()),
       );

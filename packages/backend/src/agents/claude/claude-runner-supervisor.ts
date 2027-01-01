@@ -2,14 +2,18 @@ import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process"
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { windowsProcessTree } from "../../native-process";
+import {
+  createNativeProcessStopPort,
+  windowsProcessTree,
+  type NativeProcessStop,
+} from "../../native-process";
 
 export type ClaudeProcessTree = {
-  terminate(child: ChildProcess): Promise<void>;
+  terminate(child: ChildProcess, stop: NativeProcessStop): Promise<void>;
   exitObservation?(): "pending" | "exited" | null;
 };
 export type SupervisedClaudeChild = ChildProcess & {
-  ownedProcessTree?: ClaudeProcessTree & { terminate(): Promise<void> };
+  ownedProcessTree?: ClaudeProcessTree & { cleanup(): Promise<void> };
   ready?: Promise<void>;
   nativePid?: number;
 };
@@ -89,18 +93,28 @@ export function spawnClaudeSupervisor(
     });
   });
   sendLaunch(child, { executable, args, env });
+  const terminateSupervisor = createNativeProcessStopPort(
+    (command: "terminate") => command,
+    (command) =>
+      child.send(command, () => {
+        // A naturally exiting supervisor may already have sent proof.
+      }),
+  );
   return Object.assign(child, {
     ready,
     ownedProcessTree: {
       exitObservation: () => (closed ? (proven ? "exited" : null) : "pending"),
-      async terminate() {
+      cleanup() {
+        return this.terminate(child, "cleanup");
+      },
+      async terminate(_target: ChildProcess, stop: NativeProcessStop) {
         if (job && !proven) {
-          await job.terminateAndConfirm();
+          if (stop === "cleanup") await job.terminateAndConfirm();
+          else await job.terminateWorkerAndConfirm(stop, this);
           proven = true;
         } else if (!closed && child.connected) {
-          child.send("terminate", () => {
-            // A naturally exiting supervisor may have already sent proof when
-            // this write fails. Keep reading IPC through its normal close.
+          terminateSupervisor(stop, this, "terminate", () => {
+            if (closed || !child.connected) throw new Error("owned process tree exit unconfirmed");
           });
         }
         let timer: ReturnType<typeof setTimeout>;

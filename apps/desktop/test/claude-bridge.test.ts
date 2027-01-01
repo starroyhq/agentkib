@@ -93,6 +93,46 @@ afterEach(async () => {
 const fixture = createClaudeBridgeFixture(cleanups);
 
 describe.skipIf(process.platform === "win32")("native Claude borrowed-host broker", () => {
+  it.each([true, false])(
+    "keeps a terminal affiliation revoked after an expired heartbeat (already observed=%s)",
+    async (observed) => {
+      const f = await fixture();
+      const now = vi.spyOn(Date, "now");
+      const current = () => f.bridge.captureWorkspaceAffiliation(f.target.sessionId)?.fact;
+      const first = current();
+      expect(first).toMatchObject({ workspaceId: "workspace", workspace: f.target.workspace });
+      await f.events({ type: "snapshot", snapshot: { ...f.snapshot, revision: 1 } });
+      expect(current()).toEqual(first);
+
+      await f.reconnect();
+      const replaced = current();
+      expect(replaced).toMatchObject({ workspaceId: "workspace" });
+      expect(replaced?.epoch).not.toBe(first?.epoch);
+
+      // The broker timer hasn't run between the expiry and the authenticated heartbeat.
+      now.mockReturnValue(Date.now() + 36_000);
+      if (observed) expect(current()).toBeUndefined();
+      expect((await f.post("/v1/events", { events: [] })).status).toBe(200);
+      expect(current()).toBeUndefined();
+      await f.reconnect();
+      const renewed = current();
+      expect(renewed).toMatchObject({ workspaceId: "workspace" });
+      expect(renewed?.epoch).not.toBe(replaced?.epoch);
+
+      expect(
+        (await f.events({ type: "invalidated", reason: "terminal lease ended", revision: 2 }))
+          .status,
+      ).toBe(200);
+      expect(current()).toBeUndefined();
+      expect(f.bridge.readWorkspaceAffiliation(f.target.sessionId)).toBe("workspace");
+      await f.manage("bridge-disconnect");
+      const revoked = current();
+      expect(revoked).toMatchObject({ workspaceId: null });
+      expect(f.bridge.readWorkspaceAffiliation(f.target.sessionId)).toBeNull();
+      expect(revoked?.epoch).not.toBe(renewed?.epoch);
+    },
+  );
+
   it.each(["disconnected", "replaced", "stable"] as const)(
     "checks the Claude lease at Worker list delivery when %s",
     async (mode) => {
@@ -805,6 +845,53 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
       turnId,
     );
   });
+
+  it.each(["same turn", "completed", "next turn", "same id after completion", "after handoff"])(
+    "binds a queued Claude terminal steer to its selected turn (%s)",
+    async (when) => {
+      const f = await fixture();
+      const turnId = randomUUID();
+      await f.events({ type: "turn-start", turnId, revision: 1 });
+      const input = f.control("steer", { text: "Check the fixture workspace" });
+      const sending = f.bridge.request(input);
+      const complete = () =>
+        f.events({ type: "turn-complete", turnId, revision: 2, text: "", aborted: false });
+
+      const allowed = when === "same turn" || when === "after handoff";
+      if (!allowed) await complete();
+      if (when === "next turn")
+        await f.events({ type: "turn-start", turnId: randomUUID(), revision: 3 });
+      if (when === "same id after completion")
+        await f.events({
+          type: "snapshot",
+          snapshot: { ...f.snapshot, revision: 3, status: "running", currentTurnId: turnId },
+        });
+
+      const commands = (await f.poll()).body.commands;
+      expect(commands).toHaveLength(allowed ? 1 : 0);
+      if (allowed) {
+        expect(commands[0]).toMatchObject({
+          kind: "steer",
+          requestId: input.requestId,
+          turnId,
+          text: input.text,
+        });
+        if (when === "after handoff") await complete();
+        await f.post("/v1/results", {
+          commandId: commands[0].commandId,
+          status: "accepted",
+          revision: 2,
+          turnId,
+        });
+      }
+      expect((await f.poll()).body.commands).toEqual([]);
+      await expect(sending).resolves.toMatchObject({
+        requestId: input.requestId,
+        accepted: allowed,
+        controlOutcome: allowed ? "accepted" : "not-dispatched",
+      });
+    },
+  );
 
   it("correlates an older queue without a request ID only from a native start and exact outbox item", async () => {
     const f = await fixture(1000, undefined, undefined, undefined, "0.5.18");
@@ -4616,21 +4703,91 @@ describe.skipIf(process.platform === "win32")(
       }
     });
 
-    it("offers retained terminal reports once the user resumes delegation", async () => {
+    it.each(["user-paused", "usage-limit"])(
+      "offers retained terminal reports after %s clears",
+      async (reason) => {
+        const l = terminalLead();
+        let paused: string | null = reason;
+        const f = await fixture(1000, { ...l.lead, paused: () => paused });
+        l.setLeading(true);
+        const id = randomUUID();
+        expect(f.bridge.queueReport(f.target.sessionId, "waiting", id)).toBe(false);
+        expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+        await f.reconnect();
+        expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+        paused = null;
+        expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
+          { id, text: "waiting" },
+        ]);
+        expect((await leadPoll(f, { reportAckIds: [id] })).body.lead.reports).toEqual([]);
+      },
+    );
+
+    it("keeps a held report off an expired lease but offers it through a new lease", async () => {
+      const start = Date.now();
+      const now = vi.spyOn(Date, "now").mockReturnValue(start);
       const l = terminalLead();
-      let paused: string | null = "user-paused";
+      let paused: string | null = null;
       const f = await fixture(1000, { ...l.lead, paused: () => paused });
       l.setLeading(true);
+      const alreadyOffered = randomUUID();
+      expect(f.bridge.queueReport(f.target.sessionId, "old report", alreadyOffered)).toBe(false);
+      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
+        { id: alreadyOffered, text: "old report" },
+      ]);
+      paused = "user-paused";
       const id = randomUUID();
       expect(f.bridge.queueReport(f.target.sessionId, "waiting", id)).toBe(false);
       expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
-      await f.reconnect();
-      expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([]);
+      now.mockReturnValue(start + 35_001);
+      expect(await f.manage("bridge-status")).toMatchObject({ connected: false, hasBinding: true });
+      now.mockReturnValue(start + 34_990);
+
+      // The authenticated lease may still send its observations, but must never
+      // get this report as new work, even if another source lifted the pause.
+      expect((await f.post("/v1/events", { events: [] })).status).toBe(200);
       paused = null;
+      const expired = await leadPoll(f, { reportAckIds: [alreadyOffered] });
+      expect(expired.body.lead?.reports ?? []).toEqual([]);
+      expect(expired).toMatchObject({ status: 409, body: { error: "bridge-lease-expired" } });
+      expect(f.bridge.reportReceipt(f.target.sessionId, alreadyOffered)).toBe(false);
+      expect(f.bridge.queuedReports(f.target.sessionId)).toBe(1);
+      await f.reconnect();
       expect((await leadPoll(f, { reportAckIds: [] })).body.lead.reports).toEqual([
         { id, text: "waiting" },
       ]);
       expect((await leadPoll(f, { reportAckIds: [id] })).body.lead.reports).toEqual([]);
+    });
+
+    it("checks lease expiry at the end of a waiting terminal report poll", async () => {
+      const start = Date.now();
+      const now = vi.spyOn(Date, "now").mockReturnValue(start);
+      const l = terminalLead();
+      let paused: string | null = "user-paused";
+      const f = await fixture(1000, { ...l.lead, paused: () => paused });
+      l.setLeading(true);
+      f.bridge.queueReport(f.target.sessionId, "waiting", randomUUID());
+      const timer = observePollTimer(20_000);
+      try {
+        const poll = leadPoll(f, { waitMs: 20_000, reportAckIds: [] });
+        expect(
+          await Promise.race([timer.entered.then(() => "waiting"), poll.then(() => "returned")]),
+        ).toBe("waiting");
+        now.mockReturnValue(start + 35_001);
+        expect(await f.manage("bridge-status")).toMatchObject({
+          connected: false,
+          hasBinding: true,
+        });
+        now.mockReturnValue(start + 34_990);
+        paused = null;
+        f.bridge.leadChanged(f.target.sessionId);
+        const result = await poll;
+        expect(result.body.lead?.reports ?? []).toEqual([]);
+        expect(result).toMatchObject({ status: 409, body: { error: "bridge-lease-expired" } });
+        expect(f.bridge.queuedReports(f.target.sessionId)).toBe(1);
+      } finally {
+        timer.restore();
+      }
     });
 
     it("negotiates worker_notice with plugin 0.5.23 and refuses unoffered tools", async () => {

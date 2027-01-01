@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   PROJECT_AGENT_ASSIGN_BATCH_MAX,
   PROJECT_AGENT_MAX_WORKERS,
@@ -8,10 +9,30 @@ import {
   type ProjectAgentLeadEligibility,
   type ProjectAgentWorkerEligibility,
 } from "@agentkib/runtime-protocol";
-import { effectiveLeadScope, type Lead } from "./orchestration-registry";
+import { effectiveLeadScope, type Lane, type LaneAgent, type Lead } from "./orchestration-registry";
 import { leadDesignationWireReason } from "./project-agent-refusal";
 import type { AssignmentProject } from "./orchestration-assignment-project";
 import type { LaneHost } from "./orchestration-service";
+
+export function createWorkerLane(
+  name: string,
+  sessionId: string,
+  workspaceId: string,
+  agent: LaneAgent,
+): Lane {
+  return {
+    id: randomUUID(),
+    name,
+    sessionId,
+    agent,
+    workspaceId,
+    policyId: null,
+    title: null,
+    createdAt: new Date().toISOString(),
+    reportedTurns: [],
+    lastReport: null,
+  };
+}
 
 /** A device revocation invalidates its in-flight assignments even before it owns a lead. */
 export class ActiveAssignmentAdmissions {

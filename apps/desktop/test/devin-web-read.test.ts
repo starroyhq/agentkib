@@ -1,4 +1,13 @@
+import { issueDelegatedAcpRestart } from "../../../packages/backend/src/managed/effect-handoff";
+import { delegatedWorkerControlOptions } from "../../../packages/backend/src/orchestration/worker-effect";
 // @vitest-environment node
+import {
+  acpWorkerLifetimeCases,
+  acpWorkerStopCases,
+  connectAcpFixtureLead,
+  expectAcpWorkerLifetime,
+  expectAcpWorkerStop,
+} from "./fixtures/acp-worker-lifetime";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -241,8 +250,12 @@ async function turn() {
   else finish({ result: { stopReason: "end_turn" } });
 }
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
-  const { id, method, params = {} } = JSON.parse(line);
-  if (method === undefined) return id === "devin-approval" ? void turn() : undefined;
+  const { id, method, params = {}, result } = JSON.parse(line);
+  if (method === undefined) {
+    if (id !== "devin-approval") return;
+    append("approval-decisions.log", JSON.stringify(result));
+    return void turn();
+  }
   if (method === "initialize") {
     append("initialize.log", "initialize");
     const promptCapabilities = JSON.parse(read("prompt-capabilities") ?? "null");
@@ -344,13 +357,20 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
       } });
     }
     pending = id;
-    if (read("turn-approval")) return send({ jsonrpc: "2.0", id: "devin-approval", method: "session/request_permission", params: {
+    const approval = read("turn-approval");
+    if (approval) return send({ jsonrpc: "2.0", id: "devin-approval", method: "session/request_permission", params: {
       sessionId: params.sessionId,
-      toolCall: {
+      toolCall: approval === "command" ? {
+        toolCallId: "print-fixture", title: "Print a fixture label", kind: "execute",
+        rawInput: { command: "printf fixture" },
+      } : {
         toolCallId: "read-notes", title: "Read notes", kind: "read",
         rawInput: { path: path.join(${JSON.stringify(workspace)}, "notes.md") },
       },
-      options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }],
+      options: [
+        { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+        ...(approval === "command" ? [{ optionId: "decline-once", name: "Decline once", kind: "reject_once" }] : []),
+      ],
     } });
     return void turn();
   }
@@ -511,7 +531,8 @@ process.on("SIGHUP", () => process.exit(0));
       // A changed installed build invalidates the version proof.
       chmodSync(executable, 0o711);
     },
-    requireApproval: () => writeFileSync(path.join(bin, "turn-approval"), "1"),
+    requireApproval: (kind: "read" | "command" = "read") =>
+      writeFileSync(path.join(bin, "turn-approval"), kind),
     echoUserPrompts: () => writeFileSync(path.join(bin, "echo-user-prompts"), "1"),
     holdUsage: () => writeFileSync(path.join(bin, "hold-usage"), ""),
     releaseUsage: () => rmSync(path.join(bin, "hold-usage"), { force: true }),
@@ -1574,9 +1595,11 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
           result: { accepted: true },
         });
       } else {
-        expect(await f.web.managedControl(stop, false, { delegated: true })).toMatchObject({
-          accepted: true,
-        });
+        const beforeWorkerDispatch = vi.fn();
+        expect(
+          await f.web.managedControl(stop, false, { delegated: true, beforeWorkerDispatch }),
+        ).toMatchObject({ accepted: true });
+        expect(beforeWorkerDispatch).toHaveBeenCalled();
       }
       await expect(ended.promise).resolves.toBe("cancelled");
       expect(await queue()).toMatchObject({
@@ -3760,7 +3783,12 @@ describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker"
     const { requestId, deviceId } = request;
     return {
       admit,
-      send: () => provider.restartWorker(request, admit),
+      send: () => {
+        const source = () => {};
+        const attempt = { ...request };
+        const grant = issueDelegatedAcpRestart(attempt, "devin", source);
+        return provider.restartWorker(attempt, admit, source, grant);
+      },
       receipt: () => readControlReceipt(f.root, { requestId, deviceId }),
     };
   }
@@ -3850,14 +3878,13 @@ describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker"
     const f = fixture();
     f.turn({ hold: true });
     expect(await f.send("Running work")).toMatchObject({ accepted: true });
-    const nativeStop = DevinManagedRunner.prototype.stop;
-    const stop = vi.spyOn(DevinManagedRunner.prototype, "stop").mockImplementation(async function (
-      this: DevinManagedRunner,
-      ...args
-    ) {
-      await nativeStop.call(this, ...args);
-      throw new Error("stop-acknowledgement-lost");
-    });
+    const nativeRestart = DevinManagedRunner.prototype.restartForWorker;
+    const stop = vi
+      .spyOn(DevinManagedRunner.prototype, "restartForWorker")
+      .mockImplementation(async function (this: DevinManagedRunner, ...args) {
+        await nativeRestart.call(this, ...args);
+        throw new Error("stop-acknowledgement-lost");
+      });
     const { admit, send, receipt } = await restart(f);
     expect(await send()).toMatchObject({ accepted: false, controlOutcome: "unknown" });
     expect(receipt()).toMatchObject({ status: "unknown" });
@@ -3882,11 +3909,16 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
     f: ReturnType<typeof fixture>,
     providerEligibility = false,
     observe?: LaneHost["observe"],
+    terminalLead = false,
   ) {
     const lead = "fixture-lead";
     const reports: string[] = [];
     const session = (id: string) =>
-      id === f.id ? { agent: "devin" as const, workspaceId: "workspace", title: null } : null;
+      id === f.id
+        ? { agent: "devin" as const, workspaceId: "workspace", title: null }
+        : terminalLead && id === lead
+          ? { agent: "claude-code" as const, workspaceId: "workspace", title: null }
+          : null;
     const roles = projectAgentRoleAdapters({
       session,
       web: async (read) => await read(f.web),
@@ -3896,7 +3928,14 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       f.root,
       "fixture-boot",
       {
-        control: (value) => f.web.managedControl(value),
+        control: (value, intent, _interaction, beforeWorkerDispatch) =>
+          terminalLead && intent !== "person-stop"
+            ? f.web.managedControl(
+                value,
+                false,
+                delegatedWorkerControlOptions(beforeWorkerDispatch),
+              )
+            : f.web.managedControl(value),
         live: () => f.live(),
         observe,
         events: async (_sessionId, limit) => f.history.slice(-limit),
@@ -3933,6 +3972,144 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
         JSON.parse((await orchestration.call(lead, name, input)).text),
     };
   }
+
+  it.each(acpWorkerLifetimeCases)(
+    "checks the Devin Worker source at $boundary ($age ms)",
+    async (testCase) => {
+      const f = fixture();
+      mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+      writeFileSync(f.trustMarker, JSON.stringify({ trusted_paths: [f.workspace] }));
+      const { orchestration, assign } = project(f, true, undefined, true);
+      await assign();
+      await f.control("settings", { model: "saved-model", permissionMode: "auto" });
+      f.turn({ hold: true });
+      await expectAcpWorkerLifetime(testCase, {
+        dataDir: f.root,
+        workspace: f.workspace,
+        workspaceId: "workspace",
+        workerSessionId: f.id,
+        deviceId: "desktop-local",
+        service: orchestration,
+        web: f.web,
+        delivered: (text) =>
+          f
+            .log("prompts.log")
+            .split("\n")
+            .filter((line) => line.includes(text)).length,
+      });
+    },
+    20_000,
+  );
+
+  it.each(acpWorkerStopCases)(
+    "guards a Devin delegated stop at native handoff ($boundary)",
+    async (testCase) => {
+      const f = fixture();
+      mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+      writeFileSync(f.trustMarker, JSON.stringify({ trusted_paths: [f.workspace] }));
+      const { orchestration, assign, call } = project(f, true, undefined, true);
+      await assign();
+      const ended = Promise.withResolvers<void>();
+      f.web.observeLanes({ waiting: () => {}, turnEnded: () => ended.resolve() });
+      f.turn({ hold: true });
+      expect(
+        await call("worker_send", { worker: "worker-1", text: "Run the ACP fixture" }),
+      ).toMatchObject({ accepted: true });
+      await expectAcpWorkerStop(testCase, {
+        dataDir: f.root,
+        workspace: f.workspace,
+        workspaceId: "workspace",
+        workerSessionId: f.id,
+        nativeId: "brisk-otter",
+        deviceId: "desktop-local",
+        service: orchestration,
+        live: () => f.live(),
+        ended: () => ended.promise,
+      });
+    },
+    20_000,
+  );
+
+  it("keeps the Devin one-time command approval with the person", async () => {
+    const waiting = Promise.withResolvers<void>();
+    const ended = Promise.withResolvers<void>();
+    const f = fixture(undefined, {
+      observeEvent: ({ type, payload }) => {
+        if (type !== "state") return;
+        if (payload.status === "waiting-approval") waiting.resolve();
+        if (payload.status === "idle" && payload.completedTurnId) ended.resolve();
+      },
+    });
+    mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+    writeFileSync(f.trustMarker, JSON.stringify({ trusted_paths: [f.workspace] }));
+    const { orchestration, assign } = project(f, true, undefined, true);
+    await assign();
+    await orchestration.update({
+      sessionId: "fixture-lead",
+      deviceId: "desktop-local",
+      scope: { approvals: ["command"], answers: true },
+    });
+    f.requireApproval("command");
+    expect(await f.send("Show a one-time approval")).toMatchObject({ accepted: true });
+    await waiting.promise;
+    const live = await f.live();
+    expect(live).toMatchObject({
+      executionMode: "devin-print",
+      approvals: [
+        {
+          requestId: "devin-approval",
+          supported: true,
+          toolCall: { kind: "execute" },
+          availableDecisions: ["allow-once", "decline-once"],
+        },
+      ],
+      questions: [],
+    });
+    const terminalClosures: Array<() => Promise<void>> = [];
+    cleanups.push(async () => {
+      for (const close of terminalClosures.reverse()) await close();
+    });
+    const terminal = await connectAcpFixtureLead(terminalClosures, {
+      dataDir: f.root,
+      workspace: f.workspace,
+      workspaceId: "workspace",
+      service: orchestration,
+    });
+    expect(
+      (
+        await terminal.post("/v1/commands", {
+          afterCommandId: null,
+          waitMs: 0,
+          leadTools: true,
+        })
+      ).status,
+    ).toBe(200);
+    const response = await terminal.post("/v1/lead-call", {
+      name: "worker_approve",
+      input: { worker: "worker-1", approval: "devin-approval", decision: "accept" },
+    });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body.text)).toMatchObject({
+      accepted: false,
+      reason: "approval-not-delegated",
+    });
+    expect(f.log("approval-decisions.log")).toBe("");
+    expect(
+      await f.control("approve", {
+        approvalId: "devin-approval",
+        decision: "allow-once",
+        turnId: live.turnId,
+      }),
+    ).toMatchObject({ accepted: true });
+    await ended.promise;
+    expect(
+      f
+        .log("approval-decisions.log")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line)),
+    ).toEqual([{ outcome: { outcome: "selected", optionId: "allow-once" } }]);
+  });
 
   it.each(["indexed hint", "cold index"])(
     "disables assignment until an external Devin writer exits (%s)",

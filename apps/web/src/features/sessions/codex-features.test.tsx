@@ -130,7 +130,7 @@ it("keeps a same-binding queue read-only after handback and clears it on a works
   view.rerender(<SessionTools open />);
   expect(screen.getByText(/已交还，当前无法查看完整队列/)).toBeVisible();
   expect(screen.getByText("Visible before handback")).toBeVisible();
-  expect(screen.getByText("排队已暂停")).toBeVisible();
+  expect(screen.getByText("会话队列已暂停")).toBeVisible();
   expect(screen.getByRole("button", { name: "移除" })).toBeDisabled();
   act(() => publishSessionInvalidation(state.client, "s", ["queue", "receipts", "ownership"]));
   expect(read).toHaveBeenCalledOnce();
@@ -1626,7 +1626,7 @@ it("omits whole-queue Resume from SessionTools on B1 hosts for both managed and 
   });
   const queue = within(screen.getByRole("region", { name: copy.queue }));
   expect(queue.getByText("Paused queued turn")).toBeVisible();
-  expect(queue.getByText("排队已暂停")).toBeVisible();
+  expect(queue.getByText("会话队列已暂停")).toBeVisible();
   expect(queue.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
   expect(queue.queryByRole("button", { name: "暂停队列" })).not.toBeInTheDocument();
 });

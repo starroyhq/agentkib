@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import { ClaudeWorkerSourceRefused } from "./claude-runner-errors";
 import { PERMISSION_KEYS } from "./claude-frame-policy";
 import { claudeManagedQuestionAnswer } from "./claude-managed-questions";
 import type { JsonObject } from "./claude-managed-io";
@@ -8,6 +11,18 @@ type InteractionState = Pick<
   ClaudeRunnerState,
   "revision" | "turnId" | "status" | "approvals" | "questions" | "subagentObservation"
 >;
+
+/** The source and the pending native interaction must still refer to the prepared frame. */
+export function claudeInteractionWriteSource(
+  state: Pick<InteractionState, "revision" | "turnId">,
+  source: EffectSourceCheck,
+): EffectSourceCheck {
+  const { revision, turnId } = state;
+  return combineEffectSources(source, () => {
+    if (revision !== state.revision || turnId !== state.turnId)
+      throw new ClaudeWorkerSourceRefused(REMOTE_ERROR_CODES.staleClaudeRevision);
+  })!;
+}
 
 // Retain the request before the renderer's bounded context projection.
 const nativeClaudeApprovals = new WeakMap<JsonObject, JsonObject>();

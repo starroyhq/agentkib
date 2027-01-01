@@ -1,3 +1,15 @@
+import {
+  finishDelegatedAcpRestart,
+  matchesDelegatedAcpRestart,
+  type DelegatedAcpRestart,
+} from "../../managed/effect-handoff";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  AcpControlNotWritten,
+  commitAcpDispatch,
+  type AcpDispatchGuard,
+} from "../acp/prompt-dispatch";
+import { settleDevinControlFailure } from "./devin-control-receipts";
 import type { ProviderRolePurpose } from "../project-agent-role-adapters";
 import { withPersonStop } from "../../sessions/person-stop";
 import { REMOTE_ERROR_CODES, type ConversationReadResult } from "@agentkib/runtime-protocol";
@@ -73,7 +85,13 @@ import {
   restoreDevinUsageLimit,
 } from "./devin-usage";
 import { DEVIN_DEFAULT_PERMISSION_MODE, DevinSessionSettings } from "./devin-session-settings";
-import { devinWorkerRestartEvidence, reconcileDevinWorkerRestart } from "./devin-worker-restart";
+import {
+  devinWorkerRestartEvidence,
+  devinWorkerRestartRefusal,
+  devinRestartWorkspaceCurrent,
+  projectDevinWorkerRestart,
+  reconcileDevinWorkerRestart,
+} from "./devin-worker-restart";
 import {
   DEVIN_EXECUTION_MODE,
   DEVIN_MAX_PROMPT_BYTES,
@@ -361,7 +379,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
 
   control(
     value: Record<string, unknown>,
-    beforeNativeDispatch?: () => void,
+    beforeNativeDispatch?: AcpDispatchGuard,
     _restrictNativePolicy?: boolean,
     queued?: QueuedAcpDispatch,
   ) {
@@ -373,7 +391,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           beforeNativeDispatch,
         );
       const execute = () =>
-        this.#executeControl(request, fingerprint, beforeNativeDispatch, false, queued);
+        this.#executeControl(request, fingerprint, beforeNativeDispatch, "ordinary", queued);
       return request.operation === "send"
         ? this.management.sending(request, fingerprint, execute)
         : execute();
@@ -395,25 +413,21 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     return this.management.receipt(value, deviceId);
   }
 
-  /** A print turn owns its process. The next send starts a new process with the same native ID. */
   async restartWorker(
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
+    _source?: EffectSourceCheck,
+    grant?: DelegatedAcpRestart,
   ): Promise<WorkerRestartResult> {
     const { workspaceId, turnId, ...control } = request;
     const { sessionId } = request;
-    const reject = (reason: string): WorkerRestartResult => ({
-      accepted: false,
-      controlOutcome: "not-dispatched",
-      reason,
-    });
-    try {
-      const result = await this.host.admitControl(
+    const reject = devinWorkerRestartRefusal;
+    if (!matchesDelegatedAcpRestart(grant, request, "devin")) return reject("not-dispatched");
+    return projectDevinWorkerRestart(() =>
+      this.host.admitControl(
         { ...control, operation: "stop", ...(turnId === null ? {} : { turnId }) },
         async (stop, fingerprint) => {
           const record = this.#runners.get(sessionId);
-          // A record can exist merely because a client read live state. Only a running
-          // process owned by this provider can be recycled.
           const nativeId = record?.runner.nativeId;
           if (!record || !nativeId) return reject("worker-restart-user-only");
           const snapshot = record.runner.snapshot();
@@ -423,25 +437,9 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
                 ? REMOTE_ERROR_CODES.workerNotRunning
                 : "worker-restart-user-only",
             );
-          const sameTarget = () => {
-            const target = this.host.serialQueueTarget(sessionId);
-            if (
-              target?.agent !== "devin" ||
-              target.workspaceId !== workspaceId ||
-              record.workspaceId !== workspaceId ||
-              this.#runners.get(sessionId) !== record ||
-              this.host.store.sessions.id("devin", nativeId) !== sessionId
-            )
-              return false;
-            try {
-              return (
-                lexicalPathIdentity(canonicalize(this.host.store.workspacePath(workspaceId))) ===
-                lexicalPathIdentity(record.runner.workspace)
-              );
-            } catch {
-              return false;
-            }
-          };
+          const sameTarget = () =>
+            this.#runners.get(sessionId) === record &&
+            devinRestartWorkspaceCurrent(this.host, request, record, nativeId);
           if (!sameTarget()) return reject("workspace-not-allowed");
           if (this.host.isShuttingDown()) return reject("control-unavailable");
           const verify = () => {
@@ -449,24 +447,10 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
             if (this.host.isShuttingDown()) throw new Error("control-unavailable");
             beforeDispatch();
           };
-          return this.#executeControl(stop, fingerprint, verify, true);
+          return this.#executeControl(stop, fingerprint, verify, { grant });
         },
-      );
-      if (isObject(result)) {
-        if (result.accepted === true) return { accepted: true, controlOutcome: "accepted" };
-        const reason = typeof result.reason === "string" ? result.reason : "worker-restart-failed";
-        if (result.controlOutcome === "unknown") {
-          return { accepted: false, controlOutcome: "unknown", reason };
-        }
-        return reject(reason);
-      }
-      return reject("worker-restart-failed");
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "worker-restart-failed";
-      if (reason === "control-outcome-unconfirmed")
-        return { accepted: false, controlOutcome: "unknown", reason };
-      return reject(reason);
-    }
+      ),
+    );
   }
 
   reconcileWorkerRestart(lease: WorkerRestartLease) {
@@ -1019,10 +1003,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   async #executeControl(
     request: z.infer<typeof managedControlSchema>,
     fingerprint: string,
-    beforeNativeDispatch?: () => void,
-    workerRestart = false,
+    beforeNativeDispatch: AcpDispatchGuard | undefined,
+    execution: "ordinary" | { grant: DelegatedAcpRestart },
     queued?: QueuedAcpDispatch,
   ) {
+    const workerRestart = execution === "ordinary" ? undefined : execution.grant;
+    if (execution !== "ordinary" && !workerRestart) throw new Error("not-dispatched");
     const runtimeBootId = this.host.runtimeBootId;
     if (!request.experimentalEnabled || request.runtimeBootId !== runtimeBootId)
       throw new Error("stale-or-disabled-control");
@@ -1090,7 +1076,14 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       },
     );
     if (claimed) return claimed;
+    const source = beforeNativeDispatch?.effectSource;
     let dispatched = false;
+    const commitSendState = () => {
+      const held = this.#limits.get(request.sessionId);
+      if (held && held.continuing !== request.requestId)
+        this.#armUsageLimit(request.sessionId, null, undefined, false);
+      if (request.deviceId) this.#senders.set(request.sessionId, request.deviceId);
+    };
     const beforeDispatch = () => {
       if (this.#providerClosed()) throw new Error("session-unavailable");
       if (
@@ -1106,13 +1099,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         managedSessionHasUnknownCommands(this.host.dataDir, request.sessionId)
       )
         throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
-      dispatchManagedCommand(this.host.dataDir, request.requestId);
+      commitAcpDispatch(
+        (check) => dispatchManagedCommand(this.host.dataDir, request.requestId, check),
+        source,
+      );
       dispatched = true;
-      if (request.operation !== "send") return;
-      const held = this.#limits.get(request.sessionId);
-      if (held && held.continuing !== request.requestId)
-        this.#armUsageLimit(request.sessionId, null, undefined, false);
-      if (request.deviceId) this.#senders.set(request.sessionId, request.deviceId);
+      if (request.operation === "send" && !source) commitSendState();
     };
     try {
       if (request.operation === "send") {
@@ -1129,8 +1121,10 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
             ...devinWorkerPromptObserver(this.host, request, continuing === request.requestId),
             queued,
             requestId: request.requestId,
+            source,
           },
         );
+        if (source) commitSendState();
       } else if (request.operation === "settings") {
         const { runner, workspaceId } = record;
         const nativeId = runner.nativeId;
@@ -1185,10 +1179,24 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           request.decision,
           request.expectedRevision,
           beforeDispatch,
+          source,
         );
       } else {
         if (typeof request.turnId !== "string") throw new Error("missing-turn");
-        await record.runner.stop(request.turnId, request.expectedRevision, beforeDispatch);
+        if (execution !== "ordinary")
+          await record.runner.restartForWorker(
+            request.turnId,
+            request.expectedRevision,
+            beforeDispatch,
+            execution.grant,
+          );
+        else
+          await record.runner.stop(
+            request.turnId,
+            request.expectedRevision,
+            beforeDispatch,
+            source,
+          );
       }
       const result = {
         accepted: true,
@@ -1201,17 +1209,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
     } catch (error) {
-      const result = {
-        accepted: false,
-        completed: false,
-        sessionId: request.sessionId,
-        controlOutcome: dispatched ? "unknown" : "not-dispatched",
-        reason: error instanceof Error ? error.message : "control-preflight-rejected",
-        requestId: request.requestId,
-        runtimeBootId,
-      };
-      if (!dispatched) finishManagedCommand(this.host.dataDir, request.requestId, result);
-      return result;
+      const known =
+        workerRestart && !finishDelegatedAcpRestart(workerRestart)
+          ? new AcpControlNotWritten(error)
+          : error;
+      return settleDevinControlFailure(this.host.dataDir, request, known, dispatched);
     }
   }
 

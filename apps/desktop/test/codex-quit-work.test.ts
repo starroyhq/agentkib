@@ -1,13 +1,17 @@
+import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 // @vitest-environment node
 import { createHash, randomUUID } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { PassThrough } from "node:stream";
+import { Worker } from "node:worker_threads";
 import {
   appendFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -15,12 +19,14 @@ import {
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import {
+  PROTOCOL_VERSION,
   REMOTE_ERROR_CODES,
   RUNTIME_METHODS,
   SESSION_EVENT_NOTIFICATION,
   type QuitWorkPreview,
+  type RuntimeHandshakeResult,
   type SessionStreamEvent,
 } from "@agentkib/runtime-protocol";
 import { SseParser } from "@agentkib/web-client";
@@ -30,29 +36,49 @@ import {
   CodexAppServerSession,
   CodexAppServerTimeout,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
+import { CodexDesktopFollower } from "../../../packages/backend/src/agents/codex/desktop-follower";
+import { ManagedCodexEventBridge } from "../../../packages/backend/src/agents/codex/managed-codex-event-bridge";
+import { CodexNativeAttachment } from "../../../packages/backend/src/agents/codex/codex-native-attachment";
+import { CodexHostQueue } from "../../../packages/backend/src/agents/codex/codex-host-queue";
+import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
-import type { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
+import { CodexFollowerConnection } from "../../../packages/backend/src/agents/codex/codex-follower-connection";
+import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { CodexQuitRecovery } from "../../../packages/backend/src/agents/codex/codex-quit-work";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { SessionApprovalAuditStore } from "../../../packages/backend/src/sessions/approval-audit";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import {
+  deleteManagedSessionRecord,
+  observeManagedCommandResolutions,
+  readManagedRecord,
   saveManagedRecord,
   withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { McpHub } from "../../../packages/backend/src/mcp-hub";
 import { MessageLeadReports } from "../../../packages/backend/src/message-lead-reports";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { hasUnknownWorkerDispatch } from "../../../packages/backend/src/orchestration/worker-unknown-preservation";
+import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
+import { LeadResumeGuards } from "../../../packages/backend/src/orchestration/lead-resume-guard";
 import { RemoteAgent } from "../../../packages/backend/src/remote-agent";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
+import { captureReadDeliveryWriteOwner } from "../../../packages/backend/src/sessions/read-delivery-write";
+import { openReadDeliveryService } from "../../../packages/backend/src/sessions/read-delivery-service";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { RuntimeRequestError } from "../electron/main/runtime-host";
 import { chatgptAccount, listedCodexModel } from "./fixtures/codex-account-protocol";
 import { ConversationHub } from "../electron/main/conversation-hub";
 import { approveLegacyBrowser } from "../electron/main/web/legacy-pairing-fixture";
 import { WebAccessService } from "../electron/main/web/service";
+import { connectRuntimeClaudeTerminal } from "./fixtures/claude-bridge";
+import { FixtureSocket } from "./fixtures/codex-follower-wire";
+import { pairProtectedLead } from "./fixtures/paired-protected-lead-resume";
 
 const writerProbe = vi.hoisted(() => ({
   entry: "",
@@ -128,8 +154,12 @@ async function fixture({
   lostContinuationAdd = false,
   finishContinuationImmediately = false,
   signOutOnReorder = false,
+  affiliationOwner = false,
+  useAppServerPipe = false,
+  workerWorkspaceAlias = false,
   notify,
   observeNativeRequest,
+  turnStartRefusal,
   settingsBeforeNativeWrite,
   account = "quit-fixture",
   routing,
@@ -141,8 +171,12 @@ async function fixture({
   lostContinuationAdd?: boolean;
   finishContinuationImmediately?: boolean;
   signOutOnReorder?: boolean;
+  affiliationOwner?: boolean;
+  useAppServerPipe?: boolean;
+  workerWorkspaceAlias?: boolean;
   notify?: (method: string, params: unknown) => void;
   observeNativeRequest?: (method: string, params: Body) => void;
+  turnStartRefusal?: () => { code: number; message: string } | undefined;
   settingsBeforeNativeWrite?: (
     method: string,
     current: Body,
@@ -212,6 +246,9 @@ async function fixture({
   const turns: Turn[] = [];
   const queued: Body[] = [];
   const starts: Body[] = [];
+  const pipeStarts: Body[] = [];
+  const pipeDecisions: Body[] = [];
+  let pipeDecisionReceived: (() => void) | undefined;
   const requests: { method: string; params: Body }[] = [];
   const nativeRuns: string[] = [];
   const runSettings: Body[] = [];
@@ -561,7 +598,56 @@ async function fixture({
   vi.spyOn(CodexAppServerSession, "start").mockImplementation(
     async (file, _cwd, _home, _env, _notify, onStarted) => {
       expect(file).toBe(executable);
-      const server = new OfflineServer() as unknown as CodexAppServerSession;
+      const emulator = new OfflineServer();
+      if (!useAppServerPipe) {
+        const server = emulator as unknown as CodexAppServerSession;
+        onStarted?.(server);
+        return server;
+      }
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+      });
+      const server = Reflect.construct(CodexAppServerSession, [child]) as CodexAppServerSession;
+      server.userAgent = emulator.userAgent;
+      const nativeOutput = (message: Body) => child.stdout.write(JSON.stringify(message) + "\n");
+      emulator.on("notification", nativeOutput).on("serverRequest", nativeOutput);
+      child.stdin.on("data", async (chunk: Buffer) => {
+        const { id, method, params, result } = JSON.parse(chunk.toString("utf8")) as {
+          id: number;
+          method?: string;
+          params: Body;
+          result?: unknown;
+        };
+        if (!method) {
+          pipeDecisions.push({ id, result });
+          pipeDecisionReceived?.();
+          nativeOutput({ method: "serverRequest/resolved", params: { threadId, requestId: id } });
+          return;
+        }
+        if (method === "turn/start") {
+          pipeStarts.push(params);
+          const error = turnStartRefusal?.();
+          if (error) {
+            nativeOutput({ id, error });
+            return;
+          }
+        }
+        try {
+          const result = await emulator.request(method, params);
+          child.stdout.write(JSON.stringify({ id, result }) + "\n");
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          child.stdout.write(JSON.stringify({ id, error: { code: -32601, message } }) + "\n");
+        }
+      });
+      child.stdin.once("end", async () => {
+        await emulator.close();
+        child.exitCode = 0;
+        child.emit("close", 0);
+      });
       onStarted?.(server);
       return server;
     },
@@ -571,6 +657,13 @@ async function fixture({
   vi.spyOn(HistorySearch.prototype, "refresh").mockImplementation(() => {});
   vi.spyOn(HistorySearch.prototype, "clear").mockResolvedValue();
   const boot = async () => {
+    const readDelivery = affiliationOwner ? openReadDeliveryService(data) : undefined;
+    let ownerClosed = false;
+    const closeOwner = () => {
+      if (ownerClosed) return;
+      ownerClosed = true;
+      readDelivery?.close();
+    };
     const backend = new TypeScriptBackend(
       {
         HOME: home,
@@ -588,7 +681,15 @@ async function fixture({
       notify,
     );
     let closed = false;
-    cleanups.push(() => (closed ? undefined : backend.closeAsync()));
+    const close = async () => {
+      try {
+        if (!closed) await backend.closeAsync();
+      } finally {
+        closed = true;
+        closeOwner();
+      }
+    };
+    cleanups.push(close);
     const rpc = async <T = Body>(method: string, params: Body = {}) => {
       const response = await backend.handleAsync({
         jsonrpc: "2.0",
@@ -617,6 +718,7 @@ async function fixture({
     };
     return {
       backend,
+      close,
       rpc,
       session,
       control,
@@ -624,16 +726,24 @@ async function fixture({
       quit: async (ticket: string, resume = true) => {
         await rpc(RUNTIME_METHODS.shutdown, { quitWork: { ticket, resume } });
         closed = true;
+        closeOwner();
       },
       update: async () => {
         await rpc(RUNTIME_METHODS.shutdown, { reason: "application-update" });
         closed = true;
+        closeOwner();
       },
     };
   };
 
   const providerCalls = vi.spyOn(WebReadRequests.prototype, "codexSessionProvider");
   const before = await boot();
+  const workerExecutionRoot = workspace + "-execution";
+  const link = (target: string, entry: string) => symlinkSync(target, entry, "junction");
+  if (workerWorkspaceAlias) {
+    renameSync(workspace, workerExecutionRoot);
+    link(workerExecutionRoot, workspace);
+  }
   const created = await before.session({
     operation: "provider-create",
     agent: "codex",
@@ -723,8 +833,10 @@ async function fixture({
     },
     before,
     data,
+    home,
     lock,
     workspace,
+    workerExecutionRoot,
     sessionId,
     firstTurn,
     follower,
@@ -749,6 +861,11 @@ async function fixture({
       });
     },
     starts,
+    pipeStarts,
+    pipeDecisions,
+    onPipeDecision: (observe: () => void) => {
+      pipeDecisionReceived = observe;
+    },
     requests,
     nativeRuns,
     runSettings,
@@ -831,6 +948,7 @@ async function fixture({
         cwd: workspace,
         itemId: "offline-command",
         command: "printf offline",
+        availableDecisions: ["accept", "decline"],
       }),
     questionRequest: (id: number) =>
       owner!.prompt(id, "item/tool/requestUserInput", {
@@ -852,6 +970,94 @@ async function fixture({
       turns.push(external);
       appendEvent("task_started", external);
       appendEvent("task_complete", external);
+    },
+  };
+}
+
+async function codexWorkerTerminalLead(
+  f: Awaited<ReturnType<typeof fixture>>,
+  scope?: { approvals: string[]; answers: boolean },
+) {
+  const nativeId = randomUUID();
+  const project = join(f.home, ".claude", "projects", f.workspace.replace(/[^a-zA-Z0-9]/g, "-"));
+  mkdirSync(project, { recursive: true });
+  const user = randomUUID();
+  const rows = [
+    { type: "user", uuid: user, parentUuid: null, message: { role: "user", content: "Setup" } },
+    {
+      type: "assistant",
+      uuid: randomUUID(),
+      parentUuid: user,
+      message: {
+        role: "assistant",
+        model: "fixture-model",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "Ready" }],
+      },
+    },
+  ];
+  writeFileSync(
+    join(project, nativeId + ".jsonl"),
+    rows
+      .map((row) =>
+        JSON.stringify({
+          sessionId: nativeId,
+          cwd: f.workspace,
+          timestamp: new Date().toISOString(),
+          ...row,
+        }),
+      )
+      .join("\n") + "\n",
+  );
+  writeFileSync(join(f.data, "preferences.json"), JSON.stringify({ session_index_enabled: true }));
+  let runtime = f.before;
+  const indexed = await runtime.rpc<Array<{ id: string }>>("workspace.refreshSessions", {
+    workspaceId: "workspace",
+    force: true,
+  });
+  const store = new BackendStore(join(f.data, "agentkib.db"));
+  const leadId = store.sessions.id("claude-code", nativeId);
+  store.close();
+  expect(indexed).toContainEqual(expect.objectContaining({ id: leadId }));
+  const terminal = await connectRuntimeClaudeTerminal(
+    (method, params) => runtime.rpc(method, params),
+    f.workspace,
+    leadId,
+    nativeId,
+  );
+  const openTools = () =>
+    terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+  await openTools();
+  if (scope) await terminal.local("lead-designate", { scope });
+  expect(await terminal.local("lead-assign-workers", { workers: [f.sessionId] })).toMatchObject({
+    lead: { sessionId: leadId, paused: false },
+  });
+  const send = async (text: string) => {
+    const result = await terminal.postRaw("/v1/lead-call", {
+      name: "worker_send",
+      input: { worker: "worker-1", text, title: "Terminal task" },
+    });
+    expect(result.status).toBe(200);
+    return JSON.parse(result.body.text) as {
+      accepted: boolean;
+      reason?: string;
+      requestId: string;
+      controlOutcome: string;
+      status?: string;
+    };
+  };
+  return {
+    get runtime() {
+      return runtime;
+    },
+    leadId,
+    terminal,
+    send,
+    restart: async () => {
+      await runtime.close();
+      runtime = await f.boot();
+      await terminal.reconnect();
+      await openTools();
     },
   };
 }
@@ -910,6 +1116,2109 @@ async function recoverQuitReport(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe("Codex quit continuation through the backend runtime", () => {
+  describe.skipIf(process.platform !== "darwin")(
+    "terminal Lead dispatch against a Codex Worker",
+    () => {
+      it.each([
+        "stable",
+        "new connection",
+        "new owner",
+        "before selection",
+        "reselected before dispatch",
+        "disconnected after dispatch",
+        "missing follower source",
+        "person after pause",
+      ] as const)(
+        "keeps the first Codex follower selection for Worker stop (%s)",
+        async (timing) => {
+          const f = await fixture({ affiliationOwner: true });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          await host.restart();
+          f.takeOver();
+          f.follower.mockRestore();
+          vi.mocked(CodexDesktopApp.prototype.running).mockResolvedValue(true);
+
+          const turnId = "followed-turn";
+          const interrupt = "thread-follower-interrupt-turn";
+          const first = new FixtureSocket();
+          let socket = first;
+          const peers = [first];
+          const frames = (peer: FixtureSocket) =>
+            peer.sent.filter(({ method }) => method === interrupt);
+          const current = () =>
+            host.runtime.session({
+              operation: "live",
+              sessionId: f.sessionId,
+              experimentalEnabled: true,
+            });
+          const ownerOf = (peer: FixtureSocket) =>
+            peer !== first && timing === "new owner" ? "replacement-owner" : "owner";
+          vi.spyOn(CodexFollowerConnection, "connectInstalled").mockImplementation(async () => {
+            const peer = socket;
+            const owner = ownerOf(peer);
+            peer.onFrame = (frame) => {
+              if (frame.type === "request") {
+                peer.push({
+                  type: "response",
+                  requestId: frame.requestId,
+                  resultType: "success",
+                  handledByClientId: owner,
+                  method: frame.method,
+                  result: frame.method === interrupt ? { ok: true, interruptedTurnId: turnId } : {},
+                });
+              } else if (
+                frame.method === "thread-stream-following-changed" &&
+                (frame.params as Body).following === true
+              ) {
+                peer.push({
+                  type: "broadcast",
+                  method: "thread-stream-state-changed",
+                  sourceClientId: owner,
+                  version: 11,
+                  params: {
+                    conversationId: threadId,
+                    hostId: "local",
+                    change: {
+                      type: "snapshot",
+                      revision: 4,
+                      conversationState: {
+                        id: threadId,
+                        hostId: "local",
+                        threadRuntimeStatus: { type: "active" },
+                        turns: [{ turnId, status: "inProgress", items: [] }],
+                        requests: [],
+                      },
+                    },
+                  },
+                });
+              }
+            };
+            return Reflect.construct(CodexFollowerConnection, [
+              peer,
+              "26.930.51102",
+              join(f.workspace, "codex-follower.sock"),
+            ]) as CodexFollowerConnection;
+          });
+
+          const liveState = {
+            executionMode: "codex-follower",
+            sessionId: f.sessionId,
+            revision: 4,
+            turnId,
+            stopEnabled: true,
+            connectionGeneration: expect.any(String),
+          };
+          const initial = await current();
+          expect(initial).toMatchObject(liveState);
+          const replace = async () => {
+            socket.destroy();
+            socket = new FixtureSocket();
+            peers.push(socket);
+            const next = await current();
+            expect(next).toMatchObject(liveState);
+            expect(next.connectionGeneration).not.toBe(initial.connectionGeneration);
+            return next.connectionGeneration;
+          };
+          const swappedAfterSelection = timing === "new connection" || timing === "new owner";
+          const expectedGeneration =
+            timing === "before selection" ? await replace() : initial.connectionGeneration;
+          let picked = false;
+          const original = CodexSessionProvider.prototype.workerLive;
+          vi.spyOn(CodexSessionProvider.prototype, "workerLive").mockImplementation(async function (
+            this: CodexSessionProvider,
+            ...args
+          ) {
+            const selected = await original.apply(this, args);
+            if (!picked && args[0] === f.sessionId && args[1] === true) {
+              picked = true;
+              expect(selected).toMatchObject({
+                ...liveState,
+                connectionGeneration: expectedGeneration,
+              });
+              if (swappedAfterSelection) await replace();
+            }
+            return selected;
+          });
+          const reselected = timing === "reselected before dispatch";
+          const disconnected = timing === "disconnected after dispatch";
+          const missingSource = timing === "missing follower source";
+          let changedDuringControl = false;
+          if (reselected || missingSource) {
+            const mutate = CodexFollowerBridge.prototype.mutate;
+            vi.spyOn(CodexFollowerBridge.prototype, "mutate").mockImplementation(async function (
+              this: CodexFollowerBridge,
+              ...args
+            ) {
+              if (!changedDuringControl && args[0] === interrupt) {
+                changedDuringControl = true;
+                if (missingSource) args[4] = undefined;
+                else {
+                  const previous = this.selectedState;
+                  expect(previous?.settingsWriteScope).toBe(expectedGeneration);
+                  await this.select(threadId);
+                  expect(this.selectedState?.settingsWriteScope).not.toBe(expectedGeneration);
+                  expect(this.selectedState?.revision).toBe(4);
+                  expect(this.selectedState?.activeTurn()).toBe(turnId);
+                }
+              }
+              return mutate.apply(this, args);
+            });
+          }
+          const commits: string[] = [];
+          if (reselected || disconnected) {
+            const marks = new WeakMap<StatementSync, DatabaseSync>();
+            const staged = new WeakMap<DatabaseSync, string>();
+            const prepare = DatabaseSync.prototype.prepare;
+            vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                const statement = prepare.call(this, sql);
+                if (
+                  sql.startsWith(
+                    "UPDATE managed_commands SET phase='dispatched',ledger_row_state='dispatched'",
+                  )
+                )
+                  marks.set(statement, this);
+                return statement;
+              },
+            );
+            const run = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = run.apply(this, args);
+              const database = marks.get(this);
+              if (database && typeof args[0] === "string" && Number(result.changes) === 1)
+                staged.set(database, args[0]);
+              return result;
+            });
+            const exec = DatabaseSync.prototype.exec;
+            vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                exec.call(this, sql);
+                const requestId = staged.get(this);
+                if (sql !== "COMMIT" || !requestId) return;
+                staged.delete(this);
+                commits.push(requestId);
+                if (disconnected && !changedDuringControl) {
+                  changedDuringControl = true;
+                  socket.destroy();
+                }
+              },
+            );
+          }
+          const stop = async () => {
+            const { text } = await host.terminal.post("/v1/lead-call", {
+              name: "worker_stop",
+              input: { worker: "worker-1" },
+            });
+            return JSON.parse(String(text)) as {
+              accepted: boolean;
+              requestId: string;
+              reason?: string;
+              controlOutcome: string;
+            };
+          };
+          const receipt = (requestId: string) =>
+            readControlReceipt(f.data, { deviceId: "agentkib-local-owner", requestId });
+          const assertFrame = () => {
+            expect(peers.flatMap(frames)).toHaveLength(1);
+            expect(frames(socket)).toMatchObject([
+              {
+                targetClientId: ownerOf(socket),
+                params: { conversationId: threadId, mode: "user-stop", expectedTurnId: turnId },
+              },
+            ]);
+          };
+          if (timing === "person after pause") {
+            await host.terminal.local("lead-pause");
+            expect((await host.terminal.local("lead-status")).lead).toMatchObject({ paused: true });
+            await host.terminal.local("lead-worker-stop", { worker: f.sessionId });
+            expect(picked).toBe(true);
+            assertFrame();
+            return;
+          }
+          const result = await stop();
+          expect(picked).toBe(true);
+          expect(result.requestId).toEqual(expect.any(String));
+          if (swappedAfterSelection || reselected || disconnected || missingSource) {
+            expect.soft(peers.map((peer) => frames(peer).length)).toEqual(peers.map(() => 0));
+            if (missingSource) expect(changedDuringControl).toBe(true);
+            if (reselected || disconnected) {
+              expect(changedDuringControl).toBe(true);
+              expect.soft(commits).toEqual(disconnected ? [result.requestId] : []);
+            }
+            expect.soft(result).toMatchObject({
+              accepted: false,
+              reason: missingSource ? "lead-unavailable" : "stale-or-disabled-control",
+              controlOutcome: "not-dispatched",
+            });
+            expect
+              .soft(receipt(result.requestId))
+              .toMatchObject({ sessionId: f.sessionId, status: "not-dispatched" });
+            if (peers.some((peer) => frames(peer).length)) return;
+            if (disconnected) await replace();
+            const next = await stop();
+            expect(next.requestId).not.toBe(result.requestId);
+            expect(next).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+            expect(receipt(next.requestId)).toMatchObject({
+              sessionId: f.sessionId,
+              status: "accepted",
+            });
+          } else {
+            expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+            expect(receipt(result.requestId)).toMatchObject({
+              sessionId: f.sessionId,
+              status: "accepted",
+            });
+          }
+          assertFrame();
+        },
+      );
+
+      it.each([
+        ["command", "stable", true],
+        ["command", "before selection", true],
+        ["command", "new connection", false],
+        ["command", "new owner", false],
+        ["command", "new revision", false],
+        ["command", "changed content", false],
+        ["command", "after ledger dispatch", false],
+        ["command", "after handoff", true],
+        ["file-change", "stable", true],
+        ["file-change", "new connection", false],
+        ["file-change", "changed content", false],
+      ] as const)(
+        "keeps the original Codex follower %s approval across audit: %s",
+        async (kind, timing, shouldDeliver) => {
+          const f = await fixture({ affiliationOwner: true });
+          const host = await codexWorkerTerminalLead(f, { approvals: [kind], answers: false });
+          f.finish();
+          await host.restart();
+          f.takeOver();
+          f.follower.mockRestore();
+          vi.mocked(CodexDesktopApp.prototype.running).mockResolvedValue(true);
+
+          const nativeRequestId = 1_337;
+          const turnId = "followed-turn";
+          const file = kind === "file-change";
+          const card = file
+            ? "item/fileChange/requestApproval"
+            : "item/commandExecution/requestApproval";
+          const decisionFrame = file
+            ? "thread-follower-file-approval-decision"
+            : "thread-follower-command-approval-decision";
+          const first = new FixtureSocket();
+          let socket = first;
+          const peers = [first];
+          const received = (peer: FixtureSocket) =>
+            peer.sent.filter(({ method }) => method === decisionFrame);
+          const details = (content: string) =>
+            file
+              ? {
+                  changes: [
+                    {
+                      path: join(f.workspace, "fixture.txt"),
+                      kind: { type: "update" },
+                      diff: content,
+                    },
+                  ],
+                }
+              : { cwd: f.workspace, command: `printf ${content}` };
+          const readLive = () =>
+            host.runtime.session({
+              operation: "live",
+              sessionId: f.sessionId,
+              experimentalEnabled: true,
+            });
+
+          vi.spyOn(CodexFollowerConnection, "connectInstalled").mockImplementation(async () => {
+            const peer = socket;
+            const replacement = peer !== first;
+            const owner = replacement && timing === "new owner" ? "replacement-owner" : "owner";
+            const changed = replacement && timing === "changed content";
+            const revision = replacement && timing === "new revision" ? 5 : 4;
+            peer.onFrame = (frame) => {
+              if (frame.type === "request") {
+                peer.push({
+                  type: "response",
+                  requestId: frame.requestId,
+                  resultType: "success",
+                  handledByClientId: owner,
+                  method: frame.method,
+                  result: {},
+                });
+              } else if (
+                frame.method === "thread-stream-following-changed" &&
+                (frame.params as Body).following === true
+              ) {
+                const content = changed ? "updated" : "original";
+                peer.push({
+                  type: "broadcast",
+                  method: "thread-stream-state-changed",
+                  sourceClientId: owner,
+                  version: 11,
+                  params: {
+                    conversationId: threadId,
+                    hostId: "local",
+                    change: {
+                      type: "snapshot",
+                      revision,
+                      conversationState: {
+                        id: threadId,
+                        hostId: "local",
+                        threadRuntimeStatus: { type: "active" },
+                        turns: [{ turnId, status: "inProgress", items: [] }],
+                        requests: [
+                          {
+                            id: nativeRequestId,
+                            method: card,
+                            params: {
+                              threadId,
+                              turnId,
+                              ...details(content),
+                              availableDecisions: ["accept", "decline"],
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                });
+              }
+            };
+            return Reflect.construct(CodexFollowerConnection, [
+              peer,
+              "26.930.51102",
+              join(f.workspace, "codex-follower.sock"),
+            ]) as CodexFollowerConnection;
+          });
+
+          const initial = await readLive();
+          expect(initial).toMatchObject({
+            executionMode: "codex-follower",
+            connectionGeneration: expect.any(String),
+            approvals: [{ requestId: nativeRequestId, supported: true, ...details("original") }],
+          });
+          const replace = async () => {
+            socket.destroy();
+            socket = new FixtureSocket();
+            peers.push(socket);
+            const live = await readLive();
+            expect(live).toMatchObject({
+              executionMode: "codex-follower",
+              revision: timing === "new revision" ? 5 : 4,
+              approvals: [
+                {
+                  requestId: nativeRequestId,
+                  turnId,
+                  supported: true,
+                  ...details(timing === "changed content" ? "updated" : "original"),
+                },
+              ],
+            });
+            expect(live.connectionGeneration).not.toBe(initial.connectionGeneration);
+          };
+          if (timing === "before selection") await replace();
+
+          let auditRequestId: string | undefined;
+          const begin = SessionApprovalAuditStore.prototype.begin;
+          vi.spyOn(SessionApprovalAuditStore.prototype, "begin").mockImplementation(
+            async function (this: SessionApprovalAuditStore, value) {
+              const record = await begin.call(this, value);
+              if (value.source.kind === "project-agent" && value.sessionId === f.sessionId) {
+                auditRequestId = value.requestId;
+                if (
+                  ["new connection", "new owner", "new revision", "changed content"].includes(
+                    timing,
+                  )
+                )
+                  await replace();
+              }
+              return record;
+            },
+          );
+
+          let observedDispatch = false;
+          if (timing === "after ledger dispatch") {
+            const exec = DatabaseSync.prototype.exec;
+            vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                exec.call(this, sql);
+                const requestId = auditRequestId;
+                if (sql !== "COMMIT" || !requestId || socket.destroyed) return;
+                const dispatch = withManagedLedgerReader(f.data, (database) =>
+                  database
+                    .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
+                    .get(requestId),
+                );
+                if (dispatch?.phase === "dispatched") {
+                  observedDispatch = true;
+                  socket.destroy();
+                }
+              },
+            );
+          }
+
+          const { text } = await host.terminal.post("/v1/lead-call", {
+            name: "worker_approve",
+            input: { worker: "worker-1", approval: String(nativeRequestId), decision: "accept" },
+          });
+          const result = JSON.parse(String(text));
+          expect(auditRequestId).toBe(result.requestId);
+          if (timing === "after ledger dispatch") expect(observedDispatch).toBe(true);
+          const approved = peers.flatMap(received);
+          if (timing === "before selection") expect(received(first)).toHaveLength(0);
+          expect(approved).toEqual(
+            shouldDeliver
+              ? [
+                  expect.objectContaining({
+                    targetClientId: "owner",
+                    params: {
+                      conversationId: threadId,
+                      requestId: nativeRequestId,
+                      decision: "accept",
+                    },
+                  }),
+                ]
+              : [],
+          );
+          expect(result).toMatchObject(
+            shouldDeliver
+              ? { accepted: true, controlOutcome: "accepted" }
+              : {
+                  accepted: false,
+                  controlOutcome: "not-dispatched",
+                  reason: "stale-or-disabled-control",
+                },
+          );
+          if (timing === "after handoff") {
+            await replace();
+            expect(received(socket)).toHaveLength(0);
+          }
+          expect(
+            readControlReceipt(f.data, {
+              deviceId: "agentkib-local-owner",
+              requestId: result.requestId,
+            }),
+          ).toMatchObject({
+            sessionId: f.sessionId,
+            status: shouldDeliver ? "accepted" : "not-dispatched",
+          });
+        },
+      );
+
+      it.each([
+        ["app-server", "send", 35_000],
+        ["app-server", "send", 35_001],
+        ["follower", "send", 35_000],
+        ["follower", "send", 35_001],
+        ["app-server", "approve", 35_000],
+        ["app-server", "approve", 35_001],
+        ["app-server", "answer", 35_000],
+        ["app-server", "answer", 35_001],
+        ["follower", "approve", 35_000],
+        ["follower", "approve", 35_001],
+        ["app-server", "approve", "expires after handoff"],
+        ["app-server", "answer", "expires after handoff"],
+        ["follower", "approve", "expires after handoff"],
+        ["follower", "stop", 35_000],
+        ["follower", "stop", 35_001],
+        ["follower", "stop", "expires after handoff"],
+      ] as const)(
+        "rechecks terminal authority at the Codex %s %s wire after dispatch commits at age %s",
+        async (route, operation, age) => {
+          const follower = route === "follower";
+          const f = await fixture({ affiliationOwner: true, useAppServerPipe: !follower });
+          const send = operation === "send";
+          const stop = operation === "stop";
+          const host = await codexWorkerTerminalLead(
+            f,
+            send || stop
+              ? undefined
+              : {
+                  approvals: ["command"],
+                  answers: true,
+                },
+          );
+          const approval = operation === "approve";
+          const nativeRequestId = 1_337;
+          const turnId = "followed-turn";
+          let afterFollowerWrite: (() => void) | undefined;
+          if (send || follower) f.finish();
+          else if (approval) f.approveRequest(nativeRequestId);
+          else f.questionRequest(nativeRequestId);
+          const socket = follower ? new FixtureSocket() : undefined;
+          if (socket) {
+            await host.restart();
+            f.takeOver();
+            f.follower.mockRestore();
+            vi.mocked(CodexDesktopApp.prototype.running).mockResolvedValue(true);
+            const endpoint = join(f.workspace, "codex-follower.sock");
+            const connection = Reflect.construct(CodexFollowerConnection, [
+              socket,
+              "26.930.51102",
+              endpoint,
+            ]) as CodexFollowerConnection;
+            socket.onFrame = (frame) => {
+              if (frame.type === "request") {
+                if (
+                  frame.method === "thread-follower-command-approval-decision" ||
+                  frame.method === "thread-follower-interrupt-turn"
+                )
+                  afterFollowerWrite?.();
+                socket.push({
+                  type: "response",
+                  requestId: frame.requestId,
+                  resultType: "success",
+                  handledByClientId: "owner",
+                  method: frame.method,
+                  result: stop ? { ok: true, interruptedTurnId: turnId } : {},
+                });
+              } else if (
+                frame.method === "thread-stream-following-changed" &&
+                (frame.params as Body).following === true
+              ) {
+                socket.push({
+                  type: "broadcast",
+                  method: "thread-stream-state-changed",
+                  sourceClientId: "owner",
+                  version: 11,
+                  params: {
+                    conversationId: threadId,
+                    hostId: "local",
+                    change: {
+                      type: "snapshot",
+                      revision: 4,
+                      conversationState: {
+                        id: threadId,
+                        hostId: "local",
+                        threadRuntimeStatus: { type: send ? "idle" : "active" },
+                        turns: send ? [] : [{ turnId, status: "inProgress", items: [] }],
+                        requests:
+                          send || stop
+                            ? []
+                            : [
+                                {
+                                  id: nativeRequestId,
+                                  method: "item/commandExecution/requestApproval",
+                                  params: {
+                                    threadId,
+                                    turnId,
+                                    cwd: f.workspace,
+                                    command: "printf fixture",
+                                    availableDecisions: ["accept", "decline"],
+                                  },
+                                },
+                              ],
+                      },
+                    },
+                  },
+                });
+              }
+            };
+            vi.spyOn(CodexFollowerConnection, "connectInstalled").mockResolvedValue(connection);
+          }
+          await expect(
+            host.runtime.session({
+              operation: "live",
+              sessionId: f.sessionId,
+              experimentalEnabled: true,
+            }),
+          ).resolves.toMatchObject({
+            ...(send
+              ? { status: "idle" }
+              : stop
+                ? { status: "running", turnId, stopEnabled: true }
+                : {
+                    [approval ? "approvals" : "questions"]: [
+                      expect.objectContaining({ requestId: nativeRequestId, supported: true }),
+                    ],
+                  }),
+            executionMode: follower ? "codex-follower" : "codex-managed",
+          });
+
+          const time = Date.now();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(time);
+          if (age === "expires after handoff") {
+            const expire = () => {
+              clock.mockReturnValue(time + 35_001);
+            };
+            afterFollowerWrite = expire;
+            f.onPipeDecision(expire);
+          }
+          try {
+            await host.terminal.post("/v1/commands", {
+              afterCommandId: null,
+              waitMs: 0,
+              leadTools: true,
+            });
+            const dispatchSql =
+              "UPDATE managed_commands SET phase='dispatched',ledger_row_state='dispatched' " +
+              "WHERE request_id=? AND phase='prepared'";
+            const staged = new WeakMap<DatabaseSync, string>();
+            let currentDispatch: DatabaseSync | undefined;
+            const committed: string[] = [];
+            const prepare = DatabaseSync.prototype.prepare;
+            vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                if (sql === dispatchSql) currentDispatch = this;
+                return prepare.call(this, sql);
+              },
+            );
+            const run = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = run.apply(this, args);
+              if (
+                this.sourceSQL === dispatchSql &&
+                currentDispatch &&
+                typeof args[0] === "string" &&
+                Number(result.changes) === 1
+              )
+                staged.set(currentDispatch, args[0]);
+              return result;
+            });
+            const exec = DatabaseSync.prototype.exec;
+            vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                exec.call(this, sql);
+                const requestId = staged.get(this);
+                if (sql === "COMMIT" && requestId) {
+                  staged.delete(this);
+                  committed.push(requestId);
+                  // The database has committed and the transport has yet to write the input.
+                  clock.mockReturnValue(time + (typeof age === "number" ? age : 35_000));
+                }
+              },
+            );
+
+            const received = () =>
+              socket
+                ? socket.sent.filter(
+                    ({ method }) =>
+                      method ===
+                      (send
+                        ? "thread-follower-start-turn"
+                        : stop
+                          ? "thread-follower-interrupt-turn"
+                          : "thread-follower-command-approval-decision"),
+                  )
+                : send
+                  ? f.pipeStarts
+                  : f.pipeDecisions;
+            const before = received().length;
+            const task =
+              "Deliver this Worker task only while the originating terminal is connected";
+            const result = send
+              ? await host.send(task)
+              : await host.terminal
+                  .post(
+                    "/v1/lead-call",
+                    stop
+                      ? { name: "worker_stop", input: { worker: "worker-1" } }
+                      : approval
+                        ? {
+                            name: "worker_approve",
+                            input: {
+                              worker: "worker-1",
+                              approval: String(nativeRequestId),
+                              decision: "accept",
+                            },
+                          }
+                        : {
+                            name: "worker_answer",
+                            input: {
+                              worker: "worker-1",
+                              question: String(nativeRequestId),
+                              answers: { destination: "Here" },
+                            },
+                          },
+                  )
+                  .then(({ text }) => JSON.parse(String(text)));
+            const receipt = readControlReceipt(f.data, {
+              deviceId: "agentkib-local-owner",
+              requestId: result.requestId,
+            });
+            const inputs = received().slice(before);
+            const live = age !== 35_001;
+            expect(committed).toEqual([result.requestId]);
+            expect
+              .soft(await host.terminal.local("bridge-status"))
+              .toMatchObject({ connected: age === 35_000 });
+            expect.soft(inputs).toHaveLength(live ? 1 : 0);
+            if (inputs.length && stop) {
+              expect(inputs[0]).toMatchObject({
+                params: {
+                  conversationId: threadId,
+                  expectedTurnId: turnId,
+                  mode: "user-stop",
+                },
+              });
+            } else if (inputs.length && !send) {
+              expect(inputs[0]).toMatchObject(
+                socket
+                  ? {
+                      params: {
+                        conversationId: threadId,
+                        requestId: nativeRequestId,
+                        decision: "accept",
+                      },
+                    }
+                  : {
+                      id: nativeRequestId,
+                      result: approval
+                        ? { decision: "accept" }
+                        : { answers: { destination: { answers: ["Here"] } } },
+                    },
+              );
+            } else if (inputs.length) {
+              const request = {
+                threadId,
+                clientUserMessageId: result.requestId,
+                input: expect.arrayContaining([
+                  expect.objectContaining({ type: "text", text: task }),
+                ]),
+              };
+              expect
+                .soft(inputs[0])
+                .toMatchObject(
+                  follower
+                    ? { params: { conversationId: threadId, turnStart: { request } } }
+                    : request,
+                );
+            }
+            expect.soft(result).toMatchObject(
+              live
+                ? { accepted: true, controlOutcome: "accepted" }
+                : {
+                    accepted: false,
+                    reason: "lead-unavailable",
+                    controlOutcome: "not-dispatched",
+                  },
+            );
+            expect(receipt).toMatchObject({
+              sessionId: f.sessionId,
+              status: live ? "accepted" : "not-dispatched",
+              ...(!live && {
+                ack: { reason: "lead-unavailable", controlOutcome: "not-dispatched" },
+              }),
+            });
+          } finally {
+            clock.mockRestore();
+          }
+        },
+      );
+
+      it.each([
+        {
+          pause: "never",
+          methods: ["thread/resume", "turn/start"],
+          marks: ["attachment", "business"],
+        },
+        { pause: "account read", methods: [], marks: [] },
+        { pause: "attachment commit", methods: [], marks: ["attachment"] },
+        { pause: "before business mark", methods: ["thread/resume"], marks: ["attachment"] },
+        { pause: "business commit", methods: ["thread/resume"], marks: ["attachment", "business"] },
+        {
+          pause: "pause and resume at business commit",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "during final target read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "pause and resume at final target read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "pause and resume during final wait read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "target changed during final read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "native input",
+          methods: ["thread/resume", "turn/start"],
+          marks: ["attachment", "business"],
+        },
+        { pause: "remove and readd assigned workspace", methods: [], marks: [] },
+        {
+          pause: "remove workspace during final read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "register unrelated workspace",
+          methods: ["thread/resume", "turn/start"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "locked final target read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "locked final wait read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+      ] as const)(
+        "uses its own permission to drain an accepted Worker owner wait ($pause)",
+        async ({ pause, methods, marks }) => {
+          const owner = "agentkib-local-owner";
+          const text = "Send the accepted owner-wait input";
+          const resume = pause.startsWith("pause and resume");
+          const changedTarget = pause === "target changed during final read";
+          const locked = pause.startsWith("locked final");
+          const removeWorkspaceAtWrite = pause === "remove workspace during final read";
+          const roundTrip = pause === "remove and readd assigned workspace";
+          const unrelated = pause === "register unrelated workspace";
+          const finalRead =
+            pause === "pause and resume during final wait read" ||
+            pause === "locked final wait read"
+              ? "SELECT entry, boot_id, delivering FROM codex_owner_wait WHERE session_id=?"
+              : pause.includes("final") && !removeWorkspaceAtWrite
+                ? "SELECT record FROM managed_sessions WHERE id=?"
+                : undefined;
+          const frames: { method: string; params: Body; paused: boolean | undefined }[] = [];
+          let tracking = false;
+          let businessCommitted = false;
+          const f = await fixture({
+            affiliationOwner: true,
+            useAppServerPipe: true,
+            observeNativeRequest(method, params) {
+              if (!tracking) return;
+              frames.push({ method, params, paused: lead()?.paused });
+              if (method === "turn/start" && pause === "native input") pauseLead();
+            },
+          });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          await host.restart();
+          const registry = new LeadRegistry(f.data, "observe");
+          const lead = () => registry.observeLead(host.leadId);
+          const release = acquirePortableFileLease(f.lock);
+          cleanups.push(release);
+          const original = await host.send(text);
+          expect(original).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+          release();
+          expect(
+            await host.runtime.control(f.sessionId, "settings", { model, effort }),
+          ).toMatchObject({
+            accepted: true,
+          });
+
+          const firstAccount = Promise.withResolvers<void>();
+          const releaseAccount = Promise.withResolvers<void>();
+          const attemptReceipt = Promise.withResolvers<string>();
+          const receipt = (requestId: string) =>
+            readControlReceipt(f.data, { deviceId: owner, requestId });
+          const wait = () =>
+            withManagedLedgerReader(f.data, (db) =>
+              db
+                .prepare("SELECT request_id,delivering FROM codex_owner_wait WHERE session_id=?")
+                .get(f.sessionId),
+            );
+          cleanups.push(
+            observeManagedCommandResolutions(f.data, (requestId) => {
+              if (requestId !== original.requestId && receipt(requestId)?.sessionId === f.sessionId)
+                attemptReceipt.resolve(requestId);
+            }),
+          );
+          const overview = vi.spyOn(OrchestrationService.prototype, "overview");
+          expect((await host.terminal.local("lead-status")).lead).toMatchObject({ paused: false });
+          const orchestration = overview.mock.contexts.at(-1)!;
+          overview.mockRestore();
+          let pauseCount = 0;
+          const pauseLead = () => {
+            if (pauseCount) return;
+            pauseCount++;
+            expect(orchestration.pause(host.leadId).paused).toBe(true);
+            expect(lead()?.paused).toBe(true);
+            if (resume) {
+              expect(orchestration.resume(host.leadId, owner).paused).toBe(false);
+              expect(lead()?.paused).toBe(false);
+            }
+          };
+
+          const attachment = CodexNativeAttachment.prototype.dispatched;
+          vi.spyOn(CodexNativeAttachment.prototype, "dispatched").mockImplementation(function (
+            this: CodexNativeAttachment,
+            ...args
+          ) {
+            attachment.apply(this, args);
+            if (tracking && pause === "attachment commit") {
+              expect(nativeWrites(frames)).toEqual([]);
+              expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 0 });
+              pauseLead();
+            }
+          });
+          const business = CodexNativeAttachment.prototype.businessDispatch;
+          vi.spyOn(CodexNativeAttachment.prototype, "businessDispatch").mockImplementation(
+            function (this: CodexNativeAttachment, ...args) {
+              if (tracking && pause === "before business mark") pauseLead();
+              business.apply(this, args);
+              if (tracking) businessCommitted = true;
+              if (
+                tracking &&
+                (pause === "business commit" || pause === "pause and resume at business commit")
+              ) {
+                expect(nativeWrites(frames).map(({ method }) => method)).toEqual(["thread/resume"]);
+                expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 1 });
+                pauseLead();
+              }
+            },
+          );
+
+          // The assignment check can read the same managed record. The target
+          // check needs its own observation after the business mark returns.
+          let checkingAssignment = false;
+          const canDeliver = OrchestrationService.prototype.checkDeferredCodexSend;
+          vi.spyOn(OrchestrationService.prototype, "checkDeferredCodexSend").mockImplementation(
+            function (this: OrchestrationService, ...args) {
+              checkingAssignment = true;
+              try {
+                return canDeliver.apply(this, args);
+              } finally {
+                checkingAssignment = false;
+              }
+            },
+          );
+          const addWorkspace = (id: string, path: string) =>
+            host.runtime.rpc<{ id: string }>(RUNTIME_METHODS.addWorkspace, {
+              path,
+              _plan: { id, path, stored_path: path, sources: [] },
+              _inspection: { summary: null, error: null, assets: [] },
+            });
+          const registered = () => {
+            const database = new DatabaseSync(join(f.data, "agentkib.db"), { readOnly: true });
+            try {
+              return database
+                .prepare("SELECT canonical_path FROM workspaces WHERE id=?")
+                .get("workspace");
+            } finally {
+              database.close();
+            }
+          };
+          let observedFinalRead = false;
+          const workspacePath = BackendStore.prototype.workspacePath;
+          vi.spyOn(BackendStore.prototype, "workspacePath").mockImplementation(function (
+            this: BackendStore,
+            id: string,
+          ) {
+            const value = workspacePath.call(this, id);
+            if (
+              tracking &&
+              businessCommitted &&
+              !observedFinalRead &&
+              removeWorkspaceAtWrite &&
+              !checkingAssignment &&
+              id === "workspace"
+            ) {
+              observedFinalRead = true;
+              expect(nativeWrites(frames).map(({ method }) => method)).toEqual(["thread/resume"]);
+              expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 1 });
+              expect(
+                host.runtime.backend.handle({
+                  jsonrpc: "2.0",
+                  id: randomUUID(),
+                  method: RUNTIME_METHODS.excludeWorkspace,
+                  params: { id: "workspace" },
+                }),
+              ).toMatchObject({ result: null });
+              expect(registered()).toBeUndefined();
+            }
+            return value;
+          });
+          let changedTargetRead: StatementSync | undefined;
+          const get = StatementSync.prototype.get;
+          vi.spyOn(StatementSync.prototype, "get").mockImplementation(function (
+            this: StatementSync,
+            ...args
+          ) {
+            const row = Reflect.apply(get, this, args) as ReturnType<typeof get>;
+            if (changedTargetRead !== this) return row;
+            expect(args).toEqual([f.sessionId]);
+            if (typeof row?.record !== "string") throw new Error("Missing final managed record");
+            return {
+              ...row,
+              record: JSON.stringify({ ...JSON.parse(row.record), archived: true }),
+            };
+          });
+
+          const statements = new WeakSet<StatementSync>();
+          const evidenceWrites: Array<{ kind: string; requestId: unknown }> = [];
+          const prepare = DatabaseSync.prototype.prepare;
+          vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+            function (this: DatabaseSync, sql) {
+              const statement = prepare.call(this, sql);
+              if (
+                tracking &&
+                businessCommitted &&
+                !observedFinalRead &&
+                !checkingAssignment &&
+                sql === finalRead
+              ) {
+                observedFinalRead = true;
+                expect(nativeWrites(frames).map(({ method }) => method)).toEqual(["thread/resume"]);
+                expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 1 });
+                if (locked)
+                  throw Object.assign(new Error("database is locked"), {
+                    code: "ERR_SQLITE_ERROR",
+                    errcode: 5,
+                  });
+                if (changedTarget) changedTargetRead = statement;
+                else pauseLead();
+              }
+              if (sql.startsWith("UPDATE managed_commands SET evidence="))
+                statements.add(statement);
+              return statement;
+            },
+          );
+          const run = StatementSync.prototype.run;
+          vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+            this: StatementSync,
+            ...args
+          ) {
+            const result = Reflect.apply(run, this, args);
+            if (tracking && statements.has(this) && Number(result.changes) === 1) {
+              const [evidence, , requestId, phase] = args;
+              if (phase === "prepared" && String(evidence).includes('"attachmentOnly":true'))
+                evidenceWrites.push({ kind: "attachment", requestId });
+              if (phase === "dispatched") evidenceWrites.push({ kind: "business", requestId });
+            }
+            return result;
+          });
+
+          tracking = true;
+          let accountReads = 0;
+          f.setAccountRead(async () => {
+            if (++accountReads === 1) {
+              firstAccount.resolve();
+              await releaseAccount.promise;
+            }
+            return chatgptAccount("quit-fixture");
+          });
+          try {
+            await firstAccount.promise;
+            expect(nativeWrites(frames)).toEqual([]);
+            expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 0 });
+            if (pause === "account read") {
+              await host.runtime.session(
+                { operation: "lead-pause", sessionId: host.leadId, deviceId: owner },
+                "claude-code",
+              );
+              expect(lead()?.paused).toBe(true);
+            }
+            if (roundTrip) {
+              await host.runtime.rpc(RUNTIME_METHODS.excludeWorkspace, { id: "workspace" });
+              expect(registered()).toBeUndefined();
+              expect(await addWorkspace("workspace", f.workspace)).toMatchObject({
+                id: "workspace",
+              });
+              expect(registered()).toMatchObject({ canonical_path: f.workspace });
+            }
+            if (unrelated)
+              expect(await addWorkspace("another-workspace", f.home)).toMatchObject({
+                id: "another-workspace",
+              });
+          } finally {
+            releaseAccount.resolve();
+          }
+          let attemptId: string;
+          if (locked) {
+            await expect
+              .poll(() => observedFinalRead && wait()?.delivering !== 1, { timeout: 6_000 })
+              .toBe(true);
+            attemptId = String(evidenceWrites.find(({ kind }) => kind === "business")?.requestId);
+            expect(attemptId).not.toBe("undefined");
+          } else attemptId = await attemptReceipt.promise;
+          expect(observedFinalRead).toBe(Boolean(finalRead) || removeWorkspaceAtWrite);
+          expect(nativeWrites(frames).map(({ method }) => method)).toEqual(methods);
+          const delivered = pause === "never" || pause === "native input" || unrelated;
+          if (delivered) {
+            await expect.poll(wait).toBeUndefined();
+            expect(receipt(attemptId)).toMatchObject({ status: "accepted" });
+          } else {
+            await expect
+              .poll(wait)
+              .toMatchObject({ request_id: original.requestId, delivering: 0 });
+            expect(receipt(attemptId)).toMatchObject({
+              status: "not-dispatched",
+              ack: {
+                reason: locked
+                  ? REMOTE_ERROR_CODES.operationBusy
+                  : changedTarget || roundTrip || removeWorkspaceAtWrite
+                    ? REMOTE_ERROR_CODES.workerNotAssigned
+                    : REMOTE_ERROR_CODES.delegationPaused,
+              },
+            });
+          }
+          expect(receipt(original.requestId)).toMatchObject({
+            status: "accepted",
+            ack: { status: delivered ? "sent" : "waiting-for-owner" },
+          });
+          const writes = nativeWrites(frames);
+          expect(writes).toEqual(
+            methods.map((method) =>
+              expect.objectContaining({
+                method,
+                paused: false,
+                params: expect.objectContaining({
+                  threadId,
+                  ...(method === "turn/start"
+                    ? { input: [expect.objectContaining({ text })] }
+                    : {}),
+                }),
+              }),
+            ),
+          );
+          expect(evidenceWrites).toEqual(marks.map((kind) => ({ kind, requestId: attemptId })));
+          expect(pauseCount).toBe(
+            pause === "never" ||
+              pause === "account read" ||
+              changedTarget ||
+              locked ||
+              roundTrip ||
+              unrelated ||
+              removeWorkspaceAtWrite
+              ? 0
+              : 1,
+          );
+
+          if (removeWorkspaceAtWrite) {
+            await expect
+              .poll(() => receipt(original.requestId)?.status, { timeout: 9_000 })
+              .toBe("not-dispatched");
+            expect(nativeWrites(frames).map(({ method }) => method)).toEqual(["thread/resume"]);
+          }
+          if (resume || changedTarget || roundTrip || locked) {
+            frames.length = 0;
+            await expect
+              .poll(() => receipt(original.requestId)?.ack?.status, { timeout: 9_000 })
+              .toBe("sent");
+            expect(nativeWrites(frames)).toMatchObject([
+              { method: "thread/resume", paused: false, params: { threadId } },
+              { method: "turn/start", paused: false, params: { threadId, input: [{ text }] } },
+            ]);
+            expect(wait()).toBeUndefined();
+          }
+          tracking = false;
+        },
+        16_000,
+      );
+
+      it.each([
+        { nativeCode: 0, status: "accepted" },
+        { nativeCode: -32602, status: "not-dispatched" },
+        { nativeCode: -32603, status: "unknown" },
+      ] as const)(
+        "keeps the original and attempt receipts consistent after a Worker owner wait ($status)",
+        async ({ nativeCode, status }) => {
+          const owner = "agentkib-local-owner";
+          const text = "Send once after the owner releases the Worker";
+          let draining = false;
+          const f = await fixture({
+            affiliationOwner: true,
+            useAppServerPipe: true,
+            turnStartRefusal: () =>
+              draining && nativeCode
+                ? {
+                    code: nativeCode,
+                    message: nativeCode === -32602 ? "Invalid params" : "Internal error",
+                  }
+                : undefined,
+          });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          await host.restart();
+          const registry = new LeadRegistry(f.data, "observe");
+          const lead = () => registry.observeLead(host.leadId);
+          const release = acquirePortableFileLease(f.lock);
+          cleanups.push(release);
+          const original = await host.send(text);
+          expect(original).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+          release();
+          expect(
+            await host.runtime.control(f.sessionId, "settings", { model, effort }),
+          ).toMatchObject({ accepted: true });
+
+          const readReceipt = (requestId: string) =>
+            readControlReceipt(f.data, { deviceId: owner, requestId });
+          const settled = Promise.withResolvers<void>();
+          const attempts = () =>
+            withManagedLedgerReader(f.data, (db) =>
+              db
+                .prepare("SELECT request_id FROM managed_commands WHERE session_id=?")
+                .all(f.sessionId)
+                .map(({ request_id }) => String(request_id)),
+            ) ?? [];
+          const previous = new Set(attempts());
+          cleanups.push(
+            observeManagedCommandResolutions(f.data, (requestId) => {
+              if (requestId === original.requestId) settled.resolve();
+            }),
+          );
+          const report = vi.spyOn(OrchestrationService.prototype, "deferredCodexSendResult");
+          const before = f.pipeStarts.length;
+          draining = true;
+          await settled.promise;
+
+          const ids = attempts().filter((id) => !previous.has(id));
+          expect(ids).toEqual([expect.any(String)]);
+          const attempt = readReceipt(ids[0]!);
+          const receipt = readReceipt(original.requestId);
+          expect(f.pipeStarts.slice(before)).toMatchObject([{ threadId, input: [{ text }] }]);
+          expect(attempt).toMatchObject({ status, sessionId: f.sessionId });
+          expect(receipt).toMatchObject({ status, sessionId: f.sessionId });
+          expect(
+            withManagedLedgerReader(f.data, (db) =>
+              db
+                .prepare("SELECT request_id FROM codex_owner_wait WHERE session_id=?")
+                .get(f.sessionId),
+            ),
+          ).toBeUndefined();
+          const reported = report.mock.calls.filter(([, id]) => id === original.requestId);
+          const preview = lead()?.lanes[0]?.lastReport?.preview ?? "";
+          if (status === "accepted") {
+            expect(receipt?.ack?.status).toBe("sent");
+            expect(reported).toMatchObject([[{}, original.requestId, { status: "sent" }]]);
+          } else if (status === "not-dispatched") {
+            const reason = REMOTE_ERROR_CODES.codexTurnStartRejected;
+            expect(attempt?.ack?.reason).toBe(reason);
+            expect(receipt?.ack).toMatchObject({ controlOutcome: status, reason });
+            expect(reported).toMatchObject([
+              [{}, original.requestId, { status: "refused", reason }],
+            ]);
+            expect(preview).toContain(`was refused (${reason})`);
+          } else {
+            expect(receipt?.ack).toMatchObject({
+              controlOutcome: "unknown",
+              reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+            });
+            expect(reported).toEqual([]);
+            expect(preview).not.toContain("the message waiting for ChatGPT was refused");
+          }
+        },
+        16_000,
+      );
+
+      it.each(["before delete", "after delete"])(
+        "keeps an accepted owner wait when the terminal Worker stop expires %s",
+        async (window) => {
+          const f = await fixture({ affiliationOwner: true });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          await host.restart();
+          const release = acquirePortableFileLease(f.lock);
+          const prepare = DatabaseSync.prototype.prepare;
+          const run = StatementSync.prototype.run;
+          const time = Date.now();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(time);
+          const owner = "agentkib-local-owner";
+          let changes = 0;
+          try {
+            const original = await host.send("Retain this accepted owner wait");
+            expect(original).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+            const prepared = vi
+              .spyOn(DatabaseSync.prototype, "prepare")
+              .mockImplementation(function (this: DatabaseSync, sql: string) {
+                const statement = prepare.call(this, sql);
+                if (window === "before delete" && sql.startsWith("DELETE FROM codex_owner_wait"))
+                  clock.mockReturnValue(time + 35_001);
+                return statement;
+              });
+            const deleted = vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args: Parameters<StatementSync["run"]>
+            ) {
+              const result = Reflect.apply(run, this, args) as ReturnType<StatementSync["run"]>;
+              if (this.sourceSQL.startsWith("DELETE FROM codex_owner_wait")) {
+                changes += Number(result.changes);
+                if (window === "after delete") clock.mockReturnValue(time + 35_001);
+              }
+              return result;
+            });
+            let result;
+            try {
+              const reply = await host.terminal.post("/v1/lead-call", {
+                name: "worker_stop",
+                input: { worker: "worker-1" },
+              });
+              result = JSON.parse(reply.text);
+            } finally {
+              deleted.mockRestore();
+              prepared.mockRestore();
+            }
+            expect(result).toMatchObject({
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason: "lead-unavailable",
+            });
+            expect(changes).toBe(window === "before delete" ? 0 : 1);
+            expect(
+              readControlReceipt(f.data, { requestId: original.requestId, deviceId: owner }),
+            ).toMatchObject({ status: "accepted", ack: { status: "waiting-for-owner" } });
+            expect(
+              withManagedLedgerReader(f.data, (db) =>
+                db
+                  .prepare("SELECT request_id FROM codex_owner_wait WHERE request_id=?")
+                  .get(original.requestId),
+              ),
+            ).toEqual({ request_id: original.requestId });
+          } finally {
+            clock.mockRestore();
+            release();
+          }
+        },
+      );
+
+      it.each([
+        "expires behind the writer",
+        "expires while preparing the wait",
+        "expires after staging",
+        "expires during commit validation",
+        "accepted before disconnect",
+        "accepted without current model evidence",
+      ] as const)(
+        "commits the first Codex owner wait only with live authority: %s",
+        async (mode) => {
+          const f = await fixture({ affiliationOwner: true });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          const start = Date.now();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+          try {
+            await host.restart();
+            const release = acquirePortableFileLease(f.lock);
+            cleanups.push(release);
+            const readOwner = captureReadDeliveryWriteOwner(f.data);
+            expect(readOwner?.current()).toBe(true);
+            const wait = () =>
+              withManagedLedgerReader(f.data, (db) =>
+                db
+                  .prepare("SELECT request_id FROM codex_owner_wait WHERE session_id=?")
+                  .get(f.sessionId),
+              );
+            const receipt = (requestId: string) =>
+              readControlReceipt(f.data, {
+                deviceId: "agentkib-local-owner",
+                requestId,
+              });
+            const behindWriter = mode === "expires behind the writer";
+            const expiresPreparing = mode === "expires while preparing the wait";
+            const afterStaging = mode === "expires after staging";
+            const duringValidation = mode === "expires during commit validation";
+            const canSend = mode === "accepted before disconnect";
+            const accepts = canSend || mode === "accepted without current model evidence";
+            const writerState = new Int32Array(new SharedArrayBuffer(4));
+            let writer: Worker | undefined;
+            if (behindWriter) {
+              // The independent writer holds SQLite until the production BEGIN IMMEDIATE is reached.
+              writer = new Worker(
+                `
+              const { parentPort, workerData } = require("node:worker_threads");
+              const { DatabaseSync } = require("node:sqlite");
+              const state = new Int32Array(workerData.state);
+              const db = new DatabaseSync(workerData.file);
+              parentPort.postMessage("ready");
+              parentPort.on("message", () => {
+                db.exec("BEGIN IMMEDIATE");
+                Atomics.store(state, 0, 1);
+                Atomics.notify(state, 0);
+                if (Atomics.wait(state, 0, 1, 2000) === "timed-out") throw Error("Missing BEGIN");
+                // The test clock advances at acquisition, independently of the runner's speed.
+                db.exec("ROLLBACK");
+                db.close();
+                parentPort.close();
+              });
+            `,
+                {
+                  eval: true,
+                  workerData: { state: writerState.buffer, file: managedLedgerPath(f.data) },
+                },
+              );
+              const peer = writer;
+              cleanups.push(() => peer.terminate());
+              expect(await once(peer, "message")).toEqual(["ready"]);
+            }
+            let accepting = false;
+            let writerReached = false;
+            let staged = false;
+            const accept = CodexOwnerWait.prototype.accept;
+            vi.spyOn(CodexOwnerWait.prototype, "accept").mockImplementation(function (
+              this: CodexOwnerWait,
+              ...args
+            ) {
+              clock.mockReturnValue(start + 34_990);
+              accepting = true;
+              try {
+                return accept.apply(this, args);
+              } finally {
+                accepting = false;
+              }
+            });
+            let prepared = 0;
+            let firstChanges = 0;
+            const run = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = Reflect.apply(run, this, args) as ReturnType<StatementSync["run"]>;
+              if (accepting && this.sourceSQL.startsWith("INSERT OR IGNORE INTO codex_owner_wait"))
+                firstChanges += Number(result.changes);
+              return result;
+            });
+            let validatedAfterStaging = false;
+            let committedAt: number | undefined;
+            const prepare = DatabaseSync.prototype.prepare;
+            vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                const statement = prepare.call(this, sql);
+                if (accepting && sql.startsWith("INSERT OR IGNORE INTO codex_owner_wait")) {
+                  prepared++;
+                  if (expiresPreparing || accepts)
+                    clock.mockReturnValue(start + (accepts ? 35_000 : 35_001));
+                }
+                if (
+                  accepting &&
+                  staged &&
+                  !validatedAfterStaging &&
+                  sql.includes("WITH proposed AS (")
+                ) {
+                  validatedAfterStaging = true;
+                  if (duringValidation) clock.mockReturnValue(start + 35_001);
+                }
+                return statement;
+              },
+            );
+            const exec = DatabaseSync.prototype.exec;
+            vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                if (writer && accepting && sql === "BEGIN IMMEDIATE" && !writerReached) {
+                  writer.postMessage("lock");
+                  if (Atomics.wait(writerState, 0, 0, 2000) === "timed-out")
+                    throw new Error("The rival writer did not acquire SQLite");
+                  writerReached = Atomics.exchange(writerState, 0, 2) === 1;
+                  Atomics.notify(writerState, 0);
+                  exec.call(this, sql);
+                  clock.mockReturnValue(start + 35_001);
+                  return;
+                }
+                if (accepting && sql === "COMMIT") committedAt = Date.now() - start;
+                exec.call(this, sql);
+                if (accepting && sql === "RELEASE managed_control_receipt") {
+                  staged = true;
+                  if (afterStaging) clock.mockReturnValue(start + 35_001);
+                }
+              },
+            );
+            const sent = f.starts.length;
+            const task = "First owner wait belongs to the terminal request";
+            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+            const result = await host.send(task);
+            expect.soft(prepared).toBe(1);
+            expect.soft(firstChanges).toBe(behindWriter || expiresPreparing ? 0 : 1);
+            expect.soft(writerReached).toBe(behindWriter);
+            expect
+              .soft(staged, "a caller lost behind the lock cannot stage an accepted receipt")
+              .toBe(!behindWriter && !expiresPreparing);
+            if (duringValidation) expect.soft(validatedAfterStaging).toBe(true);
+            expect.soft(committedAt).toBe(accepts ? 35_000 : undefined);
+            expect.soft(result.accepted).toBe(accepts);
+            expect.soft(wait()).toEqual(accepts ? { request_id: result.requestId } : undefined);
+            expect.soft(receipt(result.requestId)).toMatchObject({
+              sessionId: f.sessionId,
+              status: accepts ? "accepted" : "not-dispatched",
+              ...(!accepts && {
+                ack: { reason: "lead-unavailable", controlOutcome: "not-dispatched" },
+              }),
+            });
+            expect.soft(readOwner?.current()).toBe(true);
+            if (!accepts)
+              expect
+                .soft(result)
+                .toMatchObject({ reason: "lead-unavailable", controlOutcome: "not-dispatched" });
+
+            clock.mockReturnValue(start + 35_001);
+            expect(await host.terminal.local("bridge-status")).toMatchObject({ connected: false });
+            const settled = Promise.withResolvers<ReturnType<typeof receipt>>();
+            const unsubscribe = observeManagedCommandResolutions(f.data, (id) => {
+              if (id !== result.requestId) return;
+              const outcome = receipt(id);
+              if (outcome?.ack?.status === "sent" || outcome?.ack?.accepted === false)
+                settled.resolve(outcome);
+            });
+            try {
+              release();
+              // The current host's explicit selection is independent of the accepted wait.
+              if (canSend) {
+                const selected = await host.runtime.control(f.sessionId, "settings", {
+                  model,
+                  effort,
+                });
+                expect(selected, JSON.stringify(selected)).toMatchObject({ accepted: true });
+              }
+              await vi.advanceTimersByTimeAsync(2000);
+              if (result.accepted)
+                expect(await settled.promise).toMatchObject(
+                  canSend
+                    ? { status: "accepted", ack: { status: "sent" } }
+                    : { status: "not-dispatched", ack: { reason: "model-unverified" } },
+                );
+            } finally {
+              unsubscribe();
+            }
+            const delivered = f.starts.slice(sent);
+            expect.soft(delivered).toHaveLength(canSend ? 1 : 0);
+            if (canSend) expect(JSON.stringify(delivered[0]?.input)).toContain(task);
+          } finally {
+            vi.useRealTimers();
+            clock.mockRestore();
+          }
+        },
+        20_000,
+      );
+
+      it.each([
+        "no second send",
+        "at deadline",
+        "expired",
+        "rollback",
+        "expired after accepted",
+        "expires reopening the wait",
+        "expires preparing the rehang",
+      ] as const)(
+        "binds the Codex same-text restart to the new caller: %s",
+        async (mode) => {
+          const f = await fixture({ affiliationOwner: true });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          const start = Date.now();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+          const wait = () =>
+            withManagedLedgerReader(f.data, (db) =>
+              db
+                .prepare(
+                  "SELECT boot_id,request_id,delivering FROM codex_owner_wait WHERE session_id=?",
+                )
+                .get(f.sessionId),
+            );
+          const receipt = (requestId: string) =>
+            readControlReceipt(f.data, {
+              deviceId: "agentkib-local-owner",
+              requestId,
+            });
+          const task = "Resume this Worker only with a live terminal lease";
+          const reached = Promise.withResolvers<void>();
+          const proceed = Promise.withResolvers<void>();
+          try {
+            await host.restart();
+            const release = acquirePortableFileLease(f.lock);
+            cleanups.push(release);
+            const original = await host.send(task);
+            expect(original).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+            const paused = wait();
+            const originalReceipt = receipt(original.requestId);
+            const sent = f.starts.length;
+            await host.restart();
+            expect(wait()).toEqual(paused);
+            const readOwner = captureReadDeliveryWriteOwner(f.data);
+            expect(readOwner?.current()).toBe(true);
+            const active = mode === "at deadline" || mode === "expired after accepted";
+            const expiresReopening = mode === "expires reopening the wait";
+            const expiresPreparing = mode === "expires preparing the rehang";
+            let acquiredReopenWriter = false;
+            let preparedReopen = false;
+            let reopenChanges = 0;
+            const runStatement = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = runStatement.apply(this, args);
+              if (this.sourceSQL.startsWith("UPDATE codex_owner_wait SET boot_id="))
+                reopenChanges += Number(result.changes);
+              return result;
+            });
+            if (active || expiresReopening || expiresPreparing) {
+              const resume = CodexOwnerWait.prototype.resume;
+              let reopening = false;
+              vi.spyOn(CodexOwnerWait.prototype, "resume").mockImplementation(function (
+                this: CodexOwnerWait,
+                ...args
+              ) {
+                reopening = true;
+                try {
+                  return resume.apply(this, args);
+                } finally {
+                  reopening = false;
+                }
+              });
+              const prepare = DatabaseSync.prototype.prepare;
+              vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+                function (this: DatabaseSync, sql) {
+                  const statement = prepare.call(this, sql);
+                  if (reopening && sql.startsWith("UPDATE codex_owner_wait SET boot_id=")) {
+                    preparedReopen = true;
+                    if (expiresPreparing) clock.mockReturnValue(start + 70_001);
+                  }
+                  return statement;
+                },
+              );
+              const exec = DatabaseSync.prototype.exec;
+              vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+                function (this: DatabaseSync, sql) {
+                  exec.call(this, sql);
+                  if (expiresReopening && reopening && sql === "BEGIN IMMEDIATE") {
+                    acquiredReopenWriter = true;
+                    clock.mockReturnValue(start + 70_001);
+                  }
+                },
+              );
+            }
+            let reopened = false;
+            vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+            if (mode !== "no second send") {
+              const matches = CodexOwnerWait.prototype.matchesPausedSend;
+              const live = CodexDesktopFollower.prototype.live;
+              let matching = false;
+              vi.spyOn(CodexOwnerWait.prototype, "matchesPausedSend").mockImplementation(function (
+                this: CodexOwnerWait,
+                ...args
+              ) {
+                matching = matches.apply(this, args);
+                return matching;
+              });
+              vi.spyOn(CodexDesktopFollower.prototype, "live").mockImplementation(async function (
+                this: CodexDesktopFollower,
+                ...args
+              ) {
+                if (matching && args[0].id === f.sessionId) {
+                  reached.resolve();
+                  await proceed.promise;
+                }
+                return live.apply(this, args);
+              });
+              const pending = host.send(task);
+              try {
+                await expect(
+                  Promise.race([
+                    reached.promise.then(() => "live"),
+                    pending.then(() => "early reply"),
+                  ]),
+                ).resolves.toBe("live");
+                const liveAtRouting = active || expiresReopening || expiresPreparing;
+                clock.mockReturnValue(start + (liveAtRouting ? 35_000 : 35_001));
+                expect(await host.terminal.local("bridge-status")).toMatchObject({
+                  connected: liveAtRouting,
+                });
+                if (mode === "rollback") clock.mockReturnValue(start + 34_990);
+              } finally {
+                proceed.resolve();
+              }
+              const attempt = await pending;
+              expect.soft(acquiredReopenWriter).toBe(expiresReopening);
+              expect.soft(preparedReopen).toBe(active || expiresReopening || expiresPreparing);
+              expect.soft(reopenChanges).toBe(active ? 1 : 0);
+              reopened = attempt.accepted;
+              expect(attempt.requestId).not.toBe(original.requestId);
+              expect.soft(attempt.accepted).toBe(active);
+              if (active) expect(wait()?.boot_id).not.toBe(paused?.boot_id);
+              else {
+                expect
+                  .soft(attempt)
+                  .toMatchObject({ controlOutcome: "not-dispatched", reason: "lead-unavailable" });
+                expect.soft(receipt(attempt.requestId)).toMatchObject({
+                  status: "not-dispatched",
+                  sessionId: f.sessionId,
+                  ack: { reason: "lead-unavailable" },
+                });
+              }
+            }
+
+            expect
+              .soft(readOwner?.current(), "delivery remains available after refusing")
+              .toBe(true);
+            if (mode === "expired after accepted") {
+              clock.mockReturnValue(start + 35_001);
+              expect(await host.terminal.local("bridge-status")).toMatchObject({
+                connected: false,
+              });
+            }
+            const settled = Promise.withResolvers<ReturnType<typeof receipt>>();
+            const unsubscribe = observeManagedCommandResolutions(f.data, (id) => {
+              if (id !== original.requestId) return;
+              const outcome = receipt(id);
+              if (outcome?.ack?.status === "sent" || outcome?.ack?.accepted === false)
+                settled.resolve(outcome);
+            });
+            try {
+              release();
+              if (reopened) {
+                const selected = await host.runtime.control(f.sessionId, "settings", {
+                  model,
+                  effort,
+                });
+                expect(selected, JSON.stringify(selected)).toMatchObject({ accepted: true });
+              }
+              await vi.advanceTimersByTimeAsync(2_000);
+              if (reopened)
+                expect(await settled.promise).toMatchObject({
+                  status: "accepted",
+                  ack: { status: "sent" },
+                });
+            } finally {
+              unsubscribe();
+            }
+            const delivered = f.starts.slice(sent);
+            if (active) {
+              expect(delivered).toHaveLength(1);
+              expect(JSON.stringify(delivered[0]?.input)).toContain(task);
+              expect(receipt(original.requestId)?.ack).toMatchObject({ status: "sent" });
+            } else {
+              expect.soft(delivered).toEqual([]);
+              expect.soft(wait()).toEqual(paused);
+              expect(receipt(original.requestId)).toEqual(originalReceipt);
+            }
+          } finally {
+            proceed.resolve();
+            vi.useRealTimers();
+            clock.mockRestore();
+          }
+        },
+        25_000,
+      );
+
+      it.each([
+        "at deadline",
+        "expired at host entry",
+        "expired at queue entry",
+        "expired before append",
+        "at deadline after lookup",
+        "expired after lookup",
+        "rollback before append",
+      ] as const)(
+        "settles the protected Codex queue attempt without a phantom task: %s",
+        async (mode) => {
+          const f = await fixture();
+          const host = await codexWorkerTerminalLead(f);
+          const start = Date.now();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+          const reached = Promise.withResolvers<void>();
+          const proceed = Promise.withResolvers<void>();
+          const atHostEntry = mode === "expired at host entry";
+          const atQueueEntry = mode === "expired at queue entry";
+          const active = mode === "at deadline" || mode === "at deadline after lookup";
+          const afterLookup =
+            mode === "at deadline after lookup" || mode === "expired after lookup";
+          let lookupReached = false;
+          let stagedQueueRows = 0;
+          if (afterLookup) {
+            const run = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = run.apply(this, args);
+              if (
+                /^(?:INSERT INTO|UPDATE) claude_host_states/.test(this.sourceSQL) &&
+                args.some(
+                  (value) =>
+                    typeof value === "string" &&
+                    value.includes("Queue this only with a live terminal lease"),
+                )
+              )
+                stagedQueueRows += Number(result.changes);
+              return result;
+            });
+          }
+          if (afterLookup) {
+            const prepare = DatabaseSync.prototype.prepare;
+            vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                const statement = prepare.call(this, sql);
+                if (
+                  !lookupReached &&
+                  sql === "SELECT 1 FROM managed_commands WHERE request_id=?" &&
+                  new Error().stack?.includes("authorizeQueueInsertion")
+                ) {
+                  lookupReached = true;
+                  clock.mockReturnValue(start + (active ? 35_000 : 35_001));
+                }
+                return statement;
+              },
+            );
+          }
+          const control = SerialSessionQueue.prototype.control;
+          const snapshot = ManagedCodexEventBridge.prototype.snapshot;
+          let entered = false;
+          let held = false;
+          const limit = async () => {
+            held = true;
+            reached.resolve();
+            await proceed.promise;
+          };
+          const hostControl = CodexHostQueue.prototype.control;
+          vi.spyOn(CodexHostQueue.prototype, "control").mockImplementation(function (...args) {
+            if (!atHostEntry || held || args[0].operation !== "queue-add")
+              return hostControl.apply(this, args);
+            return limit().then(() => hostControl.apply(this, args));
+          });
+          vi.spyOn(SerialSessionQueue.prototype, "control").mockImplementation(async function (
+            this: SerialSessionQueue,
+            ...args
+          ) {
+            if (!entered) {
+              entered = true;
+              if (atQueueEntry) await limit();
+            }
+            return control.apply(this, args);
+          });
+          vi.spyOn(ManagedCodexEventBridge.prototype, "snapshot").mockImplementation(
+            async function (this: ManagedCodexEventBridge, ...args) {
+              const value = await snapshot.apply(this, args);
+              if (entered && !held) await limit();
+              return value;
+            },
+          );
+          try {
+            const starts = f.starts.length;
+            const pending = host.send("Queue this only with a live terminal lease");
+            try {
+              await expect(
+                Promise.race([
+                  reached.promise.then(() => "queue"),
+                  pending.then(() => "early reply"),
+                ]),
+              ).resolves.toBe("queue");
+              clock.mockReturnValue(start + (afterLookup ? 34_990 : active ? 35_000 : 35_001));
+              expect(await host.terminal.local("bridge-status")).toMatchObject({
+                connected: afterLookup || active,
+              });
+              if (mode === "rollback before append") clock.mockReturnValue(start + 34_990);
+            } finally {
+              proceed.resolve();
+            }
+            const result = await pending;
+            if (afterLookup) {
+              expect.soft(lookupReached).toBe(true);
+              expect.soft(stagedQueueRows > 0).toBe(active);
+            }
+            const queue = await host.runtime.session({
+              operation: "queue-list",
+              sessionId: f.sessionId,
+            });
+            const card = withManagedLedgerReader(f.data, (db) =>
+              db
+                .prepare("SELECT status,reason FROM worker_dispatches WHERE request_id=?")
+                .get(result.requestId),
+            );
+            const receipt = readControlReceipt(f.data, {
+              deviceId: "agentkib-local-owner",
+              requestId: result.requestId,
+            });
+            const registry = new LeadRegistry(f.data, "observe");
+            const lane = registry.get(host.leadId)?.lanes[0];
+            if (!lane) throw new Error("Expected the real registered Worker lane");
+            expect(f.starts).toHaveLength(starts);
+            expect.soft(queue.data).toHaveLength(active ? 1 : 0);
+            expect.soft(result.controlOutcome).toBe(active ? "accepted" : "not-dispatched");
+            expect.soft(receipt).toMatchObject({
+              sessionId: f.sessionId,
+              status: active ? "accepted" : "not-dispatched",
+            });
+            expect.soft(card).toEqual({
+              status: active ? "queued" : "not-dispatched",
+              reason: active ? null : "lead-unavailable",
+            });
+            expect
+              .soft(hasUnknownWorkerDispatch(f.data, host.leadId, f.sessionId, lane.id))
+              .toBe(false);
+            if (!active) {
+              expect(result.reason).toBe("lead-unavailable");
+              expect.soft(receipt?.ack).toMatchObject({ reason: "lead-unavailable" });
+              expect(registry.pendingWorkerTaskRequestIds(host.leadId, lane.id)).toEqual([]);
+            }
+          } finally {
+            proceed.resolve();
+            clock.mockRestore();
+          }
+        },
+      );
+    },
+  );
+
+  describe.each(["resume-if-paused", "reauthorize-if-paused"] as const)("%s", (action) => {
+    it.each([
+      ["workspace", false, "retarget then restore"],
+      ["workspace", false, "remove then restore"],
+      ["workspace", false, "retarget before commit"],
+      ["lead-only-workspace", false, "retarget then restore"],
+      ["lead-only-workspace", false, "remove then restore"],
+      ["lead-only-workspace", false, "retarget before commit"],
+      ["lead-only-workspace", true, "retarget then restore"],
+      ["lead-only-workspace", true, "remove then restore"],
+      ["lead-only-workspace", true, "retarget before commit"],
+    ] as const)(
+      "keeps the managed Worker root bound for Lead workspace %s (indexed=%s): %s",
+      async (leadWorkspaceId, indexed, change) => {
+        const f = await fixture({ affiliationOwner: true, workerWorkspaceAlias: true });
+        const lead = await f.assignLead(leadWorkspaceId);
+        const catalog = new BackendStore(join(f.data, "agentkib.db"));
+        try {
+          expect(catalog.sessions.get(f.sessionId)).toBeNull();
+          if (indexed)
+            catalog.sql.run(
+              "INSERT INTO conversation_sessions(id,workspace_id,agent,availability,last_indexed_at) VALUES(?,?,?,?,?)",
+              f.sessionId,
+              "workspace",
+              "codex",
+              "readable",
+              new Date().toISOString(),
+            );
+        } finally {
+          catalog.close();
+        }
+        const request = (operation: string, extra: Body = {}) =>
+          f.before.session(
+            { sessionId: lead.lead, deviceId: lead.leadDevice, operation, ...extra },
+            "claude-code",
+          );
+        const alias = f.workerExecutionRoot;
+        expect(readManagedRecord(f.data, f.sessionId)?.workspace).toBe(alias);
+        rmSync(f.workspace);
+        renameSync(alias, f.workspace);
+        const other = alias + "-other";
+        mkdirSync(other);
+        const restore = () => symlinkSync(f.workspace, alias, "junction");
+        const invalidate = () => {
+          rmSync(alias);
+          if (change !== "remove then restore") symlinkSync(other, alias, "junction");
+        };
+        restore();
+        const workspaces = new Map([
+          ["workspace", f.workspace],
+          [leadWorkspaceId, lead.workspace],
+        ]);
+        if (action === "reauthorize-if-paused")
+          await request("lead-resume", {
+            deviceId: "paired-resume-device",
+            authorizedWorkspaceIds: [...workspaces.keys()],
+            resumeAuthorizationEpoch: "paired-grant-generation",
+            resumeAuthorizationExpiresAt: Date.now() + 60_000,
+            resumeMayDelegateApprovals: false,
+          });
+        await request("lead-pause", {
+          deviceId: action === "reauthorize-if-paused" ? "paired-resume-device" : lead.leadDevice,
+        });
+        if (action === "reauthorize-if-paused")
+          await f.before.rpc(RUNTIME_METHODS.claudeManaged, {
+            operation: "schedule-invalidate",
+            deviceId: "paired-resume-device",
+          });
+        async function rpc<T>(method: string, params: unknown): Promise<T> {
+          const reply = await f.before.backend.handleAsync({
+            jsonrpc: "2.0",
+            id: randomUUID(),
+            method,
+            params,
+          });
+          if (reply.error) throw new RuntimeRequestError(reply.error);
+          return reply.result as T;
+        }
+        const handshake = await rpc<RuntimeHandshakeResult>(RUNTIME_METHODS.handshake, {
+          protocolVersion: PROTOCOL_VERSION,
+          client: { name: "Protected resume test", version: "1" },
+        });
+        const web = await pairProtectedLead(
+          { directory: f.data, rpc, sessionId: lead.lead, handshake, workspaces },
+          (params) => rpc(RUNTIME_METHODS.sessionRequest, params),
+        );
+        const shown = (await web.read()).lead;
+        expect(shown?.reason).toBe(
+          action === "resume-if-paused" ? "user-paused" : "authorization-changed",
+        );
+        const initial = shown?.resumeGuard;
+        if (!initial) throw new Error("Expected the stable root to authorize a resume");
+        writeFileSync(join(f.workspace, "unrelated-work.txt"), "stable root");
+        expect((await web.read()).lead?.resumeGuard).toEqual(initial);
+        const ledger = new DatabaseSync(managedLedgerPath(f.data), { readOnly: true });
+        cleanups.push(() => ledger.close());
+        const read = () => ({
+          lead: ledger
+            .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+            .get(lead.lead),
+          gate: ledger
+            .prepare("SELECT * FROM lead_report_submit_gates WHERE session_id=?")
+            .get(lead.lead),
+          reports: ledger
+            .prepare("SELECT * FROM orchestration_report_keys WHERE lead_id=?")
+            .all(lead.lead),
+        });
+        const before = read();
+        const nativeCommands = () =>
+          f.requests.filter(({ method }) =>
+            ["turn/start", "turn/steer", "thread/queue/add", "thread/queue/start"].includes(method),
+          );
+        const commands = nativeCommands();
+        const inputs = [...f.nativeRuns];
+        const wakes = vi.spyOn(WebReadRequests.prototype, "resumeDueUsageLimit");
+        let requireSpy: ReturnType<typeof vi.spyOn> | undefined;
+        if (change === "retarget before commit") {
+          const requireGuard = LeadResumeGuards.prototype.require;
+          requireSpy = vi.spyOn(LeadResumeGuards.prototype, "require").mockImplementation(function (
+            this: LeadResumeGuards,
+            ...args
+          ) {
+            const permit = requireGuard.apply(this, args);
+            invalidate();
+            return permit;
+          });
+        } else {
+          invalidate();
+          expect((await web.read()).lead?.resumeGuard).toBeUndefined();
+          if (change !== "remove then restore") rmSync(alias);
+          restore();
+        }
+        const response = await web.write(action, initial);
+        expect.soft(response.status).toBe(409);
+        expect.soft(await response.json()).toMatchObject({ error: "stale_state" });
+        expect.soft(read()).toEqual(before);
+        expect.soft(wakes).not.toHaveBeenCalled();
+        expect.soft(nativeCommands()).toEqual(commands);
+        expect.soft(f.nativeRuns).toEqual(inputs);
+        if (requireSpy) {
+          expect(requireSpy).toHaveBeenCalledOnce();
+          requireSpy.mockRestore();
+          rmSync(alias);
+          restore();
+        }
+        const fresh = (await web.read()).lead?.resumeGuard;
+        expect(fresh?.pauseId).toBe(initial.pauseId);
+        expect(fresh?.context).not.toBe(initial.context);
+        if (!fresh) throw new Error("Expected a new ticket after the source recovered");
+        const retry = await web.write(action, fresh);
+        expect(retry.status).toBe(200);
+        expect(await retry.json()).toMatchObject({ resumeOutcome: "applied" });
+        expect(wakes).toHaveBeenCalledOnce();
+      },
+    );
+  });
+
   it("reports a Worker awaiting confirmation after an update with ordinary quit resume disabled", async () => {
     const f = await fixture();
     const lead = await f.assignLead();
@@ -1337,6 +3646,404 @@ describe("Codex quit continuation through the backend runtime", () => {
       resumeOutcome: "applied",
       lead: { paused: false, reason: null },
     });
+  });
+
+  it.each([
+    "authorization",
+    "pause ABA",
+    "stop policy",
+    "scope ABA",
+    "managed workspace ABA",
+    "managed workspace ABA during reauthorization",
+    "managed release ABA",
+    "managed native owner disappears",
+    "registration",
+    "runtime",
+    "caller",
+    "caller during admission",
+  ] as const)(
+    "rejects a guarded Lead resume after %s changes without touching the paused registry row",
+    async (changed) => {
+      const f = await fixture({ affiliationOwner: true });
+      const { lead: sessionId, leadDevice } = await f.assignLead();
+      let client = f.before;
+      const owner = { sessionId, deviceId: leadDevice };
+      const paired = {
+        sessionId,
+        deviceId: "paired-resume-device",
+        authorizedWorkspaceIds: ["workspace"],
+        resumeAuthorizationEpoch: "paired-grant-generation",
+        resumeAuthorizationExpiresAt: Date.now() + 60_000,
+        resumeMayDelegateApprovals: false,
+      };
+      const reauthorizing = changed === "managed workspace ABA during reauthorization";
+      const actor =
+        changed === "authorization" || reauthorizing || changed.startsWith("caller")
+          ? paired
+          : owner;
+      const status = () => client.session({ ...actor, operation: "lead-status" }, "claude-code");
+      const pause = (input: Body = {}, subject: Body = actor) =>
+        client.session({ ...subject, ...input, operation: "lead-pause" }, "claude-code");
+      const write = (operation: string, proof: Body, subject: Body = actor) =>
+        client.backend.handleAsync({
+          jsonrpc: "2.0",
+          id: randomUUID(),
+          method: RUNTIME_METHODS.sessionRequest,
+          params: {
+            host: {
+              request: {
+                resumeAuthorizationDispatchUntil: Date.now() + 2_000,
+                ...subject,
+                operation,
+                ...proof,
+              },
+              target: "claude-code",
+            },
+          },
+        });
+      const raw = () =>
+        withManagedLedgerReader(
+          f.data,
+          (db) =>
+            db.prepare("SELECT record FROM orchestration_leads WHERE session_id=?").get(sessionId)
+              ?.record,
+        );
+      const readGuard = async () => {
+        const response = await status();
+        expect(response).toMatchObject({
+          resumeGuardVersion: 1,
+          lead: {
+            sessionId,
+            resumeGuard: { version: 1, pauseId: expect.any(String), context: expect.any(String) },
+          },
+        });
+        const { pauseId, context } = (response.lead as Body).resumeGuard as Body;
+        return { expectedPauseId: pauseId, expectedContext: context };
+      };
+      if (changed === "authorization" || reauthorizing)
+        await client.session({ ...paired, operation: "lead-resume" }, "claude-code");
+      await pause({ ...(changed === "stop policy" && { resumeOnMessage: true }) });
+      if (reauthorizing) {
+        await client.rpc(RUNTIME_METHODS.claudeManaged, {
+          operation: "schedule-invalidate",
+          deviceId: paired.deviceId,
+        });
+        expect(await status()).toMatchObject({
+          lead: { paused: true, reason: "authorization-changed" },
+        });
+      }
+      const observed = await readGuard();
+      if (changed === "authorization" || changed === "caller") {
+        await client.rpc(RUNTIME_METHODS.claudeManaged, {
+          operation: "schedule-invalidate",
+          deviceId: paired.deviceId,
+        });
+        expect(await status()).toMatchObject({
+          lead: {
+            paused: true,
+            reason: changed === "authorization" ? "authorization-changed" : "user-paused",
+          },
+        });
+      } else if (changed === "pause ABA") {
+        expect(await write("lead-resume-if-paused", observed)).toMatchObject({
+          result: { resumeOutcome: "applied" },
+        });
+        await pause();
+      } else if (changed === "stop policy") {
+        await pause();
+      } else if (changed === "scope ABA") {
+        for (const maxAutoTurns of [17, 25])
+          await client.session(
+            { ...owner, operation: "lead-update", scope: { maxAutoTurns } },
+            "claude-code",
+          );
+      } else if (
+        changed === "managed workspace ABA" ||
+        reauthorizing ||
+        changed === "managed release ABA" ||
+        changed === "managed native owner disappears"
+      ) {
+        const record = readManagedRecord(f.data, sessionId);
+        if (!record || typeof record.native_id !== "string")
+          throw new Error("Expected an unindexed Codex Lead");
+        const store = new BackendStore(join(f.data, "agentkib.db"));
+        try {
+          expect(store.sessions.get(sessionId)).toBeNull();
+          if (changed === "managed workspace ABA" || reauthorizing) {
+            const moved = f.workspace + "-moved";
+            mkdirSync(moved);
+            store.sql.run(
+              "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+              "moved",
+              moved,
+              "Temporary workspace",
+              "healthy",
+              "2026-11-20T00:00:00Z",
+            );
+            saveManagedRecord(f.data, { ...record, workspace_id: "moved", workspace: moved });
+            expect(readManagedRecord(f.data, sessionId)?.workspace_id).toBe("moved");
+            saveManagedRecord(f.data, record);
+          } else if (changed === "managed release ABA") {
+            saveManagedRecord(f.data, { ...record, released: true });
+            expect(readManagedRecord(f.data, sessionId)?.released).toBe(true);
+            saveManagedRecord(f.data, record);
+          } else {
+            const alias = "other-managed-owner";
+            saveManagedRecord(f.data, {
+              ...record,
+              id: alias,
+              native_id: record.native_id.toUpperCase(),
+            });
+            expect(readManagedRecord(f.data, alias)).toBeTruthy();
+            deleteManagedSessionRecord(f.data, alias);
+            expect(readManagedRecord(f.data, alias)).toBeNull();
+          }
+          expect(readManagedRecord(f.data, sessionId)).toEqual(record);
+        } finally {
+          store.close();
+        }
+      } else if (changed === "registration") {
+        await client.session({ ...owner, operation: "lead-release" }, "claude-code");
+        await f.assignLead();
+        await pause();
+      } else if (changed === "runtime") {
+        await client.update();
+        client = await f.boot();
+      }
+      const before = raw();
+      const nativeRuns = [...f.nativeRuns];
+      const recover = reauthorizing ? "lead-reauthorize-if-paused" : "lead-resume-if-paused";
+      const waitForRefusal = async () => {
+        if (changed !== "caller during admission") return write(recover, observed);
+        let entered!: () => void;
+        let proceed!: () => void;
+        const started = new Promise<void>((resolve) => (entered = resolve));
+        const release = new Promise<void>((resolve) => (proceed = resolve));
+        const readiness = WebReadRequests.prototype.codexLeadReadiness;
+        vi.spyOn(WebReadRequests.prototype, "codexLeadReadiness").mockImplementationOnce(
+          async function (this: WebReadRequests, id) {
+            entered();
+            await release;
+            return readiness.call(this, id);
+          },
+        );
+        const pending = write("lead-resume-if-paused", observed);
+        try {
+          await started;
+          await client.rpc(RUNTIME_METHODS.claudeManaged, {
+            operation: "schedule-invalidate",
+            deviceId: paired.deviceId,
+          });
+        } finally {
+          proceed();
+        }
+        return pending;
+      };
+      const refused = await waitForRefusal();
+      expect(refused.error?.data).toMatchObject({
+        reason: changed === "caller during admission" ? "access_changed" : "stale_state",
+      });
+      expect(raw()).toEqual(before);
+      expect(f.nativeRuns).toEqual(nativeRuns);
+      const fresh = await readGuard();
+      if (changed === "authorization") {
+        expect((await write("lead-resume-if-paused", fresh)).error?.data).toMatchObject({
+          reason: "stale_state",
+        });
+        const { authorizedWorkspaceIds: _, ...unverified } = paired;
+        expect(
+          (await write("lead-reauthorize-if-paused", fresh, unverified)).error?.data,
+        ).toMatchObject({
+          reason: "workspace_not_authorized",
+        });
+        expect(raw()).toEqual(before);
+      }
+      expect(
+        await write(changed === "authorization" ? "lead-reauthorize-if-paused" : recover, fresh),
+      ).toMatchObject({
+        result: { resumeOutcome: "applied" },
+      });
+    },
+  );
+
+  it("consumes a guarded Lead pause only once across two devices after an incidental report", async () => {
+    const f = await fixture({ affiliationOwner: true });
+    const lead = await f.assignLead();
+    const owner = { sessionId: lead.lead, deviceId: lead.leadDevice };
+    const paired = {
+      sessionId: lead.lead,
+      deviceId: "paired-resume-device",
+      authorizedWorkspaceIds: ["workspace"],
+      resumeAuthorizationEpoch: "current-pairing",
+      resumeAuthorizationExpiresAt: Date.now() + 60_000,
+      resumeMayDelegateApprovals: false,
+    };
+    const status = (actor: Body) =>
+      f.before.session({ ...actor, operation: "lead-status" }, "claude-code");
+    const proof = (value: Body) => {
+      const { pauseId, context } = (value.lead as Body).resumeGuard as Body;
+      return { expectedPauseId: pauseId, expectedContext: context };
+    };
+    const resume = (actor: Body, evidence: Body) =>
+      f.before.backend.handleAsync({
+        jsonrpc: "2.0",
+        id: randomUUID(),
+        method: RUNTIME_METHODS.sessionRequest,
+        params: {
+          host: {
+            target: "claude-code",
+            request: {
+              resumeAuthorizationDispatchUntil: Date.now() + 2_000,
+              ...actor,
+              ...evidence,
+              operation: "lead-resume-if-paused",
+            },
+          },
+        },
+      });
+    await f.before.session({ ...owner, operation: "lead-pause" }, "claude-code");
+    const observed = await status(owner);
+    const pairedProof = proof(await status(paired));
+    expect(pairedProof.expectedPauseId).toBe(proof(observed).expectedPauseId);
+    expect(pairedProof.expectedContext).not.toBe(proof(observed).expectedContext);
+    expect((await status({ ...owner, deviceId: paired.deviceId })).lead).not.toHaveProperty(
+      "resumeGuard",
+    );
+
+    f.finish();
+    await vi.waitFor(async () =>
+      expect((await status(owner)).lead).toMatchObject({
+        paused: true,
+        pendingReports: 1,
+        resumeGuard: (observed.lead as Body).resumeGuard,
+      }),
+    );
+    expect(lead.report).not.toHaveBeenCalled();
+    const wrongCaller = await resume(paired, proof(observed));
+    expect(wrongCaller.error?.data).toMatchObject({ reason: "stale_state" });
+    const expired = { ...paired, resumeAuthorizationExpiresAt: Date.now() - 1 };
+    expect((await status(expired)).lead).not.toHaveProperty("resumeGuard");
+    expect((await resume(expired, pairedProof)).error?.data).toMatchObject({
+      reason: "access_ended",
+    });
+    expect(
+      (await resume({ ...paired, resumeAuthorizationDispatchUntil: Date.now() - 1 }, pairedProof))
+        .error?.data,
+    ).toMatchObject({
+      reason: "stale_state",
+    });
+    expect(
+      (await resume({ ...paired, resumeAuthorizationExpiresAt: Date.now() + 120_000 }, pairedProof))
+        .error?.data,
+    ).toMatchObject({
+      reason: "stale_state",
+    });
+    const contenders = await Promise.all([
+      resume(owner, proof(observed)),
+      resume(paired, pairedProof),
+    ]);
+    expect(
+      contenders.filter(({ result }) => (result as Body)?.resumeOutcome === "applied"),
+    ).toHaveLength(1);
+    expect(contenders.flatMap(({ error }) => error?.data ?? [])).toEqual([
+      expect.objectContaining({ reason: "stale_state" }),
+    ]);
+    expect((await status(owner)).lead).toMatchObject({ paused: false, reason: null });
+  });
+
+  it.each(["missing", "invalid"] as const)(
+    "does not grant or recreate a %s pause observation on Lead status",
+    async (damage) => {
+      const f = await fixture({ affiliationOwner: true });
+      const { lead: sessionId, leadDevice: deviceId } = await f.assignLead();
+      const owner = { sessionId, deviceId };
+      await f.before.session({ ...owner, operation: "lead-pause" }, "claude-code");
+      const status = () => f.before.session({ ...owner, operation: "lead-status" }, "claude-code");
+      const { pauseId, context } = ((await status()).lead as Body).resumeGuard as Body;
+      const db = new DatabaseSync(managedLedgerPath(f.data));
+      try {
+        const gate = db.prepare("SELECT * FROM lead_report_submit_gates WHERE session_id=?");
+        const change =
+          damage === "missing"
+            ? "DELETE FROM lead_report_submit_gates WHERE session_id=?"
+            : "UPDATE lead_report_submit_gates SET registration_id='invalid' WHERE session_id=?";
+        db.prepare(change).run(sessionId);
+        const oldRow = gate.get(sessionId);
+        const response = await status();
+        expect(response).toMatchObject({ resumeGuardVersion: 1, lead: { paused: true } });
+        expect(response.lead).not.toHaveProperty("resumeGuard");
+        expect(gate.get(sessionId)).toEqual(oldRow);
+        const refused = await f.before.backend.handleAsync({
+          jsonrpc: "2.0",
+          id: randomUUID(),
+          method: RUNTIME_METHODS.sessionRequest,
+          params: {
+            host: {
+              target: "claude-code",
+              request: {
+                ...owner,
+                operation: "lead-resume-if-paused",
+                expectedPauseId: pauseId,
+                expectedContext: context,
+              },
+            },
+          },
+        });
+        expect(refused.error?.data).toMatchObject({ reason: "stale_state" });
+        expect(gate.get(sessionId)).toEqual(oldRow);
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it("seeds a persisted pre-gate manual Lead pause only on trusted runtime startup", async () => {
+    const f = await fixture({ affiliationOwner: true });
+    const { lead: sessionId, leadDevice: deviceId } = await f.assignLead();
+    const owner = { sessionId, deviceId };
+    await f.before.session({ ...owner, operation: "lead-pause" }, "claude-code");
+    await f.before.update();
+    const ledger = new DatabaseSync(managedLedgerPath(f.data));
+    let registered: unknown;
+    try {
+      registered = ledger
+        .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+        .get(sessionId)?.record;
+      ledger.prepare("DELETE FROM lead_report_submit_gates WHERE session_id=?").run(sessionId);
+    } finally {
+      ledger.close();
+    }
+
+    const after = await f.boot();
+    const observed = await after.session({ ...owner, operation: "lead-status" }, "claude-code");
+    expect(observed).toMatchObject({
+      resumeGuardVersion: 1,
+      lead: {
+        paused: true,
+        reason: "user-paused",
+        resumeGuard: { version: 1, pauseId: expect.any(String) },
+      },
+    });
+    expect(
+      withManagedLedgerReader(
+        f.data,
+        (db) =>
+          db.prepare("SELECT record FROM orchestration_leads WHERE session_id=?").get(sessionId)
+            ?.record,
+      ),
+    ).toEqual(registered);
+    const { pauseId, context } = (observed.lead as { resumeGuard: Body }).resumeGuard;
+    expect(
+      await after.session(
+        {
+          ...owner,
+          operation: "lead-resume-if-paused",
+          expectedPauseId: pauseId,
+          expectedContext: context,
+        },
+        "claude-code",
+      ),
+    ).toMatchObject({ resumeOutcome: "applied" });
   });
 
   it.each([

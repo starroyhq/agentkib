@@ -1,4 +1,6 @@
+import { delegatedAcpRestartEntered, type DelegatedAcpRestart } from "../../managed/effect-handoff";
 import type { AntigravityPromptTerminal } from "./prompt-terminal";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { antigravityQuotaNotice } from "./usage-limit-state";
 import {
   antigravityAdoptNativeMode,
@@ -21,7 +23,7 @@ import {
   antigravityPromptQuota,
   antigravityTurnFailure,
 } from "./antigravity-turn-failure";
-import { isRecord, textUpdate } from "./antigravity-frame-value";
+import { acpIdText, isRecord, textUpdate } from "./antigravity-frame-value";
 import { AntigravityPromptActivity, type AntigravityActivityWriter } from "./managed-activity";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -79,9 +81,6 @@ const PROMPT_STOP_REASONS = new Set([
 ]);
 type JsonRecord = Record<string, unknown>;
 
-function acpIdText(value: AcpId): string {
-  return typeof value === "bigint" ? value.toString() : value;
-}
 export type { AntigravityAttachOptions } from "./d4-session-attach-options";
 export { antigravityTurnFailure } from "./antigravity-turn-failure";
 export class AntigravityManagedRunner {
@@ -463,36 +462,39 @@ export class AntigravityManagedRunner {
     };
   }
 
-  async restartShared(verify: () => void) {
+  async restartShared(verify: () => void, grant: DelegatedAcpRestart) {
     if (!this.#shared || this.#closed) throw new AcpUndispatchedError("session-unavailable");
-    this.clearObservedHistory();
     const previousTurn = this.#reportableTurn;
     const partialReply = this.#streamText || null;
-    let configuration;
     try {
-      configuration = await this.#shared.restart(verify);
+      await this.#shared.restart(
+        verify,
+        grant,
+        antigravitySettingsInOrder(this.#expectedSettings ?? {}),
+        async (configuration, configure) => {
+          if (previousTurn && previousTurn === this.#reportableTurn) {
+            this.#reportableTurn = undefined;
+            void previousTurn.accepted.then((accepted) => {
+              if (accepted)
+                this.observeTurn?.ended(
+                  previousTurn.requestId,
+                  "cancelled",
+                  performance.now() - previousTurn.startedAt,
+                  partialReply,
+                  Date.now(),
+                );
+            });
+          }
+          this.#discardActivity();
+          await this.#restoreSharedSettings(configuration, configure);
+        },
+      );
     } catch (error) {
       if (!this.#shared.transportOpen) this.#fail(new Error("control-outcome-unconfirmed"));
       throw error;
+    } finally {
+      if (delegatedAcpRestartEntered(grant)) this.clearObservedHistory();
     }
-    if (previousTurn && previousTurn === this.#reportableTurn) {
-      this.#reportableTurn = undefined;
-      void previousTurn.accepted.then((accepted) => {
-        if (accepted)
-          this.observeTurn?.ended(
-            previousTurn.requestId,
-            "cancelled",
-            performance.now() - previousTurn.startedAt,
-            partialReply,
-            Date.now(),
-          );
-      });
-    }
-    this.#discardActivity();
-    const shared = this.#shared;
-    await this.#restoreSharedSettings(configuration, (id, value) =>
-      shared.setConfigOption(id, value, verify),
-    );
     this.#onIdle?.();
     this.#turnId = null;
     this.#completedTurn = null;
@@ -800,6 +802,7 @@ export class AntigravityManagedRunner {
     expectedRevision: number,
     beforeDispatch?: () => void,
     reporting?: ReportableSend,
+    source?: Parameters<AntigravityAcp["prompt"]>[3],
   ): Promise<void> {
     const text =
       typeof input === "string"
@@ -859,8 +862,8 @@ export class AntigravityManagedRunner {
           );
       };
       const id = await (this.#shared
-        ? this.#shared.prompt(input, verify)
-        : (this.client as AntigravityAcp).prompt(this.sessionId, input, verify));
+        ? this.#shared.prompt(input, verify, source)
+        : (this.client as AntigravityAcp).prompt(this.sessionId, input, verify, source));
       this.#updates.awaitingBoundary = false;
       this.#turnId = acpIdText(id);
       this.#completedTurn = null;
@@ -890,6 +893,7 @@ export class AntigravityManagedRunner {
     } catch (error) {
       if (error instanceof AcpUndispatchedError) {
         this.#discardActivity();
+        this.#reportableTurn = undefined;
         this.#turnId = null;
         this.#status = "idle";
         this.invalidateSettingsScope();
@@ -903,30 +907,31 @@ export class AntigravityManagedRunner {
   async stop(
     turnId: string,
     expectedRevision: number,
-    beforeDispatch?: (originalControl: true) => void,
+    beforeDispatch?: (originalControl: true, target?: EffectSourceCheck) => void,
+    source?: EffectSourceCheck,
   ): Promise<void> {
     this.#checkRevision(expectedRevision);
-    if (
-      this.#turnId !== turnId ||
-      !["running", "waiting-approval"].includes(this.#status) ||
-      this.#cancellingAt !== null
-    )
+    const active = () => this.#turnId === turnId && this.#cancellingAt === null;
+    if (!active() || !["running", "waiting-approval"].includes(this.#status))
       throw new Error("stale Antigravity turn");
     try {
-      const verify = () => {
-        if (
-          this.#turnId !== turnId ||
-          this.#cancellingAt !== null ||
-          this.#revision !== expectedRevision
-        )
+      const originalTurn = () => {
+        if (!active() || this.#revision !== expectedRevision)
           throw new AcpUndispatchedError("session-not-running");
-        beforeDispatch?.(true);
+      };
+      const entered = () => {
         this.#cancellingAt = Date.now();
         this.#promptActivity?.discard();
       };
+      const prepare = () => {
+        originalTurn();
+        beforeDispatch?.(true, source ? originalTurn : undefined);
+        if (!source) entered();
+      };
+      const handoff = source && { source: combineEffectSources(source, originalTurn), entered };
       await (this.#shared
-        ? this.#shared.cancel(verify)
-        : (this.client as AntigravityAcp).cancel(this.sessionId, verify));
+        ? this.#shared.cancel(prepare, handoff)
+        : (this.client as AntigravityAcp).cancel(this.sessionId, prepare, handoff));
       if (this.#turnId !== turnId) return;
       this.#approvals.clear();
       this.#status = "running";
@@ -942,7 +947,8 @@ export class AntigravityManagedRunner {
     turnId: string,
     optionId: string,
     expectedRevision: number,
-    beforeDispatch?: (originalControl: boolean) => void,
+    beforeDispatch?: (originalControl: boolean, target?: EffectSourceCheck) => void,
+    source?: EffectSourceCheck,
   ) {
     this.#checkRevision(expectedRevision);
     if (this.#turnId !== turnId || this.#cancellingAt !== null)
@@ -954,7 +960,7 @@ export class AntigravityManagedRunner {
       throw new Error("Antigravity approval option is unavailable");
     let settleActivity: ((sent: boolean) => void) | undefined;
     try {
-      const verify = () => {
+      const verifyTarget = () => {
         if (
           this.#turnId !== turnId ||
           this.#cancellingAt !== null ||
@@ -962,13 +968,25 @@ export class AntigravityManagedRunner {
           this.#approvals.get(requestId) !== permission
         )
           throw new AcpUndispatchedError("approval-not-waiting");
-        beforeDispatch?.(permission.rejectOnce === optionId);
+      };
+      const verify = () => {
+        verifyTarget();
+        beforeDispatch?.(permission.rejectOnce === optionId, source && verifyTarget);
+      };
+      const handoff = source && combineEffectSources(source, verifyTarget);
+      const onWrite = (inputBoundary: number) => {
+        settleActivity = this.#promptActivity?.sendDecision(requestId, inputBoundary);
       };
       await (this.#shared
-        ? this.#shared.respondPermission(permission.id, optionId, verify, (inputBoundary) => {
-            settleActivity = this.#promptActivity?.sendDecision(requestId, inputBoundary);
-          })
-        : (this.client as AntigravityAcp).respondPermission(permission.id, optionId, verify));
+        ? this.#shared.respondPermission(permission.id, optionId, verify, onWrite, handoff)
+        : (this.client as AntigravityAcp).respondPermission(
+            permission.id,
+            optionId,
+            verify,
+            this.sessionId,
+            undefined,
+            handoff,
+          ));
       settleActivity?.(true);
       if (this.#turnId !== turnId) return;
       this.#approvals.delete(requestId);

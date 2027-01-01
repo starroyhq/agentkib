@@ -37,6 +37,7 @@ import { acquirePortableFileLease } from "../../../packages/backend/src/managed-
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { chatgptAccount, listedCodexModel } from "./fixtures/codex-account-protocol";
+import { openReadDeliveryService } from "../../../packages/backend/src/sessions/read-delivery-service";
 import { startBackend } from "./session-baseline/harness";
 
 const leadId = "synthetic-lead";
@@ -404,7 +405,8 @@ async function fixture(
     environment,
     indexSessions: indexSessions || fakeDesktop,
   });
-  disposers.push(backend.close);
+  const readDelivery = openReadDeliveryService(data);
+  disposers.push(() => readDelivery.close(), backend.close);
 
   const store = new BackendStore(join(data, "agentkib.db"));
   let workerId: string;

@@ -1,8 +1,13 @@
 import { createHash } from "node:crypto";
-import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  REMOTE_ERROR_CODES,
+  REMOTE_FEATURE_VERSIONS,
+  parseProjectAgentResumeGuard,
+} from "@agentkib/runtime-protocol";
 import {
   PROJECT_AGENT_LOCAL_OWNER,
   authorizedLeadWorkspaces,
+  leadResumeAuthority,
   projectAgentId,
   type ProjectAgentRequestScope,
 } from "../orchestration-request";
@@ -102,7 +107,8 @@ function recoveryScope(boot: string, lead: Lead, lane: Lane) {
 type Overview = Record<string, unknown> | null;
 
 export async function readProjectAgentOverview(
-  host: RecoveryHost & Pick<OrchestrationService, "leadEligibility" | "overview">,
+  host: RecoveryHost &
+    Pick<OrchestrationService, "leadEligibility" | "overview" | "observeResumeGuard">,
   scope: ProjectAgentRequestScope,
   workspaceId: string | undefined,
   params: Record<string, unknown>,
@@ -113,11 +119,43 @@ export async function readProjectAgentOverview(
     statusRequest || params.operation === "lead-resume"
       ? authorizedLeadWorkspaces(params)
       : scope.assignmentWorkspaces;
-  const overview = () => host.overview(scope.sessionId, workspaceId, workspaces);
+  const resumeAuthority =
+    statusRequest || params.operation === "lead-pause"
+      ? leadResumeAuthority(params, scope, workspaces)
+      : undefined;
+  const overview = () => host.overview(scope.sessionId, workspaceId, workspaces, resumeAuthority);
   const lead = statusRequest
     ? await projectLocalWorkerRecovery(host, scope, overview)
     : await overview();
-  return projectAgentOverviewResponse(lead, eligibility);
+  // Desktop recovery probes can await after the overview. The resulting guard can only be
+  // confirmed, since a new guard would describe a pause the returned overview never observed.
+  if (
+    lead?.resumeGuard &&
+    resumeAuthority &&
+    statusRequest &&
+    scope.deviceId === PROJECT_AGENT_LOCAL_OWNER
+  ) {
+    const observed = parseProjectAgentResumeGuard(lead.resumeGuard);
+    const current = host.observeResumeGuard(scope.sessionId, resumeAuthority);
+    const shown = Array.isArray(lead.workers)
+      ? lead.workers.map((worker: unknown) => (isObject(worker) ? worker.sessionId : null)).sort()
+      : null;
+    if (
+      !observed ||
+      !current?.guard ||
+      current.guard.pauseId !== observed.pauseId ||
+      current.guard.context !== observed.context ||
+      JSON.stringify(shown) !==
+        JSON.stringify(current.lead?.lanes.map((lane) => lane.sessionId).sort())
+    )
+      delete lead.resumeGuard;
+  }
+  return {
+    ...projectAgentOverviewResponse(lead, eligibility),
+    ...(statusRequest && {
+      resumeGuardVersion: REMOTE_FEATURE_VERSIONS.projectAgentResumeGuardVersion,
+    }),
+  };
 }
 
 /** The local card keeps passive recovery evidence tied to the assignment it read with. */
@@ -125,7 +163,7 @@ export async function projectLocalWorkerRecovery(
   host: RecoveryHost,
   scope: ProjectAgentRequestScope,
   input: Overview | (() => Promise<Overview>),
-) {
+): Promise<Overview> {
   const readOverview = () => (typeof input === "function" ? input() : input);
   if (scope.deviceId !== PROJECT_AGENT_LOCAL_OWNER || !host.lanes.workerRecovery)
     return readOverview();

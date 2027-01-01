@@ -38,6 +38,7 @@ const EVIDENCE = ["session-cwd", "configured-workspace", "scan-marker", "manual"
 
 interface BackendStoreOptions {
   readOnly?: boolean;
+  initializeSessionAffiliation?: boolean;
   onWorkspaceRegistryChanged?: (removed: boolean) => void;
   onSessionAttributionChanged?: () => void;
 }
@@ -67,6 +68,7 @@ export class BackendStore {
     databasePath: string,
     {
       readOnly = false,
+      initializeSessionAffiliation = false,
       onWorkspaceRegistryChanged,
       onSessionAttributionChanged,
     }: BackendStoreOptions = {},
@@ -79,7 +81,7 @@ export class BackendStore {
       this.readDeliveryIndex = indexAtOpen?.database
         ? indexAtOpen
         : readIndexIdentity(databasePath);
-      if (!readOnly) migrateSharedSchema(this.#database);
+      if (!readOnly) migrateSharedSchema(this.#database, initializeSessionAffiliation);
       this.#database.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
       const row = this.#database
         .prepare("SELECT value FROM schema_meta WHERE key = 'schema_version'")

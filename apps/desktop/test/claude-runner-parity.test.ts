@@ -1147,10 +1147,10 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
         const terminate = MacOwnedProcessTree.prototype.terminate;
         const cleanup = vi
           .spyOn(MacOwnedProcessTree.prototype, "terminate")
-          .mockImplementationOnce(async function (this: MacOwnedProcessTree, child) {
+          .mockImplementationOnce(async function (this: MacOwnedProcessTree, ...args) {
             entered.resolve();
             await finish.promise;
-            return terminate.call(this, child);
+            return terminate.apply(this, args);
           });
         const first = randomUUID();
         const next = randomUUID();
@@ -1209,9 +1209,10 @@ describe.skipIf(!["darwin", "linux", "win32"].includes(process.platform))(
         const terminate = MacOwnedProcessTree.prototype.terminate;
         const cleanup = vi
           .spyOn(MacOwnedProcessTree.prototype, "terminate")
-          .mockImplementationOnce(async function (this: MacOwnedProcessTree, child) {
-            if (child.exitCode === null && child.signalCode === null) await once(child, "close");
-            return terminate.call(this, child);
+          .mockImplementationOnce(async function (this: MacOwnedProcessTree, ...args) {
+            if (args[0].exitCode === null && args[0].signalCode === null)
+              await once(args[0], "close");
+            return terminate.apply(this, args);
           });
         const first = randomUUID();
         const completed = f.waitForResult(first);

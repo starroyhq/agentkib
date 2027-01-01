@@ -5,9 +5,18 @@ import type {
   SessionCapabilities,
   SessionQueue,
   SessionSchedule,
+  LiveSessionAgent,
+  WebClient,
 } from "@agentkib/web-client";
 import { queueItemOutstanding } from "../../agents/session-queue";
-import { latestSessionSchedule } from "./inline-queue-state";
+import {
+  matchesQueueRead,
+  queueActionRead,
+  queueResumeIntent,
+  queueWriteAllowed,
+} from "./queue-write-grant";
+import { queuePauseReason, type QueueResumeIntent } from "./queue-pause-recovery";
+import { latestSessionSchedule, personStoppedQueue } from "./inline-queue-state";
 
 type PauseObservation = {
   authority: string;
@@ -49,6 +58,7 @@ function pendingQueueContent(queue?: SessionQueue) {
     queue.sessionId,
     queue.paused ?? false,
     queue.requiresResume ?? false,
+    queue.reason ?? null,
     queue.unconfirmedItemIds ?? [],
     queue.data
       .filter(queueItemOutstanding)
@@ -62,6 +72,7 @@ export function useQueuePauseGeneration({
   live,
   schedule,
   queue,
+  personStopPausesQueue = false,
 }: {
   sessionId: string;
   access?: Access | null;
@@ -69,6 +80,7 @@ export function useQueuePauseGeneration({
   schedule?: SessionSchedule;
   /** Only a current, successful read may replace observed queue content. */
   queue?: SessionQueue;
+  personStopPausesQueue?: boolean;
 }) {
   const current = live?.sessionId === sessionId ? live : undefined;
   const authority = JSON.stringify([
@@ -78,8 +90,9 @@ export function useQueuePauseGeneration({
     current?.runtimeBootId,
     current?.connectionGeneration,
   ]);
+  const pause = queuePauseReason(sessionId, schedule, queue, personStopPausesQueue);
   const ended =
-    schedule?.paused === false ||
+    (schedule !== undefined && pause !== "manual" && pause !== "restart") ||
     current?.status === "running" ||
     current?.turnId != null ||
     (queue !== undefined &&
@@ -120,20 +133,86 @@ export function useQueueResumeGrant(generation: number, available: boolean) {
 }
 
 /** The host request must keep the live revision under which the person clicked. */
-export function queueResumeEvidenceChanged(
+function queueResumeEvidenceChanged(
   clicked: Live,
   current: Live | undefined,
-  clickedCapabilities?: SessionCapabilities,
-  checkedCapabilities?: SessionCapabilities,
+  clickedCapabilities: SessionCapabilities | undefined,
+  checkedCapabilities: SessionCapabilities | undefined,
+  queue: SessionQueue | undefined,
+  checkedQueue: SessionQueue | undefined,
+  intent: QueueResumeIntent,
 ): boolean {
-  const before = latestSessionSchedule(clicked.sessionId, clicked, clickedCapabilities);
-  const after = latestSessionSchedule(clicked.sessionId, current, checkedCapabilities);
+  const id = clicked.sessionId;
+  const before = latestSessionSchedule(id, clicked, clickedCapabilities);
+  const after = latestSessionSchedule(id, current, checkedCapabilities);
   return (
-    !current ||
+    current?.sessionId !== id ||
     current.revision !== clicked.revision ||
     current.runtimeBootId !== clicked.runtimeBootId ||
-    after?.paused === false ||
-    (before !== undefined && after !== undefined && after.revision !== before.revision)
+    current.connectionGeneration !== clicked.connectionGeneration ||
+    queuePauseReason(id, before, queue, personStoppedQueue(id, clicked, clickedCapabilities)) !==
+      intent ||
+    queuePauseReason(
+      id,
+      after,
+      checkedQueue,
+      personStoppedQueue(id, current, checkedCapabilities),
+    ) !== intent ||
+    before?.revision !== after?.revision ||
+    (checkedQueue !== queue && pendingQueueContent(checkedQueue) !== pendingQueueContent(queue))
+  );
+}
+
+/** Verify the same pause and read grant after the capability preflight. */
+export async function confirmQueueResume({
+  client,
+  agent,
+  fields,
+  clicked,
+  live,
+  capabilities,
+  checked,
+  stillCurrent,
+  rejectRead,
+}: {
+  client: WebClient;
+  agent: LiveSessionAgent | null | undefined;
+  fields: Parameters<typeof queueActionRead>[0];
+  clicked: Live;
+  live: { current: Live | undefined };
+  capabilities?: SessionCapabilities;
+  checked?: SessionCapabilities;
+  stillCurrent: () => boolean;
+  rejectRead: (error: unknown) => void;
+}) {
+  const grant = queueActionRead(fields);
+  const intent = queueResumeIntent(fields);
+  if (!intent || !grant?.isCurrent() || !stillCurrent()) return false;
+  let fresh = grant.queue;
+  if (fresh.reason) {
+    if (!agent) return false;
+    try {
+      // Compatibility: Recheck the same source when hosts can attest only through the queue read.
+      fresh = await client.sessionQueue(grant.sessionId, agent);
+      if (fresh?.sessionId !== grant.sessionId || !matchesQueueRead(fresh, grant.sessionId))
+        return false;
+    } catch (error) {
+      if (stillCurrent()) rejectRead(error);
+      return false;
+    }
+  }
+  return (
+    stillCurrent() &&
+    queueWriteAllowed("queue-resume", fields, clicked.sessionId, client) &&
+    !queueResumeEvidenceChanged(
+      clicked,
+      live.current,
+      capabilities,
+      checked,
+      grant.queue,
+      fresh,
+      intent,
+    )
   );
 }
 
@@ -166,6 +245,7 @@ export function useComposerQueueResume({
     live,
     queue,
     schedule: latestSessionSchedule(sessionId, live, capabilities),
+    personStopPausesQueue: personStoppedQueue(sessionId, live, capabilities),
   });
   const [queueReload, setQueueReload] = useState(0);
   const [resumingQueue, setResumingQueue] = useState(false);

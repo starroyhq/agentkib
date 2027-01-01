@@ -32,6 +32,7 @@ import {
   canDeleteOwnerWait,
   codexPermission,
   isCodexMode,
+  publicQueuePauseReason,
   queueEntryText,
   type QueueEntry,
 } from "../session-capability-projection";
@@ -608,26 +609,29 @@ export function matchSessionRead(
           currentQueueGrant(true);
         });
         const entries = result.data ?? [];
+        const paused = snapshotField(result, "paused") === true;
+        const requiresResume = snapshotField(result, "requiresResume") === true;
+        const pauseReason = lan ? undefined : publicQueuePauseReason(result);
+
         return await deliverSessionJson(
           svc,
           res,
           200,
           {
             sessionId,
+            ...(pauseReason && { reason: pauseReason }),
             ...(!legacyCodex
               ? {
-                  paused: snapshotField(result, "paused") === true,
-                  requiresResume: snapshotField(result, "requiresResume") === true,
+                  paused,
+                  requiresResume,
                   ...("unconfirmedItemIds" in result
                     ? { unconfirmedItemIds: result.unconfirmedItemIds }
                     : {}),
                 }
               : !lan
                 ? {
-                    ...(snapshotField(result, "paused") === true && { paused: true }),
-                    ...(snapshotField(result, "requiresResume") === true && {
-                      requiresResume: true,
-                    }),
+                    ...(paused && { paused }),
+                    ...(requiresResume && { requiresResume }),
                   }
                 : {}),
             data: entries.map((item) => ({

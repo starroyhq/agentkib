@@ -1,3 +1,4 @@
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import { createConnection, type Socket } from "node:net";
 import { realpath, stat } from "node:fs/promises";
 import * as fs from "node:fs";
@@ -6,6 +7,9 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { nativeBindings } from "../../native-files";
 import { versionAtLeast } from "../../native-version";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { codexWorkerStopWriteSource } from "./worker-stop-authority";
+import { createEffectPort, EffectNotEntered } from "../../managed/effect-port";
 
 const CLIENT_TYPE = "agentkib-codex-bridge";
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
@@ -71,10 +75,15 @@ export function codexFollowerManifestSupportsSettings(source: string): boolean {
 type JsonRecord = Record<string, unknown>;
 type Frame = { bytes: Buffer; value: unknown };
 type Waiter = { resolve: (value: Frame | null) => void };
+type FollowerFrame = { bytes: Buffer; done: (error?: Error | null) => void };
 
 /** Single-consumer connection to a verified, already-running Codex Desktop IPC router. */
 export class CodexFollowerConnection {
   #socket: Socket;
+  #frames = createEffectPort(
+    (input: FollowerFrame) => ({ bytes: Buffer.from(input.bytes), done: input.done }),
+    ({ bytes, done }) => this.#socket.write(bytes, done),
+  );
   #clientId = "uninitialized";
   #closed: Error | null = null;
   #buffer = Buffer.alloc(0);
@@ -188,6 +197,8 @@ export class CodexFollowerConnection {
   }
 
   async broadcast(method: string, params: unknown, ownerClientId: string): Promise<void> {
+    if (method !== "thread-stream-following-changed")
+      throw new Error("unsupported Codex broadcast");
     const version = METHOD_VERSIONS[method];
     if (version === undefined) throw new Error("unsupported Codex IPC method");
     await this.#write({
@@ -206,8 +217,17 @@ export class CodexFollowerConnection {
     ownerClientId?: string,
     onNotification: (value: unknown) => void = () => {},
     onDispatch: () => void = () => {},
+    beforeWrite?: EffectSourceCheck,
+    writeStarted?: () => void,
   ): Promise<unknown> {
     if (this.#requestActive) throw new Error("Codex IPC connection is busy");
+    if (
+      !beforeWrite &&
+      method !== "initialize" &&
+      method !== "thread-owner-discovery" &&
+      method !== CODEX_FOLLOWER_READ_MODEL_SETTINGS
+    )
+      throw new LeadCallerAbandonedError();
     const version = METHOD_VERSIONS[method];
     if (version === undefined) throw new Error("unsupported Codex IPC method");
     this.#requestActive = true;
@@ -223,7 +243,12 @@ export class CodexFollowerConnection {
         timeoutMs: 2500,
       };
       if (ownerClientId !== undefined) request.targetClientId = ownerClientId;
-      await this.#write(request, onDispatch);
+      await this.#write(
+        request,
+        onDispatch,
+        codexWorkerStopWriteSource(method, params, beforeWrite),
+        writeStarted,
+      );
       const deadline =
         Date.now() + (method === "thread-owner-discovery" ? 12_000 : READ_TIMEOUT_MS);
       while (Date.now() < deadline) {
@@ -232,11 +257,7 @@ export class CodexFollowerConnection {
         const message = frame.value;
         if (!isRecord(message)) continue;
         if (message.type === "client-discovery-request") {
-          await this.#write({
-            type: "client-discovery-response",
-            requestId: message.requestId,
-            response: { canHandle: false },
-          });
+          await this.#answerDiscovery(message.requestId);
           continue;
         }
         if (message.type === "response" && message.requestId === requestId) {
@@ -276,11 +297,7 @@ export class CodexFollowerConnection {
       const frame = await this.#receive(deadline);
       if (!frame) return null;
       if (isRecord(frame.value) && frame.value.type === "client-discovery-request") {
-        await this.#write({
-          type: "client-discovery-response",
-          requestId: frame.value.requestId,
-          response: { canHandle: false },
-        });
+        await this.#answerDiscovery(frame.value.requestId);
         continue;
       }
       return frame.value;
@@ -288,7 +305,20 @@ export class CodexFollowerConnection {
     return null;
   }
 
-  async #write(value: JsonRecord, onDispatch: () => void = () => {}): Promise<void> {
+  #answerDiscovery(requestId: unknown): Promise<void> {
+    return this.#write({
+      type: "client-discovery-response",
+      requestId,
+      response: { canHandle: false },
+    });
+  }
+
+  async #write(
+    value: JsonRecord,
+    onDispatch: () => void = () => {},
+    beforeWrite?: EffectSourceCheck,
+    writeStarted?: () => void,
+  ): Promise<void> {
     if (!this.connected) throw this.#closed ?? new Error("Codex IPC disconnected");
     const bytes = Buffer.from(JSON.stringify(value), "utf8");
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_REQUEST_BYTES)
@@ -298,17 +328,43 @@ export class CodexFollowerConnection {
     const frame = Buffer.concat([header, bytes]);
     onDispatch();
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let timer: ReturnType<typeof setTimeout>;
+      const ticket = this.#frames.seal(
+        {
+          bytes: frame,
+          done: (error) => {
+            clearTimeout(timer);
+            if (error) reject(error);
+            else resolve();
+          },
+        },
+        beforeWrite ? [beforeWrite, this.#assertWritable] : [this.#assertWritable],
+      );
+      timer = setTimeout(() => {
         this.disconnect();
         reject(new Error("Codex IPC write timed out; do not retry a mutation"));
       }, READ_TIMEOUT_MS);
-      this.#socket.write(frame, (error) => {
+      try {
+        this.#frames.enter(ticket);
+      } catch (error) {
         clearTimeout(timer);
-        if (error) reject(error);
-        else resolve();
-      });
+        reject(
+          !this.#frames.entered(ticket) && error instanceof EffectNotEntered
+            ? error.failure
+            : error instanceof LeadCallerAbandonedError || error instanceof EffectNotEntered
+              ? new Error("control-outcome-unconfirmed", { cause: error })
+              : error,
+        );
+      } finally {
+        if (this.#frames.entered(ticket)) writeStarted?.();
+      }
     });
   }
+
+  #assertWritable = () => {
+    if (!this.connected || !this.#socket.writable)
+      throw this.#closed ?? new Error("Codex IPC disconnected");
+  };
 
   #receive(deadline: number): Promise<Frame | null> {
     if (!this.connected) return Promise.reject(this.#closed ?? new Error("Codex IPC disconnected"));

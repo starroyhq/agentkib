@@ -1,4 +1,10 @@
+import type { DelegatedAcpRestart } from "../../managed/effect-handoff";
 import { isRecord } from "./antigravity-frame-value";
+import {
+  combineEffectSources,
+  withEffectPreparation,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
@@ -512,6 +518,17 @@ export class AntigravitySharedProcess {
       if (connection.refs.get(id) !== reference) throw unavailable();
       if (changing) throw new AcpUndispatchedError("operation-busy");
     };
+    const handoff = (source: EffectSourceCheck | undefined, requireLease: boolean) =>
+      source &&
+      withEffectPreparation(
+        () => {
+          if (requireLease) this.#assertAttachmentLease(connection);
+        },
+        combineEffectSources(source, () => {
+          if (connection !== this.#current || connection.closing) throw unavailable();
+          checked();
+        }),
+      );
     const change = <T>(action: () => Promise<T>) =>
       this.#operation(connection, async () => {
         checked();
@@ -584,23 +601,33 @@ export class AntigravitySharedProcess {
       prompt: (
         input: Parameters<AntigravityAcp["prompt"]>[1],
         verify?: Parameters<AntigravityAcp["prompt"]>[2],
+        source?: Parameters<AntigravityAcp["prompt"]>[3],
       ) =>
         this.#operation(connection, async () => {
           checked();
           if (reference.turnUncertain) throw unavailable();
-          return connection.client.prompt(id, input, (rpc, generation) => {
-            if (!created) this.#assertAttachmentLease(connection);
-            verify?.(rpc, generation);
-          });
+          return connection.client.prompt(
+            id,
+            input,
+            (rpc, generation) => {
+              if (!created) this.#assertAttachmentLease(connection);
+              verify?.(rpc, generation);
+            },
+            handoff(source, !created),
+          );
         }),
-      cancel: (verify?: () => void) =>
+      cancel: (verify?: () => void, stop?: Parameters<AntigravityAcp["cancel"]>[2]) =>
         this.#operation(connection, async () => {
           checked();
-          return connection.client.cancel(id, () => {
-            this.#assertAttachmentLease(connection);
-            checked();
-            verify?.();
-          });
+          return connection.client.cancel(
+            id,
+            () => {
+              this.#assertAttachmentLease(connection);
+              checked();
+              verify?.();
+            },
+            stop && { ...stop, source: handoff(stop.source, true)! },
+          );
         }),
       setConfigOption: (key: string, value: string, verify?: () => void) =>
         this.#operation(connection, async () => {
@@ -615,6 +642,7 @@ export class AntigravitySharedProcess {
         option: string | null,
         verify?: () => void,
         onWrite?: (inputBoundary: number) => void,
+        source?: Parameters<AntigravityAcp["respondPermission"]>[5],
       ) =>
         this.#operation(connection, async () => {
           checked();
@@ -628,6 +656,7 @@ export class AntigravitySharedProcess {
             },
             id,
             onWrite,
+            handoff(source, true),
           );
         }),
       close: (verify?: Parameters<AntigravityAcp["closeSession"]>[1], onLateReceipt?: () => void) =>
@@ -651,19 +680,48 @@ export class AntigravitySharedProcess {
           if (onLateReceipt && !isRecord(receipt)) throw new AcpSharedOutcomeUnknown();
           releaseReference();
         }),
-      restart: (verify?: () => void) =>
+      restart: (
+        verify: () => void,
+        grant: DelegatedAcpRestart,
+        settings: readonly (readonly [string, string])[],
+        restore: (
+          configuration: unknown,
+          configure: (id: string, value: string) => Promise<unknown>,
+        ) => Promise<void>,
+      ) =>
         change(async () => {
-          await this.#request(connection, () => connection.client.closeSession(id, verify));
+          const originalTarget = withEffectPreparation(
+            () => this.#assertAttachmentLease(connection),
+            () => {
+              if (
+                connection !== this.#current ||
+                connection.closing ||
+                connection.refs.get(id) !== reference ||
+                !changing
+              )
+                throw unavailable();
+            },
+          );
+          const restart = connection.client.bindSharedRestart(
+            grant,
+            id,
+            reference.workspace,
+            reference.mcpServers,
+            originalTarget,
+            settings,
+          );
+          await this.#request(connection, () => restart.close(verify));
+          let resumed: unknown;
           try {
-            // Resume has no history replay window. The ACP client keeps the new
-            // generation closed to updates until its first native prompt starts.
-            const resumed = await this.#resume(connection, id, reference, verify);
-            delete reference.turnUncertain;
-            return resumed;
+            resumed = await this.#request(connection, () => restart.resume(verify));
           } catch (error) {
             this.#forget(connection, id, reference);
             throw error;
           }
+          delete reference.turnUncertain;
+          await restore(resumed, (id, value) =>
+            this.#request(connection, () => restart.configure(id, value, verify)),
+          );
         }),
     };
   }

@@ -2915,6 +2915,96 @@ describe("a session row's menu on the desktop", () => {
   });
 
   it.each([
+    ["manual", "user-paused"],
+    ["quota", "usage-limit"],
+    ["authorization", "authorization-changed"],
+    ["automatic turn protection", "auto-turn-runaway"],
+    ["unverified", null],
+    ["changed on click", "user-paused"],
+    ["same reason replaced", "user-paused"],
+    ["old host", "user-paused"],
+  ] as const)(
+    "checks Lead identity and current pause before recovery from assignment: %s",
+    async (mode, reason) => {
+      const user = userEvent.setup();
+      const lead = { ...summary("claude-code"), id: "lead" };
+      const worker = { ...summary("codex"), id: "worker" };
+      const openProject = vi.fn();
+      let currentReason: string | null = reason;
+      const firstPause = {
+        version: 1,
+        pauseId: crypto.randomUUID(),
+        context: "a".repeat(64),
+      };
+      const nextPause = { ...firstPause, pauseId: crypto.randomUUID() };
+      let currentProof = firstPause;
+      claudeRequest.mockImplementation(async (input) => {
+        switch (input.operation) {
+          case "lead-assignment-options":
+            return { capable: true, remaining: 0, reason: "delegation-paused", candidates: [] };
+          case "lead-status":
+            return {
+              capable: true,
+              ...(mode !== "old host" && { resumeGuardVersion: 1 }),
+              lead: {
+                sessionId: mode === "unverified" ? worker.id : lead.id,
+                paused: true,
+                reason: currentReason,
+                workers: [],
+                scope: { workspaceIds: ["workspace"] },
+                ...(mode !== "old host" &&
+                  currentReason === "user-paused" && { resumeGuard: currentProof }),
+              },
+            };
+          case "lead-resume-if-paused":
+            return { resumeOutcome: "applied" };
+          default:
+            throw new Error(input.operation);
+        }
+      });
+      features({});
+      open(lead, { sessions: [lead, worker], onOpenLeadPanel: openProject });
+      await user.click(await screen.findByRole("menuitem", { name: "Assign Workers" }));
+      const dialog = within(await screen.findByRole("dialog"));
+      await dialog.findByText("Paused");
+      if (reason === "user-paused" && mode !== "old host") {
+        const resume = await dialog.findByRole("button", { name: "Resume delegation" });
+        if (mode === "changed on click") currentReason = "authorization-changed";
+        if (mode === "same reason replaced") currentProof = nextPause;
+        await user.click(resume);
+        if (mode === "changed on click") {
+          expect(await dialog.findByRole("button", { name: "Project Agent panel" })).toBeEnabled();
+        }
+        if (mode === "same reason replaced") {
+          expect(await dialog.findByRole("alert")).toHaveTextContent("Delegation state changed");
+          expect(await dialog.findByRole("button", { name: "Resume delegation" })).toBeEnabled();
+        }
+      } else {
+        expect(dialog.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+        if (mode === "old host")
+          expect(
+            dialog.getByText("Update AgentKib on the host to resume delegation here."),
+          ).toBeVisible();
+        await user.click(dialog.getByRole("button", { name: "Project Agent panel" }));
+        expect(openProject).toHaveBeenCalledWith(lead.id);
+      }
+      const operations = claudeRequest.mock.calls.map(([input]) => input.operation);
+      expect(operations).not.toContain("lead-resume");
+      expect(operations.filter((operation) => operation === "lead-resume-if-paused")).toHaveLength(
+        mode === "manual" ? 1 : 0,
+      );
+      if (mode === "manual")
+        expect(claudeRequest).toHaveBeenCalledWith({
+          operation: "lead-resume-if-paused",
+          sessionId: lead.id,
+          expectedPauseId: firstPause.pauseId,
+          expectedContext: firstPause.context,
+        });
+      expect(operations).toContain("lead-status");
+    },
+  );
+
+  it.each([
     ["lead-claude-terminal-disconnected", "Disconnected"],
     ["delegation-paused", "Paused"],
     [undefined, "Not controllable"],

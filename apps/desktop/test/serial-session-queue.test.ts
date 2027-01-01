@@ -21,6 +21,7 @@ import {
 } from "../../../packages/backend/src/sessions/control-admission";
 import { REMOTE_ERROR_CODES, sessionProviderDeclaration } from "@agentkib/runtime-protocol";
 import { createHash, randomUUID } from "node:crypto";
+import { StatementSync } from "node:sqlite";
 
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1334,6 +1335,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     let capable = true;
     const bridge = {
       request: native,
+      delegatedRequest: native,
       handles: (id: string) => id === f.sessionId,
       sessionOperations: new Map([["stop", native]]),
       supportsIdlePrompt: () => capable,
@@ -1341,8 +1343,8 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     } as unknown as DshBridge;
     const dsh = new DshHostQueue(f.queue, bridge);
     const forwarded = vi.fn();
-    const provider = new DshSessionProvider(bridge, forwarded, (request, delegated) =>
-      dsh.request(request, delegated),
+    const provider = new DshSessionProvider(bridge, forwarded, (request, origin) =>
+      dsh.request(request, origin),
     );
     const stop = (requestId: string) => ({
       operation: "stop" as const,
@@ -1353,7 +1355,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expectedRevision: 4,
       experimentalEnabled: true,
     });
-    await provider.orchestrationRequest(stop(randomUUID()), true);
+    await provider.orchestrationRequest(stop(randomUUID()), true, () => {});
     await provider.request(stop(randomUUID()));
     expect(atStop).toEqual([false, true]);
     expect(forwarded.mock.calls).toEqual([
@@ -1365,7 +1367,8 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       reason: "cancelled",
       data: [{ text: "Next" }],
     });
-    const list = () => dsh.request({ operation: "queue-list", sessionId: f.sessionId });
+    const list = () =>
+      dsh.request({ operation: "queue-list", sessionId: f.sessionId }, { kind: "person" });
     capable = false;
     expect(await list()).toMatchObject({ paused: true, reason: "queue-unavailable" });
     capable = true;
@@ -1465,7 +1468,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expect(observed(origin)).toMatchObject({ status: "queued" });
       dispatchChanged.mockClear();
       const prepared = await f.prepare();
-      f.send.mockImplementationOnce(async (request, dispatch) => {
+      f.send.mockImplementationOnce(async (request, dispatch, _policy, _item, drain) => {
         lead.forget(origin);
         if (!dropsRefusalReason) {
           dispatch();
@@ -1488,8 +1491,10 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
             permit,
           },
           dispatch,
+          { target: () => {}, drain },
         );
-        const status = admission.authorize(permit) ? "accepted" : "revoked";
+        const response = { destroyed: false, writableEnded: false, end: vi.fn() };
+        const status = admission.authorize(permit, response, () => {}) ? "accepted" : "revoked";
         const native = idlePromptReply(admission.issued, { status });
         return {
           accepted: native.ok,
@@ -3835,6 +3840,96 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     expect(f.queue.list(f.sessionId).data).toEqual([]);
   });
 
+  it.each([
+    ["queue-delete", "native queue read", true],
+    ["queue-delete", "native queue read", false],
+    ["queue-delete", "staged queue row", true],
+    ["queue-delete", "staged queue row", false],
+    ["queue-update", "staged queue row", true],
+    ["queue-update", "staged queue row", false],
+  ] as const)(
+    "rechecks the original DSH report at the host queue write (%s, %s, %s)",
+    async (operation, at, continuous) => {
+      const f = await fixture("deepseek-harness");
+      if (operation === "queue-update") registerLead(f);
+      const existing = await f.control()("queue-add", { text: "Pending report" });
+      const [reportRow] = f.queue.list(f.sessionId).data;
+      expect(existing.accepted).toBe(true);
+      let current = true;
+      const bridge = {
+        request: vi.fn(async (value: Record<string, unknown>) => {
+          expect(value.operation).toBe("queue-list");
+          if (at === "native queue read") current = continuous;
+          return { data: [] };
+        }),
+        delegatedRequest: vi.fn(),
+        supportsIdlePrompt: () => true,
+        live: () => ({ status: "idle", executionLocation: "terminal", queuedCount: 0 }),
+      } as unknown as DshBridge;
+      const queue = new DshHostQueue(f.queue, bridge);
+      const provider = new DshSessionProvider(bridge, undefined, (request, origin) =>
+        queue.request(request, origin),
+      );
+      const assertCurrent = () => {
+        if (!current) throw new Error("report-authorization-changed");
+      };
+      const queueKey = f.queue.scope(f.sessionId)!.key;
+      const requestId = randomUUID();
+      let staged = 0;
+      const run = StatementSync.prototype.run;
+      const observer = vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+        this: StatementSync,
+        ...args
+      ) {
+        const reply = Reflect.apply(run, this, args) as ReturnType<StatementSync["run"]>;
+        if (
+          this.sourceSQL.startsWith("UPDATE claude_host_states SET record=") &&
+          args[1] === queueKey
+        ) {
+          staged += Number(reply.changes);
+          if (at === "staged queue row") current = continuous;
+        }
+        return reply;
+      });
+      try {
+        const result = provider.reportRequest(
+          {
+            operation,
+            sessionId: f.sessionId,
+            requestId,
+            deviceId: "device-a",
+            queuedSubmissionId: reportRow!.id,
+            runtimeBootId: f.queue.bootId,
+            expectedRevision: 4,
+            experimentalEnabled: true,
+            ...(operation === "queue-update" && { text: "Merged report" }),
+          },
+          {
+            beforeDispatch: assertCurrent,
+            beforeQueueWithdrawal(_database, item) {
+              expect(item.id).toBe(reportRow!.id);
+              assertCurrent();
+            },
+          },
+        );
+        if (continuous) await expect(result).resolves.toMatchObject({ accepted: true });
+        else await expect(result).rejects.toThrow("report-authorization-changed");
+      } finally {
+        observer.mockRestore();
+      }
+      expect(staged).toBe(at === "native queue read" && !continuous ? 0 : 1);
+      expect(f.queue.list(f.sessionId).data.map(({ id, text }) => ({ id, text }))).toEqual(
+        continuous && operation === "queue-delete"
+          ? []
+          : [{ id: reportRow!.id, text: continuous ? "Merged report" : "Pending report" }],
+      );
+      const receipt = readControlReceipt(f.directory, { requestId, deviceId: "device-a" });
+      if (continuous) expect(receipt).toMatchObject({ status: "accepted" });
+      else expect(receipt.found).toBe(false);
+      expect(bridge.delegatedRequest).not.toHaveBeenCalled();
+    },
+  );
+
   it("keeps DSH host dispatch on a capable replacement and projects unsupported retained work as paused", async () => {
     const f = await fixture("deepseek-harness");
     const scope = f.queue.scope(f.sessionId)!;
@@ -3849,6 +3944,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
     const dsh = new DshHostQueue(f.queue, {
       live: () => live,
       request: native,
+      delegatedRequest: native,
       queueMigrationConnection: () => undefined,
       dispatchIdlePrompt: async () => ({}),
       replayQueueSubmission: () => undefined,
@@ -3865,18 +3961,21 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       text: "host input",
     });
     await expect(dsh.live(f.sessionId)).resolves.toEqual(live);
-    await expect(dsh.request(request("capabilities"))).resolves.toEqual({ features: {} });
-    await expect(dsh.request(request("queue-add"))).resolves.toEqual({ native: true });
+    const personal = { kind: "person" } as const;
+    await expect(dsh.request(request("capabilities"), personal)).resolves.toEqual({ features: {} });
+    await expect(dsh.request(request("queue-add"), personal)).resolves.toEqual({ native: true });
 
     supportsIdlePrompt.mockReturnValue(true);
-    await expect(dsh.request(request("capabilities"))).resolves.toMatchObject({
+    await expect(dsh.request(request("capabilities"), personal)).resolves.toMatchObject({
       features: { "stop-pauses-queue": { available: true } },
     });
     await expect(dsh.live(f.sessionId)).resolves.toMatchObject({
       sendEnabled: true,
       queueEnabled: true,
     });
-    await expect(dsh.request(request("queue-add"))).resolves.toMatchObject({ accepted: true });
+    await expect(dsh.request(request("queue-add"), personal)).resolves.toMatchObject({
+      accepted: true,
+    });
     expect(f.queue.list(f.sessionId).data).toHaveLength(1);
 
     supportsIdlePrompt.mockReturnValue(false);
@@ -3886,15 +3985,15 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       reason: "worker-queue-paused",
       workerQueue: { paused: true, reason: "system", requiresResume: true, canQueue: false },
     });
-    await expect(dsh.request(request("queue-list"))).resolves.toMatchObject({
+    await expect(dsh.request(request("queue-list"), personal)).resolves.toMatchObject({
       paused: true,
       requiresResume: true,
       data: [{ queueSource: "host", text: "host input" }],
     });
-    await expect(dsh.request(request("queue-add"))).resolves.toMatchObject({
+    await expect(dsh.request(request("queue-add"), personal)).resolves.toMatchObject({
       controlOutcome: "not-dispatched",
     });
-    await expect(dsh.request(request("capabilities"))).resolves.toMatchObject({
+    await expect(dsh.request(request("capabilities"), personal)).resolves.toMatchObject({
       features: {
         "queue-add": { available: false },
         "queue-resume": { available: false },

@@ -10,7 +10,12 @@ import {
 } from "../orchestration-worker-state";
 import { delegatedWorkerSettings, projectWorkerSettings } from "../orchestration-worker-settings";
 import { traceWorkerFailure, workerToolReason } from "../orchestration-tool-results";
-import type { LaneHost, WorkerReadSnapshot } from "./lane-host";
+import {
+  CODEX_OWNER_WAIT_REASON,
+  deferredCodexSend,
+  type LaneHost,
+  type WorkerReadSnapshot,
+} from "./lane-host";
 import { workerNoticeView } from "./worker-notice";
 
 type Reader = { registry: LeadRegistry; lanes: LaneHost };
@@ -143,6 +148,44 @@ function readWorkerSnapshot(
           replies: visibleReplies(snapshot?.replies ?? [], limit),
           ...(!snapshot?.historyComplete && { repliesReason: codes.historySourceUnavailable }),
         }),
+  };
+}
+
+export async function readWorkerListLane(
+  lane: Lane,
+  {
+    enabled,
+    readState,
+    health,
+    settings,
+  }: {
+    enabled: boolean;
+    readState: () => Promise<{ live: Record<string, unknown> | null; reason?: string }>;
+    health: (live: Record<string, unknown> | null) => Promise<Record<string, unknown>>;
+    settings: (live: Record<string, unknown> | null) => Promise<unknown>;
+  },
+) {
+  const { live, reason: stateReason } = enabled
+    ? await readState()
+    : { live: null, reason: undefined };
+  const wait = deferredCodexSend(lane, live);
+  const reason = !enabled
+    ? "worker-agent-unsupported"
+    : wait
+      ? CODEX_OWNER_WAIT_REASON
+      : (stateReason ?? workerToolReason(workerReason(live)));
+  return {
+    id: lane.id,
+    view: {
+      worker: lane.name,
+      agent: agent(lane),
+      session: lane.sessionId,
+      status: wait?.status ?? workerStatus(live, "tool"),
+      ...(reason ? { reason } : {}),
+      ...(await health(live)),
+      settings: await settings(live),
+      lastReport: lane.lastReport,
+    },
   };
 }
 

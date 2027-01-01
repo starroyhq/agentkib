@@ -1,4 +1,4 @@
-import { queueResumeEvidenceChanged } from "./queue-pause-generation";
+import { confirmQueueResume } from "./queue-pause-generation";
 import {
   committedSettingsReceipt,
   rememberModelSettingsRead,
@@ -18,9 +18,7 @@ import {
   isQueuedSendAcknowledgement,
   sessionControlRefusalReason,
   sendAfterSteerTurn,
-  type ControlNotice,
   type SessionMutation,
-  type NotDispatchedReason,
 } from "../../session-control";
 import { useRefusedSends, useSendDraftRegistration } from "../../session-send-drafts";
 import { warmSessionAuthority } from "../../warm-session-stream";
@@ -37,6 +35,7 @@ import {
   sessionActionConnectionReady,
   dispatchSessionAction,
   clearNoticeOnHealthyRefresh,
+  sessionActionRefusalReason,
   describeSettingsWrite,
   closeSettingsWriteFeedback,
   settleSettingsWriteAfterLeaving,
@@ -68,11 +67,13 @@ import {
   clearSessionDegradationScope,
   sessionDegradationMemory,
   useSessionControlNotice,
+  type SessionControlNotice,
   useSessionDegradationEvidence,
   prepareSessionActionInput,
 } from "./session-control-notice";
 import {
   useContinuationDraft,
+  useContinuationOccupancy,
   useForkNavigation,
   type ContinuationComposerDraft,
   type MoveForkAttachments,
@@ -101,6 +102,7 @@ import {
   pendingScope,
   readPending,
   rememberPending,
+  pendingSessionAction,
   type PendingControl,
 } from "./pending-controls";
 import { usePendingSessionOutcomes } from "./use-pending-session-outcomes";
@@ -134,6 +136,7 @@ import {
   type SessionRefresh,
 } from "../../session-read-retry";
 import { queueWriteAllowed } from "./queue-write-grant";
+import { recordQueueResumeReceipt } from "./queue-resume-feedback";
 import * as stopAdmissionModel from "./session-send-admission";
 import { revokeQueueReadAfterAuthorityFailure } from "./queue-read-authority";
 import {
@@ -231,7 +234,6 @@ import {
 import { retainedReadingPosition, type SessionPlatform } from "../../session-platform";
 import type {
   ActiveControlReceipt,
-  ConnectionNoticeState,
   ControllerBindings,
   ControllerWords,
   SessionOptions,
@@ -345,9 +347,7 @@ export function useSessionController<Words extends ControllerWords>(
     [error, setError] = useState(false),
     [pairingError, setPairingError] = useState<string>(),
     [incompatible, setIncompatible] = useState(false),
-    [connectionNotice, setConnectionNotice] = useState<
-      ConnectionNoticeState<ControlNotice, NotDispatchedReason, PendingControl["kind"]>
-    >({ online: false }),
+    [connectionNotice, setConnectionNotice] = useState<SessionControlNotice>({ online: false }),
     [code, setCode] = useState(""),
     [name, setName] = useState(""),
     [message, publishMessage] = useState(""),
@@ -465,7 +465,9 @@ export function useSessionController<Words extends ControllerWords>(
     retention,
   );
   const { online, notice, reason: noticeReason, source: noticeSource } = connectionNotice;
-  const setNotice = useSessionControlNotice(setConnectionNotice, retryAction);
+  const { setNotice, clearQueueResumeNotice, queueResumeHold, blocksQueueResume, actionNotice } =
+    useSessionControlNotice(client, selected, setConnectionNotice, retryAction);
+
   const earlierFlight = useRef<EarlierHistoryFlight>(undefined);
   const pageValue = useRef<ConversationEventPage | undefined>(undefined);
   const setPage = useCallback((update: SetStateAction<ConversationEventPage | undefined>) => {
@@ -550,13 +552,6 @@ export function useSessionController<Words extends ControllerWords>(
     { sessionId: string; requestId: string; turnId?: string; observedActive: boolean } | undefined
   >(undefined);
   const [pendingSessions, setPendingSessions] = useState<Record<string, boolean>>({});
-  const continuationCheck = useRef({
-    sessionId: "",
-    generation: -1,
-    at: 0,
-    pending: false,
-    promise: undefined as Promise<void> | undefined,
-  });
   const scroll = useRef<HTMLElement>(null),
     mutating = useRef<SessionMutation>(false);
   const controlsAvailable = (version = accessRef.current?.protocolVersion, ignoreRefresh = false) =>
@@ -672,9 +667,11 @@ export function useSessionController<Words extends ControllerWords>(
     );
   }, []);
   const blocksOutcome = (id: string, action: PendingControl["kind"]) =>
-    action === "send" &&
-    turnControls.hostAdmitsManagedSend(accessRef.current, liveValue.current) &&
-    hasUnconfirmedSettings(durablePending.current, id, awaitsReceiptResponse);
+    action === "queue-resume"
+      ? blocksQueueResume(id, durablePending.current)
+      : action === "send" &&
+        turnControls.hostAdmitsManagedSend(accessRef.current, liveValue.current) &&
+        hasUnconfirmedSettings(durablePending.current, id, awaitsReceiptResponse);
   const isSettingsWriteActive = useCallback(
     (id: string) => {
       const active = settingsInFlight.current;
@@ -1070,6 +1067,10 @@ export function useSessionController<Words extends ControllerWords>(
               entry.kind === "stop" && entry.sessionId
                 ? stopAdmission.refuse(entry.sessionId, entry.requestId)
                 : draft?.onRefused?.();
+            const queueResume = recordQueueResumeReceipt(client, entry, result, {
+              access: accessRef.current,
+              live: liveValue.current,
+            });
             if (!entry.interaction) forgetPending(scope, entry.requestId);
             durablePending.current = readPending(scope);
             if (entry.sessionId === selection.current) {
@@ -1102,7 +1103,12 @@ export function useSessionController<Words extends ControllerWords>(
                 draft,
                 messageValue.current,
               );
-              setNotice(presentation.notice, reason, presentation.source);
+              setNotice(
+                presentation.notice,
+                queueResume?.reason ?? reason,
+                presentation.source,
+                queueResume?.observation,
+              );
               if (presentation.clearDraft) setMessage("");
               else if (presentation.restored !== undefined) setMessage(presentation.restored);
               if (result.status === "accepted") receipt.current = presentation.receipt;
@@ -2115,6 +2121,18 @@ export function useSessionController<Words extends ControllerWords>(
       setExcludedSessionIds,
       setSessions,
     });
+  const { continuationCheck, checkContinuation } = useContinuationOccupancy({
+    selection,
+    generation,
+    accessRef,
+    catalogSessions,
+    excludedIds,
+    mutating,
+    online,
+    selected,
+    live,
+    refresh,
+  });
   const hasWriteRefusal = (kind: PendingControl["kind"]) =>
     isSessionInputControl(kind) && !!sessionDegradationMemory(client).parked(current)?.refusal;
   async function executeSessionAction(
@@ -2177,6 +2195,7 @@ export function useSessionController<Words extends ControllerWords>(
       capabilityAccessBinding(accessRef.current) === accessBinding &&
       (runtimeBootId === undefined || liveValue.current?.runtimeBootId === runtimeBootId);
     const queueAppend = action === "queue-add";
+    const scopedQueueAction = queueAppend || action === "queue-resume";
     const session = catalogSessions.current.find((item) => item.id === id);
     const currentQueueScope = () =>
       stillCurrent() &&
@@ -2236,12 +2255,27 @@ export function useSessionController<Words extends ControllerWords>(
       session,
       liveValue,
     ]);
-    const next = liveValue.current;
+    const reportAction = actionNotice(action, requestId, access, live, fields);
     if (
-      (isQueueWrite && !currentEvidence()) ||
-      !queueWriteAllowed(action, fields, id, client) ||
-      (action === "queue-resume" && queueResumeEvidenceChanged(live, next, capabilities, checked))
-    )
+      action === "queue-resume" &&
+      !(await confirmQueueResume({
+        client,
+        agent: managedAgentOf(session?.agent),
+        fields,
+        clicked: live,
+        live: liveValue,
+        capabilities,
+        checked,
+        stillCurrent: () => stillCurrent() && currentEvidence(),
+        rejectRead: (error) =>
+          revokeQueueReadAfterAuthorityFailure(client, id, session?.agent, error),
+      }))
+    ) {
+      if (stillCurrent()) reportAction("notDispatched", "stale_state");
+      return releaseAction();
+    }
+    const next = liveValue.current;
+    if ((isQueueWrite && !currentEvidence()) || !queueWriteAllowed(action, fields, id, client))
       return releaseAction();
     const ended = action === "steer" && turnControls.steerTurnEnded(live, next, fields.turnId);
     if (
@@ -2299,8 +2333,12 @@ export function useSessionController<Words extends ControllerWords>(
           else if (!settingsContext)
             setActionUnavailable(outcomeUnknown ? undefined : { binding: capabilityScope, reason });
           if (!settingsContext || outcomeUnknown) {
-            retryAction.sync(!ended && !outcomeUnknown && !settingsContext, retryEntry, draftItems);
-            setNotice(outcomeUnknown ? "uncertain" : "notDispatched", undefined, action);
+            retryAction.sync(
+              action !== "queue-resume" && !ended && !outcomeUnknown && !settingsContext,
+              retryEntry,
+              draftItems,
+            );
+            reportAction(outcomeUnknown ? "uncertain" : "notDispatched");
           }
         }
       } else onArchiveOutcome?.({ outcome: "stale" });
@@ -2434,7 +2472,7 @@ export function useSessionController<Words extends ControllerWords>(
       if (refreshedRevision !== undefined) requestId = crypto.randomUUID();
       try {
         activeReceipts.current.set(requestId, { scope, generation: g, bootId: access.bootId });
-        rememberPending(scope, { requestId, sessionId: id, kind: action });
+        rememberPending(scope, pendingSessionAction(action, requestId, id, live));
         if (isSessionInputControl(action))
           keepActionOutcomeDraft(id, requestId, scope, fields, draftItems);
         durablePending.current = readPending(scope);
@@ -2457,6 +2495,8 @@ export function useSessionController<Words extends ControllerWords>(
         catalogSessions,
         sessionControlRefusalReason,
         () => {
+          if (action === "queue-resume" && !queueWriteAllowed(action, fields, id, client))
+            throw new ApiError(409, "stale_state", "not-dispatched");
           dispatchedToHost = true;
           return perform(body);
         },
@@ -2489,10 +2529,10 @@ export function useSessionController<Words extends ControllerWords>(
         if (outcome.outcome !== "completed") return;
       }
       finishPending();
-      if (queueAppend ? !stillCurrent() : generation.current !== g) return;
-      if (action.startsWith("queue-")) publishSessionInvalidation(client, id, ["queue"]);
+      if (scopedQueueAction ? !stillCurrent() : generation.current !== g) return;
       retryAction.clear();
-      setNotice("accepted", undefined, action);
+      reportAction("accepted");
+      if (action.startsWith("queue-")) publishSessionInvalidation(client, id, ["queue"]);
       if (["steer", "queue-add"].includes(action)) {
         settleResources(draftItems?.resourceSelections);
         if (!inputClaim || inputClaim.ownsEditor()) {
@@ -2519,11 +2559,16 @@ export function useSessionController<Words extends ControllerWords>(
       activeReceipts.current.delete(requestId);
       const refusal =
         error instanceof ApiError && error.controlOutcome === "not-dispatched" ? error : undefined;
+      const reason = sessionActionRefusalReason(action, sessionAgent, refusal);
+      if (!currentAtCatch && refusal) reportAction("notDispatched", reason, false);
       if (refusal) finishPending();
-      if (queueAppend ? stillCurrent() : generation.current === g) {
-        const reason = refusal && sessionControlRefusalReason(sessionAgent, refusal.code);
-        retryAction.sync(!onArchiveOutcome && !!refusal, retryEntry, draftItems);
-        if (!onArchiveOutcome) setNotice(refusal ? "notDispatched" : "uncertain", reason, action);
+      if (scopedQueueAction ? stillCurrent() : generation.current === g) {
+        retryAction.sync(
+          action !== "queue-resume" && !onArchiveOutcome && !!refusal,
+          retryEntry,
+          draftItems,
+        );
+        if (!onArchiveOutcome) reportAction(refusal ? "notDispatched" : "uncertain", reason);
         setControlReady(false);
         refreshRequired.current = true;
         if (
@@ -2629,54 +2674,6 @@ export function useSessionController<Words extends ControllerWords>(
     rememberPending,
     readPending,
   });
-  const checkContinuation = useCallback(async () => {
-    const id = selection.current;
-    const prior = continuationCheck.current;
-    if (
-      !id ||
-      (prior.pending && prior.sessionId === id && prior.generation === generation.current) ||
-      mutating.current ||
-      excludedIds.current.has(id) ||
-      accessRef.current?.status !== "approved" ||
-      accessRef.current.protocolVersion !== 2 ||
-      !sessionContinuationRegistration(
-        catalogSessions.current.find((item) => item.id === id)?.agent,
-      )?.refreshOccupancy ||
-      (prior.sessionId === id &&
-        prior.generation === generation.current &&
-        Date.now() - prior.at < 4000)
-    )
-      return;
-    const check = {
-      sessionId: id,
-      generation: generation.current,
-      at: Date.now(),
-      pending: true,
-      promise: undefined as Promise<void> | undefined,
-    };
-    continuationCheck.current = check;
-    try {
-      check.promise = refresh(false, true);
-      await check.promise;
-    } finally {
-      check.pending = false;
-    }
-  }, [refresh]);
-  useEffect(() => {
-    if (
-      !online ||
-      live?.sessionId !== selected ||
-      ![
-        "codex-owner-busy",
-        "claude-owner-busy",
-        "claude-background-session-running",
-        "owner-opened-elsewhere",
-      ].includes(live.ownershipReason || live.reason || "")
-    )
-      return;
-    const timer = setInterval(() => void checkContinuation(), 4000);
-    return () => clearInterval(timer);
-  }, [online, selected, live?.sessionId, live?.ownershipReason, live?.reason, checkContinuation]);
   async function forkContinuation(
     composerDraft?: ContinuationComposerDraft,
     moveAttachments?: MoveForkAttachments,
@@ -2918,6 +2915,9 @@ export function useSessionController<Words extends ControllerWords>(
     notice,
     noticeReason,
     noticeSource,
+    queueResumeObservation: connectionNotice.queueResumeObservation,
+    queueResumeHold,
+    clearQueueResumeNotice,
     code,
     setCode,
     name,

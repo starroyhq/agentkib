@@ -60,7 +60,7 @@ export interface QueuedLeadReportAuthority {
     report: QueuedLeadReport,
     scope: ReportQueueScope,
     take: boolean,
-  ): "send" | "return" | "drop" | "hold";
+  ): "send" | "return" | "drop" | "hold" | "lead-paused";
   return(report: QueuedLeadReport, database: DatabaseSync): (() => void) | void;
 }
 
@@ -68,6 +68,7 @@ const executionMode = {
   antigravity: "antigravity-acp-managed",
   devin: "devin-print",
   codex: "codex-managed",
+  "deepseek-harness": "dsh-follower",
 };
 
 function queuedReportCustody(
@@ -178,16 +179,15 @@ export function mergeQueuedReportRouting(
 export function queuedLeadReportAuthority(options: {
   registry(id: string): LeadRegistry | undefined;
   enabled(lead: Lead, report: QueuedReportRouting & { text: string }): boolean;
-  ready(id: string): boolean;
+  ready(id: string, database: DatabaseSync): boolean;
   wake(id: string): void;
 }): QueuedLeadReportAuthority {
   return {
     check(database, report, scope, take) {
       const { sessionId, generation, deviceId, itemId, routing, text } = report;
       // Unproven AGY custody stays on its original queue item even if the Lead is unavailable.
-      const agy =
-        scope &&
-        executionMode[scope.agent as keyof typeof executionMode] === executionMode.antigravity;
+      const mode = scope && executionMode[scope.agent as keyof typeof executionMode];
+      const agy = mode === executionMode.antigravity;
       const registry = options.registry(sessionId);
       const lead = registry?.readReportLead(database, sessionId);
       const provenCustody = agy && scope && queuedReportCustody(database, report, scope);
@@ -196,13 +196,16 @@ export function queuedLeadReportAuthority(options: {
       if (!registry) return "return";
       if (!lead || lead.reason === "authorization-changed") return "drop";
       if (!scope || (take && !database.isTransaction)) return "hold";
-      const ready =
-        lead.deviceId === deviceId &&
-        leadReportPauseAllows(lead, routing, options.ready(sessionId)) &&
-        options.enabled(lead, { ...routing, text });
       const custody = provenCustody || queuedReportCustody(database, report, scope);
       if (!custody) return "hold";
-      if (!ready) return "return";
+      if (lead.deviceId !== deviceId) return "return";
+      const pauseAllows = leadReportPauseAllows(lead, routing, options.ready(sessionId, database));
+      if (
+        (!pauseAllows && !agy && mode !== executionMode["deepseek-harness"]) ||
+        !options.enabled(lead, { ...routing, text })
+      )
+        return "return";
+      if (!pauseAllows) return lead.paused ? "lead-paused" : "return";
       if (!take) return "send";
       const writes = ["report:take"];
       const facts = reportTransitionFacts({

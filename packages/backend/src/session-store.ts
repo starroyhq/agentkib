@@ -1,7 +1,6 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
-import type { SQLInputValue } from "node:sqlite";
 import { z } from "zod";
 import {
   RUNTIME_METHODS,
@@ -632,44 +631,22 @@ export class SessionStore {
           );
         }
         if (complete && owner.id === workspace) {
-          if (nativeRefs) {
-            changed =
-              this.#replaceRows(
-                table,
-                preparedIds,
-                "workspace_id=? AND agent=? AND id IN (SELECT value FROM json_each(?))",
-                workspace,
-                agent,
-                JSON.stringify(nativeRefs.map((ref) => this.id(agent, ref))),
-              ) || changed;
-          } else if (retainedMetadataIds.length || retainedSessionIds.length) {
-            const retained = JSON.stringify([...retainedMetadataIds, ...retainedSessionIds]);
-            changed =
-              this.#replaceRows(
-                table,
-                preparedIds,
-                "workspace_id=? AND agent=? AND id NOT IN (SELECT value FROM json_each(?))",
-                workspace,
-                agent,
-                retained,
-              ) || changed;
-            if (retainedMetadataIds.length)
-              this.sql.run(
-                `UPDATE ${table} SET availability='metadata-only' WHERE workspace_id=? AND agent=? AND id IN (SELECT value FROM json_each(?))`,
-                workspace,
-                agent,
-                JSON.stringify(retainedMetadataIds),
-              );
-          } else {
-            changed =
-              this.#replaceRows(
-                table,
-                preparedIds,
-                "workspace_id=? AND agent=?",
-                workspace,
-                agent,
-              ) || changed;
-          }
+          const retained = [...retainedMetadataIds, ...retainedSessionIds];
+          const selection = nativeRefs
+            ? { kind: "selected" as const, ids: nativeRefs.map((ref) => this.id(agent, ref)) }
+            : retained.length
+              ? { kind: "retained" as const, ids: retained }
+              : undefined;
+          changed =
+            this.#replaceRows(Boolean(collection), workspace, agent, preparedIds, selection) ||
+            changed;
+          if (!nativeRefs && retainedMetadataIds.length)
+            this.sql.run(
+              `UPDATE ${table} SET availability='metadata-only' WHERE workspace_id=? AND agent=? AND id IN (SELECT value FROM json_each(?))`,
+              workspace,
+              agent,
+              JSON.stringify(retainedMetadataIds),
+            );
         }
         for (const session of prepared) {
           // Moving into/out of a collection retains the stable opaque ID and removes
@@ -842,22 +819,30 @@ export class SessionStore {
     if (didChange) this.onAttributionChanged?.();
     return didChange;
   }
+  /* write-port: catalog-session-replace */
   #replaceRows(
-    table: string,
+    collection: boolean,
+    workspace: string,
+    agent: Agent,
     preparedIds: string,
-    where: string,
-    ...values: SQLInputValue[]
+    selection?: { kind: "selected" | "retained"; ids: readonly string[] },
   ): boolean {
-    // Complete scans replace their slice atomically. Rows reinserted in the same
-    // workspace preserve attribution even if their title or activity changed.
-    const missing = this.sql.one(
-      `SELECT 1 FROM ${table} WHERE (${where})
-       AND id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`,
-      ...values,
-      preparedIds,
+    const table = collection ? "conversation_collection_sessions" : "conversation_sessions";
+    const scope = !selection
+      ? ""
+      : selection.kind === "selected"
+        ? " AND id IN (SELECT value FROM json_each(?))"
+        : " AND id NOT IN (SELECT value FROM json_each(?))";
+    // Let the protected UPSERT refresh surviving rows without publishing a deletion.
+    return Boolean(
+      this.sql.run(
+        `DELETE FROM ${table} WHERE workspace_id=? AND agent=?${scope} AND id NOT IN (SELECT value FROM json_each(?))`,
+        workspace,
+        agent,
+        ...(selection ? [JSON.stringify(selection.ids)] : []),
+        preparedIds,
+      ),
     );
-    this.sql.run(`DELETE FROM ${table} WHERE ${where}`, ...values);
-    return !!missing;
   }
   /** Registered workspaces strictly inside this one, except those merged into its owner. */
   #nestedWorkspaces(workspace: string, owner: SessionOwner): string[] {

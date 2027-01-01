@@ -119,7 +119,7 @@ export async function devinSessionLock(
     const alive = processExists(lock.pid);
     const local = devinAcpProcess(lock.pid);
     facts.currentWriter = local !== undefined && local.isAlive() && lock.pid === ownPid;
-    facts.localExiting = local !== undefined && !local.client.transportOpen;
+    facts.localExiting = local !== undefined && !local.transportOpen;
     facts.processAlive = alive === true;
     facts.devinProcess = local !== undefined;
     facts.processStartedBeforeLock =
@@ -144,7 +144,7 @@ export async function devinSessionLock(
     if (current?.identity !== lock.identity || current.pid !== lock.pid) return "unverified";
     if (
       state === "owned" &&
-      (!local?.isAlive() || !local.client.transportOpen || devinAcpProcess(lock.pid) !== local)
+      (!local?.isAlive() || !local.transportOpen || devinAcpProcess(lock.pid) !== local)
     )
       return "unverified";
     return state;

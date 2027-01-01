@@ -1,4 +1,20 @@
+import {
+  queuedLeadReportAuthority,
+  type QueuedLeadReportAuthority,
+} from "../../../packages/backend/src/orchestration/queued-lead-report";
+import { issueDelegatedAcpRestart } from "../../../packages/backend/src/managed/effect-handoff";
+import type { WorkerRestartRequest } from "../../../packages/backend/src/orchestration-service";
+import type { SessionProviderRegistry } from "../../../packages/backend/src/session-provider";
+import { delegatedWorkerControlOptions } from "../../../packages/backend/src/orchestration/worker-effect";
 import * as quotaWrite from "../../../packages/backend/src/agents/antigravity/usage-limit-state";
+import {
+  acpWorkerLifetimeCases,
+  acpWorkerStopCases,
+  agyNativeDeadlineCases,
+  connectAcpFixtureLead,
+  expectAcpWorkerLifetime,
+  expectAcpWorkerStop,
+} from "./fixtures/acp-worker-lifetime";
 import { persistScheduledClaimFixture } from "./fixtures/persist-scheduled-claim";
 // @vitest-environment node
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -264,6 +280,7 @@ function fixture(
   writerPid = 100,
   queuedAttachments = false,
   shallowSupport = false,
+  retainedReports?: () => QueuedLeadReportAuthority | undefined,
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-worker-host-")));
   const home = path.join(root, "home");
@@ -307,6 +324,7 @@ function fixture(
   const binding = (sessionId: string) =>
     readManagedBinding(data, { hostId, sessionId, provider: "antigravity" });
   const writes: Frame[] = [];
+  const writeObservers = new Set<(frame: Frame) => void>();
   const commitsAtPrompt: string[] = [];
   const confirmed = new Set<string>();
   const promptReplies = new Map<string, Frame[]>();
@@ -445,6 +463,7 @@ function fixture(
             const frame = parseAcpJson(chunk) as Frame;
             const { id, method, params } = frame;
             writes.push(frame);
+            for (const observe of writeObservers) observe(frame);
             if (!method) return done();
             switch (method) {
               case "initialize":
@@ -648,7 +667,26 @@ function fixture(
     }));
   });
   const restartHost = () =>
-    new WebReadRequests(store, readers, data, () => 0n, env, publish, undefined, undefined, policy);
+    new WebReadRequests(
+      store,
+      readers,
+      data,
+      () => 0n,
+      env,
+      publish,
+      undefined,
+      undefined,
+      policy,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      retainedReports && {
+        checkDeferredCodexSend: () => "revoked",
+        deferredCodexSendResult: () => undefined,
+        serialLeadReports: retainedReports,
+      },
+    );
   const restartProcess = () => {
     const nextCommands = new Commands();
     const nextReaders = new SessionReaders(
@@ -764,6 +802,7 @@ function fixture(
       },
     });
   return {
+    workspace,
     create,
     setSupportTier(tier?: "shallow") {
       if (tier) env.AGENTKIB_ANTIGRAVITY_SUPPORT = tier;
@@ -1090,6 +1129,12 @@ function fixture(
     binding,
     readers,
     writes,
+    observeWrite(observe: (frame: Frame) => void) {
+      writeObservers.add(observe);
+      return () => {
+        writeObservers.delete(observe);
+      };
+    },
     publish,
     commitsAtPrompt,
     launches: () => launches,
@@ -1145,8 +1190,11 @@ async function admissionFleet(f: ReturnType<typeof fixture>, counts: number[]) {
           ? Promise.resolve({ executionSide: "agentkib" })
           : role(id, who, snapshot, purpose),
       workerRecovery: { antigravity: (...args) => provider.recheckAssignedWorker(...args) },
-      control: (value, _intent, _interaction, beforeWorkerDispatch) =>
-        f.web.managedControl(value, false, { delegated: true, beforeWorkerDispatch }),
+      control: (value, intent, _interaction, beforeWorkerDispatch) =>
+        f.web.managedControl(value, false, {
+          delegated: intent !== "person-stop",
+          beforeWorkerDispatch,
+        }),
     },
     isLead,
   );
@@ -3290,8 +3338,8 @@ it("registers both Workers before their first prompt and closes or restarts only
   const { runtimeBootId, revision, turnId } = await f.live(b.sessionId);
   const authorize = vi.fn();
   expect(
-    await f.web.sessionProviders.restartWorker(
-      "antigravity",
+    await restartFixtureWorker(
+      f.web.sessionProviders,
       {
         sessionId: b.sessionId,
         workspaceId,
@@ -3308,24 +3356,36 @@ it("registers both Workers before their first prompt and closes or restarts only
   expect(authorize).toHaveBeenCalled();
   expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
   const ready = await f.live(b.sessionId);
-  const beforeDispatch = vi.fn();
+  const requestId = randomUUID();
+  const text = "Synthetic Worker dispatch";
+  const offset = f.writes.length;
+  const prompts = () => f.writes.slice(offset).filter(({ method }) => method === "session/prompt");
+  const beforeDispatch = vi.fn(() => expect(prompts()).toHaveLength(0));
   expect(
     await f.web.managedControl(
       {
         operation: "send",
         sessionId: b.sessionId,
-        requestId: randomUUID(),
+        requestId,
         deviceId,
         runtimeBootId,
         expectedRevision: ready.revision,
         experimentalEnabled: true,
-        text: "Synthetic Worker dispatch",
+        text,
       },
       false,
       { delegated: true, beforeWorkerDispatch: beforeDispatch },
     ),
-  ).toMatchObject({ accepted: true });
-  expect(beforeDispatch).toHaveBeenCalledTimes(1);
+  ).toMatchObject({ accepted: true, requestId, sessionId: b.sessionId });
+  expect(beforeDispatch).toHaveBeenCalled();
+  expect(prompts()).toMatchObject([
+    { params: { sessionId: bId, prompt: [{ type: "text", text }] } },
+  ]);
+  expect(f.receipt(requestId)).toMatchObject({
+    requestId,
+    sessionId: b.sessionId,
+    status: "unknown",
+  });
   const running = await f.live(b.sessionId);
   expect(
     await f.web.managedControl(
@@ -3340,7 +3400,7 @@ it("registers both Workers before their first prompt and closes or restarts only
         turnId: running.turnId,
       },
       false,
-      { delegated: true },
+      { delegated: true, beforeWorkerDispatch: authorize },
     ),
   ).toMatchObject({ accepted: true });
   await vi.waitFor(
@@ -3573,8 +3633,8 @@ it("classifies shared history contention during a session restart as a busy read
   await f.finishTurn(sessionId);
   const { runtimeBootId, revision, turnId } = await f.live(sessionId);
   const closing = f.holdNextClose();
-  const restarted = f.web.sessionProviders.restartWorker(
-    "antigravity",
+  const restarted = restartFixtureWorker(
+    f.web.sessionProviders,
     {
       sessionId,
       workspaceId,
@@ -5854,7 +5914,17 @@ it.each([false, true])(
     const started = f.holdNextLoad();
     const reading = f.readers.events({ sessionId, limit: 10 });
     const release = await started;
-    const revalidate = vi.fn();
+    const requestId = randomUUID();
+    const text = "dispatch during replay";
+    const nativeId = f.nativeId(sessionId);
+    const offset = f.writes.length;
+    const prompts = () =>
+      f.writes
+        .slice(offset)
+        .filter(
+          ({ method, params }) => method === "session/prompt" && params.sessionId === nativeId,
+        );
+    const revalidate = vi.fn(() => expect(prompts()).toHaveLength(0));
     let other: Awaited<ReturnType<typeof f.create>>;
     let result: Awaited<ReturnType<typeof f.web.managedControl>>;
     // Keep the overlap below the real 250 ms replay cap. A separate case advances past it.
@@ -5864,12 +5934,12 @@ it.each([false, true])(
         {
           operation: "send",
           sessionId,
-          requestId: randomUUID(),
+          requestId,
           deviceId,
           runtimeBootId,
           expectedRevision: revision,
           experimentalEnabled: true,
-          text: "dispatch during replay",
+          text,
         },
         false,
         { delegated: true, beforeWorkerDispatch: revalidate },
@@ -5891,16 +5961,22 @@ it.each([false, true])(
     }
     expect(result).toMatchObject(
       revoked
-        ? { accepted: false, controlOutcome: "not-dispatched", reason: "session-open-elsewhere" }
-        : { accepted: true },
+        ? {
+            accepted: false,
+            requestId,
+            controlOutcome: "not-dispatched",
+            reason: "session-open-elsewhere",
+          }
+        : { accepted: true, requestId, sessionId },
     );
-    expect(revalidate).toHaveBeenCalledTimes(revoked ? 0 : 1);
-    expect(
-      f.writes.filter(
-        (frame) =>
-          frame.method === "session/prompt" && frame.params.sessionId === f.nativeId(sessionId),
-      ),
-    ).toHaveLength(revoked ? 1 : 2);
+    if (revoked) expect(revalidate).not.toHaveBeenCalled();
+    else expect(revalidate).toHaveBeenCalled();
+    expect(prompts()).toMatchObject(
+      revoked ? [] : [{ params: { prompt: [{ type: "text", text }] } }],
+    );
+    expect(f.receipt(requestId)).toMatchObject(
+      revoked ? { requestId, found: false } : { requestId, sessionId, status: "unknown" },
+    );
     if (!revoked) await f.finishTurn(sessionId);
     await f.finishTurn(other.sessionId);
   },
@@ -6163,7 +6239,7 @@ it("records the pending approval that blocks a shared send before the native wri
         text: "private fixture prompt",
       },
       false,
-      { delegated: true },
+      { delegated: true, beforeWorkerDispatch: vi.fn() },
     ),
   ).resolves.toMatchObject({
     accepted: false,
@@ -6266,7 +6342,9 @@ it("dispatches the first task to B after its history refresh restores the same c
   expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
   f.done(f.nativeId(a.sessionId));
   await aIdle.promise;
-  const revalidate = vi.fn();
+  const offset = f.writes.length;
+  const prompts = () => f.writes.slice(offset).filter(({ method }) => method === "session/prompt");
+  const revalidate = vi.fn(() => expect(prompts()).toHaveLength(0));
   const delegated = { delegated: true, beforeWorkerDispatch: revalidate };
   await expect(
     f.web.managedControl(
@@ -6281,8 +6359,20 @@ it("dispatches the first task to B after its history refresh restores the same c
   });
   expect(revalidate).not.toHaveBeenCalled();
   const receipt = await f.web.managedControl(request, false, delegated);
-  expect(receipt, JSON.stringify(receipt)).toMatchObject({ accepted: true });
-  expect(revalidate).toHaveBeenCalledOnce();
+  expect(receipt, JSON.stringify(receipt)).toMatchObject({
+    accepted: true,
+    requestId: request.requestId,
+    sessionId: b.sessionId,
+  });
+  expect(revalidate).toHaveBeenCalled();
+  expect(prompts()).toMatchObject([
+    { params: { sessionId: bId, prompt: [{ type: "text", text: request.text }] } },
+  ]);
+  expect(f.receipt(request.requestId)).toMatchObject({
+    requestId: request.requestId,
+    sessionId: b.sessionId,
+    status: "unknown",
+  });
   expect(
     f.writes
       .filter(({ method }) => method === "session/prompt")
@@ -6593,13 +6683,14 @@ async function assignedWorker(
   beforeControl?: () => void,
   authorId?: string,
   web = f.web,
+  leadAgent: "codex" | "claude-code" = "codex",
 ) {
   const lead = "fixture-lead";
   const session = (id: string) =>
     id === sessionId || id === authorId
       ? { workspaceId, agent: "antigravity", title: null }
       : id === lead
-        ? { workspaceId, agent: "codex", title: null }
+        ? { workspaceId, agent: leadAgent, title: null }
         : null;
   const role = projectAgentRoleAdapters({
     session,
@@ -6608,10 +6699,16 @@ async function assignedWorker(
   });
   let traceId: string | undefined;
   const control = vi.fn<OrchestrationService["lanes"]["control"]>(
-    (request, _intent, _interaction, beforeWorkerDispatch) => {
+    (request, intent, _interaction, beforeWorkerDispatch) => {
       beforeControl?.();
       return phase.run("control", () =>
-        web.managedControl(request, false, { delegated: true, beforeWorkerDispatch }),
+        web.managedControl(
+          request,
+          false,
+          intent === "person-stop"
+            ? undefined
+            : delegatedWorkerControlOptions(beforeWorkerDispatch),
+        ),
       );
     },
   );
@@ -8934,8 +9031,8 @@ it.each([
           observe: (id) => provider.workerLive(id),
           control: (request, _intent, _interaction, verify) =>
             web.managedControl(request, false, { delegated: true, beforeWorkerDispatch: verify }),
-          restart: (request, verify) =>
-            web.sessionProviders.restartWorker("antigravity", request, verify),
+          restart: (request, verify, source, grant) =>
+            web.sessionProviders.restartWorker("antigravity", request, verify, source, grant),
         },
         (id) => id === leadId,
       );
@@ -11429,8 +11526,11 @@ async function sharedDiscardGateway(
   return { gateway, live, forwarded };
 }
 
-async function queuedReportForWithdrawal() {
-  const f = fixture();
+async function queuedReportForWithdrawal(retainAuthority = false) {
+  let authority: QueuedLeadReportAuthority | undefined;
+  const f = retainAuthority
+    ? fixture(false, false, undefined, false, 100, false, false, () => authority)
+    : fixture();
   initializeProviderWork(f.data, f.store, { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" });
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
@@ -11443,6 +11543,12 @@ async function queuedReportForWithdrawal() {
     paused: false,
     reason: null,
     scope: defaultLeadScope([workspaceId]),
+  });
+  authority = queuedLeadReportAuthority({
+    registry: () => leads,
+    enabled: () => true,
+    ready: () => false,
+    wake: () => {},
   });
   const origin = randomUUID();
   const reportId = randomUUID();
@@ -11493,8 +11599,206 @@ async function queuedReportForWithdrawal() {
       db.close();
     }
   };
-  return { f, sessionId, origin, reportId, text, id, key, restore, lose, persisted };
+  return { f, sessionId, origin, reportId, text, id, key, restore, lose, persisted, leads };
 }
+
+it.each([
+  "unchanged",
+  "pause",
+  "pause then resume",
+  "missing custody",
+  "pause after handoff",
+  "lost write acknowledgement",
+] as const)("rechecks an AGY queued report at its actual ACP handoff (%s)", async (change) => {
+  const { f, sessionId, text, id, origin, reportId, leads, lose, persisted } =
+    await queuedReportForWithdrawal(true);
+  const target = (await f.web.serialScheduleList()).find((entry) => entry.sessionId === sessionId)!;
+  expect(target.next?.itemId).toBe(id);
+  const scheduled = {
+    sessionId,
+    requestId: target.next!.requestId,
+    itemId: id,
+    deviceId: target.next!.deviceId,
+    expectedRevision: target.revision,
+    runtimeBootId: target.runtimeBootId,
+  };
+  const prepared = await f.web.serialSchedule({ ...scheduled, operation: "schedule-prepare" });
+  expect(prepared).toMatchObject({ accepted: true });
+  const calls = f.writes.length;
+  const originalReceipt = persisted().originRow;
+  expect(originalReceipt).toMatchObject({
+    request_id: origin,
+    phase: "resolved",
+    device_id: deviceId,
+  });
+  const pause = () => {
+    leads.update(sessionId, (lead) => {
+      lead.paused = true;
+      lead.reason = "user-paused";
+    });
+    expect(leads.get(sessionId)?.paused).toBe(true);
+  };
+  if (change === "pause after handoff")
+    f.observeWrite((frame) => {
+      if (frame.method === "session/prompt" && frame.params.sessionId === f.nativeId(sessionId))
+        pause();
+    });
+  const lost = change === "lost write acknowledgement";
+  const originalPush = f.writes.push;
+  const acknowledgement = lost
+    ? vi.spyOn(f.writes, "push").mockImplementation((...frames) => {
+        const count = originalPush.apply(f.writes, frames);
+        if (
+          frames.some(
+            ({ method, params }) =>
+              method === "session/prompt" && params.sessionId === f.nativeId(sessionId),
+          )
+        )
+          throw new Error("fixture writer acknowledgement lost");
+        return count;
+      })
+    : undefined;
+  const exec = DatabaseSync.prototype.exec;
+  let dispatch: DatabaseSync | undefined,
+    seen = false;
+  const observation = vi
+    .spyOn(DatabaseSync.prototype, "exec")
+    .mockImplementation(function (this: DatabaseSync, sql) {
+      if (
+        sql === "BEGIN IMMEDIATE" &&
+        !dispatch &&
+        new Error().stack?.includes("dispatchManagedCommand")
+      )
+        dispatch = this;
+      exec.call(this, sql);
+      if (!seen && sql === "COMMIT" && this === dispatch) {
+        seen = true;
+        if (change === "pause" || change === "pause then resume") {
+          pause();
+          if (change === "pause then resume") {
+            leads.update(sessionId, (lead) => {
+              lead.paused = false;
+              lead.reason = null;
+            });
+            expect(leads.get(sessionId)?.paused).toBe(false);
+          }
+        }
+        if (change === "missing custody") lose();
+      }
+    });
+  let result;
+  try {
+    result = await f.web.serialSchedule({
+      ...scheduled,
+      permitId: prepared.permitId,
+      operation: "schedule-dispatch",
+      restrictNativePolicy: false,
+    });
+  } finally {
+    observation.mockRestore();
+    acknowledgement?.mockRestore();
+  }
+  expect(seen).toBe(true);
+  const healthy = change === "unchanged" || change === "pause after handoff";
+  const writes = f.writes.slice(calls).filter((frame) => frame.method === "session/prompt");
+  const entered = healthy || lost;
+  expect.soft(writes).toHaveLength(entered ? 1 : 0);
+  if (entered)
+    expect(writes[0]?.params).toMatchObject({
+      sessionId: f.nativeId(sessionId),
+      prompt: [{ type: "text", text }],
+    });
+  if (change === "pause after handoff") expect(leads.get(sessionId)?.paused).toBe(true);
+  expect(result).toMatchObject({ accepted: healthy });
+  if (!healthy) {
+    if (!entered) expect(f.writes.slice(calls)).toEqual([]);
+    const retained = persisted();
+    expect(retained.originRow).toMatchObject({
+      request_id: origin,
+      phase: "resolved",
+      device_id: deviceId,
+      fingerprint: originalReceipt?.fingerprint,
+      result: originalReceipt?.result,
+    });
+    expect(retained.queue.work).toContainEqual(
+      expect.objectContaining({
+        id,
+        originRequestId: origin,
+        input: text,
+        workerReportIds: [reportId],
+      }),
+    );
+  }
+  if (healthy) return;
+
+  const retained = persisted().queue;
+  const [item] = retained.work;
+  const readAttempt = () =>
+    managedLedger.withManagedLedgerReader(f.data, (database) =>
+      database
+        .prepare("SELECT * FROM managed_commands WHERE request_id=?")
+        .get(scheduled.requestId),
+    );
+  const attempt = readAttempt();
+  const retry = async () =>
+    (await f.web.serialScheduleList()).find((entry) => entry.sessionId === sessionId)?.next;
+  if (change === "missing custody" || lost) {
+    expect(result).toMatchObject({ controlOutcome: "unknown", schedulePaused: true });
+    expect(item).toMatchObject({ status: "unknown", requestId: scheduled.requestId });
+    expect(await retry()).toBeFalsy();
+    expect(await retry()).toBeFalsy();
+    expect(f.writes.slice(calls).filter(({ method }) => method === "session/prompt")).toHaveLength(
+      entered ? 1 : 0,
+    );
+    if (lost) expect(attempt).toMatchObject({ phase: "dispatched", result: null });
+    return;
+  }
+
+  expect.soft(result).toMatchObject({
+    controlOutcome: "not-dispatched",
+    schedulePaused: false,
+    ...(change === "pause" && { reason: "delegation-paused" }),
+  });
+  expect.soft(retained).toMatchObject({ paused: false, reason: null });
+  expect(attempt).toMatchObject({
+    ledger_row_state: "resolved",
+    preservation_state: "not-applicable",
+    settlement_state: "rejected",
+  });
+  expect(JSON.parse(String(attempt?.result))).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    requestId: scheduled.requestId,
+  });
+  expect(item).toMatchObject({ status: "pending", id, originRequestId: origin });
+  expect(item?.requestId).not.toBe(scheduled.requestId);
+  if (change === "pause") {
+    for (let poll = 0; poll < 2; poll++) expect.soft(await retry()).toBeFalsy();
+    expect(persisted().queue.work).toEqual(retained.work);
+    leads.update(sessionId, (lead) => {
+      lead.paused = false;
+      lead.reason = null;
+    });
+  }
+  const next = await retry();
+  expect(next).toMatchObject({ itemId: id, requestId: item?.requestId, originRequestId: origin });
+  const resume = {
+    ...scheduled,
+    requestId: next!.requestId,
+    expectedRevision: (await f.live(sessionId)).revision,
+  };
+  const fresh = await f.web.serialSchedule({ ...resume, operation: "schedule-prepare" });
+  expect(fresh).toMatchObject({ accepted: true });
+  const sent = await f.web.serialSchedule({
+    ...resume,
+    permitId: fresh.permitId,
+    operation: "schedule-dispatch",
+    restrictNativePolicy: false,
+  });
+  expect(sent).toMatchObject({ accepted: true, requestId: next!.requestId });
+  expect(f.writes.slice(calls).filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+  expect(readAttempt()).toEqual(attempt);
+});
 
 it.each([
   "complete",
@@ -13062,8 +13366,8 @@ it.each(
       db.exec(`CREATE TRIGGER lose_restart BEFORE UPDATE OF result ON managed_commands
         WHEN NEW.request_id='${id}' BEGIN SELECT RAISE(ABORT,'synthetic lost final write'); END`);
     }
-    const restart = f.web.sessionProviders.restartWorker(
-      "antigravity",
+    const restart = restartFixtureWorker(
+      f.web.sessionProviders,
       {
         sessionId,
         workspaceId,
@@ -15841,11 +16145,11 @@ it.each([
   expect(r.accepted).toBe(shape === "normal");
   if (shape !== "normal") {
     expect(first).not.toContain("session/prompt");
-    const request = worker.control.mock.calls[0]![0];
+    const [request, , , beforeWorkerDispatch] = worker.control.mock.calls[0]!;
     const mark = f.writes.length;
-    expect(await f.web.managedControl(request, false, { delegated: true })).toMatchObject({
-      accepted: false,
-    });
+    expect(
+      await f.web.managedControl(request, false, { delegated: true, beforeWorkerDispatch }),
+    ).toMatchObject({ accepted: false });
     expect(f.writes).toHaveLength(mark);
   }
   if (shape.match(/^pause-/)) {
@@ -18027,3 +18331,242 @@ it.each(["no terminal", "committed quota", "unverified source"] as const)(
     expect(f.writes).toHaveLength(frames);
   },
 );
+
+it.each([...acpWorkerLifetimeCases, ...agyNativeDeadlineCases])(
+  "checks the Antigravity Worker source at $boundary ($age ms)",
+  async (testCase) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { service } = await assignedWorker(
+      f,
+      sessionId,
+      new AsyncLocalStorage(),
+      undefined,
+      undefined,
+      f.web,
+      "claude-code",
+    );
+    const before = f.writes.length;
+    await expectAcpWorkerLifetime(testCase, {
+      dataDir: f.data,
+      workspace: f.workspace,
+      workspaceId,
+      workerSessionId: sessionId,
+      deviceId,
+      service,
+      web: f.web,
+      requiresNativeCompletion: true,
+      delivered: (text) =>
+        f.writes
+          .slice(before)
+          .filter(
+            (frame) =>
+              frame.method === "session/prompt" && JSON.stringify(frame.params).includes(text),
+          ).length,
+    });
+  },
+  20_000,
+);
+
+it.each(acpWorkerStopCases)(
+  "guards an Antigravity delegated stop at native handoff ($boundary)",
+  async (testCase) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { service, send } = await assignedWorker(
+      f,
+      sessionId,
+      new AsyncLocalStorage(),
+      undefined,
+      undefined,
+      f.web,
+      "claude-code",
+    );
+    expect(await send()).toMatchObject({ accepted: true });
+    await expectAcpWorkerStop(testCase, {
+      dataDir: f.data,
+      workspace: f.workspace,
+      workspaceId,
+      workerSessionId: sessionId,
+      nativeId: f.nativeId(sessionId),
+      deviceId,
+      service,
+      observeCancel: (observe) =>
+        f.observeWrite((frame) => {
+          if (frame.method === "session/cancel") observe(frame.params as { sessionId: string });
+        }),
+      live: () => f.live(sessionId),
+    });
+  },
+  20_000,
+);
+
+it.each([
+  { boundary: "dispatch lock", age: 35_001, accepted: false, commits: 0 },
+  { boundary: "dispatch commit", age: 35_000, accepted: true, commits: 1 },
+  { boundary: "dispatch commit", age: 35_001, accepted: false, commits: 1 },
+  { boundary: "pause and resume after mark", age: 35_000, accepted: false, commits: 1 },
+  { boundary: "physical reply", age: 35_001, accepted: true, commits: 1 },
+  { boundary: "lost write acknowledgement", age: 35_000, accepted: false, commits: 1 },
+] as const)(
+  "guards an Antigravity delegated approval across $boundary ($age ms)",
+  async ({ boundary, age, accepted, commits }) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const worker = await assignedWorker(
+      f,
+      sessionId,
+      new AsyncLocalStorage(),
+      undefined,
+      undefined,
+      f.web,
+      "claude-code",
+    );
+    await worker.service.update({
+      sessionId: "fixture-lead",
+      deviceId,
+      scope: { approvals: ["command"] },
+    });
+    expect(await worker.send()).toMatchObject({ accepted: true });
+    const approval = 900n;
+    const toolCall = {
+      toolCallId: "approval-command",
+      kind: "execute",
+      title: "Print a fixture label",
+      rawInput: { command: "printf fixture" },
+    };
+    await f.observeUpdate(
+      sessionId,
+      () => {
+        f.update(sessionId, { sessionUpdate: "tool_call", status: "pending", ...toolCall });
+        f.requestPermission(f.nativeId(sessionId), approval, toolCall, "allow_once", {
+          optionId: "accept-one",
+          alternatives: [{ optionId: "decline-one", name: "Decline once", kind: "reject_once" }],
+        });
+      },
+      "waiting-approval",
+    );
+    expect(await f.live(sessionId)).toMatchObject({
+      approvals: [
+        { requestId: String(approval), availableDecisions: ["accept-one", "decline-one"] },
+      ],
+    });
+    const cleanups: Array<() => Promise<void>> = [];
+    onTestFinished(async () => {
+      for (const cleanup of cleanups.reverse()) await cleanup();
+    });
+    const terminal = await connectAcpFixtureLead(cleanups, {
+      dataDir: f.data,
+      workspace: f.workspace,
+      workspaceId,
+      service: worker.service,
+    });
+    const started = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(started);
+    const lostAcknowledgement = boundary === "lost write acknowledgement";
+    const restoredPause = boundary === "pause and resume after mark";
+    const offset = f.writes.length;
+    const approvalReplies = () =>
+      f.writes.slice(offset).filter(({ id, method }) => id === approval && method === undefined);
+    const originalExec = DatabaseSync.prototype.exec;
+    let dispatch: DatabaseSync | undefined;
+    let committed = 0;
+    const db = vi
+      .spyOn(DatabaseSync.prototype, "exec")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        if (
+          sql === "BEGIN IMMEDIATE" &&
+          !dispatch &&
+          new Error().stack?.includes("dispatchManagedCommand")
+        )
+          dispatch = this;
+        originalExec.call(this, sql);
+        if (this !== dispatch) return;
+        if (sql === "BEGIN IMMEDIATE" && boundary === "dispatch lock")
+          clock.mockReturnValue(started + age);
+        if (sql === "COMMIT") {
+          committed++;
+          if (boundary === "dispatch commit") clock.mockReturnValue(started + age);
+          if (restoredPause) {
+            expect(worker.service.pause("fixture-lead").paused).toBe(true);
+            expect(worker.service.resume("fixture-lead", deviceId).paused).toBe(false);
+          }
+        }
+      });
+    const originalPush = f.writes.push;
+    const physical = vi.spyOn(f.writes, "push").mockImplementation(function (...frames) {
+      const matches = frames.some(({ id, method }) => id === approval && method === undefined);
+      if (matches && boundary === "physical reply") clock.mockReturnValue(started + age);
+      const count = originalPush.apply(f.writes, frames);
+      if (matches && lostAcknowledgement) throw new Error("fixture writer acknowledgement lost");
+      return count;
+    });
+    try {
+      expect(
+        (
+          await terminal.post("/v1/commands", {
+            afterCommandId: null,
+            waitMs: 0,
+            leadTools: true,
+          })
+        ).status,
+      ).toBe(200);
+      const response = await terminal.post("/v1/lead-call", {
+        name: "worker_approve",
+        input: { worker: "worker-1", approval: String(approval), decision: "accept" },
+      });
+      expect(response.status).toBe(200);
+      const result = JSON.parse(response.body.text) as Record<string, unknown> & {
+        requestId: string;
+      };
+      const outcome = lostAcknowledgement ? "unknown" : accepted ? "accepted" : "not-dispatched";
+      const refused = !accepted && !lostAcknowledgement;
+      const reason = restoredPause ? "delegation-paused" : "lead-unavailable";
+      expect.soft(result).toMatchObject({
+        accepted,
+        controlOutcome: outcome,
+        ...(refused && { reason }),
+      });
+      expect.soft(committed).toBe(commits);
+      expect
+        .soft(approvalReplies())
+        .toMatchObject(
+          accepted || lostAcknowledgement
+            ? [{ result: { outcome: { outcome: "selected", optionId: "accept-one" } } }]
+            : [],
+        );
+      expect.soft(f.receipt(result.requestId)).toMatchObject({
+        requestId: result.requestId,
+        sessionId,
+        operation: "approve",
+        status: outcome,
+        ...(refused && { ack: { reason } }),
+      });
+      expect.soft((await terminal.manage("bridge-status")).connected).toBe(age === 35_000);
+      if (refused) {
+        expect((await f.live(sessionId)).approvals).toMatchObject([
+          { requestId: String(approval) },
+        ]);
+        expect(approvalReplies()).toHaveLength(0);
+      }
+    } finally {
+      physical.mockRestore();
+      db.mockRestore();
+      clock.mockRestore();
+    }
+  },
+  20_000,
+);
+
+function restartFixtureWorker(
+  providers: SessionProviderRegistry,
+  request: WorkerRestartRequest,
+  verify: () => void,
+) {
+  const source = () => {};
+  const grant = issueDelegatedAcpRestart(request, "antigravity", source);
+  return providers.restartWorker("antigravity", request, verify, source, grant);
+}

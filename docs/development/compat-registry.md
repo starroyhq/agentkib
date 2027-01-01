@@ -28,6 +28,8 @@ G0 的 CI 登记门用来拦截可识别写口的无心漏登。任意深的访�
 
 ## Tracked branches
 
+| `packages/backend/src/agents/dsh/dsh-bridge.ts` | `Compatibility: Embedded DSH adapters can enumerate registered leads.` | 内嵌桥适配器尚未提供单会话登记查询时，按已有登记列表识别原 Lead。两条路径共用原控制端、能力和连续租期核验。 | 保留给实现 sessions 而未实现 registered 的内嵌适配器和隔离夹具。发布宿主使用 registered。 | 内嵌适配器与夹具均改用逐会话登记查询，确认普通读和已知失效仍使用相同判据后删除。 |
+| `packages/backend/src/agents/claude/claude-bridge-connection.ts` | `Compatibility: Embedded Claude adapters can observe pause changes.` | 旧内嵌适配器只消费额度暂停状态变化。发布宿主接收绑定当前连接与额度周期的完整观察事件。 | 仅保留实现 reportPauseChanged 而未实现 reportUsageObserved 的内嵌适配器和隔离夹具。 | 内嵌适配器与夹具均接收完整观察事件，且终端关闭工具与重开正反用例通过后删除。 |
 | `packages/backend/src/agents/codex/codex-turn-error.ts` | `legacyText` | 没有更具体的结构化分类时，仅接受完整字段等于固定目录限制标记。同步 RPC 另需错误码 400、−32600 或 −32602。标准 TurnError 的 `modelNotFound` 本身为宽分类，仍须核对独立的完整标记。 | 使用固定标记的受支持 Codex CLI 0.147.0 及以后版本。新版本优先使用结构化原因。 | 所有受支持版本都在同步拒绝、终态通知和历史中提供结构化原因后，删除文本分支并复跑实际 RPC 和终态测试。 |
 | `packages/backend/src/agents/codex/codex-turn-error.ts` | `Compatibility: Some App Server releases carry the catalog marker only in the failure text.` | 同一固定文本兼容分支的代码注释。 | 同上。 | 与上条一并移除。 |
 | `packages/backend/src/agents/codex/codex-host-queue-settings.ts` | `Compatibility: Some App Server versions report reasoningEffort.` | 受管队列核验原生协作模式设置时，接受仅带驼峰强度字段的等价值；两种拼写同时存在且冲突时保持拒绝。 | 返回 settings.reasoningEffort 的受支持 Codex App Server 协议形状。 | 各受支持 App Server 版本实测均只返回 settings.reasoning_effort，且队列启动前的同值和矛盾对照仍通过后移除。 |
@@ -384,6 +386,13 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/ui/src/button.tsx` | `legacySize` | 同上，将 `icon-button`/`icon-danger` 旧 className 标记映射到按钮 `size="icon"`。 | 仍通过 className 传递旧按钮标记的桌面页面 | 所有桌面调用方迁至显式 `size` prop 后移除。 |
 | `packages/web-client/src/conversation-event.ts` | `Compatibility: Older hosts omit input correlation.` | 历史 `clientUserMessageId` 和回执 `nativeMessageId` 均可选。旧客户端忽略；字段缺失时没有跨 UUID 的证据，旧插件也可省略原生消息 ID。显式空值结束预览等待并保留原回执的派发结果。 | 0.37.3 及较早宿主，未声明 `input-message-ids` 的桥接插件，及读取既有事件与回执形状的受支持客户端 | 所有受支持的宿主和桥接插件都能表达原生消息对应关系，并且混合版本验收通过后，才可删除旧端对字段缺失的处理。 |
 | `packages/web-client/src/session-capabilities.ts` | `Compatibility: Older hosts omit the stop-pauses-queue feature.` | 只在每会话的 `features["stop-pauses-queue"].available` 为 `true` 时启用 P31 的主按钮交互；缺席和为 `false` 时保留旧入口。恢复要求提供方登记 `resume`，且该会话的恢复能力可用。旧客户端的 `queue-pause` 继续受理。 | 0.38.0 及更早宿主，以及仍使用独立暂停入口的受支持客户端 | 所有受支持宿主均能声明该行为、新旧客户端混跑验收完成后再评估移除旧主机回退。仍不支持该行为的执行模式继续使用旧入口。 |
+| `packages/session-ui/src/conversation/sessions/delegation-resume.ts` | `Compatibility: Older hosts omit protected delegation resume support.` | 缺少原子保护能力时仍显示委派暂停状态，新客户端提示升级且禁止发送旧 `resume`。当前协议主版本内旧客户端的 `resume` 仍沿用既有语义。 | 0.42.3 及更早宿主，以及未改用受保护操作的受支持桌面、Web 和配对手机客户端。 | 最低支持宿主均可证明暂停代次后删除旧宿主提示。旧操作仅在独立批准协议迁移、并核实所有相关客户端的能力与兼容路径后退役。 |
+| `packages/backend/src/orchestration-registry.ts` | `Compatibility: Trusted startup may attest a persisted Lead pause written before resume gates.` | 宿主可信启动只给缺登记且身份、暂停原因、策略及成员集完整的存量暂停行补登记。保留原 Lead 行。普通读取不补登记，证据不足的行保持原态且不签票。 | 从 0.42.3 及更早版本跨到受保护恢复版本时，仍可读的旧 Lead 委派暂停记录。 | 最旧受支持升级版本已写保护登记，现有存量能够以真实升级夹具验证无需该补齐路径后移除。 |
+| `packages/backend/src/orchestration/lead-scope.ts` | `Compatibility: Persisted Workers can omit the Codex provider.` | 对省略 Provider 的旧 Worker 记录沿用 Codex 身份，供暂停成员与归属见证比较。 | 在 Worker 登记中可缺省 agent 的旧本地账本。 | 最早受支持版本的 Worker 记录均明确写入 agent，已验证旧库升级与回退后移除。 |
+| `packages/backend/src/sessions/session-affiliation-epoch.ts` | `Compatibility: Establish the catalog affiliation baseline on trusted startup.` | 可信启动在 schema 15 目录中增加私有代次。旧版目录全量删建可能使同范围凭证保守失效。 | 0.42.3 及更早的目录，及保留旧扫描方式的受支持宿主。 | 最早受支持升级版本已维护代次，旧版回退及同范围刷新实测通过后，再复审首次初始化和旧扫描共存范围。 |
+| `packages/backend/src/sessions/managed-affiliation-epoch.ts` | `Compatibility: Establish the managed affiliation baseline on trusted startup.` | 在现有托管账本上由可信启动初始化不透明绑定代次，保留原行格式与公开回执。 | 0.42.3 及更早的 Codex 托管账本。 | 最早受支持升级版本已维护代次，旧版回退与托管接回实测通过后，再复审首次初始化。 |
+| `packages/session-ui/src/conversation/sessions/queue-pause-recovery.ts` | `Compatibility: Older queue responses omit the top-level pause reason.` | 旧宿主未交付队列顶层原因时，使用本会话已验证的调度原因。两条来源均缺证时只允许核验，不开放恢复。 | 0.42.3 及更早仍受支持的配对桌面宿主。 | 支持范围内的宿主均随列表交付准确原因且过渡路径实测通过后，移除仅依赖调度原因的回退。 |
+| `packages/session-ui/src/conversation/sessions/queue-pause-generation.ts` | `Compatibility: Recheck the same source when hosts can attest only through the queue read.` | 暂停原因来自列表而调度没有代次证据时，提交前重读同会话、同一队列来源。快照或原因变化时撤下旧请求资格。 | 有受保护队列列表原因、但不提供调度代次的配对宿主，包括当前 Codex 托管会话。 | 宿主为该恢复入口提供可靠的暂停代次并在写入边界核验后，复审并移除列表重读分支。 |
 | `apps/desktop/electron/main/web/service.ts` | `Compatibility: Older runtimes advertise queued sends only for Claude and DSH.` | 新桌面连接共享运行时时，按 ACP 握手能力转发普通发送的入队声明。 | 已公告 `sendQueueVersion: 1`、尚未公告 `acp-send-queue-v1` 的共享运行时。 | 所有受支持的共享运行时均公告并实现 ACP 发送入队，且跨版本回归验证通过后，移除单独的 ACP 握手判断。 |
 | `packages/session-ui/src/session-control.ts` | `Compatibility: Omit queue opt-in unless the host advertises it.` | 缺少发送入队公告时省略声明，沿用现有发送与回执路径。 | 未公告 `sendQueueVersion: 1` 的受支持宿主。 | 所有受支持宿主都公告该能力并验证运行时握手兼容后移除。 |
 | `packages/session-ui/src/session-send-recovery.ts` | `Compatibility: Keep structured drafts when queue-add has only text support.` | 首笔发送明确未派发后，读取队列能力只用于解释保稿。若宿主未细分附件类型，按已登记队列判断是否能手工追加结构化内容。 | 尚无队列附件类型声明的受支持宿主。 | 所有受支持的队列都能明确声明各类输入能力后，移除解释提示中按既有适配器判断的分支。 |
@@ -444,3 +453,9 @@ Codex 退出续接沿用 V1 检查点。新检查点以旧版认识的 `phase: "
 | 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
 | --- | --- | --- | --- | --- |
 | `packages/backend/src/sessions/quit-work-source-witness.ts` | `supportsQuitWorkSourceWitness` | 识别需要 V1 手动外壳的宿主管理提供者。 | 仍可从 0.42.3 读写当前 V1 检查点的宿主。 | 与 V1 续接记录条目一并退出。 |
+
+新受证写点在原逻辑登记下列明 `members`。每个成员绑定实际写表达式、物理归属及唯一命中，SQL 同时绑定条件和执行实参。许可反查和受证事务锚点共同参与校验。G0/G1 的常跑测试执行这些登记的实际正向、拒绝及实体见证。原有阶段门槛继续适用。
+
+等效迁址记录放在 [写点迁移清单](compat-write-port-transitions.json)。校验从 Git 基点复扫旧实体、反查与登记，核对旧写已消失、目标唯一、同一旧点只核销一次。SQL 迁址要求操作、目标、条件和执行实参一致。AGY 实体迁址额外核对原逻辑 ID、私有写者构造、普通与重启分支的许可消费及唯一实体交付。报告同时保留原始差量和核验后的差量。冻结债务文件保留原基线，后续版本仍复验已发布的实体绑定和迁移记录。
+
+变义后独立登记的写者用 `retirements` 记录已取代的旧物理点和新登记。校验逐次核对旧点来自 Git 基点且已消失，新点在同一写域持有效登记。旧写点复现即拒绝，历史指纹仍保留用于对账。

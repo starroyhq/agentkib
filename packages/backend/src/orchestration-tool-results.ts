@@ -26,6 +26,7 @@ import { workerToolReadOnly } from "./orchestration-tools";
 import { isObject } from "./orchestration-worker-state";
 import { ProjectAgentCommandRefusal } from "./project-agent-refusal";
 import { WorkerDispatchAdmissionRefusal } from "./orchestration/worker-send-admission";
+import { LeadCallerAbandonedError } from "./orchestration/lead-caller-abandoned";
 import {
   matchesWorkerControlReceipt,
   observeWorkerControlReceipt,
@@ -360,6 +361,8 @@ export function workerStopCancellationUnknown(
   result: { error: unknown } | "dismissed",
   delegated: boolean,
 ): WorkerStopResult {
+  if (result !== "dismissed" && result.error instanceof LeadCallerAbandonedError)
+    throw result.error;
   const dismissed = result === "dismissed";
   return {
     // Removing the queued item cannot settle the original native send.

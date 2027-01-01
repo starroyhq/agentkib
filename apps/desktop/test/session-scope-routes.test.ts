@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import {
   REMOTE_MANAGED_ACTION_OPERATIONS,
+  REMOTE_ERROR_CONTRACT,
   REMOTE_WORKER_ROLE_CONTRACT,
   RUNTIME_METHODS,
 } from "@agentkib/runtime-protocol";
@@ -14,6 +15,77 @@ import {
   type HostSessionRequest,
 } from "../../../packages/backend/src/sessions/routing";
 import { sessionScopeTarget } from "../../../packages/backend/src/sessions/session-scope";
+import { createProtectedLeadFixture } from "./fixtures/protected-lead-resume";
+
+it.each(["lead-resume-if-paused", "lead-reauthorize-if-paused"] as const)(
+  "accepts %s only through the host session request",
+  async (operation) => {
+    const fixture = await createProtectedLeadFixture();
+    const authorization = operation === "lead-reauthorize-if-paused";
+    const statusForCaller = {
+      sessionId: fixture.sessionId,
+      deviceId: "agentkib-local-owner",
+      operation: "lead-status",
+    };
+    if (authorization) await fixture.leadRequest({ operation: "schedule-invalidate" });
+    const status = () =>
+      fixture.leadRequest<{
+        lead: {
+          paused: boolean;
+          reason: string;
+          resumeGuard: { pauseId: string; context: string };
+        };
+      }>(statusForCaller);
+    const { lead } = await status();
+    expect(lead).toMatchObject({
+      paused: true,
+      reason: authorization ? "authorization-changed" : "user-paused",
+      resumeGuard: { pauseId: expect.any(String), context: expect.any(String) },
+    });
+    const request = {
+      sessionId: fixture.sessionId,
+      deviceId: statusForCaller.deviceId,
+      operation,
+      expectedPauseId: lead.resumeGuard.pauseId,
+      expectedContext: lead.resumeGuard.context,
+    };
+    for (const method of [
+      RUNTIME_METHODS.claudeManaged,
+      RUNTIME_METHODS.webRequest,
+      RUNTIME_METHODS.codexManaged,
+    ]) {
+      await expect(fixture.rpc(method, request), method).rejects.toMatchObject({
+        code: REMOTE_ERROR_CONTRACT.rpcMethodNotFound.ipc.rpcCode,
+      });
+      expect((await status()).lead).toEqual(lead);
+    }
+    await expect(fixture.rpc(RUNTIME_METHODS.sessionRequest, request)).rejects.toMatchObject({
+      code: REMOTE_ERROR_CONTRACT.rpcApplicationFailure.ipc.rpcCode,
+      data: { detail: "unsupported-session-provider-operation" },
+    });
+    await expect(
+      fixture.rpc(RUNTIME_METHODS.sessionRequest, {
+        host: {
+          target: "claude-code",
+          request,
+          scope: {
+            workspaces: [fixture.workspaceId],
+            expect: { workspaceId: fixture.workspaceId },
+          },
+        },
+      }),
+    ).rejects.toMatchObject({
+      data: { detail: REMOTE_ERROR_CONTRACT.workspaceNotAuthorized.ipc.detail },
+    });
+    expect((await status()).lead).toEqual(lead);
+    await expect(
+      fixture.rpc(RUNTIME_METHODS.sessionRequest, {
+        host: { target: "claude-code", request },
+      }),
+    ).resolves.toMatchObject({ resumeOutcome: "applied" });
+    expect((await status()).lead).toMatchObject({ paused: false, reason: null });
+  },
+);
 
 it("keeps worker recovery recheck on the canonical host session method", () => {
   const request = { operation: "lead-worker-recheck", sessionId: "lead", worker: "worker" };
@@ -169,6 +241,8 @@ const unscopedMultiTarget = [
   "lead-pause",
   "lead-release",
   "lead-resume",
+  "lead-resume-if-paused",
+  "lead-reauthorize-if-paused",
   "lead-status",
   "lead-update",
   "lead-worker-remove",

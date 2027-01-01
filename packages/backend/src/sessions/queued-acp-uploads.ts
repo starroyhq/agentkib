@@ -447,22 +447,18 @@ export function queuedAcpUploadsEnabled(environment: NodeJS.ProcessEnv): boolean
   return environment.AGENTKIB_ENABLE_ACP_QUEUE_ATTACHMENTS === "1";
 }
 
-export function verifyQueuedUploadAdmission(
-  dataDir: string,
-  environment: NodeJS.ProcessEnv,
-  sessionId: string,
-  request: { requestId: string; deviceId?: string },
-  input: unknown,
-) {
-  if (!Array.isArray(input)) return;
-  if (!queuedAcpUploadsEnabled(environment)) throw new Error("attachments_unavailable");
-  if (!request.deviceId) throw new Error("invalid_attachments");
-  verifyQueuedUploads(
-    dataDir,
-    environment,
-    { sessionId, deviceId: request.deviceId, requestId: request.requestId },
-    checkedQueuedAcpPrompt(input),
-  );
+export function queuedUploadAdmissionVerifier(dataDir: string, environment: NodeJS.ProcessEnv) {
+  return (sessionId: string, request: { requestId: string; deviceId?: string }, input: unknown) => {
+    if (!Array.isArray(input)) return;
+    if (!queuedAcpUploadsEnabled(environment)) throw new Error("attachments_unavailable");
+    if (!request.deviceId) throw new Error("invalid_attachments");
+    verifyQueuedUploads(
+      dataDir,
+      environment,
+      { sessionId, deviceId: request.deviceId, requestId: request.requestId },
+      checkedQueuedAcpPrompt(input),
+    );
+  };
 }
 
 export function queuedUploadBinding(

@@ -4,6 +4,12 @@ import {
   type AntigravityQuotaAuthority,
   type AntigravityQuotaSendSource,
 } from "./quota-terminal-ownership";
+import {
+  acpDispatchOutcomeUnknown,
+  commitAcpDispatch,
+  type AcpDispatchGuard,
+} from "../acp/prompt-dispatch";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import {
   REMOTE_ERROR_CODES,
@@ -170,7 +176,7 @@ export async function executeControl(
   context: ControlExecutorContext,
   request: AntigravityControl,
   fingerprint: string,
-  beforeNativeDispatch: (() => void) | undefined,
+  beforeNativeDispatch: AcpDispatchGuard | undefined,
   restrictNativePolicy: boolean,
   queued?: QueuedAcpDispatch,
   source?: AntigravityQuotaSendSource,
@@ -210,6 +216,10 @@ export async function executeControl(
   const sendAccepted = new Promise<boolean>((resolve) => {
     finishReport = resolve;
   });
+  const controlSource =
+    request.operation === "send" || request.operation === "approve" || request.operation === "stop"
+      ? beforeNativeDispatch?.effectSource
+      : undefined;
   let dispatched = false;
   let settingsReadbackFailed = false;
   const writeRevision = () => {
@@ -279,6 +289,7 @@ export async function executeControl(
   const beforeDispatch = (
     verifySource?: (database?: DatabaseSync) => void,
     originalControl = false,
+    target?: EffectSourceCheck,
   ) => {
     const verifyClaimAndSource = (database?: DatabaseSync) => {
       if (!originalControl)
@@ -302,18 +313,21 @@ export async function executeControl(
     if (!dispatched) {
       // The writer slot can block while another connection changes the evidence.
       // Read the current authority on the connection that will advance the claim.
-      dispatchManagedCommand(context.host.dataDir, request.requestId, (database) => {
+      const verifyAuthority = (database: DatabaseSync) =>
         assertAntigravityBeforeWrite(() => {
           assertActivityAllows(record.runner.snapshot(), request.operation);
           verifyTargetAuthority(database);
           verifyClaimAndSource(database);
         });
-      });
+      commitAcpDispatch(
+        (check) =>
+          dispatchManagedCommand(context.host.dataDir, request.requestId, check, verifyAuthority),
+        combineEffectSources(controlSource, target),
+      );
     }
     dispatched = true;
     observeFinalSendRoot(context.host, context.host.runtimeBootId, request, record);
   };
-  const controlOriginalTurn = (original: boolean) => beforeDispatch(undefined, original);
   try {
     if (request.operation === "send") {
       if (restrictNativePolicy) requireInteractiveMode(record.runner);
@@ -407,11 +421,17 @@ export async function executeControl(
             request.requestId,
           ),
         },
+        controlSource,
       );
       void context.dispatchStore.observeDispatch(record);
     } else if (request.operation === "stop") {
       if (typeof request.turnId !== "string") throw new Error("missing-turn");
-      await record.runner.stop(request.turnId, request.expectedRevision, controlOriginalTurn);
+      await record.runner.stop(
+        request.turnId,
+        request.expectedRevision,
+        (original, target) => beforeDispatch(undefined, original, target),
+        controlSource,
+      );
     } else if (request.operation === "approve") {
       if (
         request.approvalId === undefined ||
@@ -425,7 +445,8 @@ export async function executeControl(
         request.turnId,
         request.decision,
         request.expectedRevision,
-        controlOriginalTurn,
+        (original, target) => beforeDispatch(undefined, original, target),
+        controlSource,
       );
     } else if (request.operation === "settings") {
       const { version, verify } = await context.dispatchStore.admitPrompt(
@@ -532,10 +553,11 @@ export async function executeControl(
     return result;
   } catch (error) {
     finishReport(false);
-    const outcomeUnknown =
-      dispatched ||
-      (!(error instanceof AcpUndispatchedError) &&
-        record.runner.snapshot().status === "outcome-unknown");
+    const outcomeUnknown = acpDispatchOutcomeUnknown(
+      error,
+      dispatched,
+      record.runner.snapshot().status === "outcome-unknown",
+    );
     const result = {
       accepted: false,
       completed: false,
@@ -547,7 +569,12 @@ export async function executeControl(
     };
     if (!outcomeUnknown) {
       return (
-        settleAntigravityControlRefusal(context.host.dataDir, identity, result) ?? {
+        settleAntigravityControlRefusal(
+          context.host.dataDir,
+          identity,
+          result,
+          dispatched ? "dispatched" : "prepared",
+        ) ?? {
           accepted: false,
           completed: false,
           sessionId: request.sessionId,

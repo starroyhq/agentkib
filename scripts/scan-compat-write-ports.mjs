@@ -12,7 +12,7 @@ const declarationPatterns = [
   /^(?:async\s+)?(#?[A-Za-z_$][\w$]*)\s*\(/,
 ];
 const effectPattern =
-  /(?:\.run\s*\(|\.exec\s*\(|\.write\s*\(|\.send\s*\(|\.set\s*\(|\.commit\s*\(|\b(?:INSERT|UPDATE|DELETE|REPLACE)\b|\b(?:authorize|consume|commit|record|persist|migrate|settle|bind|queue|dispatch|withdraw|transfer|review)\w*\s*\()/i;
+  /(?:\.run\s*\(|\.exec\s*\(|\.write\s*\(|\.send\s*\(|\.set\s*\(|\.commit\s*\(|\b(?:INSERT|UPDATE|DELETE|REPLACE)\b|\b(?:enqueueLeadReport|appendSessionQueueInput)\s*\(|\b(?:authorize|consume|commit|record|persist|migrate|settle|bind|queue|dispatch|withdraw|transfer|review)\w*\s*\()/i;
 function filesUnder(root, directory) {
   const absolute = join(root, directory);
   if (!statSafe(absolute)?.isDirectory()) return [];
@@ -98,6 +98,7 @@ export function scanPhysicalWritePorts(root = process.cwd()) {
     ]),
   );
   const { rows, errors, covered } = scanSqlExecutions(sources);
+  for (const row of rows) row.effectCall = sources.get(row.file)?.slice(row.start, row.end).trim();
   for (const [file, source] of sources) {
     try {
       for (const row of findTransitionWritePorts(file, source)) {

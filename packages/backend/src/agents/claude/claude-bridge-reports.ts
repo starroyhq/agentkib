@@ -1,4 +1,5 @@
 import type { LeadReportOptions } from "../../report-delivery";
+import { assertEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import {
   leadReportBatchMatches,
   type LeadReportBatch,
@@ -87,6 +88,7 @@ export function terminalReportCandidates(
   const paused =
     reason === "user-paused" ||
     reason === "authorization-changed" ||
+    reason === "usage-limit" ||
     (toolsOnly && reason !== null);
   const briefingAllowed = reason !== "authorization-changed" && reason !== "usage-limit";
   return queue.filter(
@@ -232,7 +234,7 @@ export class ClaudeBridgeReportStore {
     return queued.filter(({ id, protectedOffer }) => protectedOffer || !receipts.has(id));
   }
 
-  saveQueue(bindingId: string, reports: QueuedReport[]): void {
+  saveQueue(bindingId: string, reports: QueuedReport[], source?: EffectSourceCheck): void {
     const protectedReports = this.queue(bindingId).filter(({ protectedOffer }) => protectedOffer);
     for (const original of protectedReports) {
       const index = reports.findIndex(({ id }) => id === original.id);
@@ -240,11 +242,15 @@ export class ClaudeBridgeReportStore {
       else if (reports[index] !== original)
         reports = reports.map((report, position) => (position === index ? original : report));
     }
-    this.#writeQueue(bindingId, reports);
+    this.#writeQueue(bindingId, reports, source);
   }
 
-  #writeQueue(bindingId: string, reports: QueuedReport[]): void {
-    privateJson(this.#queueFile(bindingId), reports);
+  #writeQueue(bindingId: string, reports: QueuedReport[], source?: EffectSourceCheck): void {
+    privateJson(
+      this.#queueFile(bindingId),
+      reports,
+      source && (() => assertEffectSources([source])),
+    );
     this.#queues.set(bindingId, reports);
   }
 
@@ -364,7 +370,7 @@ export class ClaudeBridgeReportStore {
     reportId?: string,
     owned?: () => ReadonlySet<string>,
     timing?: ReportDeliveryTiming,
-    options?: LeadReportOptions & { sessionId?: string },
+    options?: LeadReportOptions & { sessionId?: string; source?: EffectSourceCheck },
   ): boolean {
     if (!fitsTerminalReport(text)) throw new LeadReportNotDispatched("report-too-long");
     if (reportId !== undefined && !uuid.safeParse(reportId).success)
@@ -427,7 +433,9 @@ export class ClaudeBridgeReportStore {
           ...(aliases.length && { mergedIds: aliases }),
         });
       }
-      this.saveQueue(bindingId, queued);
+      const source = options?.source;
+      if (source) assertEffectSources([source]);
+      this.saveQueue(bindingId, queued, source);
     } catch (error) {
       if (error instanceof LeadReportNotDispatched) throw error;
       throw new LeadReportNotDispatched("report-storage-unavailable", { cause: error });
@@ -536,23 +544,48 @@ export class ClaudeBridgeReportStore {
     queue: QueuedReport[],
     candidates: QueuedReport[],
     nativeOffers?: Map<string, number>,
+    onProvisional?: (undo: () => void) => void,
   ): Array<Pick<QueuedReport, "id" | "text" | "independent">> {
     const now = Date.now();
     const offered = candidates
       .filter(({ id, protectedOffer }) => !protectedOffer && (nativeOffers?.get(id) ?? 0) <= now)
       .slice(0, 4);
+    if (!offered.length) return [];
+    const ids = new Set(offered.map(({ id }) => id));
+    const originals = new Map<QueuedReport, QueuedReport>();
     if (offered.some((report) => !report.offered)) {
-      const ids = new Set(offered.map(({ id }) => id));
       this.saveQueue(
         bindingId,
-        queue.map((report) =>
-          ids.has(report.id)
-            ? { ...report, offered: true, ...(nativeOffers && { nativeReceipt: true }) }
-            : report,
-        ),
+        queue.map((report) => {
+          if (!ids.has(report.id)) return report;
+          const marked: QueuedReport = {
+            ...report,
+            offered: true,
+            ...(nativeOffers && { nativeReceipt: true }),
+          };
+          originals.set(marked, report);
+          return marked;
+        }),
       );
     }
-    for (const { id } of offered) nativeOffers?.set(id, now + NATIVE_REPORT_RETRY_MS);
+    const retryAt = now + NATIVE_REPORT_RETRY_MS;
+    const previous = offered.map(({ id }) => [id, nativeOffers?.get(id)] as const);
+    for (const { id } of offered) nativeOffers?.set(id, retryAt);
+    onProvisional?.(() => {
+      // The body never entered the response primitive. Keep all earlier delivery evidence.
+      for (const [id, retry] of previous) {
+        if (nativeOffers?.get(id) !== retryAt) continue;
+        if (retry === undefined) nativeOffers.delete(id);
+        else nativeOffers.set(id, retry);
+      }
+      if (!originals.size) return;
+      const latest = this.queue(bindingId);
+      if (latest.some((report) => originals.has(report)))
+        this.saveQueue(
+          bindingId,
+          latest.map((report) => originals.get(report) ?? report),
+        );
+    });
     return offered.map(({ id, text, independent }) => ({
       id,
       text,

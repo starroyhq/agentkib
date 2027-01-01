@@ -1,3 +1,4 @@
+import { SessionProviderRegistry } from "../../../../packages/backend/src/session-provider";
 // @vitest-environment node
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
@@ -44,6 +45,7 @@ import { Commands } from "../../../../packages/backend/src/commands";
 import { inspectWorkspace } from "../../../../packages/backend/src/asset-scanner";
 import { LeadReportPumps } from "../../../../packages/backend/src/orchestration/lead-report-pumps";
 import { ensureWorkerDispatchTable } from "../../../../packages/backend/src/orchestration/worker-dispatch-types";
+import type { AntigravityD4WriteObserver } from "../../../../packages/backend/src/agents/antigravity/d4-write-observer";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
 import {
   sessionResultProjectors,
@@ -67,6 +69,7 @@ import { BackendStore } from "../../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../../packages/backend/src/web-read";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
 import { startBackend, startHost } from "./harness";
+import { connectRuntimeClaudeTerminal } from "../fixtures/claude-bridge";
 
 const nativeId = "eba1a000-0000-4000-8000-000000000000";
 const localId = "antigravity-local-v1-app-baseline";
@@ -104,6 +107,8 @@ function fakeAcp(nativeMode = "default") {
   let notify: (frame: Omit<Frame, "jsonrpc">) => void;
   let createNativeSession: (() => string) | undefined;
   let onPrompt: (() => void) | undefined;
+  let onClose: ((frame: Frame) => void) | undefined;
+  let onResume: (() => void) | undefined;
   let listedSessions: { sessionId: string; cwd: string }[] | undefined;
   let pendingEvent: { matches(event: AcpEvent): boolean; consumed(): void } | undefined;
   const receive = (frame: Omit<Frame, "jsonrpc">, matches: (event: AcpEvent) => boolean) => {
@@ -173,9 +178,14 @@ function fakeAcp(nativeMode = "default") {
           });
         if (frame.method === "session/list")
           answer({ id: frame.id, result: { sessions: listedSessions ?? [] } });
-        if (frame.method === "session/load")
+        if (frame.method === "session/load" || frame.method === "session/resume") {
+          if (frame.method === "session/resume") onResume?.();
           answer({ id: frame.id, result: { configOptions: configOptions() } });
-        if (frame.method === "session/close") answer({ id: frame.id, result: {} });
+        }
+        if (frame.method === "session/close") {
+          onClose?.(frame);
+          answer({ id: frame.id, result: {} });
+        }
         // A session the CLI opens for its options; without a message it is never stored.
         if (frame.method === "session/new")
           answer({
@@ -241,6 +251,15 @@ function fakeAcp(nativeMode = "default") {
     },
     onPrompt: (callback: () => void) => {
       onPrompt = callback;
+    },
+    onClose: (callback?: (frame: Frame) => void) => {
+      onClose = callback;
+    },
+    onResume: (callback?: () => void) => {
+      onResume = callback;
+    },
+    setNativeOption: (key: string, value: string) => {
+      config[key] = value;
     },
     listSessions: (sessions: { sessionId: string; cwd: string }[]) => {
       listedSessions = sessions;
@@ -432,6 +451,295 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     requestId: randomUUID(),
     prompt: "Start the private Worker",
   });
+
+  async function installSharedAcp(
+    sharedNative: string,
+    observeD4Write?: AntigravityD4WriteObserver,
+  ) {
+    vi.mocked(SessionReaders.prototype.antigravityControlExecutable).mockReturnValue(
+      await realpath(process.execPath),
+    );
+    const pid = 101;
+    let owner: AntigravitySharedProcess | undefined;
+    vi.spyOn(AntigravityWriter.prototype, "sharedRefusal").mockResolvedValue(null);
+    vi.spyOn(processHost, "antigravitySharedProcess").mockImplementation((options, mode) => {
+      if (mode === "existing") return owner;
+      return (owner ??= new AntigravitySharedProcess(options, {
+        lock: () => ({ unlock: () => {}, ownershipExisted: false }),
+        scanOwnership: () => {},
+        inspect: () => ({
+          kind: "live",
+          pid,
+          pgid: pid,
+          executable: options.executable,
+          startTime: "1797000000:000001",
+        }),
+        groupGone: () => true,
+        terminate: async () => true,
+        now: Date.now,
+        wait: async () => {},
+        async spawn(_options, slot, lifecycle) {
+          lifecycle.beforeSpawn();
+          await mkdir(join(slot, "conversations"), { recursive: true });
+          acp.onCreate(() => newPrivateNativeSession(sharedNative, workspace, slot));
+          const ticket = await prepareAntigravityControlLaunch(options.executable);
+          const peer = AntigravityAcp.spawn(ticket, [], slot, options.environment, {
+            sharedSessions: {},
+            afterExit: lifecycle.onExit,
+            observeD4Write,
+          });
+          vi.spyOn(peer, "childPid", "get").mockReturnValue(pid);
+          return peer;
+        },
+      }));
+    });
+    return { close: () => owner?.close() };
+  }
+
+  async function openTerminalLead() {
+    const native = randomUUID();
+    const project = join(
+      root,
+      "private",
+      "home",
+      ".claude",
+      "projects",
+      workspace.replace(/[^a-zA-Z0-9]/g, "-"),
+    );
+    const first = randomUUID();
+    const rows = [
+      {
+        type: "user",
+        uuid: first,
+        parentUuid: null,
+        message: { role: "user", content: "Existing terminal task" },
+      },
+      {
+        type: "assistant",
+        uuid: randomUUID(),
+        parentUuid: first,
+        message: {
+          role: "assistant",
+          model: "fixture-model",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "Existing terminal answer" }],
+        },
+      },
+    ];
+    await mkdir(project, { recursive: true });
+    await writeFile(
+      join(project, native + ".jsonl"),
+      rows
+        .map((row) =>
+          JSON.stringify({
+            sessionId: native,
+            cwd: workspace,
+            timestamp: new Date().toISOString(),
+            ...row,
+          }),
+        )
+        .join("\n") + "\n",
+    );
+    await backend.rpc("workspace.refreshSessions", { workspaceId: "workspace", force: true });
+    const store = new BackendStore(join(root, "private", "backend", "agentkib.db"));
+    const id = store.sessions.id("claude-code", native);
+    store.close();
+    const terminal = await connectRuntimeClaudeTerminal(
+      (method, params) => backend.rpc(method, params) as Promise<Record<string, unknown>>,
+      workspace,
+      id,
+      native,
+    );
+    await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+    return { id, terminal };
+  }
+
+  it.skipIf(process.platform !== "darwin").each([
+    { transition: "at lease boundary", outcome: "accepted" },
+    { transition: "lease expires after commit", outcome: "not-dispatched" },
+    { transition: "pause after commit", outcome: "not-dispatched" },
+    { transition: "pause and resume after commit", outcome: "not-dispatched" },
+    { transition: "pause after native close", outcome: "unknown" },
+    { transition: "another Lead pauses", outcome: "accepted" },
+    { transition: "restore original settings after resume", outcome: "accepted" },
+    { transition: "pause before restoring settings", outcome: "unknown" },
+    { transition: "pause at settings write", outcome: "unknown" },
+    { transition: "registry does not forward the permit", outcome: "not-dispatched" },
+  ] as const)(
+    "checks shared AGY restart at each physical handoff ($transition)",
+    async ({ transition, outcome }) => {
+      await openPrivateBackend(false, "shared");
+      const native = randomUUID();
+      let pauseAtSettingsWrite: (() => void) | undefined;
+      let settingsWriteChecks = 0;
+      const owner = await installSharedAcp(native, ({ phase, method, sessionId }) => {
+        if (
+          phase === "permit-consumed" &&
+          method === "session/set_config_option" &&
+          sessionId === native &&
+          pauseAtSettingsWrite
+        ) {
+          settingsWriteChecks++;
+          pauseAtSettingsWrite();
+        }
+      });
+      const created = await host.http("/managed/create", privateRequest());
+      expect(created).toMatchObject({ status: 200, body: { nativeId: native } });
+      const worker = String(created.body.sessionId);
+      await finishPrivateCreate(worker, promptFrames().at(-1)!);
+      const restoresSettings = transition.includes("settings");
+
+      const wall = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(wall);
+      let service: OrchestrationService | undefined;
+      const assign = OrchestrationService.prototype.assignWorkers;
+      const assignment = vi
+        .spyOn(OrchestrationService.prototype, "assignWorkers")
+        .mockImplementation(function (this: OrchestrationService, input) {
+          service = this;
+          return assign.call(this, input);
+        });
+      try {
+        const source = await openTerminalLead();
+        expect(
+          await source.terminal.local("lead-assign-workers", { workers: [worker] }),
+        ).toMatchObject({
+          lead: { paused: false },
+        });
+        expect(service).toBeDefined();
+        if (transition === "pause at settings write") {
+          pauseAtSettingsWrite = () => service!.pause(source.id);
+        }
+        const unrelated =
+          transition === "another Lead pauses" ? await openTerminalLead() : undefined;
+        if (unrelated) {
+          expect(await unrelated.terminal.local("lead-designate")).toMatchObject({
+            lead: { paused: false },
+          });
+        }
+        const frameStart = acp.frames.length;
+        const exec = DatabaseSync.prototype.exec;
+        let dispatch: DatabaseSync | undefined;
+        let commits = 0;
+        const commit = vi
+          .spyOn(DatabaseSync.prototype, "exec")
+          .mockImplementation(function (this: DatabaseSync, sql) {
+            if (
+              sql === "BEGIN IMMEDIATE" &&
+              !dispatch &&
+              new Error().stack?.includes("dispatchManagedCommand")
+            )
+              dispatch = this;
+            exec.call(this, sql);
+            if (sql !== "COMMIT" || this !== dispatch) return;
+            commits++;
+            if (transition === "at lease boundary") clock.mockReturnValue(wall + 35_000);
+            if (transition === "lease expires after commit") clock.mockReturnValue(wall + 35_001);
+            if (
+              transition === "pause after commit" ||
+              transition === "pause and resume after commit"
+            )
+              service!.pause(source.id);
+            if (transition === "pause and resume after commit")
+              service!.resume(source.id, "agentkib-local-owner");
+            if (unrelated) service!.pause(unrelated.id);
+          });
+        const omitted = transition === "registry does not forward the permit";
+        const restart = SessionProviderRegistry.prototype.restartWorker;
+        const registry = omitted
+          ? vi
+              .spyOn(SessionProviderRegistry.prototype, "restartWorker")
+              .mockImplementation(function (
+                this: SessionProviderRegistry,
+                ...args: Parameters<typeof restart>
+              ) {
+                return Reflect.apply(restart, this, args.slice(0, 4));
+              })
+          : undefined;
+        if (transition === "pause after native close")
+          acp.onClose((frame) => {
+            if ((frame.params as { sessionId?: string } | undefined)?.sessionId === native)
+              service!.pause(source.id);
+          });
+        if (restoresSettings)
+          acp.onResume(() => {
+            acp.setNativeOption("model", "sonnet");
+            if (transition === "pause before restoring settings") service!.pause(source.id);
+          });
+        try {
+          const result = await source.terminal.postRaw("/v1/lead-call", {
+            name: "worker_restart",
+            input: { worker: "worker-1" },
+          });
+          expect(result.status).toBe(200);
+          expect.soft(commits).toBe(omitted ? 0 : 1);
+          if (registry) expect(registry).toHaveBeenCalledOnce();
+          const ack = JSON.parse(result.body.text);
+          const steps = acp.frames
+            .slice(frameStart)
+            .filter(({ method }) => method === "session/close" || method === "session/resume")
+            .map(({ method, params }) => [method, (params as { sessionId?: string }).sessionId]);
+          const expected =
+            outcome === "accepted"
+              ? [
+                  ["session/close", native],
+                  ["session/resume", native],
+                ]
+              : outcome === "unknown"
+                ? [["session/close", native]]
+                : [];
+          expect.soft(steps).toEqual(
+            transition === "pause before restoring settings" ||
+              transition === "pause at settings write"
+              ? [
+                  ["session/close", native],
+                  ["session/resume", native],
+                ]
+              : expected,
+          );
+          expect.soft(settingsWriteChecks).toBe(transition === "pause at settings write" ? 1 : 0);
+          if (restoresSettings)
+            expect
+              .soft(
+                acp.frames
+                  .slice(frameStart)
+                  .filter(({ method }) => method === "session/set_config_option")
+                  .map(({ params }) => params),
+              )
+              .toEqual(
+                outcome === "accepted"
+                  ? [{ sessionId: native, configId: "model", value: "flash" }]
+                  : [],
+              );
+          expect.soft(ack).toMatchObject({
+            requestId: expect.any(String),
+            accepted: outcome === "accepted",
+            controlOutcome: outcome,
+          });
+          const receipt = await backend.rpc(RUNTIME_METHODS.controlReceipt, {
+            requestId: ack.requestId,
+            deviceId: "agentkib-local-owner",
+          });
+          expect
+            .soft(receipt)
+            .toMatchObject(
+              omitted
+                ? { found: false }
+                : { sessionId: worker, operation: "worker-restart", status: outcome },
+            );
+        } finally {
+          acp.onClose();
+          acp.onResume();
+          commit.mockRestore();
+          registry?.mockRestore();
+        }
+      } finally {
+        assignment.mockRestore();
+        clock.mockRestore();
+        await owner.close();
+      }
+    },
+  );
 
   function privateLead() {
     const leadId = "offline-claude-lead";
@@ -2015,44 +2323,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       } else {
         await openPrivateBackend(false, "shared");
       }
-      vi.mocked(SessionReaders.prototype.antigravityControlExecutable).mockReturnValue(
-        await realpath(process.execPath),
-      );
       // The two ACP libraries use different UUID spelling and have distinct public keys.
       const sharedNative = "f57c3c6c-2465-4638-a7d9-fd1d1d5379ff";
-      const pid = 101;
-      let owner: AntigravitySharedProcess | undefined;
-      vi.spyOn(AntigravityWriter.prototype, "sharedRefusal").mockResolvedValue(null);
-      vi.spyOn(processHost, "antigravitySharedProcess").mockImplementation((options, mode) => {
-        if (mode === "existing") return owner;
-        return (owner ??= new AntigravitySharedProcess(options, {
-          lock: () => ({ unlock: () => {}, ownershipExisted: false }),
-          scanOwnership: () => {},
-          inspect: () => ({
-            kind: "live",
-            pid,
-            pgid: pid,
-            executable: options.executable,
-            startTime: "1797000000:000001",
-          }),
-          groupGone: () => true,
-          terminate: async () => true,
-          now: Date.now,
-          wait: async () => {},
-          async spawn(_options, slot, lifecycle) {
-            lifecycle.beforeSpawn();
-            await mkdir(join(slot, "conversations"), { recursive: true });
-            acp.onCreate(() => newPrivateNativeSession(sharedNative, workspace, slot));
-            const ticket = await prepareAntigravityControlLaunch(options.executable);
-            const peer = AntigravityAcp.spawn(ticket, [], slot, options.environment, {
-              sharedSessions: {},
-              afterExit: lifecycle.onExit,
-            });
-            vi.spyOn(peer, "childPid", "get").mockReturnValue(pid);
-            return peer;
-          },
-        }));
-      });
+      const owner = await installSharedAcp(sharedNative);
       let attemptedPrompt = false;
       if (history === "refused") {
         const prompt = AcpSharedSessions.prototype.prompt;
@@ -2115,7 +2388,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       });
       if (history === "refused") expect(evidence.agyFirstPromptWritten).toBe(false);
       else expect(evidence.agyCreateSessionId).toBe(shared.body.sessionId);
-      expect(await owner?.close()).toBe(true);
+      expect(await owner.close()).toBe(true);
       const dataDir = join(root, "private", "backend");
       const leaseRoot = privateLedgerValue(
         "SELECT auth_base FROM managed_shared_slot_leases WHERE slot_id=?",

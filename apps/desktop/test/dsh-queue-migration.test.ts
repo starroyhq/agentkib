@@ -831,7 +831,7 @@ describe("DSH queue migration journal", () => {
             status: "idle",
             sendEnabled: true,
           }),
-          async (request, beforeWrite) =>
+          async (request, beforeWrite, _restrictNativePolicy, _item, drain) =>
             acceptScheduledFixture(
               f.root,
               queuedSendRequest(
@@ -864,9 +864,12 @@ describe("DSH queue migration journal", () => {
                     permit,
                   },
                   beforeWrite,
+                  { target: () => {}, drain },
                 );
-                if (!admission.authorize(permit)) throw new Error("not-dispatched");
-                expect(admission.authorize(permit)).toBe(false);
+                const response = { destroyed: false, writableEnded: false, end: vi.fn() };
+                if (!admission.authorize(permit, response, () => {}))
+                  throw new Error("not-dispatched");
+                expect(admission.authorize(permit, response, () => {})).toBe(false);
               },
               () => {
                 write(request);
@@ -1071,7 +1074,7 @@ describe("DSH queue migration journal", () => {
           status: "idle",
           sendEnabled: true,
         }),
-        async (request, beforeWrite, restrictNativePolicy) =>
+        async (request, beforeWrite, restrictNativePolicy, _item, drain) =>
           acceptScheduledFixture(
             f.root,
             queuedSendRequest(
@@ -1104,8 +1107,11 @@ describe("DSH queue migration journal", () => {
                   permit,
                 },
                 beforeWrite,
+                { target: () => {}, drain },
               );
-              if (!admission.authorize(permit)) throw new Error("not-dispatched");
+              const response = { destroyed: false, writableEnded: false, end: vi.fn() };
+              if (!admission.authorize(permit, response, () => {}))
+                throw new Error("not-dispatched");
             },
             () => {
               write(request.input ?? request.text, restrictNativePolicy);

@@ -1,13 +1,15 @@
 // @vitest-environment node
-import { EventEmitter, once } from "node:events";
+import { once } from "node:events";
 import { chmod, mkdtemp, realpath, rename, rm } from "node:fs/promises";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import { CodexFollowerConnection } from "../../../packages/backend/src/agents/codex/codex-follower-connection";
+import { EffectNotEntered } from "../../../packages/backend/src/managed/effect-port";
 import type { CodexFollowerState } from "../../../packages/backend/src/agents/codex/codex-follower-state";
+import { FixtureSocket, encodeFixtureFollowerFrame } from "./fixtures/codex-follower-wire";
 
 type JsonRecord = Record<string, unknown>;
 type Snapshot = ReturnType<CodexFollowerState["streamSnapshot"]>;
@@ -58,40 +60,6 @@ function textPatch(revision: number, text: string, baseRevision = revision - 1) 
     baseRevision,
     patches: [{ op: "replace", path: ["turns", 0, "items", 0, "text"], value: text }],
   });
-}
-
-function encode(value: unknown): Buffer {
-  const body = Buffer.from(JSON.stringify(value));
-  const header = Buffer.alloc(4);
-  header.writeUInt32LE(body.byteLength);
-  return Buffer.concat([header, body]);
-}
-
-/** Uses the production frame parser and request dispatcher without opening a native session. */
-class FixtureSocket extends EventEmitter {
-  destroyed = false;
-  readonly sent: JsonRecord[] = [];
-  onFrame: (value: JsonRecord) => void = () => {};
-
-  write(bytes: Buffer, done: (error?: Error) => void) {
-    const value = JSON.parse(bytes.subarray(4).toString("utf8")) as JsonRecord;
-    this.sent.push(value);
-    done();
-    this.onFrame(value);
-    return true;
-  }
-
-  push(...values: JsonRecord[]) {
-    this.emit("data", Buffer.concat(values.map(encode)));
-  }
-
-  destroy() {
-    if (!this.destroyed) {
-      this.destroyed = true;
-      this.emit("close");
-    }
-    return this;
-  }
 }
 
 async function fixture(running = true, streamVersion = 11, settings = false) {
@@ -211,6 +179,104 @@ describe("Codex desktop owner connection diagnostics", () => {
 });
 
 describe("resident native Codex follower stream", () => {
+  it.skipIf(process.platform === "win32").each([false, true])(
+    "rechecks the source before Unix socket handoff (expired=%s)",
+    async (expired) => {
+      const dir = await mkdtemp(join(tmpdir(), "ak-codex-"));
+      const endpoint = join(dir, "router.sock");
+      const frames: JsonRecord[] = [];
+      const router = createServer((peer) => {
+        let buffered = Buffer.alloc(0);
+        peer.on("data", (chunk) => {
+          buffered = Buffer.concat([buffered, chunk]);
+          while (buffered.length >= 4) {
+            const size = buffered.readUInt32LE();
+            if (buffered.length < size + 4) break;
+            const frame: JsonRecord = JSON.parse(buffered.subarray(4, size + 4).toString());
+            buffered = buffered.subarray(size + 4);
+            frames.push(frame);
+            if (frame.type === "request") {
+              peer.write(
+                encodeFixtureFollowerFrame({
+                  type: "response",
+                  requestId: frame.requestId,
+                  resultType: "success",
+                  handledByClientId: "owner",
+                  method: frame.method,
+                  result: {},
+                }),
+              );
+            } else if (
+              frame.method === "thread-stream-following-changed" &&
+              (frame.params as JsonRecord).following === true
+            ) {
+              peer.write(
+                encodeFixtureFollowerFrame(
+                  change(1, { type: "snapshot", conversationState: conversation(false) }, 14),
+                ),
+              );
+            }
+          }
+        });
+      });
+      router.listen(endpoint);
+      await once(router, "listening");
+      const socket = createConnection(endpoint);
+      let bridge: CodexFollowerBridge | undefined;
+      try {
+        await once(socket, "connect");
+        const connection = Reflect.construct(CodexFollowerConnection, [
+          socket,
+          "26.930.51102",
+          endpoint,
+        ]) as CodexFollowerConnection;
+        vi.spyOn(CodexFollowerConnection, "connectInstalled").mockResolvedValue(connection);
+        bridge = await CodexFollowerBridge.connect(endpoint, threadId);
+        await expect(connection.request("thread-follower-start-turn", {}, "owner")).rejects.toThrow(
+          "lead-unavailable",
+        );
+        expect(frames.some(({ method }) => method === "thread-follower-start-turn")).toBe(false);
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start + 34_990);
+        const recorded = vi.fn(() => clock.mockReturnValue(start + (expired ? 35_001 : 35_000)));
+        const mutation = bridge.mutate("thread-follower-start-turn", {}, 1, recorded, (sample) => {
+          if (sample!.wall > start + 35_000) throw new Error("lead-unavailable");
+        });
+        if (expired) {
+          await expect.soft(mutation).rejects.toThrow("lead-unavailable");
+          expect.soft(bridge.selectedState?.revision).toBe(1);
+        } else {
+          await expect(mutation).resolves.toEqual({});
+        }
+        expect(recorded).toHaveBeenCalledOnce();
+        expect(frames.filter(({ method }) => method === "thread-follower-start-turn")).toHaveLength(
+          expired ? 0 : 1,
+        );
+      } finally {
+        bridge?.close();
+        socket.destroy();
+        await new Promise<void>((resolve) => router.close(() => resolve()));
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("keeps a handoff error after socket.write distinct from a refusal", async () => {
+    const f = await fixture(false, 14);
+    const write = f.socket.write.bind(f.socket);
+    vi.spyOn(f.socket, "write").mockImplementationOnce((bytes) => {
+      write(bytes, () => {});
+      throw new EffectNotEntered(new Error("lead-unavailable"));
+    });
+
+    await expect(f.bridge.mutate("thread-follower-start-turn", {}, 1, () => {})).rejects.toThrow(
+      "control-outcome-unconfirmed",
+    );
+    expect(
+      f.requests().filter((frame) => frame.method === "thread-follower-start-turn"),
+    ).toHaveLength(1);
+  });
+
   it.each([
     ["confirmed", false],
     ["confirmed", true],
@@ -320,7 +386,7 @@ describe("resident native Codex follower stream", () => {
     "publishes incremental text on v%i without another live read",
     async (version) => {
       const f = await fixture(true, version);
-      const bytes = encode({ ...textPatch(2, "Native text"), version });
+      const bytes = encodeFixtureFollowerFrame({ ...textPatch(2, "Native text"), version });
       f.socket.emit("data", bytes.subarray(0, 7));
       f.socket.emit("data", bytes.subarray(7));
 

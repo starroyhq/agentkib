@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { installOpenCodeImportAuthority } from "./sessions/opencode-import-authority";
+import { installSessionAffiliationEpochs } from "./sessions/session-affiliation-epoch";
 import { sessionScopeRegistrySql } from "./sessions/session-scope-registry";
 import { beginSqliteWrite } from "./sqlite-lock-timing";
 import { timestamp } from "./timestamps";
@@ -14,7 +15,10 @@ export const CLAUDE_SESSION_CLASSIFICATION_REVISION = "1";
 export const SESSION_DIRECTORY_REVISION = "2";
 
 /** Keep the shared on-disk schema readable by both prior and current AgentKib releases. */
-export function migrateSharedSchema(database: DatabaseSync): void {
+export function migrateSharedSchema(
+  database: DatabaseSync,
+  initializeSessionAffiliation = false,
+): void {
   database.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
   beginSqliteWrite(database, "shared-store");
   try {
@@ -141,6 +145,7 @@ export function migrateSharedSchema(database: DatabaseSync): void {
       database.exec(
         "CREATE INDEX IF NOT EXISTS idx_usage_events_session_precision ON usage_events(session_hash, date_precision)",
       );
+    if (initializeSessionAffiliation) installSessionAffiliationEpochs(database);
     database.exec("COMMIT");
   } catch (error) {
     try {

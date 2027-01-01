@@ -1,8 +1,13 @@
 import type { ChildProcess } from "node:child_process";
+import { sqliteLockFailure } from "../../sqlite-lock-timing";
 import { EventEmitter } from "node:events";
 import spawn from "cross-spawn";
 import { windowsProcessTree, type NativeProcessTree } from "../../native-process";
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import { lexicalPathIdentity } from "../../paths";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { codexWorkerStopWriteSource } from "./worker-stop-authority";
+import { createEffectPort, EffectNotEntered } from "../../managed/effect-port";
 
 const REQUEST_FRAME_LIMIT = 4 * 1024 * 1024;
 // History-bearing replies can exceed the request budget even when paginated resume is used.
@@ -46,6 +51,13 @@ export class CodexAppServerTimeout extends Error {
 
 export class CodexAppServerDisconnected extends Error {}
 
+/** The request did not enter stdin and has no scheduled continuation. */
+export class CodexAppServerWriteNotEntered extends Error {
+  constructor(cause: Error) {
+    super(cause.message, { cause });
+  }
+}
+
 export function codexWriterBusy(error: unknown): boolean {
   return (
     error instanceof CodexAppServerError &&
@@ -66,6 +78,10 @@ export function codexThreadMissing(error: unknown): boolean {
 /** A bounded, persistent app-server connection for managed AgentKib sessions. */
 export class CodexAppServerSession extends EventEmitter {
   #child: ChildProcess;
+  #frames = createEffectPort<Buffer, boolean>(
+    (frame: Buffer) => Buffer.from(frame),
+    (frame) => this.#child.stdin!.write(frame),
+  );
   #tree?: NativeProcessTree;
   #pending = new Map<number, (value: Response) => void>();
   #responseBuffer?: Buffer;
@@ -161,6 +177,7 @@ export class CodexAppServerSession extends EventEmitter {
     params: unknown,
     onDispatch?: () => void,
     timeoutMs = REQUEST_TIMEOUT_MS,
+    beforeWrite?: EffectSourceCheck,
     onResult?: (result: unknown) => void,
   ): Promise<unknown> {
     if (!this.connected)
@@ -194,7 +211,7 @@ export class CodexAppServerSession extends EventEmitter {
     });
     try {
       onDispatch?.();
-      this.#write(frame);
+      this.#write(frame, codexWorkerStopWriteSource(method, params, beforeWrite));
       const value = await response;
       if (value.error !== undefined) {
         if (value.error instanceof Error) throw value.error;
@@ -208,8 +225,8 @@ export class CodexAppServerSession extends EventEmitter {
     }
   }
 
-  respond(id: unknown, result: unknown): void {
-    this.#write(Buffer.from(JSON.stringify({ id, result }) + "\n"));
+  respond(id: unknown, result: unknown, beforeWrite?: EffectSourceCheck): void {
+    this.#write(Buffer.from(JSON.stringify({ id, result }) + "\n"), beforeWrite);
   }
 
   respondError(id: unknown, code: number, message: string): void {
@@ -245,16 +262,38 @@ export class CodexAppServerSession extends EventEmitter {
     }
   }
 
-  #write(frame: Buffer): void {
-    if (!this.connected)
-      throw this.#closed ?? new CodexAppServerDisconnected("Codex app-server is unavailable");
+  #write(frame: Buffer, beforeWrite?: EffectSourceCheck): void {
     if (frame.length > REQUEST_FRAME_LIMIT)
       throw new Error("Codex request exceeds the frame limit");
-    const stdin = this.#child.stdin;
-    if (!stdin?.writable)
-      throw new CodexAppServerDisconnected("Codex app-server stdin is unavailable");
-    stdin.write(frame);
+    const ticket = this.#frames.seal(
+      frame,
+      beforeWrite ? [beforeWrite, this.#assertWritable] : [this.#assertWritable],
+    );
+    try {
+      this.#frames.enter(ticket);
+    } catch (error) {
+      if (!this.#frames.entered(ticket) && error instanceof EffectNotEntered) {
+        const failure = error.failure;
+        if (failure instanceof Error && sqliteLockFailure(failure))
+          throw new CodexAppServerWriteNotEntered(failure);
+        throw failure;
+      }
+      if (
+        !(error instanceof LeadCallerAbandonedError) &&
+        !(error instanceof EffectNotEntered) &&
+        !(error instanceof CodexAppServerWriteNotEntered)
+      )
+        throw error;
+      throw new Error("control-outcome-unconfirmed", { cause: error });
+    }
   }
+
+  #assertWritable = () => {
+    if (!this.connected)
+      throw this.#closed ?? new CodexAppServerDisconnected("Codex app-server is unavailable");
+    if (!this.#child.stdin?.writable)
+      throw new CodexAppServerDisconnected("Codex app-server stdin is unavailable");
+  };
 
   #onData(chunk: Buffer): void {
     let offset = 0;

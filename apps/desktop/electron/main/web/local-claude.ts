@@ -17,16 +17,20 @@ import {
 } from "./interaction-decision-evidence";
 import {
   PROJECT_AGENT_ASSIGN_BATCH_MAX,
+  isProjectAgentProtectedResumeControlOperation,
   REMOTE_WORKER_ROLE_CONTRACT,
   REMOTE_ERROR_CODES,
   projectAgentRoleReason,
+  readProjectAgentResumeEvidence,
   sessionMessageFits,
   type HistoryReference,
 } from "@agentkib/runtime-protocol";
 import { assertAssignmentWorkers, workerAssignmentProject } from "./worker-assignment";
+import { protectedProjectAgentResumeRefusal } from "./project-agent-response-error";
 
 export const CLAUDE_LOCAL_OWNER = "agentkib-local-owner";
 const OWNER = CLAUDE_LOCAL_OWNER;
+
 const localClaudeReads = new Set([
   "lead-assignment-options",
   "lead-status",
@@ -157,6 +161,10 @@ export async function localClaudeRequest(
     }
     return await localClaudeRequestInner(tracked, input);
   } catch (error) {
+    if (isProjectAgentProtectedResumeControlOperation(input.operation)) {
+      const refusal = protectedProjectAgentResumeRefusal(error);
+      if (refusal) return { error: refusal.code };
+    }
     if (String(input.operation).startsWith("lead-") && error instanceof RuntimeRequestError) {
       const reason =
         error.data && typeof error.data === "object" && "reason" in error.data
@@ -182,6 +190,16 @@ async function localClaudeRequestInner(
 ): Promise<unknown> {
   const input = record(raw);
   const operation = field(input.operation, 32);
+  if (isProjectAgentProtectedResumeControlOperation(operation)) {
+    const evidence = readProjectAgentResumeEvidence(input);
+    if (!evidence) throw new Error(REMOTE_ERROR_CODES.invalidInput);
+    return deps.managed({
+      operation,
+      sessionId: field(input.sessionId),
+      ...evidence,
+      deviceId: OWNER,
+    });
+  }
   if (operation === "lead-assignment-options")
     return deps.managed({
       operation,

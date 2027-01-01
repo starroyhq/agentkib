@@ -1,6 +1,7 @@
 import {
   REMOTE_WORKER_ROLE_CONTRACT,
   type Access,
+  type ConversationSessionSummary,
   type ProjectAgentLeadEligibility,
   type ProjectAgentState as ProjectAgent,
   type WebClient,
@@ -25,6 +26,7 @@ import { catalogCopy } from "../../catalog-copy";
 import { useDelayedBusy } from "../../delayed-busy";
 import {
   projectAgentCopy,
+  projectAgentPauseDetail,
   projectAgentLocale,
   type ProjectAgentCopy,
 } from "../../project-agent-copy";
@@ -42,10 +44,20 @@ import {
   useProjectAgentRecoveryOrder,
 } from "../../project-agent-worker-recovery";
 import { useSessionPlatform } from "../../session-platform";
+import { sessionProviderControlsDisabled } from "../../session-provider";
 import {
-  quotaDelegationResumeUnavailable,
-  sessionProviderControlsDisabled,
-} from "../../session-provider";
+  beginDelegationStatusRead,
+  readDelegationPause,
+  supportsDelegationResume,
+  useDelegationResume,
+  type DelegationPauseEvidence,
+} from "./delegation-resume";
+import {
+  completeDelegationDisplay,
+  DelegationResumeScopeDetails,
+  readDelegationDisplay,
+  type DelegationDisplay,
+} from "./delegation-resume-display";
 import { useUserTodos } from "../../user-todo/use-user-todos";
 import { userTodoCopy } from "../../user-todo/user-todo-copy";
 import { UserTodoList } from "../../user-todo/user-todo-section";
@@ -72,13 +84,14 @@ import {
 import { WorkerRoleEditor } from "./worker-role-editor";
 
 type ProjectAgentCommand = Parameters<WebClient["manageProjectAgent"]>[0];
+export type ProjectAgentPanelCommand = Exclude<ProjectAgentCommand, { expectedPauseId: string }>;
 
 export type ProjectAgentPanelClient = {
   projectAgent(sessionId: string): Promise<unknown>;
   manageProjectAgent(command: ProjectAgentCommand): Promise<unknown>;
   recheckWorker?(sessionId: string, worker: string): Promise<unknown>;
   designateWithWorkspaceResume?(
-    command: ProjectAgentCommand,
+    command: ProjectAgentPanelCommand,
     tickets: WorkspaceResumeTickets,
   ): Promise<unknown>;
 };
@@ -277,12 +290,13 @@ export function ProjectAgentPanel({
   formatCatalogTime,
   client,
   device,
-  providerHandlesQuota = false,
+  resumeGuardVersion,
   providerDisabled = false,
   allowWorkerRecheck = false,
   workerRecheckAccess,
   releaseOnly = false,
   sessions,
+  workspaces,
   workerAgent,
   todoSource,
   compactDrawerMode = false,
@@ -299,14 +313,19 @@ export function ProjectAgentPanel({
   formatCatalogTime(value: string): string;
   client: ProjectAgentPanelClient;
   device?: Access["device"];
-  providerHandlesQuota?: boolean;
+  resumeGuardVersion?: Access["projectAgentResumeGuardVersion"];
   providerDisabled?: boolean;
   allowWorkerRecheck?: boolean;
   workerRecheckAccess?: Pick<Access, "bootId" | "status" | "disabledSessionProviders">;
   /** Keep only the release control for an existing Lead whose provider is unsupported on this host. */
   releaseOnly?: boolean;
   /** Local catalog sessions used to resolve each Worker's Agent icon without extra protocol data. */
-  sessions?: readonly { id: string; agent?: string }[];
+  sessions?: readonly {
+    id: string;
+    agent?: string;
+    orchestration?: ConversationSessionSummary["orchestration"];
+  }[];
+  workspaces?: readonly { id: string; name: string }[];
   workerAgent?: (sessionId: string) => string | undefined;
   /** The selected session if it belongs to the to-do provider's host. */
   todoSource?: { id: string; title?: string };
@@ -325,6 +344,7 @@ export function ProjectAgentPanel({
     components: { Button, Input, NativeCheckbox, mergeClassNames },
   } = useSessionPlatform();
   const desktop = kind === "desktop";
+  const hostSupportsResume = supportsDelegationResume(kind, resumeGuardVersion);
   const touchTarget = desktop ? undefined : TOUCH_TARGET;
   const text = projectAgentCopy(locale);
   const genericWorkerLabel = catalogCopy[projectAgentLocale(locale)].worker;
@@ -333,6 +353,9 @@ export function ProjectAgentPanel({
   const [overview, setOverview] = useState<{
     agent: ProjectAgent | null;
     clock?: ProjectAgentNoticeClock;
+    resumeEvidence?: DelegationPauseEvidence;
+    resumeDisplay?: DelegationDisplay;
+    scope: object;
   }>();
   const agent = overview?.agent;
   const noticeClock = overview?.clock;
@@ -378,20 +401,44 @@ export function ProjectAgentPanel({
     return map;
   }, [sessions]);
 
-  const applyStatus = useCallback((value: unknown) => {
-    const nextLead = projectAgentOf(value);
-    if (nextLead !== undefined)
-      setOverview({ agent: nextLead, clock: projectAgentOverviewClock(value) });
-    const eligibility = leadEligibilityOf(value);
-    setLeadEligibility(eligibility);
-    if (eligibility) {
-      setCapable(eligibility.availability.available);
-    } else {
-      setCapable(
-        !value || typeof value !== "object" || (value as { capable?: unknown }).capable !== false,
-      );
-    }
+  const withdrawResumeDisplay = useCallback((scope: object) => {
+    setOverview((previous) =>
+      previous?.scope === scope && previous.resumeEvidence
+        ? { ...previous, resumeEvidence: undefined, resumeDisplay: undefined }
+        : previous,
+    );
   }, []);
+
+  const applyStatus = useCallback(
+    (value: unknown, scope: object, resumeReadId?: number) => {
+      const nextLead = projectAgentOf(value);
+      if (nextLead === undefined || (nextLead && nextLead.sessionId !== selected)) {
+        withdrawResumeDisplay(scope);
+        return;
+      }
+      const resumeEvidence =
+        nextLead && resumeReadId !== undefined
+          ? readDelegationPause(value, selected, resumeReadId)
+          : undefined;
+      setOverview({
+        agent: nextLead,
+        clock: projectAgentOverviewClock(value),
+        scope,
+        resumeEvidence,
+        resumeDisplay: resumeEvidence ? readDelegationDisplay(value, selected) : undefined,
+      });
+      const eligibility = leadEligibilityOf(value);
+      setLeadEligibility(eligibility);
+      if (eligibility) {
+        setCapable(eligibility.availability.available);
+      } else {
+        setCapable(
+          !value || typeof value !== "object" || (value as { capable?: unknown }).capable !== false,
+        );
+      }
+    },
+    [selected, withdrawResumeDisplay],
+  );
 
   const confirmWorkspaceResume = desktopOperations?.confirmWorkspaceResume;
   const full = device?.accessMode === "full";
@@ -418,14 +465,20 @@ export function ProjectAgentPanel({
     selected,
     allowWorkerRecheck,
     device?.id,
+    device?.accessMode,
+    device?.send,
     device?.manage,
+    device?.advancedControl,
+    device?.approve,
     workerRecheckAccess?.bootId,
     workerRecheckAccess?.status,
+    !desktop ? workspaces?.map(({ id }) => id).sort() : undefined,
   ]);
   const recoveryScopeKey = JSON.stringify([
     recoveryAuthority,
     providerDisabled,
     workerRecheckAccess?.disabledSessionProviders,
+    hostSupportsResume,
   ]);
   const recoveryScope = useMemo(
     () => ({ key: recoveryScopeKey, authority: recoveryAuthority }),
@@ -443,6 +496,7 @@ export function ProjectAgentPanel({
       if (!selected) return;
       const requests = statusRequests.current;
       const revision = issue();
+      const resumeReadId = beginDelegationStatusRead();
       const deliver = () => {
         if (
           !isCurrent() ||
@@ -462,14 +516,16 @@ export function ProjectAgentPanel({
               ? { scope: recoveryScope, revision, agent: next }
               : undefined,
           );
-          applyStatus(value);
+          applyStatus(value, recoveryScope, resumeReadId);
         },
         () => {
-          if (deliver()) setRecoveryStatus(undefined);
+          if (!deliver()) return;
+          setRecoveryStatus(undefined);
+          withdrawResumeDisplay(recoveryScope);
         },
       );
     },
-    [selected, client, applyStatus, recoveryScope, issue],
+    [selected, client, applyStatus, recoveryScope, issue, withdrawResumeDisplay],
   );
 
   function enterRecoveryEditor() {
@@ -490,8 +546,8 @@ export function ProjectAgentPanel({
   }, [issue, refreshStatus]);
 
   /** Resolves to whether the host did it; a refusal stays on screen with its reason. */
-  async function run(params: Omit<ProjectAgentCommand, "sessionId">): Promise<boolean> {
-    if (!selected) return false;
+  async function run(params: Omit<ProjectAgentPanelCommand, "sessionId">): Promise<boolean> {
+    if (!selected || (params.operation === "resume" && !canResume)) return false;
     const revision = issue();
     setBusyOperation(params.operation);
     setFailure(null);
@@ -517,10 +573,33 @@ export function ProjectAgentPanel({
         requests.delivered = revision;
         setRecoveryStatus(undefined);
       }
-      if (!superseded) applyStatus(value);
+      if (!superseded) {
+        applyStatus(value, recoveryScope);
+        const next = projectAgentOf(value);
+        if (next?.paused) refreshStatus();
+      }
     };
     try {
-      if (
+      if (params.operation === "resume") {
+        const result = await delegationResume.resume();
+        if (result.outcome === "superseded") return false;
+        if (currentStatusScope.current !== recoveryScope) return false;
+        if (result.outcome === "changed") {
+          const returned = projectAgentOf(result.status);
+          if (returned === null || returned?.sessionId === selected)
+            acceptCommandStatus(result.status);
+          else refreshStatus();
+          setFailure({
+            code: "stale_state",
+            phrase: text.resumeStateChanged,
+            retry: "after-refresh",
+            recovery: "refresh",
+            outcomeUnknown: false,
+          });
+          return false;
+        }
+        refreshStatus();
+      } else if (
         params.operation === "designate" &&
         designateWithResume &&
         confirmWorkspaceResume &&
@@ -540,7 +619,11 @@ export function ProjectAgentPanel({
       return true;
     } catch (error) {
       const parsed = extractProjectAgentFailure(error, locale);
-      setFailure(parsed);
+      setFailure(
+        params.operation === "resume" && parsed.code === "stale_state"
+          ? { ...parsed, phrase: text.resumeStateChanged }
+          : parsed,
+      );
       if (
         removalTarget &&
         parsed.code === "worker-not-assigned" &&
@@ -548,7 +631,11 @@ export function ProjectAgentPanel({
       ) {
         withdraw(recoveryScope, removalTarget, false);
         refreshStatus();
-      } else if (parsed.outcomeUnknown) refreshStatus();
+      } else if (
+        parsed.outcomeUnknown ||
+        (params.operation === "resume" && parsed.code === "stale_state")
+      )
+        refreshStatus();
       return false;
     } finally {
       setBusyOperation(undefined);
@@ -574,8 +661,30 @@ export function ProjectAgentPanel({
   const mayApprove = desktop || !!device?.approve;
   // Changing settings or resuming delegation takes the same permissions as setting it up.
   const mayTakeOver = desktop || (mayLead && (!agent?.scope.approvals?.length || mayApprove));
-  const quotaResumeUnavailable =
-    agent?.sessionId === selected && quotaDelegationResumeUnavailable(agent, providerHandlesQuota);
+  const resumeEvidence = overview?.scope === recoveryScope ? overview.resumeEvidence : undefined;
+  const resumeDisplay = overview?.scope === recoveryScope ? overview.resumeDisplay : undefined;
+  const displayReady = completeDelegationDisplay(
+    resumeDisplay,
+    agent?.workers.map(({ sessionId }) => sessionId) ?? [],
+    !desktop && workspaces ? new Set(workspaces.map(({ id }) => id)) : undefined,
+  );
+  const delegationResume = useDelegationResume({
+    client,
+    sessionId: selected,
+    scope: recoveryScope,
+    evidence: resumeEvidence,
+    allowed:
+      agent?.sessionId === selected &&
+      !!resumeEvidence &&
+      mayTakeOver &&
+      !releaseOnly &&
+      !providerDisabled,
+    hostSupportsResume,
+    displayReady,
+  });
+  const canResume = delegationResume.canSubmit;
+  const resumeLabel =
+    delegationResume.intent === "reauthorize-if-paused" ? text.reauthorizeDelegation : text.resume;
   const supportsRoleEditing =
     !!agent &&
     (agent.roleChanges !== undefined || agent.workers.some((worker) => worker.role !== undefined));
@@ -592,12 +701,11 @@ export function ProjectAgentPanel({
       leaveRecoveryEditor();
   }, [form, editingRoleWorker, supportsRoleEditing, leaveRecoveryEditor]);
 
-  if (agent === undefined || !selected || (desktop && agent === null && !designateWithResume))
-    return null;
+  if (agent === undefined || !selected) return null;
   const renderFailure = (currentFailure: ProjectAgentFailure | null) => {
     if (!currentFailure) return null;
     const resumeHandler =
-      !releaseOnly && !quotaResumeUnavailable && agent?.paused && mayTakeOver
+      canResume && delegationResume.intent === "resume-if-paused"
         ? () => void run({ operation: "resume" })
         : undefined;
     return (
@@ -620,6 +728,9 @@ export function ProjectAgentPanel({
       </div>
     );
   };
+
+  if (desktop && agent === null && !designateWithResume)
+    return failure?.code === "stale_state" ? renderFailure(failure) : null;
 
   const formOf = (mode: "designate" | "update", scope?: ProjectAgent["scope"]) => ({
     mode,
@@ -845,8 +956,21 @@ export function ProjectAgentPanel({
   ];
   const recovering = agent.paused && agent.recovering === true;
   const mayToggle = agent.paused
-    ? mayTakeOver && !quotaResumeUnavailable
+    ? canResume || (resumeBusy && !!delegationResume.key)
     : desktop || (full && !!device?.send);
+  const catalogRole = sessions?.find(({ id }) => id === agent.sessionId)?.orchestration;
+  const pauseDetails = projectAgentPauseDetail(
+    text,
+    agent.reason,
+    catalogRole?.role === "lead" && catalogRole.paused && catalogRole.reason === agent.reason
+      ? catalogRole.requiresUser
+      : undefined,
+  );
+  const resumeNotice = delegationResume.requiresHostUpdate
+    ? text.resumeUpgradeHost
+    : delegationResume.outcomeUnknown && !failure
+      ? projectAgentReasonPhrase(locale, "control-outcome-unconfirmed")
+      : undefined;
   const mayStop = desktop || (full && !!device?.send);
   if (compactDrawerMode) {
     return (
@@ -855,6 +979,19 @@ export function ProjectAgentPanel({
         text={text}
         agent={agent}
         noticeClock={noticeClock}
+        pauseDetails={pauseDetails}
+        resumeNotice={resumeNotice}
+        resumeScope={
+          displayReady &&
+          resumeDisplay &&
+          resumeEvidence?.guard && (
+            <DelegationResumeScopeDetails
+              locale={locale}
+              display={resumeDisplay}
+              workspaces={workspaces}
+            />
+          )
+        }
         leadEligibility={leadEligibility}
         leadStatusBadges={
           <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
@@ -863,7 +1000,8 @@ export function ProjectAgentPanel({
         formatCatalogTime={formatCatalogTime}
         busy={busy}
         resumeBusy={resumeBusy}
-        quotaResumeUnavailable={quotaResumeUnavailable}
+        resumeLabel={resumeLabel}
+        resumeKey={delegationResume.key}
         showResumeSpinner={showResumeSpinner}
         providerDisabled={providerDisabled}
         mayToggle={mayToggle}
@@ -1003,19 +1141,29 @@ export function ProjectAgentPanel({
             }
           >
             <LeadStatusBadges locale={locale} copy={text} eligibility={leadEligibility} />
-            {agent.paused && (!recovering || quotaResumeUnavailable) ? (
-              <p className="text-amber-800 dark:text-amber-300">
-                {text.paused[agent.reason ?? "user-paused"] ?? text.paused["user-paused"]}
-              </p>
+            {agent.paused && (!recovering || agent.reason === "usage-limit") ? (
+              <p className="text-amber-800 dark:text-amber-300">{pauseDetails}</p>
             ) : summarySubtitleParts.length > 0 ? (
               <p className="truncate" title={summarySubtitleParts.join(" · ")}>
                 {summarySubtitleParts.join(" · ")}
               </p>
             ) : null}
-            {!agent.paused && !recovering && !agent.workers.length && <p>{text.none}</p>}
+            {resumeNotice && <p>{resumeNotice}</p>}
+            {displayReady && resumeDisplay && resumeEvidence?.guard && (
+              <DelegationResumeScopeDetails
+                locale={locale}
+                display={resumeDisplay}
+                workspaces={workspaces}
+                showMembers={false}
+              />
+            )}
+            {!agent.paused &&
+              (!recovering || agent.reason === "usage-limit") &&
+              !agent.workers.length && <p>{text.none}</p>}
           </OperationCopy>
           {mayToggle && (
             <Button
+              key={delegationResume.key}
               type="button"
               variant={agent.paused ? "default" : "outline"}
               size="sm"
@@ -1038,7 +1186,7 @@ export function ProjectAgentPanel({
                   ) : (
                     <Pause aria-hidden="true" className="size-3" />
                   )}
-                  <span>{agent.paused ? text.resume : text.pause}</span>
+                  <span>{agent.paused ? resumeLabel : text.pause}</span>
                 </span>
                 {showResumeSpinner && (
                   <span

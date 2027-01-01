@@ -1999,8 +1999,8 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     executionMode = "claude-managed",
     status = "idle",
     paused = true,
-    reason = "cancelled",
-    includeSchedule = false,
+    reason = "user-paused",
+    includeSchedule = true,
     continueAt = null,
     features = {},
     locale = "en-US",
@@ -2094,6 +2094,9 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
       capabilities: {
         sessionId: selected,
         status,
+        ...(!includeSchedule && {
+          schedule: { paused, reason: paused ? reason : null, revision: 4 },
+        }),
         features: {
           attachments: { available: true },
           context: { available: true },
@@ -2326,7 +2329,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
       includeSchedule: true,
     },
     {
-      label: "Codex without live.schedule",
+      label: "Codex with schedule from capabilities",
       agent: "codex" as const,
       executionMode: "codex-managed" as const,
       includeSchedule: false,
@@ -2384,12 +2387,15 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
             turnId: undefined,
             sendEnabled: true,
             ...(includeSchedule
-              ? { schedule: { paused: true, reason: "cancelled", revision: 5 } }
+              ? { schedule: { paused: true, reason: "user-paused", revision: 5 } }
               : {}),
           } as unknown as SessionController["live"],
           capabilities: {
             ...doubles.session.capabilities!,
             status: "idle",
+            ...(!includeSchedule && {
+              schedule: { paused: true, reason: "user-paused", revision: 5 },
+            }),
             features: {
               ...doubles.session.capabilities!.features,
               stop: { available: false },
@@ -2490,12 +2496,15 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
             revision: 6,
             turnId: undefined,
             ...(includeSchedule
-              ? { schedule: { paused: true, reason: "cancelled", revision: 6 } }
+              ? { schedule: { paused: true, reason: "user-paused", revision: 6 } }
               : {}),
           } as unknown as SessionController["live"],
           capabilities: {
             ...doubles.session.capabilities!,
             status: "idle",
+            ...(!includeSchedule && {
+              schedule: { paused: true, reason: "user-paused", revision: 6 },
+            }),
             features: {
               ...doubles.session.capabilities!.features,
               stop: { available: false },
@@ -2564,7 +2573,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     doubles.session.live = {
       ...doubles.session.live!,
       revision: 6,
-      schedule: { paused: true, reason: "cancelled", revision: 6 },
+      schedule: { paused: true, reason: "user-paused", revision: 6 },
     };
     rerender(<SessionComposer />);
     await act(async () => {
@@ -2715,7 +2724,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         live: {
           ...doubles.session.live!,
           revision: 6,
-          schedule: { paused: true, reason: "cancelled", revision: 6 },
+          schedule: { paused: true, reason: "user-paused", revision: 6 },
         } as unknown as SessionController["live"],
         capabilities: {
           ...doubles.session.capabilities!,
@@ -2751,7 +2760,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
       expect(claudeResume).toBeEnabled();
       expect(claudeResume).not.toHaveAttribute("data-guard");
 
-      // 2. Non-schedule hosts (DSH without automaticTurn, Codex managed): idle arrives with stale pre-stop snapshot, delayed re-read returns paused -> full 800ms from ▶ first appearing.
+      // 2. The pause arrives through capabilities while the post-stop queue read is pending.
       for (const [id, agent, executionMode] of [
         ["dsh-delayed", "deepseek-harness", "dsh-follower"],
         ["codex-delayed", "codex", "codex-managed"],
@@ -2810,6 +2819,12 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         });
         expect(screen.queryByRole("button", { name: "Resume queue" })).not.toBeInTheDocument();
 
+        doubles.session.capabilities = {
+          ...doubles.session.capabilities!,
+          schedule: { paused: true, reason: "user-paused", revision: 5 },
+        };
+        vi.mocked(doubles.session.client!.sessionQueue).mockReturnValue(delayedRead.promise);
+        rerender(<SessionComposer />);
         await act(async () => {
           delayedRead.resolve({
             sessionId: id,
@@ -2839,7 +2854,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     }
   });
 
-  it("clears an armed stop guard when a new turn starts before ▶ appears so a later system pause is immediately clickable", async () => {
+  it("clears an armed stop guard when a new turn starts before ▶ appears so a later explicit pause is immediately clickable", async () => {
     vi.useFakeTimers();
     try {
       const { resolveQueue } = setupManagedQueueSession({
@@ -2956,6 +2971,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         capabilities: {
           ...doubles.session.capabilities!,
           status: "idle",
+          schedule: { paused: true, reason: "user-paused", revision: 7 },
           features: {
             ...doubles.session.capabilities!.features,
             stop: { available: false },
@@ -3052,7 +3068,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
   it("keeps Slot B deduplicated steadily while typing and restores Slot B Resume only when the composer is replaced", async () => {
     const { resolveQueue } = setupManagedQueueSession({
       locale: "zh-CN",
-      reason: "cancelled",
+      reason: "user-paused",
       includeSchedule: true,
     });
     function Harness({ locked = false }: { locked?: boolean }) {
@@ -3122,7 +3138,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     } as unknown as SessionController["live"];
     rerender(<Harness locked={false} />);
     await authPaused.resolveQueue();
-    expect(screen.getByRole("button", { name: "恢复队列" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     expect(screen.getByText("未登录")).toBeVisible();
   });
@@ -3198,10 +3214,10 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
     }
   });
 
-  it("clears the stop-to-resume guard when ■ settles to idle without pausing (or stop returns false) so a later system auto-pause is 0ms", async () => {
+  it("clears the stop-to-resume guard when ■ settles to idle without pausing (or stop returns false) so a a later explicit pause opens Resume immediately", async () => {
     vi.useFakeTimers();
     try {
-      // 1. Running with empty queue -> click ■ -> settles idle unpaused -> 60s later system usage-limit pauses -> ▶ is 0ms clickable.
+      // 1. Running with empty queue -> click ■ -> settles idle unpaused -> 60s later a person pauses the queue -> ▶ is 0ms clickable.
       const { resolveQueue } = setupManagedQueueSession({
         selected: "empty-stop",
         status: "running",
@@ -3260,7 +3276,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         vi.advanceTimersByTime(60_000);
       });
 
-      // Another device enqueues 1 item and host auto-pauses on usage-limit (no continueAt).
+      // Another device enqueues one item and explicitly pauses the queue.
       const autoPauseRead = deferred<QueueFixture>();
       vi.mocked(doubles.session.client!.sessionQueue).mockReturnValueOnce(autoPauseRead.promise);
       doubles.session = {
@@ -3268,7 +3284,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
         live: {
           ...doubles.session.live!,
           revision: 6,
-          schedule: { paused: true, reason: "usage-limit", revision: 6 },
+          schedule: { paused: true, reason: "user-paused", revision: 6 },
         } as unknown as SessionController["live"],
         capabilities: {
           ...doubles.session.capabilities!,
@@ -3322,7 +3338,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
           revision: 7,
           turnId: undefined,
           sendEnabled: true,
-          schedule: { paused: true, reason: "usage-limit", revision: 7 },
+          schedule: { paused: true, reason: "user-paused", revision: 7 },
         } as unknown as SessionController["live"],
         capabilities: {
           ...doubles.session.capabilities!,
@@ -3384,7 +3400,7 @@ describe("P31 four-state composer primary action, stop-to-resume guard, and Slot
           revision: 5,
           turnId: undefined,
           sendEnabled: true,
-          schedule: { paused: true, reason: "cancelled", revision: 5 },
+          schedule: { paused: true, reason: "user-paused", revision: 5 },
         } as unknown as SessionController["live"],
         capabilities: {
           ...doubles.session.capabilities!,

@@ -56,6 +56,10 @@ class FollowerSocket extends EventEmitter {
     this.current = snapshot(1, turn);
   }
 
+  get writable(): boolean {
+    return !this.destroyed;
+  }
+
   write(bytes: Buffer, done: () => void) {
     const value = JSON.parse(bytes.subarray(4).toString("utf8")) as Frame;
     done();

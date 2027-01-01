@@ -45,6 +45,9 @@ export type ProjectAgentCopy = {
   detailRole: string;
   pause: string;
   resume: string;
+  resumeStateChanged: string;
+  resumeUpgradeHost: string;
+  reauthorizeDelegation: string;
   pausedBadge: string;
   reviewsTitle: string;
   reviewStatus: Record<"reviewing" | "fixing" | "waiting-limit", string>;
@@ -138,6 +141,9 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailRole: "职责说明",
     pause: "暂停委派",
     resume: "恢复委派",
+    resumeStateChanged: "委派状态已变化。请查看当前委派状态。",
+    resumeUpgradeHost: "请更新宿主的 AgentKib，再恢复委派。",
+    reauthorizeDelegation: "重新授权委派",
     pausedBadge: "已暂停",
     reviewsTitle: "审查闭环",
     reviewStatus: { reviewing: "审查中", fixing: "修改中", "waiting-limit": "等额度" },
@@ -193,12 +199,11 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     },
     paused: {
       "user-paused": "已暂停委派。",
-      "restart-confirmation-required":
-        "AgentKib 重启后暂停了委派。恢复委派，或在这个会话里发一条消息就会继续。",
-      "authorization-changed": "设定它的设备授权已变更，已暂停委派。",
+      "restart-confirmation-required": "AgentKib 重启后暂停了委派。请重新核对会话状态。",
+      "authorization-changed": "设定委派的设备授权已变更。请核对设备授权设置。",
       "auto-turn-limit": "达到连续自动轮次上限，已暂停委派。在这个会话里发一条消息就会继续。",
-      "usage-limit":
-        "项目 Agent 达到使用上限，汇报会在它重置后继续送达。在这个会话里发一条消息也会继续。",
+      "usage-limit": "项目 Agent 达到使用上限。请查看额度状态。",
+      "usage-limit-manual": "项目 Agent 达到使用上限，需要你处理。额度可用后，请在此会话发送消息。",
       "report-undelivered": "汇报没有送达，已暂停委派。",
     },
     errors: {
@@ -252,6 +257,9 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailRole: "職責說明",
     pause: "暫停委派",
     resume: "恢復委派",
+    resumeStateChanged: "委派狀態已變更。請查看目前的委派狀態。",
+    resumeUpgradeHost: "請更新主機上的 AgentKib，再恢復委派。",
+    reauthorizeDelegation: "重新授權委派",
     pausedBadge: "已暫停",
     reviewsTitle: "審查閉環",
     reviewStatus: { reviewing: "審查中", fixing: "修改中", "waiting-limit": "等額度" },
@@ -307,12 +315,11 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     },
     paused: {
       "user-paused": "已暫停委派。",
-      "restart-confirmation-required":
-        "AgentKib 重新啟動後暫停了委派。恢復委派，或在這個對話裡傳一則訊息就會繼續。",
-      "authorization-changed": "設定它的裝置授權已變更，已暫停委派。",
+      "restart-confirmation-required": "AgentKib 重新啟動後暫停了委派。請重新核對會話狀態。",
+      "authorization-changed": "設定委派的裝置授權已變更。請核對裝置授權設定。",
       "auto-turn-limit": "達到連續自動輪次上限，已暫停委派。在這個對話裡傳一則訊息就會繼續。",
-      "usage-limit":
-        "專案 Agent 達到使用上限，回報會在重置後繼續送達。在這個對話裡傳一則訊息也會繼續。",
+      "usage-limit": "專案 Agent 達到使用上限。請查看額度狀態。",
+      "usage-limit-manual": "專案 Agent 達到使用上限，需要你處理。額度可用後，請在此對話傳送訊息。",
       "report-undelivered": "回報沒有送達，已暫停委派。",
     },
     errors: {
@@ -368,6 +375,9 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailRole: "役割の説明",
     pause: "委任を一時停止",
     resume: "委任を再開",
+    resumeStateChanged: "委任の状態が変わりました。確認してから操作してください。",
+    resumeUpgradeHost: "委任を再開するには、ホストの AgentKib を更新してください。",
+    reauthorizeDelegation: "委任を再承認",
     pausedBadge: "一時停止中",
     reviewsTitle: "レビューループ",
     reviewStatus: { reviewing: "レビュー中", fixing: "修正中", "waiting-limit": "上限待ち" },
@@ -422,12 +432,14 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     paused: {
       "user-paused": "委任を一時停止しています。",
       "restart-confirmation-required":
-        "AgentKib の再起動後、委任を一時停止しました。委任を再開するか、この会話にメッセージを送ると再開します。",
-      "authorization-changed": "設定したデバイスの権限が変わったため、委任を一時停止しました。",
+        "AgentKib の再起動後、委任を一時停止しました。会話の状態を再確認してください。",
+      "authorization-changed":
+        "委任を設定したデバイスの権限が変わりました。デバイスのアクセス設定を確認してください。",
       "auto-turn-limit":
         "連続する自動ターンの上限に達したため、委任を一時停止しました。この会話にメッセージを送ると再開します。",
-      "usage-limit":
-        "プロジェクト Agent が利用制限に達しました。報告はリセット後に届けられます。この会話でメッセージを送っても続行します。",
+      "usage-limit": "プロジェクト Agent が利用制限に達しました。利用枠の状態を確認してください。",
+      "usage-limit-manual":
+        "プロジェクト Agent が利用制限に達しました。利用枠を確認してから、この会話でメッセージを送ってください。",
       "report-undelivered": "報告を届けられなかったため、委任を一時停止しました。",
     },
     errors: {
@@ -486,6 +498,9 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     detailRole: "Role",
     pause: "Pause delegation",
     resume: "Resume delegation",
+    resumeStateChanged: "Delegation state changed. Check it before trying again.",
+    resumeUpgradeHost: "Update AgentKib on the host to resume delegation here.",
+    reauthorizeDelegation: "Reauthorize delegation",
     pausedBadge: "Paused",
     reviewsTitle: "Review loops",
     reviewStatus: { reviewing: "Reviewing", fixing: "Fixing", "waiting-limit": "Waiting on limit" },
@@ -540,12 +555,14 @@ const copy: Record<"zh-CN" | "zh-Hant" | "ja-JP" | "en-US", ProjectAgentCopy> = 
     paused: {
       "user-paused": "Delegation is paused.",
       "restart-confirmation-required":
-        "Delegation paused when AgentKib restarted. Resume it, or send this session a message, to go on.",
-      "authorization-changed": "Delegation paused: the device that set it up has changed access.",
+        "Delegation paused when AgentKib restarted. Check the session state again.",
+      "authorization-changed":
+        "Delegation paused: the device’s access changed. Check the device access settings.",
       "auto-turn-limit":
         "Delegation paused at the limit of automatic turns. Send this session a message to go on.",
-      "usage-limit":
-        "The Project Agent hit its usage limit. Reports go on once it resets, or when you send a message in this session.",
+      "usage-limit": "The Project Agent hit its usage limit. Check the usage status.",
+      "usage-limit-manual":
+        "The Project Agent hit its usage limit and needs your action. Check available usage before sending a message in this session.",
       "report-undelivered": "Delegation paused: a report could not be delivered.",
     },
     errors: {
@@ -607,4 +624,18 @@ export function workerModelSummary(locale: string, settings: WorkerModelSettings
     else speedLabel = speed.label || id;
   }
   return [model?.label || model?.id, effort, speedLabel].filter(Boolean).join(" · ");
+}
+
+export function projectAgentPauseDetail(
+  copy: ProjectAgentCopy,
+  reason?: string | null,
+  requiresUser?: boolean,
+) {
+  const key =
+    reason === "auto-turn-runaway"
+      ? "auto-turn-limit"
+      : reason === "usage-limit" && requiresUser
+        ? "usage-limit-manual"
+        : reason;
+  return (key && copy.paused[key]) || copy.paused["user-paused"];
 }

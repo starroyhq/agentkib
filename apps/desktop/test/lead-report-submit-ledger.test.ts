@@ -130,6 +130,84 @@ it("preserves pause generations and rejects late confirmation after resume, re-p
   expect(f.ledger.confirmPause(second)).toBe("superseded");
 });
 
+it("advances a paused report gate after a committed resume policy change", () => {
+  const f = fixture();
+  f.audit();
+  const previous = f.pause();
+  const granted = f.offer({ independent: true, nativeSessionId: "granted-native" })!;
+  const offered = f.offer({ independent: true })!;
+  expect(f.ledger.grant(granted, "boot-a", () => true)).toBe(true);
+  expect(f.ledger.attempt(offered.attemptId)?.phase).toBe("offered");
+
+  f.registry.update("lead", (lead) => {
+    lead.resumeOnMessage = true;
+  });
+
+  const current = f.gate();
+  expect(current).toMatchObject({
+    registrationId: previous.registrationId,
+    generation: previous.generation + 1,
+  });
+  expect(current.pauseId).not.toBe(previous.pauseId);
+  expect(f.registry.get("lead")).toMatchObject({ paused: true, reason: "user-paused" });
+  expect(f.ledger.confirmPause(previous)).toBe("superseded");
+  expect(f.ledger.attempt(offered.attemptId)?.phase).toBe("abandoned");
+  expect(f.ledger.attempt(granted.attemptId)?.phase).toBe("granted");
+  expect(f.ledger.grant(offered, "boot-a", () => true)).toBe(false);
+  const next = f.offer({ independent: true, reportId: offered.reportId });
+  expect(next).toMatchObject({ generation: current.generation });
+  expect(next?.attemptId).not.toBe(offered.attemptId);
+  expect(f.ledger.settle(granted, { kind: "started", nativeMessageId: "heard" })).toBe(true);
+});
+
+it("rolls back the lead and original report offers if resume policy gate storage fails", () => {
+  const f = fixture();
+  f.audit();
+  const previous = f.pause();
+  const before = f.registry.get("lead");
+  const granted = f.offer({ independent: true, nativeSessionId: "granted-native" })!;
+  const offered = f.offer({ independent: true })!;
+  expect(f.ledger.grant(granted, "boot-a", () => true)).toBe(true);
+  const db = openManagedLedger(f.dir)!;
+  onTestFinished(() => db.close());
+  db.exec(`CREATE TRIGGER reject_resume_policy BEFORE UPDATE ON lead_report_submit_gates
+    WHEN NEW.generation<>OLD.generation
+    BEGIN SELECT RAISE(ABORT, 'fixture policy write failed'); END`);
+
+  expect(() =>
+    f.registry.update("lead", (lead) => {
+      lead.resumeOnMessage = true;
+    }),
+  ).toThrow("fixture policy write failed");
+
+  expect(f.registry.get("lead")).toEqual(before);
+  expect(f.gate()).toMatchObject(previous);
+  expect(f.ledger.attempt(granted.attemptId)?.phase).toBe("granted");
+  expect(f.ledger.attempt(offered.attemptId)?.phase).toBe("offered");
+  expect(f.ledger.grant(offered, "boot-a", () => true)).toBe(true);
+});
+
+it("removes only the released lead gate and seals only its ungranted reports", () => {
+  const f = fixture();
+  f.audit();
+  const granted = f.offer({ nativeSessionId: "granted-native" })!;
+  const offered = f.offer()!;
+  expect(f.ledger.grant(granted, "boot-a", () => true)).toBe(true);
+  f.registry.create({ ...f.lead, sessionId: "another-lead" });
+  const other = f.ledger.state("another-lead");
+
+  expect(f.registry.remove("lead")).toBeTruthy();
+
+  const db = openManagedLedger(f.dir)!;
+  onTestFinished(() => db.close());
+  expect(
+    db.prepare("SELECT session_id FROM lead_report_submit_gates ORDER BY session_id").all(),
+  ).toEqual([{ session_id: "another-lead" }]);
+  expect(f.ledger.state("another-lead")).toMatchObject(other!);
+  expect(f.ledger.attempt(granted.attemptId)?.phase).toBe("granted");
+  expect(f.ledger.attempt(offered.attemptId)?.phase).toBe("abandoned");
+});
+
 it("holds confirmation without evidence about the prior outbox and grant is denied", () => {
   const f = fixture();
   expect(f.offer()).toBeNull();

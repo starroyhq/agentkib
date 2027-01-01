@@ -267,6 +267,7 @@ function createHost({
       if (body.operation === "queue-resume") {
         state.queue.paused = false;
         state.queue.requiresResume = false;
+        state.live.schedule = { paused: false, reason: null, revision: 2 };
       }
       if (body.operation === "goal-resume") state.goal.goal.status = "active";
       if (body.operation === "queue-update") {
@@ -1764,6 +1765,7 @@ describe("Claude Remote parity", () => {
     const host = createHost();
     const envelope = "Project Agent notice:\nRelease note\n\nTask from your Project Agent:\n";
     host.state.queue.data[0]!.text = envelope + "Queued follow-up";
+    host.state.live.schedule = { paused: true, reason: "user-paused", revision: 1 };
     await openSession();
     fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
     const actions = within(await screen.findByRole("dialog", { name: "会话操作" }));

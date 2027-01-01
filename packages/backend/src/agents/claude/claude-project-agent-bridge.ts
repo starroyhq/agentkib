@@ -53,16 +53,16 @@ export function claudeProjectAgentBridge(
         );
       return orchestration.call(sessionId, name, input, { hostResources, callerWait });
     },
-    userSpoke: (sessionId) => {
+    userSpoke: (sessionId, assertSource) => {
       const orchestration = current();
-      if (orchestration?.status(sessionId)) orchestration.userSpoke(sessionId);
+      if (orchestration?.status(sessionId)) orchestration.userSpoke(sessionId, assertSource);
     },
     // Its own turns count toward the limit and can stop as the device that set the lead up.
-    selfTurn: (sessionId) => {
+    selfTurn: (sessionId, assertSource) => {
       const orchestration = current();
       const lead = orchestration?.status(sessionId);
       if (!orchestration || !lead) return null;
-      return orchestration.leadSelfTurn(sessionId) ? null : { stopAs: lead.deviceId };
+      return orchestration.leadSelfTurn(sessionId, assertSource) ? null : { stopAs: lead.deviceId };
     },
     paused: (sessionId) => current()?.leadPauseReason(sessionId) ?? null,
     ownedReportIds: (sessionId) => claudeOwner.ownedTerminalReportIds(sessionId),
@@ -91,12 +91,6 @@ export function claudeProjectAgentBridge(
             addLeadRecord(current, "report-delivery", null, id, outcome);
       });
     },
-    reportPauseChanged: (sessionId, paused) => {
-      const orchestration = current();
-      const lead = orchestration?.status(sessionId);
-      if (!orchestration || !lead) return;
-      if (paused && !lead.paused) orchestration.pause(sessionId, "usage-limit");
-      else if (!paused && lead.reason === "usage-limit") return orchestration.limitEnded(sessionId);
-    },
+    reportUsageObserved: (sessionId, source) => current()?.terminalUsageObserved(sessionId, source),
   };
 }

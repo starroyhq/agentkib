@@ -64,6 +64,7 @@ export async function checkBridgeCallerWait(
         throw new Error("lead-call returned before entering the controlled write gate");
       }),
     ]);
+    expect(wait).toBeDefined();
     if (interruption === "disconnect") {
       caller.abort();
       await expect(response).rejects.toThrow();
@@ -85,8 +86,9 @@ export async function checkBridgeCallerWait(
     }
     // Drain the async handler's finally after the fake provider has returned.
     await setImmediate();
-    expect(wait?.abandoned()).toBe(false);
-    expect(() => wait?.assertWaiting()).not.toThrow();
+    expect(wait?.abandoned()).toBe(true);
+    expect(() => wait?.assertWaiting()).toThrow("lead-unavailable");
+    expect(nativeWrite).not.toHaveBeenCalled();
   } finally {
     caller.abort();
     beforeDispatch.resolve();

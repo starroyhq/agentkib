@@ -35,7 +35,53 @@
         }
       },
       "retirement": "Remove only after every supported managed dispatch route consumes the same transition permit and the old route has a real zero-write mutation witness.",
-      "classification": "permit"
+      "classification": "permit",
+      "members": [
+        {
+          "file": "sessions/queue-evidence-commit.ts",
+          "owner": "dispatchManagedCommandInTransaction",
+          "expression": "UPDATE managed_commands SET phase = 'dispatched' , ledger_row_state = 'dispatched' WHERE request_id = ? AND phase = 'prepared'",
+          "operation": "UPDATE",
+          "table": "managed_commands",
+          "guards": [
+            {
+              "file": "sessions/queue-evidence-commit.ts",
+              "owner": "dispatchManagedCommandInTransaction",
+              "expression": "assertPersistedScheduledControlOwnership( database, prepared as Parameters<typeof assertPersistedScheduledControlOwnership>[1], )"
+            },
+            {
+              "file": "sessions/queue-evidence-commit.ts",
+              "owner": "dispatchManagedCommandInTransaction",
+              "expression": "authorizeQueueEvidenceWrite(\"dispatch\", requestId, String(prepared.request_id), [prepared])"
+            },
+            {
+              "file": "sessions/queue-evidence-commit.ts",
+              "owner": "dispatchManagedCommandInTransaction",
+              "expression": "if (source) stageEffectPermission(database, source);"
+            },
+            {
+              "file": "sessions/queue-evidence-commit.ts",
+              "owner": "dispatchManagedCommandInTransaction",
+              "expression": "mark.run(requestId)"
+            }
+          ],
+          "call": "mark.run(requestId)"
+        },
+        {
+          "file": "managed-ledger.ts",
+          "owner": "dispatchManagedCommand",
+          "expression": "dispatchManagedCommandInTransaction(database, requestId, source)",
+          "kind": "delegate",
+          "exclusive": true,
+          "guards": [
+            {
+              "file": "managed-ledger.ts",
+              "owner": "dispatchManagedCommand",
+              "expression": "verifyAuthority?.(database)"
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "managed-command-settlement",
@@ -322,7 +368,37 @@
         }
       },
       "retirement": "Retire native frame compatibility only after the real ACP write path records the same request, attempt and frame witness.",
-      "classification": "permit"
+      "classification": "permit",
+      "handoff": "antigravity-acp-frame",
+      "physicalWrite": {
+        "file": "packages/backend/src/agents/acp/frame-write.ts",
+        "symbol": "createAcpFrameWriter"
+      },
+      "physicalWitness": {
+        "file": "apps/desktop/test/antigravity-acp-shared.test.ts",
+        "anchor": "writes exactly one authorized ordinary and restart frame at the ACP handoff",
+        "entry": "f.client.prompt",
+        "operation": "createAcpFrameWriter",
+        "assertion": "acp-physical-frame-cardinality",
+        "callPoint": {
+          "file": "packages/backend/src/agents/acp/frame-write.ts",
+          "symbol": "createAcpFrameWriter"
+        }
+      },
+      "members": [
+        {
+          "file": "agents/antigravity/antigravity-acp.ts",
+          "owner": "write",
+          "expression": "this.#writeFrame( frame, remaining, () => { const error = timeoutError(); onTimeout?.(); this.#poison(error); return error; }, () => onWrite?.(this.#input.position), () => observeD4Write(this.options.observeD4Write, \"native-frame\", value), authorize, trace, authority, entered, )",
+          "kind": "delegate"
+        },
+        {
+          "file": "agents/acp/frame-write.ts",
+          "owner": "createAcpFrameWriter",
+          "expression": "writer.write(input.bytes, input.acknowledge)",
+          "kind": "native"
+        }
+      ]
     },
     {
       "id": "antigravity-prompt-terminal",
@@ -424,7 +500,1295 @@
         }
       },
       "retirement": "Retire owner-wait compatibility only after boot, device and lease changes cannot deliver a stale owner wait.",
-      "classification": "permit"
+      "classification": "permit",
+      "members": [
+        {
+          "file": "agents/codex/owner-wait.ts",
+          "owner": "accept",
+          "expression": "INSERT OR IGNORE INTO codex_owner_wait ( session_id , request_id , device_id , boot_id , entry ) SELECT ? , ? , ? , ? , ? WHERE ( SELECT count ( * ) FROM codex_owner_wait ) < ?",
+          "operation": "INSERT OR IGNORE INTO",
+          "table": "codex_owner_wait",
+          "guards": [
+            {
+              "file": "agents/codex/owner-wait.ts",
+              "owner": "writeAdmission",
+              "expression": "applyManagedEffect(db, assertCaller, write)"
+            },
+            {
+              "file": "agents/codex/owner-wait.ts",
+              "owner": "accept",
+              "expression": "insert.run( request.sessionId, request.requestId, deviceId, bootId, record, MAX_SESSIONS, )"
+            }
+          ],
+          "call": "insert.run(\n            request.sessionId,\n            request.requestId,\n            deviceId,\n            bootId,\n            record,\n            MAX_SESSIONS,\n          )"
+        },
+        {
+          "file": "agents/codex/owner-wait.ts",
+          "owner": "accept",
+          "expression": "finishControlReceiptInTransaction(db, { requestId: request.requestId, sessionId: request.sessionId, fingerprint, deviceId, evidence, result, })",
+          "kind": "delegate",
+          "guards": [
+            {
+              "file": "agents/codex/owner-wait.ts",
+              "owner": "writeAdmission",
+              "expression": "applyManagedEffect(db, assertCaller, write)"
+            },
+            {
+              "file": "sessions/control-receipts.ts",
+              "owner": "writeControlReceipt",
+              "expression": "consumeTransitionPermit(decision.permit, \"settle\", subject, [\"command:receipt\"])"
+            },
+            {
+              "file": "agents/codex/owner-wait.ts",
+              "owner": "accept",
+              "expression": "request.deviceId ?? \"\""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "codex-owner-wait-unwritten",
+      "classification": "permit",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/agents/codex/owner-wait.ts",
+        "symbol": "#settle"
+      },
+      "members": [
+        {
+          "file": "agents/codex/owner-wait.ts",
+          "owner": "settle",
+          "expression": "DELETE FROM codex_owner_wait WHERE session_id = ? AND request_id = ? AND boot_id = ? | DELETE FROM codex_owner_wait WHERE session_id = ? AND request_id = ? AND boot_id = ? AND delivering = 0 | DELETE FROM codex_owner_wait WHERE session_id = ? AND request_id = ? AND delivering = 0 | DELETE FROM codex_owner_wait WHERE session_id = ? AND request_id = ? AND delivering = 1 AND boot_id <> ?",
+          "operation": "DELETE FROM",
+          "table": "codex_owner_wait",
+          "guards": [
+            {
+              "file": "agents/codex/owner-wait.ts",
+              "owner": "settle",
+              "expression": "mode === \"unwritten\""
+            },
+            {
+              "file": "agents/codex/owner-wait.ts",
+              "owner": "settle",
+              "expression": "applyManagedEffect(db, source, () => remove.run(...key).changes === 1)"
+            }
+          ],
+          "call": "remove.run(...key)"
+        }
+      ],
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/codex-owner-wait.test.ts",
+          "anchor": "settles a Worker owner wait with lost affiliation only while unwritten (%s)",
+          "entry": "f.accept",
+          "caseName": "settles a Worker owner wait with lost affiliation only while unwritten (same pending attempt)",
+          "callPoint": {
+            "file": "packages/backend/src/agents/codex/owner-wait.ts",
+            "symbol": "#settle"
+          },
+          "operation": "#settle"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/codex-owner-wait.test.ts",
+          "anchor": "settles a Worker owner wait with lost affiliation only while unwritten (%s)",
+          "entry": "f.accept",
+          "caseName": "settles a Worker owner wait with lost affiliation only while unwritten (already delivering)",
+          "callPoint": {
+            "file": "packages/backend/src/agents/codex/owner-wait.ts",
+            "symbol": "#settle"
+          },
+          "operation": "#settle"
+        }
+      },
+      "retirement": "Retire the unwritten owner-wait settlement only after the successor preserves the original boot, attempt and definite no-write evidence."
+    },
+    {
+      "id": "codex-owner-wait-delivering",
+      "classification": "permit",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/agents/codex/owner-wait.ts",
+        "symbol": "#setDelivering"
+      },
+      "members": [
+        {
+          "file": "agents/codex/owner-wait.ts",
+          "owner": "setDelivering",
+          "expression": "UPDATE codex_owner_wait SET delivering = ? WHERE session_id = ? AND request_id = ? AND boot_id = ? AND delivering = ?",
+          "operation": "UPDATE",
+          "table": "codex_owner_wait",
+          "guards": [
+            {
+              "file": "agents/codex/owner-wait.ts",
+              "owner": "writeAdmission",
+              "expression": "applyManagedEffect(db, assertCaller, write)"
+            },
+            {
+              "file": "agents/codex/owner-wait.ts",
+              "owner": "tick",
+              "expression": "this.#setDelivering(entry, true, targetSource ?? source)"
+            },
+            {
+              "file": "agents/codex/owner-wait.ts",
+              "owner": "tick",
+              "expression": "latest.delivering && !this.#setDelivering(entry, false)"
+            }
+          ],
+          "call": "update.run(\n              Number(delivering),\n              sessionId,\n              requestId,\n              this.deps.bootId,\n              Number(!delivering),\n            )"
+        }
+      ],
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/codex-owner-wait.test.ts",
+          "anchor": "applies the business mark and rearms only the same unwritten owner wait (%s)",
+          "entry": "dispatch.markBusinessDispatch",
+          "caseName": "applies the business mark and rearms only the same unwritten owner wait (proved unwritten)",
+          "callPoint": {
+            "file": "packages/backend/src/agents/codex/owner-wait.ts",
+            "symbol": "#setDelivering"
+          },
+          "operation": "#setDelivering"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/codex-owner-wait.test.ts",
+          "anchor": "applies the business mark and rearms only the same unwritten owner wait (%s)",
+          "entry": "dispatch.markBusinessDispatch",
+          "caseName": "applies the business mark and rearms only the same unwritten owner wait (lost source)",
+          "callPoint": {
+            "file": "packages/backend/src/agents/codex/owner-wait.ts",
+            "symbol": "#setDelivering"
+          },
+          "operation": "#setDelivering"
+        }
+      },
+      "retirement": "Retire this mark only after the replacement keeps the original attempt and refuses retry after an uncertain handoff."
+    },
+    {
+      "id": "claude-worker-queue-append",
+      "classification": "permit",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/agents/claude/claude-host-control-input.ts",
+        "symbol": "appendClaudeQueuedInput"
+      },
+      "members": [
+        {
+          "file": "agents/claude/claude-host-control-input.ts",
+          "owner": "appendClaudeQueuedInput",
+          "expression": "appendSessionQueueInput( host, database, { sessionId, runtimeBootId: String(value.runtimeBootId), currentRuntimeBootId: host.bootId, expectedRevision: Number(value.expectedRevision), }, { id: randomUUID(), originRequestId, ...(workerReview && { workerReview }), deviceId, input, requiresAttachments: Array.isArray(value.input), }, { storageLimitReason: \"queue-storage-limit\", source: claudeWorkerDispatchCheck(value) }, )",
+          "kind": "delegate",
+          "guards": [
+            {
+              "file": "sessions/queue-personal-send.ts",
+              "owner": "authorizeQueueInsertion",
+              "expression": "consumeTransitionPermit(decision.permit, \"admit\", subject, [\"queue:item:insert\"])"
+            },
+            {
+              "file": "sessions/queue-personal-send.ts",
+              "owner": "authorizeQueueInsertion",
+              "expression": "stageEffectPermission(database, source)"
+            }
+          ]
+        }
+      ],
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/claude-host-state.test.ts",
+          "anchor": "retains the delegated Claude queue append source until the host commit (current %s)",
+          "entry": "store.command",
+          "caseName": "retains the delegated Claude queue append source until the host commit (current true)",
+          "callPoint": {
+            "file": "packages/backend/src/agents/claude/claude-host-control-input.ts",
+            "symbol": "appendClaudeQueuedInput"
+          },
+          "operation": "appendClaudeQueuedInput"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/claude-host-state.test.ts",
+          "anchor": "retains the delegated Claude queue append source until the host commit (current %s)",
+          "entry": "store.command",
+          "caseName": "retains the delegated Claude queue append source until the host commit (current false)",
+          "callPoint": {
+            "file": "packages/backend/src/agents/claude/claude-host-control-input.ts",
+            "symbol": "appendClaudeQueuedInput"
+          },
+          "operation": "appendClaudeQueuedInput"
+        }
+      },
+      "retirement": "Retire this queue append when its replacement verifies the same dispatch, origin, queue item and final commit source."
+    },
+    {
+      "id": "claude-host-report-queue",
+      "classification": "permit",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/agents/claude/claude-host-state.ts",
+        "symbol": "addReport"
+      },
+      "members": [
+        {
+          "file": "agents/claude/claude-host-state.ts",
+          "owner": "addReport",
+          "expression": "enqueueLeadReport( state, database, sessionId, deviceId, text, options?.reportIds ?? (reportId ? [reportId] : []), undefined, options?.independent, options?.standalone, source, )",
+          "kind": "delegate",
+          "guards": [
+            {
+              "file": "sessions/queue-personal-send.ts",
+              "owner": "enqueueLeadReport",
+              "expression": "if (source) stageEffectPermission(database, source);"
+            },
+            {
+              "file": "sessions/control-receipts.ts",
+              "owner": "writeControlReceipt",
+              "expression": "consumeTransitionPermit(decision.permit, \"settle\", subject, [\"command:receipt\"])"
+            }
+          ]
+        }
+      ],
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/claude-host-state.test.ts",
+          "anchor": "keeps a standalone Claude report separate and verifies its source at commit (current %s)",
+          "entry": "store.addReport",
+          "caseName": "keeps a standalone Claude report separate and verifies its source at commit (current true)",
+          "callPoint": {
+            "file": "packages/backend/src/agents/claude/claude-host-state.ts",
+            "symbol": "addReport"
+          },
+          "operation": "addReport"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/claude-host-state.test.ts",
+          "anchor": "keeps a standalone Claude report separate and verifies its source at commit (current %s)",
+          "entry": "store.addReport",
+          "caseName": "keeps a standalone Claude report separate and verifies its source at commit (current false)",
+          "callPoint": {
+            "file": "packages/backend/src/agents/claude/claude-host-state.ts",
+            "symbol": "addReport"
+          },
+          "operation": "addReport"
+        }
+      },
+      "retirement": "Retire the host report enqueue only when the successor preserves independent reports, standalone order, and the exact worker report receipts."
+    },
+    {
+      "id": "personal-send-queue-append",
+      "classification": "permit",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/sessions/queue-personal-send.ts",
+        "symbol": "enqueuePersonalSend"
+      },
+      "members": [
+        {
+          "file": "sessions/queue-personal-send.ts",
+          "owner": "enqueuePersonalSend",
+          "expression": "appendSessionQueueInput( state, database, { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision }, // Keep the admitted input independent of the mutable queue draft. { ...item, input: structuredClone(item.input) }, { storageLimitReason: policy.storageLimitReason, attemptId }, )",
+          "kind": "delegate",
+          "guards": [
+            {
+              "file": "sessions/queue-personal-send.ts",
+              "owner": "authorizeQueueInsertion",
+              "expression": "consumeTransitionPermit(decision.permit, \"admit\", subject, [\"queue:item:insert\"])"
+            },
+            {
+              "file": "sessions/control-receipts.ts",
+              "owner": "writeControlReceipt",
+              "expression": "consumeTransitionPermit(decision.permit, \"settle\", subject, [\"command:receipt\"])"
+            }
+          ]
+        }
+      ],
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/claude-host-state.test.ts",
+          "anchor": "binds a personal queue append to the current host boot (current %s)",
+          "entry": "store.tryQueuePersonalSend",
+          "caseName": "binds a personal queue append to the current host boot (current true)",
+          "callPoint": {
+            "file": "packages/backend/src/sessions/queue-personal-send.ts",
+            "symbol": "enqueuePersonalSend"
+          },
+          "operation": "enqueuePersonalSend"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/claude-host-state.test.ts",
+          "anchor": "binds a personal queue append to the current host boot (current %s)",
+          "entry": "store.tryQueuePersonalSend",
+          "caseName": "binds a personal queue append to the current host boot (current false)",
+          "callPoint": {
+            "file": "packages/backend/src/sessions/queue-personal-send.ts",
+            "symbol": "enqueuePersonalSend"
+          },
+          "operation": "enqueuePersonalSend"
+        }
+      },
+      "retirement": "Retire the personal append when a single successor owns the original request, the ordered queue item and the distinct attempt receipt."
+    },
+    {
+      "id": "codex-attachment-evidence",
+      "classification": "permit",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/agents/codex/codex-native-attachment.ts",
+        "symbol": "dispatched"
+      },
+      "members": [
+        {
+          "file": "agents/codex/codex-native-attachment.ts",
+          "owner": "dispatched",
+          "expression": "updateCommandEvidencePreservingQueue( database, this.requestId, { ...evidence, attachmentOnly: true }, \"prepared\", )",
+          "kind": "delegate",
+          "guards": [
+            {
+              "file": "agents/codex/codex-native-attachment.ts",
+              "owner": "dispatched",
+              "expression": "if (source) stageEffectPermission(database, source);"
+            }
+          ]
+        }
+      ],
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/codex-auto-continue.test.ts",
+          "anchor": "applies the original Worker permission at cold Codex attachment (%s)",
+          "entry": "post",
+          "caseName": "applies the original Worker permission at cold Codex attachment (valid)",
+          "callPoint": {
+            "file": "packages/backend/src/agents/codex/codex-native-attachment.ts",
+            "symbol": "dispatched"
+          },
+          "operation": "dispatched"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/codex-auto-continue.test.ts",
+          "anchor": "applies the original Worker permission at cold Codex attachment (%s)",
+          "entry": "post",
+          "caseName": "applies the original Worker permission at cold Codex attachment (before attachment evidence)",
+          "callPoint": {
+            "file": "packages/backend/src/agents/codex/codex-native-attachment.ts",
+            "symbol": "dispatched"
+          },
+          "operation": "dispatched"
+        }
+      },
+      "retirement": "Retire attachment evidence only when the replacement retains the same prepared claim through commit and distinguishes an entered native attach from business input."
+    },
+    {
+      "id": "codex-worker-entry-refusal",
+      "classification": "permit",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/orchestration/codex-worker-entry-refusal.ts",
+        "symbol": "recordCodexWorkerEntryRefusal"
+      },
+      "members": [
+        {
+          "file": "orchestration/codex-worker-entry-refusal.ts",
+          "owner": "recordCodexWorkerEntryRefusal",
+          "expression": "finishControlReceiptInTransaction(database, { requestId, sessionId, deviceId, fingerprint, evidence: { executionMode: \"codex-managed\", operation: request.operation, turnId: request.turnId ?? null, nativeRequestId: null, expectedRevision: request.expectedRevision, runtimeBootId, workspaceId, }, result, })",
+          "kind": "delegate",
+          "guards": [
+            {
+              "file": "sessions/control-receipts.ts",
+              "owner": "writeControlReceipt",
+              "expression": "consumeTransitionPermit(decision.permit, \"settle\", subject, [\"command:receipt\"])"
+            },
+            {
+              "file": "orchestration/codex-worker-entry-refusal.ts",
+              "owner": "recordCodexWorkerEntryRefusal",
+              "expression": "replayControlReceiptInTransaction(database, requestId, fingerprint, false)"
+            }
+          ]
+        }
+      ],
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/codex-auto-continue.test.ts",
+          "anchor": "keeps a cancelled Worker send bound to its original receipt at the %s",
+          "entry": "service.call",
+          "caseName": "keeps a cancelled Worker send bound to its original receipt at the root commit",
+          "callPoint": {
+            "file": "packages/backend/src/orchestration/codex-worker-entry-refusal.ts",
+            "symbol": "recordCodexWorkerEntryRefusal"
+          },
+          "operation": "recordCodexWorkerEntryRefusal"
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/codex-auto-continue.test.ts",
+          "anchor": "does not accept an owner wait after the MCP caller abandons the task",
+          "entry": "codexEntryRefusal.recordCodexWorkerEntryRefusal",
+          "callPoint": {
+            "file": "packages/backend/src/orchestration/codex-worker-entry-refusal.ts",
+            "symbol": "recordCodexWorkerEntryRefusal"
+          },
+          "operation": "recordCodexWorkerEntryRefusal"
+        }
+      },
+      "retirement": "Retire the entry refusal when the successor records an idempotent original refusal without reopening provider entry."
+    },
+    {
+      "id": "catalog-session-replace",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/session-store.ts",
+        "symbol": "#replaceRows"
+      },
+      "classification": "permit",
+      "retirement": "Retire after catalog replacement and both affiliation trigger domains use the successor transaction owner.",
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/scope-session-attribution.test.ts",
+          "anchor": "keeps the prepared rows and exact %s scope during a %s catalog replacement",
+          "entry": "sessions.sync",
+          "operation": "#replaceRows",
+          "callPoint": {
+            "file": "packages/backend/src/session-store.ts",
+            "symbol": "#replaceRows"
+          }
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/scope-session-attribution.test.ts",
+          "anchor": "rolls back a catalog replacement and its tombstones when the collection UPSERT fails",
+          "entry": "sessions.sync",
+          "operation": "#replaceRows",
+          "callPoint": {
+            "file": "packages/backend/src/session-store.ts",
+            "symbol": "#replaceRows"
+          }
+        }
+      },
+      "members": [
+        {
+          "file": "session-store.ts",
+          "owner": "replaceRows",
+          "expression": "DELETE FROM conversation_collection_sessions WHERE workspace_id = ? AND agent = ? AND id IN ( SELECT value FROM json_each ( ? ) ) AND id NOT IN ( SELECT value FROM json_each ( ? ) ) | DELETE FROM conversation_collection_sessions WHERE workspace_id = ? AND agent = ? AND id NOT IN ( SELECT value FROM json_each ( ? ) ) | DELETE FROM conversation_collection_sessions WHERE workspace_id = ? AND agent = ? AND id NOT IN ( SELECT value FROM json_each ( ? ) ) AND id NOT IN ( SELECT value FROM json_each ( ? ) )",
+          "operation": "DELETE FROM",
+          "table": "conversation_collection_sessions",
+          "guards": [
+            {
+              "file": "session-store.ts",
+              "owner": "sync",
+              "expression": "complete && owner.id === workspace"
+            },
+            {
+              "file": "session-store.ts",
+              "owner": "sync",
+              "expression": "this.#replaceRows(Boolean(collection), workspace, agent, preparedIds, selection)"
+            },
+            {
+              "file": "session-store.ts",
+              "owner": "writeAttribution",
+              "expression": "beginDeleteProtectionIndexWrite(this, this.dataDir, touched)"
+            }
+          ],
+          "call": "this.sql.run(\n        `DELETE FROM ${table} WHERE workspace_id=? AND agent=?${scope} AND id NOT IN (SELECT value FROM json_each(?))`,\n        workspace,\n        agent,\n        ...(selection ? [JSON.stringify(selection.ids)] : []),\n        preparedIds,\n      )"
+        },
+        {
+          "file": "session-store.ts",
+          "owner": "replaceRows",
+          "expression": "DELETE FROM conversation_sessions WHERE workspace_id = ? AND agent = ? AND id IN ( SELECT value FROM json_each ( ? ) ) AND id NOT IN ( SELECT value FROM json_each ( ? ) ) | DELETE FROM conversation_sessions WHERE workspace_id = ? AND agent = ? AND id NOT IN ( SELECT value FROM json_each ( ? ) ) | DELETE FROM conversation_sessions WHERE workspace_id = ? AND agent = ? AND id NOT IN ( SELECT value FROM json_each ( ? ) ) AND id NOT IN ( SELECT value FROM json_each ( ? ) )",
+          "operation": "DELETE FROM",
+          "table": "conversation_sessions",
+          "guards": [
+            {
+              "file": "session-store.ts",
+              "owner": "sync",
+              "expression": "complete && owner.id === workspace"
+            },
+            {
+              "file": "session-store.ts",
+              "owner": "sync",
+              "expression": "this.#replaceRows(Boolean(collection), workspace, agent, preparedIds, selection)"
+            },
+            {
+              "file": "session-store.ts",
+              "owner": "writeAttribution",
+              "expression": "beginDeleteProtectionIndexWrite(this, this.dataDir, touched)"
+            }
+          ],
+          "call": "this.sql.run(\n        `DELETE FROM ${table} WHERE workspace_id=? AND agent=?${scope} AND id NOT IN (SELECT value FROM json_each(?))`,\n        workspace,\n        agent,\n        ...(selection ? [JSON.stringify(selection.ids)] : []),\n        preparedIds,\n      )"
+        }
+      ]
+    },
+    {
+      "id": "managed-affiliation-install",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/sessions/managed-affiliation-epoch.ts",
+        "symbol": "installManagedAffiliationEpochs"
+      },
+      "classification": "permit",
+      "retirement": "Retire after the managed ledger uses a later verified installation, including its rollback and partial-schema behavior.",
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/managed-affiliation-epoch.test.ts",
+          "anchor": "backfills an old ledger at trusted startup and never during proof reads",
+          "entry": "initializeManagedAffiliationEpochs",
+          "operation": "installManagedAffiliationEpochs",
+          "callPoint": {
+            "file": "packages/backend/src/sessions/managed-affiliation-epoch.ts",
+            "symbol": "installManagedAffiliationEpochs"
+          }
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/managed-affiliation-epoch.test.ts",
+          "anchor": "rolls back all managed affiliation objects and rows when startup cannot finish installation",
+          "entry": "initializeManagedAffiliationEpochs",
+          "operation": "installManagedAffiliationEpochs",
+          "callPoint": {
+            "file": "packages/backend/src/sessions/managed-affiliation-epoch.ts",
+            "symbol": "installManagedAffiliationEpochs"
+          }
+        }
+      },
+      "members": [
+        {
+          "file": "sessions/managed-affiliation-epoch.ts",
+          "owner": "installManagedAffiliationEpochs",
+          "expression": "CREATE TABLE managed_affiliation_epoch_v1 ( kind TEXT NOT NULL CHECK ( kind IN ( 'ledger' , 'session' ) ) , subject_id TEXT NOT NULL , epoch TEXT NOT NULL CHECK ( length ( epoch ) = 32 ) , PRIMARY KEY ( kind , subject_id ) ) STRICT",
+          "operation": "CREATE TABLE",
+          "table": "managed_affiliation_epoch_v1",
+          "guards": [
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "installed.length === 0"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "beginManagedLedgerWrite(database)"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "installManagedAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/managed-affiliation-epoch.ts",
+          "owner": "installManagedAffiliationEpochs",
+          "expression": "CREATE TRIGGER managed_affiliation_epoch_v1_insert AFTER INSERT ON managed_sessions BEGIN INSERT INTO managed_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'session' , id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT NEW . id AS id UNION SELECT peer . id FROM managed_sessions AS peer WHERE CASE WHEN CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.native_id' ) END ) END = CASE WHEN CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.native_id' ) END ) END ) WHERE id IS NOT NULL ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "managed_affiliation_epoch_v1_insert",
+          "guards": [
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "installed.length === 0"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "beginManagedLedgerWrite(database)"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "installManagedAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/managed-affiliation-epoch.ts",
+          "owner": "installManagedAffiliationEpochs",
+          "expression": "CREATE TRIGGER managed_affiliation_epoch_v1_delete AFTER DELETE ON managed_sessions BEGIN INSERT INTO managed_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'session' , id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT OLD . id AS id UNION SELECT peer . id FROM managed_sessions AS peer WHERE CASE WHEN CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.native_id' ) END ) END = CASE WHEN CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.native_id' ) END ) END ) WHERE id IS NOT NULL ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "managed_affiliation_epoch_v1_delete",
+          "guards": [
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "installed.length === 0"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "beginManagedLedgerWrite(database)"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "installManagedAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/managed-affiliation-epoch.ts",
+          "owner": "installManagedAffiliationEpochs",
+          "expression": "CREATE TRIGGER managed_affiliation_epoch_v1_update AFTER UPDATE ON managed_sessions WHEN OLD . id IS NOT NEW . id OR CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.id' ) END IS NOT CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.id' ) END OR CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.workspace_id' ) END IS NOT CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.workspace_id' ) END OR CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.workspace' ) END IS NOT CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.workspace' ) END OR CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.home' ) END IS NOT CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.home' ) END OR CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.created_at' ) END IS NOT CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.created_at' ) END OR CASE WHEN json_valid ( OLD . record ) THEN json_type ( OLD . record , '$.released' ) END IS NOT CASE WHEN json_valid ( NEW . record ) THEN json_type ( NEW . record , '$.released' ) END OR CASE WHEN json_valid ( OLD . record ) THEN json_type ( OLD . record , '$.adopted' ) END IS NOT CASE WHEN json_valid ( NEW . record ) THEN json_type ( NEW . record , '$.adopted' ) END OR lower ( CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.native_id' ) END ) IS NOT lower ( CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.native_id' ) END ) OR coalesce ( CASE WHEN json_valid ( OLD . record ) THEN json_type ( OLD . record , '$.archived' ) END , 'false' ) IS NOT coalesce ( CASE WHEN json_valid ( NEW . record ) THEN json_type ( NEW . record , '$.archived' ) END , 'false' ) BEGIN INSERT INTO managed_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'session' , id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT OLD . id AS id UNION SELECT NEW . id UNION SELECT peer . id FROM managed_sessions AS peer WHERE CASE WHEN CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.native_id' ) END ) END = CASE WHEN CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.native_id' ) END ) END AND ( OLD . id IS NOT NEW . id OR CASE WHEN CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.native_id' ) END ) END IS NOT CASE WHEN CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.native_id' ) END ) END ) UNION SELECT peer . id FROM managed_sessions AS peer WHERE CASE WHEN CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( peer . record ) THEN json_extract ( peer . record , '$.native_id' ) END ) END = CASE WHEN CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.native_id' ) END ) END AND ( OLD . id IS NOT NEW . id OR CASE WHEN CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( OLD . record ) THEN json_extract ( OLD . record , '$.native_id' ) END ) END IS NOT CASE WHEN CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.released' ) END IS NOT 1 OR CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.adopted' ) END IS NOT 1 THEN lower ( CASE WHEN json_valid ( NEW . record ) THEN json_extract ( NEW . record , '$.native_id' ) END ) END ) ) WHERE id IS NOT NULL ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "managed_affiliation_epoch_v1_update",
+          "guards": [
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "installed.length === 0"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "beginManagedLedgerWrite(database)"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "installManagedAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/managed-affiliation-epoch.ts",
+          "owner": "installManagedAffiliationEpochs",
+          "expression": "INSERT INTO managed_affiliation_epoch_v1 VALUES ( 'ledger' , '' , lower ( hex ( randomblob ( 16 ) ) ) )",
+          "operation": "INSERT INTO",
+          "table": "managed_affiliation_epoch_v1",
+          "guards": [
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "installed.length === 0"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "beginManagedLedgerWrite(database)"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "installManagedAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(`INSERT INTO ${table} VALUES ('ledger', '', ${randomEpoch});\n      INSERT INTO ${table} SELECT 'session', id, ${randomEpoch} FROM managed_sessions;`)"
+        },
+        {
+          "file": "sessions/managed-affiliation-epoch.ts",
+          "owner": "installManagedAffiliationEpochs",
+          "expression": "INSERT INTO managed_affiliation_epoch_v1 SELECT 'session' , id , lower ( hex ( randomblob ( 16 ) ) ) FROM managed_sessions",
+          "operation": "INSERT INTO",
+          "table": "managed_affiliation_epoch_v1",
+          "guards": [
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/managed-affiliation-epoch.ts",
+              "owner": "installManagedAffiliationEpochs",
+              "expression": "installed.length === 0"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "beginManagedLedgerWrite(database)"
+            },
+            {
+              "file": "managed-ledger.ts",
+              "owner": "initializeManagedAffiliationEpochs",
+              "expression": "installManagedAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(`INSERT INTO ${table} VALUES ('ledger', '', ${randomEpoch});\n      INSERT INTO ${table} SELECT 'session', id, ${randomEpoch} FROM managed_sessions;`)"
+        }
+      ]
+    },
+    {
+      "id": "catalog-affiliation-install",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/sessions/session-affiliation-epoch.ts",
+        "symbol": "installSessionAffiliationEpochs"
+      },
+      "classification": "permit",
+      "retirement": "Retire after all supported catalogs have a verified successor installation and damaged schemas remain unreadable.",
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/scope-session-attribution.test.ts",
+          "anchor": "installs the catalog affiliation baseline through the shared schema writer",
+          "entry": "migrateSharedSchema",
+          "operation": "installSessionAffiliationEpochs",
+          "callPoint": {
+            "file": "packages/backend/src/sessions/session-affiliation-epoch.ts",
+            "symbol": "installSessionAffiliationEpochs"
+          }
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/scope-session-attribution.test.ts",
+          "anchor": "rolls back all catalog affiliation objects and rows when startup cannot finish installation",
+          "entry": "migrateSharedSchema",
+          "operation": "installSessionAffiliationEpochs",
+          "callPoint": {
+            "file": "packages/backend/src/sessions/session-affiliation-epoch.ts",
+            "symbol": "installSessionAffiliationEpochs"
+          }
+        }
+      },
+      "members": [
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TABLE session_affiliation_epoch_v1 ( kind TEXT NOT NULL CHECK ( kind IN ( 'library' , 'session' , 'workspace' ) ) , subject_id TEXT NOT NULL CHECK ( length ( subject_id ) > 0 ) , epoch TEXT NOT NULL CHECK ( length ( epoch ) = 32 ) , PRIMARY KEY ( kind , subject_id ) ) STRICT",
+          "operation": "CREATE TABLE",
+          "table": "session_affiliation_epoch_v1",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_conversation_sessions_insert AFTER INSERT ON conversation_sessions BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'session' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT NEW . id AS subject_id ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_conversation_sessions_insert",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_conversation_sessions_delete AFTER DELETE ON conversation_sessions BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'session' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT OLD . id AS subject_id ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_conversation_sessions_delete",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_conversation_sessions_update AFTER UPDATE ON conversation_sessions WHEN OLD . id IS NOT NEW . id OR OLD . workspace_id IS NOT NEW . workspace_id OR OLD . agent IS NOT NEW . agent BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'session' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT OLD . id AS subject_id UNION SELECT NEW . id ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_conversation_sessions_update",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_conversation_collection_sessions_insert AFTER INSERT ON conversation_collection_sessions BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'session' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT NEW . id AS subject_id ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_conversation_collection_sessions_insert",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_conversation_collection_sessions_delete AFTER DELETE ON conversation_collection_sessions BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'session' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT OLD . id AS subject_id ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_conversation_collection_sessions_delete",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_conversation_collection_sessions_update AFTER UPDATE ON conversation_collection_sessions WHEN OLD . id IS NOT NEW . id OR OLD . workspace_id IS NOT NEW . workspace_id OR OLD . agent IS NOT NEW . agent BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'session' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT OLD . id AS subject_id UNION SELECT NEW . id ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_conversation_collection_sessions_update",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_workspaces_insert AFTER INSERT ON workspaces BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'workspace' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT NEW . id AS subject_id WHERE 1 UNION SELECT id FROM workspaces WHERE id IN ( NULLIF ( NULLIF ( NEW . manifest_workspace_id , '' ) , NEW . id ) ) ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_workspaces_insert",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_workspaces_delete AFTER DELETE ON workspaces BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'workspace' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT OLD . id AS subject_id WHERE 1 UNION SELECT id FROM workspaces WHERE id IN ( NULLIF ( NULLIF ( OLD . manifest_workspace_id , '' ) , OLD . id ) ) ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_workspaces_delete",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_workspaces_update AFTER UPDATE ON workspaces WHEN OLD . id IS NOT NEW . id OR OLD . canonical_path IS NOT NEW . canonical_path OR NULLIF ( NULLIF ( OLD . manifest_workspace_id , '' ) , OLD . id ) IS NOT NULLIF ( NULLIF ( NEW . manifest_workspace_id , '' ) , NEW . id ) BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'workspace' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT OLD . id AS subject_id WHERE OLD . id IS NOT NEW . id OR OLD . canonical_path IS NOT NEW . canonical_path UNION SELECT NEW . id AS subject_id WHERE OLD . id IS NOT NEW . id OR OLD . canonical_path IS NOT NEW . canonical_path UNION SELECT id FROM workspaces WHERE id IN ( NULLIF ( NULLIF ( OLD . manifest_workspace_id , '' ) , OLD . id ) , NULLIF ( NULLIF ( NEW . manifest_workspace_id , '' ) , NEW . id ) ) ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_workspaces_update",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_excluded_workspaces_insert AFTER INSERT ON excluded_workspaces BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'workspace' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT id AS subject_id FROM workspaces WHERE canonical_path IN ( NEW . canonical_path ) ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_excluded_workspaces_insert",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_excluded_workspaces_delete AFTER DELETE ON excluded_workspaces BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'workspace' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT id AS subject_id FROM workspaces WHERE canonical_path IN ( OLD . canonical_path ) ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_excluded_workspaces_delete",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "CREATE TRIGGER session_affiliation_epoch_v1_excluded_workspaces_update AFTER UPDATE ON excluded_workspaces WHEN OLD . canonical_path IS NOT NEW . canonical_path BEGIN INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'workspace' , subject_id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT id AS subject_id FROM workspaces WHERE canonical_path IN ( OLD . canonical_path , NEW . canonical_path ) ) WHERE subject_id IS NOT NULL AND subject_id <> '' ON CONFLICT ( kind , subject_id ) DO UPDATE SET epoch = excluded . epoch ; END",
+          "operation": "CREATE TRIGGER",
+          "table": "session_affiliation_epoch_v1_excluded_workspaces_update",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(statement.sql)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) VALUES ( 'library' , 'instance' , lower ( hex ( randomblob ( 16 ) ) ) )",
+          "operation": "INSERT INTO",
+          "table": "session_affiliation_epoch_v1",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(`INSERT INTO ${table}(kind, subject_id, epoch)\n    VALUES ('library', '${instance}', ${randomEpoch});\n    INSERT INTO ${table}(kind, subject_id, epoch)\n    SELECT 'session', id, ${randomEpoch} FROM (\n      SELECT id FROM conversation_sessions UNION SELECT id FROM conversation_collection_sessions\n    ) WHERE id <> '';\n    INSERT INTO ${table}(kind, subject_id, epoch)\n    SELECT 'workspace', id, ${randomEpoch} FROM workspaces WHERE id <> '';`)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'session' , id , lower ( hex ( randomblob ( 16 ) ) ) FROM ( SELECT id FROM conversation_sessions UNION SELECT id FROM conversation_collection_sessions ) WHERE id <> ''",
+          "operation": "INSERT INTO",
+          "table": "session_affiliation_epoch_v1",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(`INSERT INTO ${table}(kind, subject_id, epoch)\n    VALUES ('library', '${instance}', ${randomEpoch});\n    INSERT INTO ${table}(kind, subject_id, epoch)\n    SELECT 'session', id, ${randomEpoch} FROM (\n      SELECT id FROM conversation_sessions UNION SELECT id FROM conversation_collection_sessions\n    ) WHERE id <> '';\n    INSERT INTO ${table}(kind, subject_id, epoch)\n    SELECT 'workspace', id, ${randomEpoch} FROM workspaces WHERE id <> '';`)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "INSERT INTO session_affiliation_epoch_v1 ( kind , subject_id , epoch ) SELECT 'workspace' , id , lower ( hex ( randomblob ( 16 ) ) ) FROM workspaces WHERE id <> ''",
+          "operation": "INSERT INTO",
+          "table": "session_affiliation_epoch_v1",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database.exec(`INSERT INTO ${table}(kind, subject_id, epoch)\n    VALUES ('library', '${instance}', ${randomEpoch});\n    INSERT INTO ${table}(kind, subject_id, epoch)\n    SELECT 'session', id, ${randomEpoch} FROM (\n      SELECT id FROM conversation_sessions UNION SELECT id FROM conversation_collection_sessions\n    ) WHERE id <> '';\n    INSERT INTO ${table}(kind, subject_id, epoch)\n    SELECT 'workspace', id, ${randomEpoch} FROM workspaces WHERE id <> '';`)"
+        },
+        {
+          "file": "sessions/session-affiliation-epoch.ts",
+          "owner": "installSessionAffiliationEpochs",
+          "expression": "INSERT INTO schema_meta ( key , value ) SELECT ? , epoch FROM session_affiliation_epoch_v1 WHERE kind = 'library' AND subject_id = ?",
+          "operation": "INSERT INTO",
+          "table": "schema_meta",
+          "guards": [
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "!database.isTransaction"
+            },
+            {
+              "file": "sessions/session-affiliation-epoch.ts",
+              "owner": "installSessionAffiliationEpochs",
+              "expression": "installationEpoch(database) !== undefined || readSchema(database).length"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "beginSqliteWrite(database, \"shared-store\")"
+            },
+            {
+              "file": "store-migrations.ts",
+              "owner": "migrateSharedSchema",
+              "expression": "installSessionAffiliationEpochs(database)"
+            }
+          ],
+          "call": "database\n    .prepare(`INSERT INTO schema_meta(key, value)\n      SELECT ?, epoch FROM ${table} WHERE kind='library' AND subject_id=?`)\n    .run(table, instance)"
+        }
+      ]
     }
   ]
 }

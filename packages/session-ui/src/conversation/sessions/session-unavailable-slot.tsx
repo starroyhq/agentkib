@@ -19,19 +19,47 @@ import {
 import type { WriterLockDraft } from "../../agents/claude-code/writer-lock-draft";
 import { isCodexFollowerUnavailable } from "../../agents/session-turn-controls";
 import { SessionStatusSlot, type SessionStatusSlotAction } from "../../session-status-slot";
-import { composerTerm } from "./composer-layout-copy";
 import {
   isQueueResumable,
   latestSessionSchedule,
+  personStoppedQueue,
   queueResumeWriteBlocked,
   type InlineQueueSnapshot,
 } from "./inline-queue-state";
+import { usageLimitContinueAt, usageLimitTime } from "../../usage-limit-copy";
 import { bindQueueAction, type queueWriteGrant } from "./queue-write-grant";
+import { queuePauseReason, type QueueRecoveryReason } from "./queue-pause-recovery";
 import { useQueuePauseGeneration, useQueueResumeGrant } from "./queue-pause-generation";
+
+type SlotCopy = {
+  queuePaused: string;
+  resume: string;
+  resuming: string;
+  resumeFailed: string;
+  retry: string;
+  followUnavailable: string;
+  refresh: string;
+  notSent: string;
+  notRun: string;
+  quotaWaiting: string;
+  quotaWaitingUntil: (time: string) => string;
+  authorizationRequired: string;
+  checkUnconfirmed: string;
+  turnBlocked: string;
+  authorizationHint: string;
+  checkAuthorization: string;
+  check: string;
+  pauseUnverified: string;
+  stateChanged: string;
+  resumedDuringTurn: string;
+  restartQueueLabel: string;
+  restartQueueHint: string;
+  confirmQueueAfterRestart: string;
+};
 
 const slotCopy = {
   "zh-CN": {
-    queuePaused: "排队已暂停",
+    queuePaused: "会话队列已暂停",
     resume: "恢复",
     resuming: "恢复中",
     resumeFailed: "恢复失败",
@@ -40,9 +68,23 @@ const slotCopy = {
     refresh: "刷新",
     notSent: "未发送",
     notRun: "未执行",
+    quotaWaiting: "等待额度恢复",
+    quotaWaitingUntil: (time: string) => `等待额度恢复 · ${time}`,
+    authorizationRequired: "需要重新授权",
+    checkUnconfirmed: "需要核对未确认操作",
+    turnBlocked: "当前轮次结束前无法恢复",
+    authorizationHint: "请在设备授权设置中确认权限。",
+    checkAuthorization: "重新核验授权",
+    pauseUnverified: "原因待核",
+    stateChanged: "会话状态已变化，请重新读取",
+    resumedDuringTurn: "队列已恢复，等待当前轮结束",
+    restartQueueLabel: "重启后需确认待发队列",
+    restartQueueHint: "确认后，待发消息可以继续发送。",
+    confirmQueueAfterRestart: "确认并恢复队列",
+    check: "核对",
   },
   "zh-Hant": {
-    queuePaused: "佇列已暫停",
+    queuePaused: "會話佇列已暫停",
     resume: "恢復",
     resuming: "恢復中",
     resumeFailed: "恢復失敗",
@@ -51,9 +93,23 @@ const slotCopy = {
     refresh: "重新整理",
     notSent: "未傳送",
     notRun: "未執行",
+    quotaWaiting: "等待額度恢復",
+    quotaWaitingUntil: (time: string) => `等待額度恢復 · ${time}`,
+    authorizationRequired: "需要重新授權",
+    checkUnconfirmed: "需要核對未確認操作",
+    turnBlocked: "目前回合結束前無法恢復",
+    authorizationHint: "請在裝置授權設定中確認權限。",
+    checkAuthorization: "重新核驗授權",
+    pauseUnverified: "原因待核",
+    stateChanged: "會話狀態已變更，請重新讀取",
+    resumedDuringTurn: "佇列已恢復，等待目前回合結束",
+    restartQueueLabel: "重新啟動後需確認待傳佇列",
+    restartQueueHint: "確認後，待傳訊息可以繼續傳送。",
+    confirmQueueAfterRestart: "確認並恢復佇列",
+    check: "核對",
   },
   "en-US": {
-    queuePaused: "Queue paused",
+    queuePaused: "Session queue paused",
     resume: "Resume",
     resuming: "Resuming",
     resumeFailed: "Resume failed",
@@ -62,9 +118,23 @@ const slotCopy = {
     refresh: "Refresh",
     notSent: "Not sent",
     notRun: "Not run",
+    quotaWaiting: "Waiting for quota",
+    quotaWaitingUntil: (time: string) => `Waiting for quota · ${time}`,
+    authorizationRequired: "Authorization required",
+    checkUnconfirmed: "Check the unconfirmed operation",
+    turnBlocked: "Resume is blocked by the current turn",
+    authorizationHint: "Check the permissions in device access settings.",
+    checkAuthorization: "Recheck authorization",
+    pauseUnverified: "Reason unverified",
+    stateChanged: "Session state changed. Read it again.",
+    resumedDuringTurn: "Queue resumed · Waiting for the current turn",
+    restartQueueLabel: "Confirm the queue after restart",
+    restartQueueHint: "Confirm to let pending messages continue sending.",
+    confirmQueueAfterRestart: "Confirm and resume queue",
+    check: "Check",
   },
   "ja-JP": {
-    queuePaused: "キュー一時停止",
+    queuePaused: "セッションキュー一時停止",
     resume: "再開",
     resuming: "再開中",
     resumeFailed: "再開失敗",
@@ -73,8 +143,59 @@ const slotCopy = {
     refresh: "更新",
     notSent: "未送信",
     notRun: "未実行",
+    quotaWaiting: "利用枠の回復待ち",
+    quotaWaitingUntil: (time: string) => `利用枠の回復待ち · ${time}`,
+    authorizationRequired: "再認証が必要です",
+    checkUnconfirmed: "未確認の操作を確認してください",
+    turnBlocked: "現在のターンが終了するまで再開できません",
+    authorizationHint: "デバイスのアクセス設定で権限を確認してください。",
+    checkAuthorization: "認証状態を再確認",
+    pauseUnverified: "理由未確認",
+    stateChanged: "セッションの状態が変わりました。再読み込みしてください。",
+    resumedDuringTurn: "キューを再開しました · 現在のターンの終了待ち",
+    restartQueueLabel: "再起動後のキューを確認してください",
+    restartQueueHint: "確認すると、送信待ちのメッセージを送信できるようになります。",
+    confirmQueueAfterRestart: "確認してキューを再開",
+    check: "確認",
   },
-} satisfies Record<InteractionLocale, Record<string, string>>;
+} satisfies Record<InteractionLocale, SlotCopy>;
+
+export function sessionQueueRecoveryCopy(
+  locale: InteractionLocale,
+  reason: QueueRecoveryReason,
+  live?: Live,
+) {
+  const copy = slotCopy[locale];
+  const continueAt = usageLimitContinueAt(live?.usageLimit);
+  const labels = {
+    quota:
+      continueAt === null
+        ? copy.quotaWaiting
+        : copy.quotaWaitingUntil(usageLimitTime(locale, continueAt)),
+    authorization: copy.authorizationRequired,
+    unconfirmed: copy.checkUnconfirmed,
+    unverified: copy.pauseUnverified,
+    turn: copy.turnBlocked,
+    stale: copy.stateChanged,
+    restart: copy.restartQueueLabel,
+  };
+  return {
+    label: labels[reason],
+    hint:
+      reason === "authorization"
+        ? copy.authorizationHint
+        : reason === "restart"
+          ? copy.restartQueueHint
+          : undefined,
+    confirm: reason === "restart" ? copy.confirmQueueAfterRestart : undefined,
+    check:
+      reason === "authorization"
+        ? copy.checkAuthorization
+        : reason !== "quota" && reason !== "turn"
+          ? copy.check
+          : undefined,
+  };
+}
 
 export { latestSessionSchedule };
 
@@ -137,6 +258,8 @@ export function SessionUnavailableSlot({
   notice,
   noticeReason,
   actionUnavailableReason,
+  queueResumeRefusal: refusal,
+  queueResumedDuringTurn,
   notDispatchedText,
   notDispatchedActionKind = "send",
   showNotDispatched = false,
@@ -145,6 +268,7 @@ export function SessionUnavailableSlot({
   revision,
   fork,
   refresh,
+  recheckQueue = refresh,
   runSessionAction,
 }: {
   draft?: WriterLockDraft;
@@ -168,6 +292,8 @@ export function SessionUnavailableSlot({
   notice?: string;
   noticeReason?: string;
   actionUnavailableReason?: string | null;
+  queueResumeRefusal?: QueueRecoveryReason;
+  queueResumedDuringTurn?: boolean;
   notDispatchedText?: string;
   notDispatchedActionKind?: "send" | "control" | "queue-resume";
   showNotDispatched?: boolean;
@@ -176,6 +302,7 @@ export function SessionUnavailableSlot({
   revision?: number;
   fork?: () => Promise<unknown>;
   refresh: () => Promise<void>;
+  recheckQueue?: () => Promise<void>;
   runSessionAction?: (
     action: SessionAction,
     fields?: ReturnType<typeof bindQueueAction>,
@@ -238,9 +365,17 @@ export function SessionUnavailableSlot({
     live,
     schedule,
     queue: slotQueue,
+    personStopPausesQueue: personStoppedQueue(sessionId, selectedLive, capabilities),
   });
   const scheduleScope = String(pauseGeneration);
   const resuming = resumingScope === scheduleScope;
+  const pause = queuePauseReason(
+    sessionId,
+    schedule,
+    slotQueue,
+    personStoppedQueue(sessionId, selectedLive, capabilities),
+  );
+  const intent = pause === "restart" ? "restart" : "manual";
   const queueResumable = isQueueResumable({
     sessionId,
     access,
@@ -248,14 +383,27 @@ export function SessionUnavailableSlot({
     capabilities,
     hasPendingQueue: slotHasPendingQueue,
     queue: slotQueue,
+    intent,
     queueActionAllowed:
       queueWriteAllowed && !queueResumeWriteBlocked(noticeReason, actionUnavailableReason),
     readError: slotQueueReadError,
   });
   const queuePaused = !inlineQueueRecovery && queueResumable;
+  const verifyRecovery = async () => {
+    if (pendingRefresh.current) return;
+    pendingRefresh.current = true;
+    setRefreshing(true);
+    try {
+      await recheckQueue();
+    } finally {
+      pendingRefresh.current = false;
+      if (mounted.current) setRefreshing(false);
+    }
+  };
   const canResume = !!(
     queuePaused &&
     !waitingForQueue &&
+    (intent !== "restart" || writeGrant?.isCurrent() === true) &&
     runSessionAction &&
     online &&
     controlReady &&
@@ -266,6 +414,8 @@ export function SessionUnavailableSlot({
   );
 
   const resumeGrant = useQueueResumeGrant(pauseGeneration, canResume);
+  const restartConfirming = intent === "restart" && queuePaused && (canResume || resuming);
+  const recovery = refusal ?? (pause === "manual" || restartConfirming ? undefined : pause);
 
   useEffect(() => {
     mounted.current = true;
@@ -321,8 +471,45 @@ export function SessionUnavailableSlot({
     />
   );
 
-  if (writerCleanupRestartRequired(sessionId, access, selectedLive, capabilities))
+  if (
+    writerCleanupRestartRequired(sessionId, access, selectedLive, capabilities) ||
+    writerRecoverable
+  )
     return writerRecovery();
+
+  if (
+    recovery &&
+    (!showNotDispatched || notDispatchedActionKind === "queue-resume") &&
+    !(selectedLive?.status === "outcome-unknown" && pause === "unconfirmed" && !refusal)
+  ) {
+    const isAuthorization = recovery === "authorization";
+    const { label, hint, check } = sessionQueueRecoveryCopy(locale, recovery, selectedLive);
+    return (
+      <SessionStatusSlot
+        slot="B"
+        tone={isAuthorization ? "red" : "amber"}
+        label={recovery === "unverified" ? `${copy.queuePaused} · ${label}` : label}
+        scope={hint}
+        actions={
+          check
+            ? [
+                {
+                  id: isAuthorization ? "check-authorization" : "check",
+                  label: check,
+                  variant: "outline",
+                  disabled: busy || refreshing || !online || access.status !== "approved",
+                  busy: refreshing,
+                  onClick: () => void verifyRecovery().catch(() => undefined),
+                },
+              ]
+            : []
+        }
+      />
+    );
+  }
+
+  if (queueResumedDuringTurn)
+    return <SessionStatusSlot slot="B" tone="muted" label={copy.resumedDuringTurn} />;
 
   if (canResume || (queuePaused && (resuming || waitingForQueue))) {
     const resumeFailed = canResume && resumeFailedRevision === scheduleScope;
@@ -340,7 +527,7 @@ export function SessionUnavailableSlot({
       setResumeFailedRevision(undefined);
       let ok = false;
       try {
-        const fields = bindQueueAction("queue-resume", writeGrant);
+        const fields = bindQueueAction("queue-resume", writeGrant, undefined, intent);
         ok = Boolean(
           await (fields
             ? runSessionAction("queue-resume", fields)
@@ -357,9 +544,15 @@ export function SessionUnavailableSlot({
       }
     };
     const resume: SessionStatusSlotAction = {
-      id: "queue-resume",
+      id: intent === "restart" ? "confirm-queue-restart" : "queue-resume",
       generation: pauseGeneration,
-      label: resuming ? copy.resuming : resumeFailed ? copy.retry : copy.resume,
+      label: resuming
+        ? copy.resuming
+        : intent === "restart"
+          ? copy.confirmQueueAfterRestart
+          : resumeFailed
+            ? copy.retry
+            : copy.resume,
       variant: "outline",
       disabled: !canResume,
       busy: resuming,
@@ -369,14 +562,19 @@ export function SessionUnavailableSlot({
       <SessionStatusSlot
         slot="B"
         tone={resuming ? "blue" : resumeFailed ? "red" : "amber"}
-        label={resumeFailed ? copy.resumeFailed : copy.queuePaused}
+        label={
+          resumeFailed
+            ? copy.resumeFailed
+            : intent === "restart"
+              ? copy.restartQueueLabel
+              : copy.queuePaused
+        }
+        scope={intent === "restart" ? copy.restartQueueHint : undefined}
         busy={resuming}
         actions={canResume || resuming ? [resume] : []}
       />
     );
   }
-
-  if (writerRecoverable) return writerRecovery();
 
   if (codexUnavailable) {
     return (
@@ -434,16 +632,6 @@ export function SessionUnavailableSlot({
         }
       />
     );
-  }
-
-  if (
-    inlineQueueRecovery &&
-    queueResumable &&
-    schedule?.paused === true &&
-    schedule.reason === "usage-limit" &&
-    selectedLive?.usageLimit?.continueAt == null
-  ) {
-    return <SessionStatusSlot slot="B" tone="amber" label={composerTerm(locale, "usageLimited")} />;
   }
 
   return null;

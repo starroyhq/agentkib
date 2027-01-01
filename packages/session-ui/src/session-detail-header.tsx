@@ -1,4 +1,5 @@
 import type { ConversationSessionSummary, Live } from "@agentkib/web-client";
+import type { ReactNode } from "react";
 import type { ComposerModelLocale } from "./composer-model-copy";
 import { workspaceResumeCopy } from "./agents/codex/workspace-resume";
 import { catalogCopy } from "./catalog-copy";
@@ -13,8 +14,11 @@ export type SessionDelegationResume = {
   /** Omits recovery when the current pause has no manual resume action. */
   hideResume?: boolean;
   busy: boolean;
-  /** The host's refusal, as a short phrase. */
+  /** The pause reason or the host’s refusal. */
+  detail?: string;
   failure?: string;
+  /** The same status response that will be used for this action. */
+  scopeDetails?: ReactNode;
 };
 
 /** Whether this session is a Project Agent whose delegation is paused and not recovering. */
@@ -33,13 +37,13 @@ export function DelegationPausedSlot({
   locale: ComposerModelLocale;
   delegation: SessionDelegationResume;
 }) {
-  return (
+  const row = (
     <SessionStatusSlot
       slot="A"
       tone="amber"
       className="mx-auto w-full max-w-3xl"
       label={catalogCopy[locale].delegationPaused}
-      scope={delegation.failure}
+      scope={delegation.failure || delegation.detail}
       actions={
         delegation.hideResume
           ? undefined
@@ -55,6 +59,14 @@ export function DelegationPausedSlot({
             ]
       }
     />
+  );
+  return delegation.scopeDetails ? (
+    <div className="mx-auto grid w-full max-w-3xl gap-1">
+      <div className="px-2 pb-1">{delegation.scopeDetails}</div>
+      {row}
+    </div>
+  ) : (
+    row
   );
 }
 

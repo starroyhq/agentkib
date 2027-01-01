@@ -712,8 +712,8 @@ it.each([
     visible: false,
     resume: false,
   },
-  { reason: "scheduled-input-unconfirmed", reads: "pending", visible: true, resume: true },
-  { reason: "scheduled-input-unconfirmed", reads: "empty", visible: true, resume: true },
+  { reason: "scheduled-input-unconfirmed", reads: "pending", visible: true, resume: false },
+  { reason: "scheduled-input-unconfirmed", reads: "empty", visible: true, resume: false },
   {
     reason: "scheduled-input-unconfirmed",
     reads: "skipped",
@@ -774,11 +774,15 @@ it.each([
     else expect(queue).toHaveBeenCalledWith("first", "claude-code", expect.any(AbortSignal));
     const button = screen.queryByRole("button", { name: /^恢复$/ });
     if (visible) {
-      expect(screen.getByText("排队已暂停")).toBeVisible();
+      expect(
+        screen.getByText(
+          reason === "scheduled-input-unconfirmed" ? "需要核对未确认操作" : "会话队列已暂停",
+        ),
+      ).toBeVisible();
       if (resume) expect(button).toBeEnabled();
       else expect(button).not.toBeInTheDocument();
     } else {
-      expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+      expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
       expect(button).not.toBeInTheDocument();
     }
   },
@@ -854,16 +858,16 @@ it.each([false, true])(
         features: { "queue-list": { available: true }, "queue-resume": { available: true } },
       },
       client: { sessionQueue: queue },
+      refresh: vi.fn(),
       runSessionAction,
     } as unknown as ReturnType<typeof useSession>;
     render(<SessionReader />);
-    const resumeName = hasItems ? "恢复队列" : "恢复";
-    const resume = await screen.findByRole("button", { name: resumeName });
-    expect(resume).toBeEnabled();
+    const check = await screen.findByRole("button", { name: "核对" });
+    expect(check).toBeEnabled();
     if (hasItems) {
       const list = screen.getByRole("list", { name: "待发队列" });
       expect(list).toHaveTextContent("Queued task");
-      expect(list).not.toContainElement(resume);
+      expect(list).not.toContainElement(check);
       expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
       queue.mockRejectedValueOnce(new Error("queue read failed"));
       act(() => publishSessionInvalidation(state.client, state.selected, ["queue"]));
@@ -871,12 +875,12 @@ it.each([false, true])(
       expect(list).toHaveTextContent("Queued task");
       expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
       await act(async () => fireEvent.click(retry));
-      await screen.findByRole("button", { name: resumeName });
+      expect(screen.getByRole("button", { name: "核对" })).toBeEnabled();
     } else {
       expect(screen.queryByRole("list", { name: "待发队列" })).not.toBeInTheDocument();
     }
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: resumeName })));
-    expect(runSessionAction).toHaveBeenCalledExactlyOnceWith("queue-resume", {});
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "核对" })));
+    expect(runSessionAction).not.toHaveBeenCalled();
   },
 );
 
@@ -1971,7 +1975,7 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
           revision: 4,
           sendEnabled: true,
           approvals: [],
-          schedule: { paused: true, reason: "cancelled", revision: 4 },
+          schedule: { paused: true, reason: "user-paused", revision: 4 },
         },
         capabilities: {
           sessionId: "first",
@@ -2139,6 +2143,7 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
       sessionId: "first",
       executionMode: "codex-managed",
       status: "idle",
+      ...(queue.available && { schedule: { paused: true, reason: "user-paused", revision: 4 } }),
       features: {
         "queue-list": queue,
         "queue-delete": queue,
@@ -2230,7 +2235,7 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
           revision: 4,
           sendEnabled: true,
           approvals: [],
-          schedule: { paused: true, reason: "cancelled", revision: 4 },
+          schedule: { paused: true, reason: "user-paused", revision: 4 },
         },
         capabilities: {
           sessionId: "first",
@@ -2304,8 +2309,8 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
     await act(async () => {
       await okRead;
     });
-    expect(screen.getByRole("button", { name: "恢复队列" })).toBeEnabled();
-    expect(screen.getByText("用量受限")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "恢复队列" })).not.toBeInTheDocument();
+    expect(screen.getByText(/等待额度恢复/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
     view.unmount();
 
@@ -2346,6 +2351,6 @@ describe("P31 paired Web inline queue and four-state composer primary action", (
     expect(oversizedPrimary).toBeDisabled();
     expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "恢复" })).not.toBeInTheDocument();
-    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
   });
 });

@@ -184,6 +184,11 @@ it("confines registration and session-scope SQL to versioned transactions", () =
     "session-store.ts:forget:writeAttribution",
     "session-store.ts:replaceRows:",
     "session-store.ts:sync:writeAttribution",
+    // Runtime-only baselines and triggers that write with the original affiliation transaction.
+    "sessions/managed-affiliation-epoch.ts:installManagedAffiliationEpochs:",
+    "sessions/managed-affiliation-epoch.ts:rows:",
+    "sessions/session-affiliation-epoch.ts:installSessionAffiliationEpochs:",
+    "sessions/session-affiliation-epoch.ts:updateEpochs:",
     "sessions/session-scope-registry.ts:advanceGeneration:",
     "sessions/session-scope-registry.ts:registerInTransaction:",
     "sessions/session-scope-registry.ts:revokeInTransaction:",

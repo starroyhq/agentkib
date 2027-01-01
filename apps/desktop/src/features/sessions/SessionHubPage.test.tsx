@@ -539,7 +539,9 @@ describe("SessionHubPage", () => {
 
     const title = within(screen.getByRole("heading", { name: metadata.title }).parentElement!);
     expect(title.getByText("Project Agent")).toBeVisible();
-    expect(title.getByRole("status")).toHaveTextContent("Delegation paused · Usage limited");
+    expect(title.getByRole("status")).toHaveTextContent(
+      "Project Agent delegation paused · Usage limited",
+    );
     expect(screen.getByRole("button", { name: tr("common.moreActions") })).toBeDisabled();
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(api.sessionEvents).not.toHaveBeenCalled();
@@ -578,11 +580,13 @@ describe("SessionHubPage", () => {
 
     select({ ...role, paused: true, reason: "user-paused" });
     view.rerender(sessionSurface());
-    expect(title.getByRole("status")).toHaveTextContent(/^Delegation paused$/);
+    expect(title.getByRole("status")).toHaveTextContent(/^Project Agent delegation paused$/);
 
     select({ ...role, paused: true, reason: "usage-limit" });
     view.rerender(sessionSurface());
-    expect(title.getByRole("status")).toHaveTextContent("Delegation paused · Usage limited");
+    expect(title.getByRole("status")).toHaveTextContent(
+      "Project Agent delegation paused · Usage limited",
+    );
 
     select(undefined);
     await act(async () => view.rerender(sessionSurface()));

@@ -1,5 +1,4 @@
 // @vitest-environment node
-import { ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -57,10 +56,17 @@ function fixture(override?: string) {
         output.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\n");
       });
       const client = new AntigravityAcp(output, input);
-      const writer = new ChildProcess();
-      writer.pid = nextFakePid--;
-      output.once("close", () => writer.emit("exit", 0, null));
-      options?.onSpawn?.(client, writer);
+      let alive = true;
+      output.once("close", () => {
+        alive = false;
+      });
+      options?.onSpawn?.(client, {
+        pid: nextFakePid--,
+        isAlive: () => alive,
+        onExit: (listener) => {
+          output.once("close", listener);
+        },
+      });
       return client;
     });
   return {

@@ -4,8 +4,12 @@ import {
   REMOTE_ERROR_CODES as codes,
   REMOTE_ERROR_CONTRACT as errors,
   REMOTE_PROJECT_AGENT_ASSIGNMENT_CONTRACT as assignment,
+  REMOTE_PROJECT_AGENT_RESUME_GUARD_CONTRACT as resume,
   REMOTE_WORKER_ROLE_CONTRACT,
+  isProjectAgentProtectedResumeOperation,
+  parseProjectAgentResumeGuard,
   parseRemoteErrorCode,
+  readProjectAgentResumeEvidence,
   type ProjectAgentAssignmentOptions,
 } from "@agentkib/runtime-protocol";
 import type { ProjectAgentState } from "@agentkib/web-client";
@@ -13,8 +17,13 @@ import { RuntimeRequestError } from "../runtime-host";
 import { snapshotField } from "./catalog-stream";
 import type { disabledSessionProviderReader } from "./disabled-session-providers";
 import { HttpError } from "./http-error";
+import { CLAUDE_LOCAL_OWNER } from "./local-claude";
 import { projectAgentOperations } from "./project-agent-operations";
-import { projectAgentResponseError } from "./project-agent-response-error";
+import type { projectAgentResumeAuthorization } from "./project-agent-resume-authorization";
+import {
+  protectedProjectAgentResumeRefusal,
+  projectAgentResponseError,
+} from "./project-agent-response-error";
 import type { WebDevice } from "./service";
 import {
   assignmentCatalog,
@@ -23,12 +32,15 @@ import {
 } from "./worker-assignment";
 
 type DeviceGrant = "send" | "manage" | "advancedControl" | "settings" | "approve";
+const guardedResumeDispatchBudgetMs = 2_000;
 type SessionScope = { workspace_id: string };
 type ProjectAgentRequests = {
   request: (params: Record<string, unknown>) => Promise<unknown>;
   local: boolean;
   grant: (permission?: DeviceGrant) => WebDevice;
   fullAccess: () => WebDevice;
+  supportsResumeGuard: () => boolean;
+  resumeAuthorization: () => ReturnType<typeof projectAgentResumeAuthorization>;
   workspaceAllowed: (id: string, device: WebDevice) => boolean | Promise<boolean>;
   scope: () => Promise<{ workspaces: string[]; token: string }>;
   catalog: () => Promise<unknown>;
@@ -141,16 +153,25 @@ function assignmentOptions(
 const leadState = (value: unknown) =>
   (snapshotField(value, "lead") as ProjectAgentState | undefined) ?? null;
 
-function projectAgentView(value: unknown) {
+function projectAgentView(
+  value: unknown,
+  resumeRead?: { sessionId: string; mayPresentGuard: boolean },
+) {
   const hostNow = snapshotField(value, "hostNow");
   const resumeOutcome = snapshotField(value, "resumeOutcome");
   const pauseScope = snapshotField(value, "pauseScope");
   const reason = snapshotField(value, "reason");
   const recovery = snapshotField(value, "recovery");
+  const lead = leadState(value);
+  const resumeGuardVersion =
+    resumeRead && snapshotField(value, resume.statusField) === 1 ? 1 : undefined;
+  const publicLead =
+    lead && projectLeadResumeGuard(lead, resumeGuardVersion ? resumeRead : undefined);
   return {
-    lead: leadState(value),
+    lead: publicLead,
     capable: snapshotField(value, "capable") === true,
     eligibility: snapshotField(value, "eligibility"),
+    ...(resumeGuardVersion && { resumeGuardVersion }),
     ...(typeof resumeOutcome === "string"
       ? {
           resumeOutcome,
@@ -163,6 +184,73 @@ function projectAgentView(value: unknown) {
       Number.isSafeInteger(hostNow) &&
       hostNow >= 0 && { hostNow }),
   };
+}
+
+function projectLeadResumeGuard(
+  { resumeGuard, ...lead }: ProjectAgentState,
+  read?: { sessionId: string; mayPresentGuard: boolean },
+) {
+  const proof =
+    read?.mayPresentGuard &&
+    lead.sessionId === read.sessionId &&
+    lead.paused === true &&
+    (lead.reason === "user-paused" || lead.reason === "authorization-changed")
+      ? parseProjectAgentResumeGuard(resumeGuard)
+      : undefined;
+  return proof ? { ...lead, resumeGuard: proof } : lead;
+}
+
+const hasResumeGrants = (device: WebDevice) =>
+  device.accessMode === "full" &&
+  device.send === true &&
+  device.manage === true &&
+  device.advancedControl === true;
+
+async function requestProtectedResume(
+  deps: ProjectAgentRequests,
+  sessionId: string,
+  operation: string,
+  body: Record<string, unknown>,
+  authorizedDevice: () => WebDevice,
+) {
+  const evidence = readProjectAgentResumeEvidence(body);
+  if (!evidence) throw HttpError.fromContract(errors.invalidInput);
+  if (!deps.supportsResumeGuard()) throw HttpError.fromContract(errors.capabilityUnavailable);
+  const device = authorizedDevice();
+  const before = deps.resumeAuthorization();
+  if (!deps.local && !before) throw HttpError.fromContract(errors.accessEnded);
+  const session = await deps.session(sessionId);
+  const scope = deps.local ? undefined : await deps.scope();
+  if (scope && !scope.workspaces.includes(session.workspace_id))
+    throw HttpError.fromContract(errors.workspaceNotAuthorized);
+  if (authorizedDevice().id !== device.id) throw HttpError.fromContract(errors.accessEnded);
+  const current = deps.resumeAuthorization();
+  if (current?.resumeAuthorizationEpoch !== before?.resumeAuthorizationEpoch)
+    throw HttpError.fromContract(errors.accessChanged);
+  if (!deps.supportsResumeGuard()) throw HttpError.fromContract(errors.capabilityUnavailable);
+  try {
+    const value = await deps.request({
+      operation,
+      sessionId,
+      deviceId: deps.local ? CLAUDE_LOCAL_OWNER : device.id,
+      ...evidence,
+      ...current,
+      ...(current && {
+        resumeAuthorizationDispatchUntil: Date.now() + guardedResumeDispatchBudgetMs,
+      }),
+      ...(scope && { authorizedWorkspaceIds: scope.workspaces }),
+    });
+    return projectAgentView(value);
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    const refusal = protectedProjectAgentResumeRefusal(error);
+    if (refusal) {
+      if (refusal !== errors.controlOutcomeUnconfirmed) authorizedDevice();
+      throw HttpError.fromContract(refusal);
+    }
+    const { status, code, reason } = projectAgentResponseError(error, false);
+    throw new HttpError(status, code, undefined, reason);
+  }
 }
 
 function assignmentWorkers(selected: unknown, field: ProjectAgentRequests["field"]) {
@@ -391,20 +479,23 @@ export async function requestProjectAgent(
   const listing = body.operation === assignment.optionsOperation;
   const assigning = body.operation === assignment.assignOperation;
   const continuing = body.operation === "continue-worker";
-  const fields = continuing
-    ? ["sessionId", "operation", "worker", "requestId", "runtimeBootId", "turnId", "locale"]
-    : listing
-      ? ["sessionId", "operation"]
-      : assigning
-        ? ["sessionId", "operation", "workers"]
-        : [
-            "sessionId",
-            "operation",
-            "scope",
-            "worker",
-            "role",
-            ...(body.operation === "pause" ? ["terminalReportPauseVersion"] : []),
-          ];
+  const protectedResume = isProjectAgentProtectedResumeOperation(body.operation);
+  const fields: readonly string[] = protectedResume
+    ? resume.input.required
+    : continuing
+      ? ["sessionId", "operation", "worker", "requestId", "runtimeBootId", "turnId", "locale"]
+      : listing
+        ? ["sessionId", "operation"]
+        : assigning
+          ? ["sessionId", "operation", "workers"]
+          : [
+              "sessionId",
+              "operation",
+              "scope",
+              "worker",
+              "role",
+              ...(body.operation === "pause" ? ["terminalReportPauseVersion"] : []),
+            ];
   if (Object.keys(body).some((key) => !fields.includes(key)))
     throw HttpError.fromContract(errors.invalidInput);
   const sessionId = deps.field(body.sessionId);
@@ -434,8 +525,13 @@ export async function requestProjectAgent(
       body.workers,
       authorizedDevice,
     );
+  if (protectedResume)
+    return requestProtectedResume(deps, sessionId, spec.backend, body, authorizedDevice);
 
   const device = authorizedDevice();
+  const resumeStatus = operation === "status" && deps.supportsResumeGuard();
+  const authorizedResumeStatus = resumeStatus && hasResumeGrants(device);
+  const readAuthorization = authorizedResumeStatus ? deps.resumeAuthorization() : undefined;
   const session = await deps.session(sessionId);
   const worker = spec.needsWorker ? deps.field(body.worker) : undefined;
   if (worker) await deps.worker(worker);
@@ -521,7 +617,8 @@ export async function requestProjectAgent(
     .request({
       operation: spec.backend,
       sessionId,
-      deviceId: device.id,
+      deviceId: resumeStatus && deps.local ? CLAUDE_LOCAL_OWNER : device.id,
+      ...readAuthorization,
       ...(scope && { scope }),
       ...(authorizedWorkspaceIds && { authorizedWorkspaceIds }),
       ...(worker && { worker }),
@@ -540,8 +637,23 @@ export async function requestProjectAgent(
       (await deps.scope()).token !== statusScope.token)
   )
     throw HttpError.fromContract(errors.accessChanged);
-  if (deps.grant().id !== device.id) throw HttpError.fromContract(errors.accessEnded);
-  const view = projectAgentView(result);
+  const currentDevice = deps.grant();
+  if (currentDevice.id !== device.id) throw HttpError.fromContract(errors.accessEnded);
+  const view = projectAgentView(
+    result,
+    resumeStatus && deps.supportsResumeGuard()
+      ? {
+          sessionId,
+          mayPresentGuard:
+            authorizedResumeStatus &&
+            hasResumeGrants(currentDevice) &&
+            (deps.local ||
+              (readAuthorization !== undefined &&
+                readAuthorization.resumeAuthorizationEpoch ===
+                  deps.resumeAuthorization()?.resumeAuthorizationEpoch)),
+        }
+      : undefined,
+  );
   // Compatibility: Older runtimes omit the Project Agent overview clock.
   const timedWorkers =
     Array.isArray(view.lead?.workers) &&

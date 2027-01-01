@@ -14,6 +14,10 @@ import { PassThrough, Writable } from "node:stream";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { streamHistoryForLive } from "../../../packages/backend/src/session-stream-reconciliation";
 import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
+import {
+  finishDelegatedAcpRestart,
+  issueDelegatedAcpRestart,
+} from "../../../packages/backend/src/managed/effect-handoff";
 import { openManagedLedger } from "../../../packages/backend/src/managed-ledger";
 import { parseAcpJson, stringifyAcpJson } from "../../../packages/backend/src/acp-json";
 import {
@@ -31,6 +35,16 @@ import {
   readSharedSlotLease,
   retireSharedSlotLease,
 } from "../../../packages/backend/src/sessions/shared-slot-leases";
+
+async function restart(connection: Awaited<ReturnType<AntigravitySharedProcess["connect"]>>) {
+  const verify = () => {};
+  const grant = issueDelegatedAcpRestart({ nativeId: connection.nativeId }, "antigravity", verify);
+  try {
+    await connection.restart(verify, grant, [], async () => {});
+  } finally {
+    finishDelegatedAcpRestart(grant);
+  }
+}
 
 function fixture(promptTimeout?: number) {
   const dataDir = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-shared-process-")));
@@ -292,7 +306,7 @@ it("shares concurrent attach and restarts only the requested session while its p
     reason: "approval-not-waiting",
   });
   expect(f.processOwner.beforeLoginRetirement()).toBeUndefined();
-  await b.restart();
+  await restart(b);
   expect(f.frames.filter(({ method }) => method === "session/close")).toMatchObject([
     { params: { sessionId: "B" } },
   ]);
@@ -559,11 +573,12 @@ it("keeps the restarted session closed to text until its first new prompt", asyn
   const a = await f.processOwner.connect(f.target("A"));
   const b = await f.processOwner.connect(f.target("held-restart"));
   const pendingA = await a.prompt("peer work");
-  const restart = b.restart();
-  await vi.waitFor(() => expect(f.delayedResume()).toBeDefined());
-  f.textFrame(b.nativeId, "old during resume");
-  f.finishResume();
-  await restart;
+  const resumeAfterStaleText = async () => {
+    await vi.waitFor(() => expect(f.delayedResume()).toBeDefined());
+    f.textFrame(b.nativeId, "old during resume");
+    f.finishResume();
+  };
+  await Promise.all([restart(b), resumeAfterStaleText()]);
   f.textFrame(b.nativeId, "old after resume");
   f.textFrame(a.nativeId, "peer stays visible");
   await vi.waitFor(() =>
@@ -617,13 +632,13 @@ it("does not reclose the target through history, restart or cleanup after a clos
   const target = f.target("held-close");
   const a = await f.processOwner.connect(target);
   const neighbor = await f.processOwner.connect(f.target("neighbor"));
-  await expect(a.restart()).rejects.toThrow("ACP request outcome unknown");
+  await expect(restart(a)).rejects.toThrow("ACP request outcome unknown");
   const before = f.frames.length;
   const refused = { reason: "control-outcome-unconfirmed" };
   await expect(
     f.processOwner.history({ ...target, slotId: a.lease.slotId, beforeDispatch: () => {} }),
   ).rejects.toMatchObject(refused);
-  await expect(a.restart()).rejects.toMatchObject(refused);
+  await expect(restart(a)).rejects.toMatchObject(refused);
   await expect(a.close()).rejects.toMatchObject(refused);
   expect(f.frames).toHaveLength(before);
   expect(f.states.has(target.nativeId)).toBe(true);
@@ -728,7 +743,7 @@ it("keeps login and idle retirement fenced after a written prompt times out", as
     });
   }
   expect(f.frames.map((frame) => frame.method)).not.toContain("session/close");
-  await a.restart();
+  await restart(a);
   await a.close();
   expect(f.frames.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
   expect(f.processOwner.retireIfUnused()).toBe(true);

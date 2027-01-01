@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
 import {
   appendFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -279,6 +280,58 @@ async function fixture(
 }
 
 describe.skipIf(process.platform === "win32")("Claude verified managed catalog metadata", () => {
+  it("keeps the workspace affiliation across ordinary output and retires it across release and reuse", async () => {
+    const f = await fixture();
+    const current = () => f.owner.observeWorkspaceAffiliation(f.id);
+    await f.owner.registerInPlace(f.id, "workspace");
+    const initial = current();
+    expect(initial).toMatchObject({ workspaceId: "workspace", workspace: f.workspace });
+    await f.send();
+    expect(current()).toEqual(initial);
+
+    await expect(f.control("release")).resolves.toMatchObject({ accepted: true });
+    await f.send();
+    // Both visible endpoints agree. The release was never observed between the two reads.
+    expect(current()).toMatchObject({ workspaceId: "workspace", workspace: f.workspace });
+    expect(current()?.epoch).not.toBe(initial?.epoch);
+  });
+
+  it("retires the observed affiliation of all aliases deleted by the native session owner", async () => {
+    const f = await fixture();
+    await f.owner.registerInPlace(f.id, "workspace");
+    const directory = path.join(f.root, "claude-managed");
+    const record = JSON.parse(
+      readFileSync(path.join(directory, `${f.id}.json`), "utf8"),
+    ) as ClaudeRecord;
+    const alias = randomUUID();
+    const aliasFile = path.join(directory, `${alias}.json`);
+    writeFileSync(aliasFile, JSON.stringify({ ...record, id: alias }), { mode: 0o600 });
+    const initial = f.owner.observeWorkspaceAffiliation(alias);
+    expect(initial).toMatchObject({ workspaceId: "workspace" });
+
+    await expect(f.control("delete")).resolves.toMatchObject({ deleted: true });
+    expect(existsSync(aliasFile)).toBe(false);
+    const removed = f.owner.observeWorkspaceAffiliation(alias);
+    expect(removed).toMatchObject({ workspaceId: null });
+    expect(removed?.epoch).not.toBe(initial?.epoch);
+  });
+
+  it("reads an indexed Claude affiliation contender without repairing metadata or retiring its epoch", async () => {
+    const f = await fixture();
+    expect(f.owner.readWorkspaceAffiliation(f.id)).toBeNull();
+    await f.owner.registerInPlace(f.id, "workspace");
+    expect(f.owner.readWorkspaceAffiliation(f.id)).toBe("workspace");
+    const proof = f.owner.observeWorkspaceAffiliation(f.id);
+    expect(proof).toMatchObject({ workspaceId: "workspace" });
+
+    const file = path.join(f.root, "claude-managed", `${f.id}.json`);
+    chmodSync(file, 0o644);
+    expect(f.owner.readWorkspaceAffiliation(f.id)).toBeUndefined();
+    expect(statSync(file).mode & 0o777).toBe(0o644);
+    chmodSync(file, 0o600);
+    expect(f.owner.observeWorkspaceAffiliation(f.id)).toEqual(proof);
+  });
+
   function persistColdOutcome(f: Awaited<ReturnType<typeof fixture>>, knownPath = true) {
     const directory = path.join(f.root, "claude-managed");
     mkdirSync(directory, { mode: 0o700 });

@@ -7,6 +7,7 @@ import { AttachmentStore } from "./attachments";
 import { localClaudeRequest, type LocalClaudeDependencies } from "./local-claude";
 import { settleClaudeAttachments } from "./claude-attachment-receipts";
 import { SESSION_MESSAGE_LIMITS } from "@agentkib/runtime-protocol";
+import { RuntimeRequestError } from "../runtime-host";
 
 describe("trusted Claude owner boundary", () => {
   let dir: string;
@@ -41,6 +42,37 @@ describe("trusted Claude owner boundary", () => {
     expectedRevision: 1,
     text: "hello",
   };
+  it.each(["lead-resume-if-paused", "lead-reauthorize-if-paused"])(
+    "binds %s to the desktop owner and preserves a stale witness refusal",
+    async (operation) => {
+      const expectedPauseId = "c9c25310-3109-422e-b534-a5c94cf3119d";
+      const expectedContext = "658d5f32".repeat(8);
+      vi.mocked(deps.managed).mockRejectedValueOnce(
+        new RuntimeRequestError({
+          code: -32000,
+          message: "AgentKib command failed",
+          data: { detail: "stale_state" },
+        }),
+      );
+      await expect(
+        localClaudeRequest(deps, {
+          operation,
+          sessionId: "lead",
+          expectedPauseId,
+          expectedContext,
+          deviceId: "remote-source",
+          resumeAuthorizationEpoch: "untrusted",
+        }),
+      ).resolves.toEqual({ error: "stale_state" });
+      expect(deps.managed).toHaveBeenCalledExactlyOnceWith({
+        operation,
+        sessionId: "lead",
+        expectedPauseId,
+        expectedContext,
+        deviceId: "agentkib-local-owner",
+      });
+    },
+  );
   it("supplies the trusted device for a worker evidence recheck", async () => {
     await localClaudeRequest(deps, {
       operation: "lead-worker-recheck",

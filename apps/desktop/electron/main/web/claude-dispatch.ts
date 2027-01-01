@@ -1,6 +1,7 @@
 import type { LocalRuntimeTraceLockHolder } from "@agentkib/backend/local-runtime-trace";
 import { webControlLock } from "./web-control-state";
 import {
+  isProjectAgentProtectedResumeControlOperation,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
   REMOTE_FEATURE_VERSIONS,
@@ -221,6 +222,8 @@ export function requestSessionWithoutHost(
     catalogProof: _catalogProof,
     ...request
   } = params as Record<string, unknown>;
+  if (isProjectAgentProtectedResumeControlOperation(request.operation))
+    return Promise.reject(HttpError.fromContract(REMOTE_ERROR_CONTRACT.capabilityUnavailable));
   const native = { codex: options.managedRequest, "claude-code": options.claudeManagedRequest };
   const dispatch = target
     ? native[target]

@@ -1,3 +1,5 @@
+import { EffectEpoch, type EffectClock } from "../../managed/effect-permission";
+import type { TerminalUsageObservation } from "../../orchestration/lead-usage-cycles";
 import type { TerminalReportSubmissionAuthority } from "./claude-bridge-report-submit";
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
@@ -30,17 +32,18 @@ export interface BridgeLead {
     hostResources?: boolean,
     callerWait?: LeadCallerWait,
   ): Promise<{ text: string; isError?: boolean }>;
-  /** The person wrote to it, in the terminal or from AgentKib. */
-  userSpoke(sessionId: string): void;
+  /** A person wrote to it. Resuming delegation requires a current source lease when supplied. */
+  userSpoke(sessionId: string, assertSource?: () => void): void;
   /**
    * Its CLI began a turn by itself (background work woke it). Past the Project Agent's automatic
    * turns it names the device to stop that turn as; null lets it run.
    */
-  selfTurn?(sessionId: string): { stopAs: string } | null;
+  selfTurn?(sessionId: string, assertSource?: () => void): { stopAs: string } | null;
   /** Why its delegation is paused, or null; the terminal tells the person. */
   paused?(sessionId: string): string | null;
   reportUnconfirmed?(sessionId: string, reportIds: readonly string[]): void;
   reportPauseChanged?(sessionId: string, paused: boolean): void | Promise<void>;
+  reportUsageObserved?(sessionId: string, source: TerminalUsageObservation): void | Promise<void>;
   ownedReportIds?(sessionId: string): ReadonlySet<string>;
   drainReturnedReports?(
     sessionId: string,
@@ -55,20 +58,49 @@ export interface BridgeLead {
   endpointAttached?(sessionId: string): void;
 }
 
+export function updateClaudeLeadToolSources(
+  connection: Connection,
+  input: Partial<ClaudeBridgeCommandsRequest> & {
+    leadTools?: boolean;
+    leadToolsRegistration?: string | null;
+  },
+  supportsLead: boolean,
+) {
+  const enabled = supportsLead ? (input.leadTools ?? connection.leadTools) : connection.leadTools;
+  const optional = ClaudeLeadToolsRegistration.optional(input);
+  for (const [name, source] of connection.leadOptionalToolSources ?? [])
+    if (!ClaudeLeadToolsRegistration.allows(name, optional)) source.invalidate();
+  if (connection.leadTools && !enabled) {
+    connection.leadToolsSource?.invalidate();
+    connection.leadQuota = undefined;
+    connection.leadReportsRecovery = undefined;
+  }
+  connection.leadTools = enabled;
+  connection.leadOptionalTools = optional;
+  if (input.leadToolsRegistration !== undefined && supportsLead)
+    (connection.leadToolsRegistration ??= new ClaudeLeadToolsRegistration()).acknowledge(
+      input.leadToolsRegistration,
+    );
+  if (input.leadTools === false) connection.leadToolsRegistration?.offer(null);
+}
+
 export async function callClaudeBridgeLead(
   host: Pick<ConstructorParameters<typeof ClaudeBridge>[0], "lead" | "validate">,
-  connection: Pick<Connection, "leadTools" | "leadOptionalTools" | "leadOnly">,
+  connection: Pick<
+    Connection,
+    "leadTools" | "leadOptionalTools" | "leadOnly" | "leadToolsSource" | "leadOptionalToolSources"
+  >,
   binding: { target: ClaudeBridgeTarget; bindingId: string; revoked: boolean },
   {
     value,
     response,
     reply,
-    current,
+    current: leaseCurrent,
   }: {
     value: unknown;
     response: ServerResponse;
     reply(status: number, value: unknown): void;
-    current(): boolean;
+    current(clock?: EffectClock): boolean;
   },
 ) {
   const input = bridgeLeadCallSchema.parse(value);
@@ -80,18 +112,33 @@ export async function callClaudeBridgeLead(
     !ClaudeLeadToolsRegistration.allows(input.name, connection.leadOptionalTools)
   )
     throw new Error("bridge-feature-unavailable");
+  const sameTools = (connection.leadToolsSource ??= new EffectEpoch()).capture();
+  let sameOptionalTool: (() => boolean) | undefined;
+  if (Object.hasOwn(OPTIONAL_LEAD_TOOLS, input.name)) {
+    const sources = (connection.leadOptionalToolSources ??= new Map());
+    let source = sources.get(input.name);
+    if (!source) sources.set(input.name, (source = new EffectEpoch()));
+    sameOptionalTool = source.capture();
+  }
+  const current = (clock?: EffectClock) =>
+    sameTools() && (sameOptionalTool?.() ?? true) && leaseCurrent(clock);
   if (!connection.leadOnly) host.validate(target, true, bindingId);
-  const answer = await withLeadCallerWaitForResponse(response, (callerWait) =>
-    lead.call(
-      target.sessionId,
-      input.name,
-      input.input,
-      input.name === "worker_list" && input.leadHostResources === true,
-      callerWait,
-    ),
+  const readOnly = workerToolReadOnly(input.name, input.input);
+  if (!readOnly && !current()) return reply(409, { error: "bridge-lease-expired" });
+  const answer = await withLeadCallerWaitForResponse(
+    response,
+    (callerWait) =>
+      lead.call(
+        target.sessionId,
+        input.name,
+        input.input,
+        input.name === "worker_list" && input.leadHostResources === true,
+        callerWait,
+      ),
+    { current },
   );
   const projected = bridgeWorkerReadReply(answer);
-  if (workerToolReadOnly(input.name, input.input)) {
+  if (readOnly) {
     // The captured terminal lease can lose authority after the tool service has resolved.
     const leaseError = () =>
       binding.revoked ? "bridge-binding-revoked" : !current() ? "stale-bridge-lease" : undefined;

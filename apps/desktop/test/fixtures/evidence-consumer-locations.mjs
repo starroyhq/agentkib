@@ -82,7 +82,7 @@ const locations = {
   "queue.admit": [
     [
       "sessions/serial-session-queue.ts",
-      "if (!authorizeQueueInsertion(database, state, insertion, item))",
+      "if (!authorizeQueueInsertion(database, state, insertion, item, false, beforeAppend))",
     ],
     ["sessions/queue-personal-send.ts", "queueIdsAvailable(database, ids),"],
     ["sessions/queue-store-commit.ts", "!receiptProvesAdmission(database, scope, intent, item)"],
@@ -341,12 +341,15 @@ const locations = {
     ],
   ],
   "agy.original-control": [
-    ["agents/antigravity/antigravity-managed-runner.ts", "beforeDispatch?.(true);"],
+    [
+      "agents/antigravity/antigravity-managed-runner.ts",
+      "beforeDispatch?.(true, source ? originalTurn : undefined);",
+    ],
   ],
   "agy.original-fixed-rejection": [
     [
       "agents/antigravity/antigravity-managed-runner.ts",
-      "beforeDispatch?.(permission.rejectOnce === optionId);",
+      "beforeDispatch?.(permission.rejectOnce === optionId, source && verifyTarget);",
     ],
   ],
   "report.attempt": [

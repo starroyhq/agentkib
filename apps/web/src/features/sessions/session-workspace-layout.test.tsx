@@ -150,8 +150,8 @@ describe("workspace navigation", () => {
     expect(screen.getByRole("heading", { name: "测试会话" }).parentElement).toHaveTextContent(
       "项目 Agent",
     );
-    expect(screen.getByText("排队已暂停")).toBeVisible();
-    expect(screen.getByText("委派已暂停")).toBeVisible();
+    expect(screen.getByText("会话队列已暂停")).toBeVisible();
+    expect(screen.getByText("项目 Agent 委派已暂停")).toBeVisible();
     expect(screen.getByText("额度已用完")).toBeVisible();
 
     fixture.offline = true;
@@ -162,7 +162,7 @@ describe("workspace navigation", () => {
     fixture.pathname = "/sessions/next";
     view.rerender(<SessionWorkspace />);
     expect(screen.queryByText("项目 Agent")).not.toBeInTheDocument();
-    expect(screen.queryByText("委派已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByText("项目 Agent 委派已暂停")).not.toBeInTheDocument();
     expect(screen.queryByText("额度已用完")).not.toBeInTheDocument();
 
     fixture.selected = "next";

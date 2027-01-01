@@ -3,7 +3,8 @@ import {
   deferLeadReport,
   pruneUnattemptedReports,
 } from "./orchestration/lead-report-drafts";
-import { LEAD_DEFAULTS, type LeadScope } from "./orchestration/lead-scope";
+import type { ProtectedReportWrite } from "./orchestration/lead-resume-guard";
+import { LEAD_DEFAULTS, leadResumePolicy, type LeadScope } from "./orchestration/lead-scope";
 export {
   LEAD_APPROVALS,
   LEAD_DEFAULTS,
@@ -25,7 +26,12 @@ import {
   type ReportDraftEvidence,
 } from "./orchestration/lead-report-commit";
 import { registerManagedRecordGuard } from "./managed/transition-write-sink";
-import { writeLeadReportSubmitGate } from "./orchestration/lead-report-submit-ledger";
+import type { EffectSourceCheck } from "./managed/effect-permission";
+import { stageEffectPermission } from "./managed/managed-write-epoch";
+import {
+  LEAD_REPORT_SUBMIT_SCHEMA,
+  writeLeadReportSubmitGate,
+} from "./orchestration/lead-report-submit-store";
 import { queueReadFactsChanged } from "./sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "./sessions/read-delivery-write";
 import {
@@ -294,28 +300,8 @@ type ReportRefusal = {
   unclaimed: boolean;
 };
 
-export function syncLeadReportSubmitGate(
-  database: DatabaseSync,
-  sessionId: string,
-  lead: Lead | null,
-): void {
-  writeLeadReportSubmitGate(
-    database,
-    sessionId,
-    lead
-      ? {
-          version: 1,
-          createdAt: lead.createdAt,
-          bootId: lead.bootId,
-          deviceId: lead.deviceId,
-          paused: lead.paused === true,
-          reason: lead.reason ?? null,
-        }
-      : null,
-  );
-}
-
 type ReportAttemptCommit = {
+  beforeCommit?: (database: DatabaseSync) => void;
   afterCommit?: () => void;
   commitUnknown?: () => void;
 };
@@ -331,11 +317,20 @@ export class LeadRegistry {
     private readonly recordsActivationWork = false,
   ) {}
 
-  #open() {
-    const database = openManagedLedger(this.dataDir, true)!;
-    database.exec(`${TABLE};${REPORT_KEYS_TABLE}${WORKER_TURN_SOURCES_TABLES}`);
-    registerManagedRecordGuard(database);
-    return database;
+  #open(busyTimeout?: number) {
+    const database = openManagedLedger(this.dataDir, true, busyTimeout)!;
+    try {
+      database.exec(`${TABLE};${REPORT_KEYS_TABLE}${WORKER_TURN_SOURCES_TABLES}`);
+      registerManagedRecordGuard(database);
+      return database;
+    } catch (error) {
+      database.close();
+      throw error;
+    }
+  }
+
+  prepareResumeWrite(): DatabaseSync {
+    return this.#open(0);
   }
 
   /** The primary runtime owns role writes and holds this admission through native deletion and cleanup. */
@@ -378,8 +373,9 @@ export class LeadRegistry {
       unsupportedLanes: unknown[],
     ) => { lead: Lead | null; value: T; unchanged?: true } & ReportAttemptCommit,
     deletedSessionId?: string,
+    prepared?: DatabaseSync,
   ) {
-    const database = this.#open();
+    const database = prepared ?? this.#open();
     try {
       beginManagedLedgerWrite(database);
       const row = database
@@ -411,7 +407,7 @@ export class LeadRegistry {
         return tasks;
       };
       if (stored) importReportKeys(database, stored.lead);
-      const { lead, value, unchanged, afterCommit, commitUnknown } = fn(
+      const { lead, value, unchanged, beforeCommit, afterCommit, commitUnknown } = fn(
         stored?.lead ?? null,
         database,
         stored?.unsupportedLanes ?? [],
@@ -424,7 +420,6 @@ export class LeadRegistry {
         if (row) {
           for (const lane of previousLanes) withdraw(lane);
           saveLeadWithReportCommit(database, sessionId, row.record, null, stored!.lead, "release");
-          syncLeadReportSubmitGate(database, sessionId, null);
         }
       } else {
         compactLeadReportDraft(lead, MAX_PENDING_REPORTS);
@@ -464,7 +459,6 @@ export class LeadRegistry {
           },
           lead,
         );
-        syncLeadReportSubmitGate(database, sessionId, lead);
       }
       if (deletedSessionId) forgetReleasedWorkerSession(database, deletedSessionId);
       const publishReadRoles = prepareRoleReadPublication(
@@ -479,7 +473,7 @@ export class LeadRegistry {
           publishReadRoles();
           if (withdrawn.size) queueReadFactsChanged(this.dataDir, "queue", [...withdrawn]);
         },
-        { committed: afterCommit, unknown: commitUnknown },
+        { beforeCommit, committed: afterCommit, unknown: commitUnknown },
       );
       if (leadReadAuthority(lead) !== previousReadAuthority)
         invalidateLeadReadAuthority(this.dataDir, sessionId);
@@ -489,13 +483,14 @@ export class LeadRegistry {
       return value;
     } catch (error) {
       try {
-        database.exec("ROLLBACK");
+        if (database.isTransaction) database.exec("ROLLBACK");
       } catch {
         /* Preserve the operation failure. */
       }
       throw error;
     } finally {
-      database.close();
+      // A rollback failure must close the write transaction before its catalog caller unfreezes.
+      if (!prepared || database.isTransaction) database.close();
     }
   }
 
@@ -651,6 +646,50 @@ export class LeadRegistry {
     return this.#listRecords().map(({ lead }) => lead);
   }
 
+  // Compatibility: Trusted startup may attest a persisted Lead pause written before resume gates.
+  syncMissingResumeGates(): void {
+    const database = this.#open();
+    try {
+      beginManagedLedgerWrite(database);
+      database.exec(LEAD_REPORT_SUBMIT_SCHEMA);
+      const missing = database
+        .prepare(`
+        SELECT lead.session_id,lead.record FROM orchestration_leads AS lead
+        WHERE NOT EXISTS (
+          SELECT 1 FROM lead_report_submit_gates AS gate WHERE gate.session_id=lead.session_id
+        )
+      `)
+        .all();
+      for (const { session_id: id, record } of missing) {
+        if (typeof id !== "string" || typeof record !== "string") continue;
+        let lead: Lead;
+        try {
+          const observed = this.#readRecord(record, true);
+          if (observed.unsupportedLanes.length) continue;
+          lead = observed.lead;
+        } catch {
+          continue;
+        }
+        if (
+          lead.sessionId !== id ||
+          lead.paused !== true ||
+          (lead.reason !== "user-paused" &&
+            lead.reason !== REMOTE_ERROR_CODES.authorizationChanged) ||
+          !Number.isFinite(Date.parse(lead.createdAt)) ||
+          leadResumePolicy(lead) === undefined
+        )
+          continue;
+        writeLeadReportSubmitGate(database, id, lead, "registration");
+      }
+      database.exec("COMMIT");
+    } catch (error) {
+      if (database.isTransaction) database.exec("ROLLBACK");
+      throw error;
+    } finally {
+      database.close();
+    }
+  }
+
   /** Workers hidden from the projection still occupy slots in the assignment ledger. */
   assignmentSnapshot(sessionId: string): { leads: Lead[]; assignedWorkers: number } {
     const records = this.#listRecords();
@@ -671,11 +710,17 @@ export class LeadRegistry {
   }
 
   /** Changes one lead; `fn` may return null to remove it. Throws `lead-unavailable` when absent. */
-  update<T>(sessionId: string, fn: (lead: Lead) => T, deletedSessionId?: string): T {
+  update<T>(
+    sessionId: string,
+    fn: (lead: Lead) => T,
+    deletedSessionId?: string,
+    assertSource?: EffectSourceCheck,
+  ): T {
     return this.#transaction(
       sessionId,
-      (lead) => {
+      (lead, database) => {
         if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
+        if (assertSource) stageEffectPermission(database, assertSource);
         const value = fn(lead);
         lead.revision++;
         return { lead, value };
@@ -692,11 +737,12 @@ export class LeadRegistry {
     title?: string,
     source: WorkerTaskSource["source"] = "worker-send",
     roleDelivery?: WorkerRoleDelivery,
+    assertSource?: EffectSourceCheck,
   ): boolean {
     return this.#transaction(leadId, (lead, database) => {
       const lane = lead?.lanes.find(({ id }) => id === laneId);
       if (!lead || !lane) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      const fresh = rememberWorkerTask(database, leadId, laneId, requestId, source);
+      const fresh = rememberWorkerTask(database, leadId, laneId, requestId, source, assertSource);
       if (source === "worker-send") {
         if (roleDelivery) lane.roleDelivery = roleDelivery;
         else delete lane.roleDelivery;
@@ -896,14 +942,27 @@ export class LeadRegistry {
   /** Reserve the event keys in the same write as holding or enqueuing their reports. */
   updateReports<T>(
     sessionId: string,
-    fn: (lead: Lead, keys: ReturnType<typeof reportKeyWriter>, database: DatabaseSync) => T,
+    fn: (
+      lead: Lead,
+      keys: ReturnType<typeof reportKeyWriter>,
+      database: DatabaseSync,
+      scope?: LeadScope,
+    ) => T,
+    missingReason: string = REMOTE_ERROR_CODES.leadUnavailable,
+    protectedWrite?: ProtectedReportWrite,
   ): T {
-    return this.#transaction(sessionId, (lead, database) => {
-      if (!lead) throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
-      const value = fn(lead, reportKeyWriter(database, sessionId), database);
-      lead.revision++;
-      return { lead, value };
-    });
+    return this.#transaction(
+      sessionId,
+      (lead, database) => {
+        if (!lead) throw new Error(missingReason);
+        const permit = protectedWrite?.authorize(lead);
+        const value = fn(lead, reportKeyWriter(database, sessionId), database, permit?.scope);
+        lead.revision++;
+        return { lead, value, beforeCommit: permit?.beforeCommit };
+      },
+      undefined,
+      protectedWrite?.database,
+    );
   }
 
   /** An inactive or replaced report leaves the current report version untouched. */
@@ -990,7 +1049,6 @@ export class LeadRegistry {
       },
       lead,
     );
-    syncLeadReportSubmitGate(database, sessionId, lead);
     return true;
   }
 
@@ -1208,12 +1266,14 @@ export class LeadRegistry {
     lane: Pick<Lane, "id" | "sessionId">,
     deviceId: string,
     requestId: string,
+    source?: EffectSourceCheck,
     now = Date.now(),
   ): WorkerRestartWindow {
     return this.#transaction(leadId, (lead, database) => {
       if (!lead?.lanes.some((item) => item.id === lane.id && item.sessionId === lane.sessionId))
         throw new Error(REMOTE_ERROR_CODES.workerUnavailable);
       if (lead.paused || lead.deviceId !== deviceId) throw new Error("delegation-paused");
+      if (source) stageEffectPermission(database, source);
       database.exec(RESTART_TABLE);
       const window = readWorkerRestartWindow(database, lane.sessionId, now);
       if (window.pending || window.repairPending || window.retryAt !== null)

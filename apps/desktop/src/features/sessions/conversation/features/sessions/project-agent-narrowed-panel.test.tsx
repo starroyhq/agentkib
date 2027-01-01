@@ -58,6 +58,7 @@ const sampleWorkers = [
 
 function sampleLeadResponse(overrides: Record<string, unknown> = {}) {
   return {
+    resumeGuardVersion: 1,
     lead: {
       sessionId: "lead-1",
       paused: false,
@@ -290,50 +291,65 @@ describe("ProjectAgentPanel Desktop Narrowing (P28 / P29 A7)", () => {
     expect(within(narrowed).queryByText(projectAgentCopy("zh-CN").releaseConfirm)).toBeNull();
   });
 
-  it("A7 Paused state & conditional Todo row (U140): shows amber paused state with Resume and hides Todo row when 0", async () => {
-    request.mockResolvedValue(
-      sampleLeadResponse({
-        paused: true,
-        reason: "usage-limit",
-        workers: sampleWorkers.map((w) => ({ ...w, status: "idle" })),
-      }),
-    );
-    const activeTodo = {
-      id: "todo-1",
-      state: "open",
-      deferred: false,
-      urgency: "blocking",
-      kind: "decision",
-      title: "确认发布方案",
-      source: { state: "active", sessionId: "lead-1" },
-      updatedAt: "2026-12-08T03:10:00Z",
-      revision: 1,
-    } as unknown as UserTodoEntry;
-
-    const { container } = renderDesktopNarrowed({ todos: [activeTodo] });
-    const narrowed = await waitFor(() => {
-      const node = container.querySelector<HTMLElement>('[data-project-agent-narrowed="true"]');
-      expect(node).not.toBeNull();
-      return node!;
-    });
-
-    expect(narrowed.querySelector('[data-project-agent-paused="true"]')).not.toBeNull();
-    expect(within(narrowed).getByRole("button", { name: "恢复委派" })).toBeVisible();
-    await waitFor(() => expect(within(narrowed).getByText("待办")).toBeVisible());
-    expect(within(narrowed).getByTestId("project-agent-todo-count")).toHaveTextContent("1");
-
-    // 0 active todos -> Todo row hidden (U140).
-    cleanup();
-    const { container: noTodoContainer } = renderDesktopNarrowed({ todos: [] });
-    const noTodoNarrowed = await waitFor(() => {
-      const node = noTodoContainer.querySelector<HTMLElement>(
-        '[data-project-agent-narrowed="true"]',
+  it.each(["usage-limit", "user-paused"])(
+    "A7, U140: shows amber for %s and hides Todo row when empty",
+    async (reason) => {
+      request.mockResolvedValue(
+        sampleLeadResponse({
+          paused: true,
+          reason,
+          ...(reason === "user-paused" && {
+            resumeGuard: {
+              version: 1,
+              pauseId: "07e38ecc-b66f-4c8d-b019-6aa891f32a18",
+              context: "a".repeat(64),
+            },
+          }),
+          workers: sampleWorkers.map((w) => ({ ...w, status: "idle" })),
+        }),
       );
-      expect(node).not.toBeNull();
-      return node!;
-    });
-    expect(within(noTodoNarrowed).queryByText("待办")).toBeNull();
-  });
+      const activeTodo = {
+        id: "todo-1",
+        state: "open",
+        deferred: false,
+        urgency: "blocking",
+        kind: "decision",
+        title: "确认发布方案",
+        source: { state: "active", sessionId: "lead-1" },
+        updatedAt: "2026-12-08T03:10:00Z",
+        revision: 1,
+      } as unknown as UserTodoEntry;
+
+      const { container } = renderDesktopNarrowed({ todos: [activeTodo] });
+      const narrowed = await waitFor(() => {
+        const node = container.querySelector<HTMLElement>('[data-project-agent-narrowed="true"]');
+        expect(node).not.toBeNull();
+        return node!;
+      });
+
+      expect(narrowed.querySelector('[data-project-agent-paused="true"]')).not.toBeNull();
+      const resume = within(narrowed).queryByRole("button", { name: "恢复委派" });
+      if (reason === "user-paused") expect(resume).toBeEnabled();
+      else {
+        expect(resume).not.toBeInTheDocument();
+        expect(within(narrowed).getByText(/达到使用上限/)).toBeVisible();
+      }
+      await waitFor(() => expect(within(narrowed).getByText("待办")).toBeVisible());
+      expect(within(narrowed).getByTestId("project-agent-todo-count")).toHaveTextContent("1");
+
+      // 0 active todos -> Todo row hidden (U140).
+      cleanup();
+      const { container: noTodoContainer } = renderDesktopNarrowed({ todos: [] });
+      const noTodoNarrowed = await waitFor(() => {
+        const node = noTodoContainer.querySelector<HTMLElement>(
+          '[data-project-agent-narrowed="true"]',
+        );
+        expect(node).not.toBeNull();
+        return node!;
+      });
+      expect(within(noTodoNarrowed).queryByText("待办")).toBeNull();
+    },
+  );
 
   it("U16 & U273: disables delegation switches with solid colors (no opacity-50) and disables guardrails when providerDisabled is true", async () => {
     const { container } = renderDesktopNarrowed({ providerDisabled: true });

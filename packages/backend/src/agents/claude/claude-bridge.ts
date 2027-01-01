@@ -1,13 +1,17 @@
+import type { EffectClock, EffectSourceCheck } from "../../managed/effect-permission";
 import {
   assertBridgeSnapshot,
+  captureClaudeBridgeCommand,
   observeToolsOnlyEvent,
   observeLeadSelfTurn,
+  observeLeadQuota,
   verifyToolsOnlyLease,
   type Connection,
   type ClaudeTerminalHandoverSource,
   type ClaudeTerminalExitSource,
 } from "./claude-bridge-connection";
 import type { VerifyClaudeTerminalLead } from "./claude-terminal-lead";
+import { ClaudeTerminalAffiliation } from "./claude-terminal-affiliation";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
@@ -21,7 +25,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { nextReportOfferAt, trackReportRecovery } from "../../report-delivery";
+import { nextReportOfferAt } from "../../report-delivery";
 import {
   CLAUDE_BRIDGE_CLI_VERSION,
   CLAUDE_BRIDGE_PATHS,
@@ -56,6 +60,8 @@ import {
   writeTerminalBridgeCredential,
   saveTerminalBridgeAutoState,
   privateJson,
+  removeBridgeDiscovery,
+  writeBridgeDiscovery,
   privatePath,
   readPrivateBridgeJson,
   targetSchema,
@@ -81,8 +87,8 @@ import { traceClaudeBridgeDelivery } from "./claude-control-trace";
 import { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import {
   callClaudeBridgeLead,
-  ClaudeLeadToolsRegistration,
   connectedBridgeLeadTools,
+  updateClaudeLeadToolSources,
   type BridgeLead,
 } from "./claude-bridge-lead-tools";
 import {
@@ -98,8 +104,12 @@ import {
 } from "./claude-bridge-input-readiness";
 import { claudeOwnershipPending } from "./claude-receipt-scope";
 import {
+  canOfferClaudeBridgeCommand,
+  offerClaudeBridgeCommand,
+  replyClaudeBridgePoll,
   lateTerminalClaim,
   oldTerminalInflight,
+  pendingClaudeBridgeCommand,
   persistTerminalInputIdentity,
   projectTerminalBridgeReceipt,
   projectTerminalHandoverSource,
@@ -125,8 +135,6 @@ import { admitControlReceipt } from "../../sessions/control-receipts";
 import { projectSessionExecution } from "../../sessions/execution";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import { validHistoryControl } from "../../history-control-schema";
-import { isClaudeWorkerControl } from "./claude-host-control-input";
-import { canWriteClaudeWorkerTask } from "./claude-worker-delegation";
 import { sanitizeSessionText } from "../../session-handoff";
 import { terminalSubagentActivities } from "../../session-activities";
 import type { ClaudeTranscriptObservation } from "./claude-context-usage";
@@ -171,7 +179,6 @@ export type { ClaudeTerminalResumeClaim } from "./claude-bridge-refusal";
 export type { ClaudeBridgeTarget } from "./claude-bridge-files";
 
 const MAX_BODY = 1024 * 1024;
-const HEARTBEAT_MS = 35_000;
 const LOCAL_OWNER = "agentkib-local-owner";
 const uuid = z.string().uuid();
 type ClaudeBridgeSessionScope = {
@@ -256,6 +263,13 @@ export class ClaudeBridge {
   #terminalExitModels = new Map<string, string>();
   #compactStartedAt = new WeakMap<Binding, number>();
   #connections = new Map<string, Connection>();
+  readonly #affiliations = new ClaudeTerminalAffiliation({
+    available: (id) => !this.#closed && !this.#registryInvalid && !this.#legacyUnresolved.has(id),
+    binding: (id) => this.#bindings.get(id),
+    lease: (id) => this.#connections.get(id),
+    broker: () => path.join(this.root, "broker.lock"),
+    listening: () => !!this.#releaseLock && this.#server?.listening === true,
+  });
   readonly #pluginReloads = new ClaudeBridgePluginReloads();
   #lastConnectionLease = new WeakMap<Binding, { leaseId: string; instanceId: string }>();
   #challenges = new Map<string, Challenge>();
@@ -344,8 +358,8 @@ export class ClaudeBridge {
     );
     this.#readLegacyBindings();
     this.#timer = setInterval(() => {
-      for (const [id, connection] of this.#connections)
-        if (Date.now() - connection.lastSeen > HEARTBEAT_MS) this.#disconnect(id);
+      for (const id of this.#connections.keys())
+        if (!this.holdsLeadEndpoint(id)) this.#disconnect(id);
       if (this.#reportSubmit) this.#bindings.forEach(this.#recheckReportExit);
     }, 5_000);
     this.#timer.unref();
@@ -414,26 +428,6 @@ export class ClaudeBridge {
       this.#declined,
     );
   }
-  #writeDiscovery(): void {
-    const file = this.options.discoveryFile;
-    if (!file || !this.autoAvailable || !this.#socketPath) return;
-    try {
-      privateJson(file, { protocol: 1, socketPath: this.#socketPath, autoKey: this.#autoKey });
-    } catch {
-      // Without discovery, terminals simply fall back to one-time codes.
-    }
-  }
-  #removeDiscovery(): void {
-    const file = this.options.discoveryFile;
-    if (!file) return;
-    try {
-      // Another AgentKib instance may own the file by now; remove only our own key.
-      if (JSON.parse(readFileSync(file, "utf8"))?.autoKey === this.#autoKey)
-        rmSync(file, { force: true });
-    } catch {
-      /* Missing or foreign discovery files are left alone. */
-    }
-  }
   assertRegistryValid(): void {
     if (this.#registryInvalid) throw new Error("claude-bridge-registry-invalid");
   }
@@ -484,7 +478,7 @@ export class ClaudeBridge {
       this.options.dataDir,
       row,
       handoverRequestId,
-      !!connection && !row.revoked && Date.now() - connection.lastSeen <= HEARTBEAT_MS,
+      !row.revoked && this.holdsLeadEndpoint(id),
       this.#reportQueue(id),
       this.#revision,
       this.#lastConnectionLease.get(row),
@@ -536,7 +530,7 @@ export class ClaudeBridge {
           row.revoked === revoked &&
           this.#lastConnectionLease.get(row) === lease &&
           !active?.pending &&
-          !(active && !revoked && Date.now() - active.lastSeen <= HEARTBEAT_MS)
+          (revoked || !this.holdsLeadEndpoint(id))
         );
       },
       transcript: () => this.options.validate(target, false, row.bindingId, true),
@@ -782,10 +776,12 @@ export class ClaudeBridge {
         if (!existing) {
           this.#reportSubmit?.track(row, true);
           this.#bindings.set(target.sessionId, row);
+          this.#affiliations.changed(target.sessionId);
           try {
             this.#save();
           } catch (error) {
             this.#bindings.delete(target.sessionId);
+            this.#affiliations.changed(target.sessionId);
             throw error;
           }
         }
@@ -868,6 +864,7 @@ export class ClaudeBridge {
       if (row) {
         const hosted = !this.#sourceReadable(row);
         row.revoked = true;
+        this.#affiliations.changed(input.sessionId);
         this.#save();
         if (hosted) this.#restoreUnofferedReports(row);
         else if (!this.#reportSubmit?.hasUnsettled(row)) this.#reportStore.forget(row.bindingId);
@@ -1024,9 +1021,9 @@ export class ClaudeBridge {
   #online(id: string): boolean {
     const connection = this.#connections.get(id);
     return (
+      this.holdsLeadEndpoint(id) &&
       !connection?.leadOnly &&
-      connection?.snapshot?.capabilities.read === true &&
-      Date.now() - connection.lastSeen <= HEARTBEAT_MS
+      connection?.snapshot?.capabilities.read === true
     );
   }
   #sourceReadable(row: Binding): boolean {
@@ -1798,6 +1795,7 @@ export class ClaudeBridge {
         expectedRevision: connection.snapshot.revision,
       };
     }
+    const pending = captureClaudeBridgeCommand(connection, command, value);
     const evidence = {
       operation: value.operation,
       commandId: command.commandId,
@@ -1821,15 +1819,7 @@ export class ClaudeBridge {
       row.inflight = { requestId, commandId: command.commandId, turnId: null };
       this.#save();
     }
-    return this.#queueCommand(
-      row,
-      connection,
-      command,
-      requestId,
-      deviceId,
-      receipt,
-      isClaudeWorkerControl(value),
-    );
+    return this.#queueCommand(row, connection, command, requestId, deviceId, receipt, pending);
   }
 
   #queueCommand(
@@ -1839,7 +1829,7 @@ export class ClaudeBridge {
     requestId: string,
     deviceId: string,
     receipt: Pending["receipt"],
-    workerTask?: boolean,
+    worker?: Pick<Pending, "workerTask" | "beforeDispatch">,
   ): Promise<Record<string, unknown>> {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -1858,16 +1848,15 @@ export class ClaudeBridge {
         this.#publish(row.target.sessionId);
       }, this.options.commandTimeoutMs ?? 12_000);
       timer.unref();
-      connection.pending = {
+      connection.pending = pendingClaudeBridgeCommand({
         command,
         requestId,
         deviceId,
         receipt,
-        delivered: false,
-        workerTask,
+        ...worker,
         resolve,
         timer,
-      };
+      });
       connection.wake?.();
     });
   }
@@ -1925,6 +1914,7 @@ export class ClaudeBridge {
         readUnknownManagedCommands(this.options.dataDir, id).length === 0
       ) {
         this.#bindings.delete(id);
+        this.#affiliations.changed(id);
         rmSync(this.#credentialPath(binding.bindingId), { force: true });
         this.#reportStore.forget(binding.bindingId);
       }
@@ -1950,6 +1940,7 @@ export class ClaudeBridge {
     this.#reportSubmit?.track(row, false);
     this.#disconnect(target.sessionId);
     this.#bindings.set(target.sessionId, row);
+    this.#affiliations.changed(target.sessionId);
     this.#save();
     this.#writeCredential(row);
     if (old) {
@@ -2018,8 +2009,7 @@ export class ClaudeBridge {
   }
 
   holdsLeadEndpoint(id: string): boolean {
-    const current = this.#connections.get(id);
-    return !!current && Date.now() - current.lastSeen <= HEARTBEAT_MS;
+    return this.#affiliations.holdsLease(id);
   }
 
   async #verifyLeadOnly(row: Binding, connection: Connection, upgrade = false): Promise<void> {
@@ -2114,6 +2104,9 @@ export class ClaudeBridge {
     return this.#bindings.get(sessionId)?.target.workspaceId ?? null;
   }
 
+  readonly readWorkspaceAffiliation = this.#affiliations.readWorkspace;
+  readonly captureWorkspaceAffiliation = this.#affiliations.capture;
+
   queuedReports(sessionId: string): number {
     return this.#reportQueue(sessionId).length;
   }
@@ -2141,11 +2134,12 @@ export class ClaudeBridge {
     reportId?: string,
     timing?: QueuedReport["timing"],
     options?: Parameters<ClaudeBridgeReportStore["push"]>[5],
+    source?: EffectSourceCheck,
   ): boolean {
     const row = this.#bindings.get(sessionId);
     if (!row || row.revoked) throw new LeadReportNotDispatched("session-unavailable");
     const owned = () => this.#ownedReports(sessionId);
-    const delivery = { ...options, sessionId };
+    const delivery = { ...options, sessionId, source };
     const merged = this.#reportStore.push(row.bindingId, text, reportId, owned, timing, delivery);
     const connection = this.#connections.get(sessionId);
     if (!connection?.leadReportsPaused) connection?.wake?.();
@@ -2163,6 +2157,7 @@ export class ClaudeBridge {
       )
         continue;
       this.#bindings.delete(id);
+      this.#affiliations.changed(id);
       this.#reportStore.forget(row.bindingId);
       this.#autoBindings.delete(row.bindingId);
       if (this.#contextWindows.delete(row.bindingId)) this.#saveContextWindows();
@@ -2177,6 +2172,7 @@ export class ClaudeBridge {
     this.#listening = (async () => {
       privatePath(this.root, true);
       this.#releaseLock = acquirePortableFileLease(path.join(this.root, "broker.lock"));
+      this.#affiliations.captureBroker();
       for (const row of this.#bindings.values()) this.#reportSubmit?.track(row, true);
       const identity = digest(realpathSync(this.root)).toString("hex").slice(0, 20);
       const directory = path.join(
@@ -2216,7 +2212,11 @@ export class ClaudeBridge {
         if (!row.revoked) this.#writeCredential(row);
         this.#restoreUnofferedReports(row);
       }
-      this.#writeDiscovery();
+      writeBridgeDiscovery(
+        this.options.discoveryFile,
+        this.autoAvailable ? this.#socketPath : undefined,
+        this.#autoKey,
+      );
     })()
       .catch((error) => {
         this.#startupFailed = true;
@@ -2565,7 +2565,8 @@ export class ClaudeBridge {
         });
         return;
       }
-      connection.lastSeen = Date.now();
+      if (!this.#affiliations.heartbeat(row.target.sessionId, connection))
+        return reply(410, { error: "stale-bridge-lease" });
       if (request.url === leadReportSubmitPath && this.#reportSubmit)
         return reply(
           200,
@@ -2606,6 +2607,7 @@ export class ClaudeBridge {
         for (const entry of input.events) {
           if (entry.seq <= connection.seq) continue;
           if (entry.seq !== connection.seq + 1 && !["snapshot", "gap"].includes(entry.event.type)) {
+            connection.steerTurn?.invalidate();
             connection.gap = true;
             this.#publish(row.target.sessionId);
             throw new Error("bridge-event-gap");
@@ -2617,21 +2619,17 @@ export class ClaudeBridge {
         reply(200, { ackSeq: connection.seq });
         return;
       }
+      const sessionId = row.target.sessionId;
+      const currentLease = (clock?: EffectClock) =>
+        !row.revoked &&
+        this.#bindings.get(sessionId) === row &&
+        this.#holdsConnectionLease(sessionId, connection, clock);
       if (request.url === CLAUDE_BRIDGE_PATHS.commands) {
         const input = bridgePollSchema.parse(value);
-        const { leadReportsPaused } = input;
+        const { leadReportsPaused: quotaPaused } = input;
         const firstLeadPoll = connection.leadOnly && input.leadTools && !connection.leadTools;
         if (connection.pollActive) throw new Error("bridge-poll-already-active");
-        const sessionId = row.target.sessionId;
-        if (input.leadTools !== undefined && this.options.lead)
-          connection.leadTools = input.leadTools;
-        connection.leadOptionalTools = ClaudeLeadToolsRegistration.optional(input);
-        if (input.leadToolsRegistration !== undefined && this.options.lead) {
-          const registration = (connection.leadToolsRegistration ??=
-            new ClaudeLeadToolsRegistration());
-          registration.acknowledge(input.leadToolsRegistration);
-        }
-        if (input.leadTools === false) connection.leadToolsRegistration?.offer(null);
+        updateClaudeLeadToolSources(connection, input, !!this.options.lead);
         const nativeReceipts = this.options.lead !== undefined && input.reportAckIds !== undefined;
         const nativeOffers = nativeReceipts
           ? (connection.nativeReportOffers ??= new Map())
@@ -2643,6 +2641,7 @@ export class ClaudeBridge {
             this.#retireReports(row, queue, retired, messages),
           );
         }
+        if (!currentLease()) return reply(409, { error: "bridge-lease-expired" });
         if (connection.returnedReports)
           connection.returnedReports = this.options.lead?.drainReturnedReports?.(
             sessionId,
@@ -2656,6 +2655,7 @@ export class ClaudeBridge {
           bridgeReportCandidates(connection, nativeReceipts, reason, () =>
             this.#reportQueue(sessionId),
           );
+        const deliverPoll = replyClaudeBridgePoll(response, currentLease, reply);
         const lead = (stopping = false) => {
           if (!connection.leadTools || !this.options.lead) return {};
           const tools = connectedBridgeLeadTools(this.options.lead, sessionId, connection);
@@ -2678,27 +2678,13 @@ export class ClaudeBridge {
                     this.#reportQueue(sessionId),
                     reportCandidates(paused),
                     nativeOffers,
+                    deliverPoll.provisional,
                   );
           return { lead: { tools, reports, paused, toolsRegistrationId } };
         };
         connection.pollActive = true;
         try {
-          if (
-            connection.leadTools &&
-            leadReportsPaused !== undefined &&
-            connection.leadReportsPaused !== leadReportsPaused &&
-            this.options.lead?.tools(sessionId)
-          ) {
-            const previous = connection.leadReportsPaused;
-            connection.leadReportsPaused = leadReportsPaused;
-            try {
-              const recovery = this.options.lead.reportPauseChanged?.(sessionId, leadReportsPaused);
-              trackReportRecovery(connection, recovery);
-            } catch (error) {
-              connection.leadReportsPaused = previous;
-              throw error;
-            }
-          }
+          observeLeadQuota(this.options.lead, sessionId, connection, quotaPaused, currentLease);
           const now = Date.now();
           const nextReportAt =
             connection.leadReportsPaused || !connection.leadTools
@@ -2725,32 +2711,29 @@ export class ClaudeBridge {
               response.once("close", done);
             });
           if (response.destroyed) return;
-          if (this.#connections.get(sessionId) !== connection) {
-            reply(409, { error: "bridge-lease-expired" });
-            return;
-          }
-          if (waitMs && connection.leadOnly) await this.#verifyLeadOnly(row, connection);
+          if (waitMs && connection.leadOnly && currentLease())
+            await this.#verifyLeadOnly(row, connection);
+          if (!currentLease()) return reply(409, { error: "bridge-lease-expired" });
           const pending = connection.pending;
           if (
-            pending?.workerTask &&
+            pending &&
             !pending.delivered &&
-            !canWriteClaudeWorkerTask(
-              this.options.dataDir,
-              sessionId,
-              pending.requestId,
-              pending.deviceId,
-              pending.command.kind === "send",
-            )
+            !canOfferClaudeBridgeCommand(this.options.dataDir, sessionId, pending)
           )
             this.#refuseUnsent(row, connection, pending, "delegation-paused");
           if (pending && connection.pending === pending && !pending.delivered) {
             this.options.validate(row.target, true, row.bindingId);
             const offered = lead(pending.command.kind === "stop");
-            pending.receipt.dispatch();
-            pending.delivered = true;
-            traceClaudeBridgeDelivery(pending, "offered");
-            connection.workerStarts.remember(pending.command);
-            reply(200, { commands: [pending.command], ...offered });
+            const delivered = offerClaudeBridgeCommand(
+              pending,
+              connection,
+              response,
+              offered,
+              currentLease,
+              (reason) => this.#refuseUnsent(row, connection, pending, reason),
+              () => this.#result(row, pending.requestId, "unknown"),
+            );
+            if (!delivered) deliverPoll.send({ commands: [], ...offered });
           } else {
             const reloadPlugins = this.#pluginReloads.offer(
               row,
@@ -2758,24 +2741,20 @@ export class ClaudeBridge {
               () => this.#pluginReloadAllowed(row),
               () => this.options.pluginUpdate?.status(),
             );
-            reply(200, { commands: [], ...(reloadPlugins ? { reloadPlugins } : lead()) });
+            deliverPoll.send({ commands: [], ...(reloadPlugins ? { reloadPlugins } : lead()) });
           }
         } finally {
           connection.pollActive = false;
         }
         return;
       }
-      if (request.url === CLAUDE_BRIDGE_PATHS.leadCall) {
+      if (request.url === CLAUDE_BRIDGE_PATHS.leadCall)
         return await callClaudeBridgeLead(this.options, connection, row, {
           value,
           response,
           reply,
-          current: () =>
-            !this.#closed &&
-            this.#bindings.get(row.target.sessionId) === row &&
-            this.#connections.get(row.target.sessionId) === connection,
+          current: currentLease,
         });
-      }
       if (request.url === CLAUDE_BRIDGE_PATHS.results) {
         const input = bridgeResultSchema.parse(value);
         persistTerminalInputIdentity(this.options.dataDir, connection.identity, row, input);
@@ -2911,6 +2890,7 @@ export class ClaudeBridge {
       instanceId: identity.instanceId,
       identity,
       lastSeen: Date.now(),
+      lastSeenMonotonic: performance.now(),
       seq: 0,
       revision: ++this.#revision,
       snapshot: null,
@@ -2926,6 +2906,7 @@ export class ClaudeBridge {
       publishedTools: new Map(),
     };
     this.#connections.set(row.target.sessionId, connection);
+    this.#affiliations.changed(row.target.sessionId);
     this.#lastConnectionLease.set(row, {
       leaseId: connection.leaseId,
       instanceId: identity.instanceId,
@@ -2936,14 +2917,18 @@ export class ClaudeBridge {
   }
   #apply(row: Binding, connection: Connection, event: ClaudeBridgeEvent): void {
     const id = row.target.sessionId;
+    const assertSource = (clock?: EffectClock) =>
+      this.#assertConnectionLease(id, connection, clock);
     if (event.type === "invalidated") return this.#disconnect(id);
     if (event.type === "snapshot") assertBridgeSnapshot(row.target, connection, event.snapshot);
     if (connection.leadOnly)
       return observeToolsOnlyEvent(connection, event, (origin) => {
         if (origin === "terminal") this.#leadSpoke(connection, id);
-        else if (origin === undefined) observeLeadSelfTurn(connection, id, this.options.lead);
+        else if (origin === undefined)
+          observeLeadSelfTurn(connection, id, this.options.lead, assertSource);
       });
     if (event.type === "gap") {
+      connection.steerTurn?.invalidate();
       connection.workerStarts.forgetObservation();
       connection.gap = true;
       connection.revision = ++this.#revision;
@@ -2961,6 +2946,7 @@ export class ClaudeBridge {
     let keepRevision = false;
     if (event.type === "snapshot") {
       const snapshot = event.snapshot;
+      if (previousTurnId !== snapshot.currentTurnId) connection.steerTurn?.invalidate();
       const started =
         snapshot.compactStartedAt ??
         (snapshot.compacting && !connection.snapshot?.compacting ? connection.lastSeen : undefined);
@@ -2991,6 +2977,7 @@ export class ClaudeBridge {
         throw new Error("stale-bridge-event");
       snapshot.revision = Math.max(snapshot.revision, event.revision);
       if (event.type === "turn-start") {
+        if (previousTurnId !== event.turnId) connection.steerTurn?.invalidate();
         snapshot.currentTurnId = event.turnId;
         snapshot.status = "running";
         snapshot.waiting = null;
@@ -3009,12 +2996,13 @@ export class ClaudeBridge {
             // Reporting must not affect the terminal's message.
           }
         } else if (event.origin === undefined) {
-          const refused = observeLeadSelfTurn(connection, id, this.options.lead);
+          const refused = observeLeadSelfTurn(connection, id, this.options.lead, assertSource);
           if (refused) stop = { turnId: event.turnId, deviceId: refused.stopAs };
         }
       } else if (event.type === "text") {
         if (snapshot.currentTurnId !== event.turnId) throw new Error("bridge-turn-mismatch");
         if (Buffer.byteLength(snapshot.streamText + event.text) > 128 * 1024) {
+          connection.steerTurn?.invalidate();
           connection.gap = true;
         } else snapshot.streamText += event.text;
       } else if (event.type === "turn-complete") {
@@ -3096,11 +3084,24 @@ export class ClaudeBridge {
     this.#workerObserver = observer;
   }
 
-  /** The person wrote to this session; for a terminal Project Agent, its turns restart. */
+  #holdsConnectionLease(id: string, connection: Connection, clock?: EffectClock): boolean {
+    return (
+      !this.#closed &&
+      this.#connections.get(id) === connection &&
+      this.#affiliations.holdsLease(id, clock)
+    );
+  }
+  #assertConnectionLease(id: string, connection: Connection, clock?: EffectClock): void {
+    if (!this.#holdsConnectionLease(id, connection, clock)) throw new Error("bridge-lease-expired");
+  }
+
   #leadSpoke(connection: Connection, sessionId: string): void {
     if (!connection.leadTools) return;
+    const assertSource = (clock?: EffectClock) =>
+      this.#assertConnectionLease(sessionId, connection, clock);
     try {
-      this.options.lead?.userSpoke(sessionId);
+      assertSource();
+      this.options.lead?.userSpoke(sessionId, assertSource);
     } catch {
       /* A lead's bookkeeping never disturbs the terminal. */
     }
@@ -3136,6 +3137,7 @@ export class ClaudeBridge {
     connection: Connection,
     event: Extract<ClaudeBridgeEvent, { type: "turn-complete" }>,
   ): void {
+    if (connection.snapshot?.currentTurnId === event.turnId) connection.steerTurn?.invalidate();
     try {
       this.options.completed?.(row.target, event.turnId, event.aborted, {
         occurredAt: event.occurredAt,
@@ -3273,6 +3275,7 @@ export class ClaudeBridge {
     if (!connection) return;
     const overlays = [...connection.publishedTools.keys()];
     this.#connections.delete(id);
+    this.#affiliations.changed(id);
     ++this.#revision;
     connection.wake?.();
     const pending = connection.pending;
@@ -3303,7 +3306,7 @@ export class ClaudeBridge {
     clearInterval(this.#timer);
     this.#challenges.clear();
     await this.#listening?.catch(() => undefined);
-    this.#removeDiscovery();
+    removeBridgeDiscovery(this.options.discoveryFile, this.#autoKey);
     for (const id of this.#connections.keys()) this.#disconnect(id);
     const server = this.#server;
     this.#server = undefined;

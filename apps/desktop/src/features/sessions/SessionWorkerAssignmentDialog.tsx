@@ -3,7 +3,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { Check } from "lucide-react";
 import type { LocalAgentAccountProvider } from "@agentkib/backend/local-runtime-ipc";
 import {
+  beginDelegationStatusRead,
+  completeDelegationDisplay,
   DelayedSpinner,
+  DelegationResumeScopeDetails,
   LoadingSkeleton,
   devinTerminalCopy,
   extractProjectAgentFailure,
@@ -13,7 +16,12 @@ import {
   projectAgentWorkerEligibilityReason,
   projectAgentReasonRetry,
   projectAgentRecoveryKind,
+  readDelegationPause,
+  readDelegationDisplay,
   subscribeSessionForegroundRefresh,
+  useDelegationResume,
+  type DelegationDisplay,
+  type DelegationPauseEvidence,
   type ProjectAgentFailure,
   type ProjectAgentRecoveryKind,
 } from "@agentkib/session-ui";
@@ -49,7 +57,9 @@ import {
 } from "@/features/settings/useAgentAccountLogin";
 import { displaySessionTitle } from "@/features/workspace/session-title";
 import { createWorkspaceResumeConfirmation } from "./confirm-workspace-resume";
+import { desktopProjectAgentClient } from "./conversation/features/sessions/project-agent-adapter";
 import { refreshConversationCatalog } from "./conversation-catalog";
+import { useOptionalSessionHub } from "./SessionHubContext";
 import { worktreeLabel } from "./session-labels";
 import { workerAssignmentCopy } from "./worker-assignment-copy";
 import {
@@ -75,6 +85,8 @@ type AssignmentOptions = {
   reason?: string | null;
   eligibility?: ProjectAgentLeadEligibility;
   candidates: Candidate[];
+  resumeEvidence?: DelegationPauseEvidence;
+  resumeDisplay?: DelegationDisplay;
 };
 
 const READ_BACKOFF_DELAYS_MS = [400, 800] as const;
@@ -121,6 +133,21 @@ async function assignmentOptions(
       eligibility,
     })),
   };
+}
+
+async function manualDelegationPause(bridge: ReturnType<typeof desktopApi>, sessionId: string) {
+  try {
+    const readId = beginDelegationStatusRead();
+    const response = await bridge.claude.request({ operation: "lead-status", sessionId });
+    const evidence = readDelegationPause(response, sessionId, readId);
+    if (evidence?.intent === "resume-if-paused")
+      return {
+        resumeEvidence: evidence,
+        resumeDisplay: readDelegationDisplay(response, sessionId),
+      };
+  } catch {
+    return undefined;
+  }
 }
 
 function candidateReasonOf(
@@ -242,6 +269,7 @@ function WorkerAssignmentDialog({
   const copy = workerAssignmentCopy[locale];
   const management = projectAgentCopy(locale);
   const trustCopy = devinTerminalCopy(locale);
+  const workspaces = useOptionalSessionHub()?.workspaces;
   const [trustOpeningOp, setTrustOpeningOp] = useState<{
     opId: number;
     evidenceKey: string;
@@ -405,6 +433,7 @@ function WorkerAssignmentDialog({
       : undefined;
   const result = currentResponse?.value;
   const options = result ?? (previous?.sessionId === optionsLeadId ? previous : undefined);
+  const resumeEvidence = result?.resumeEvidence;
   const requiresLiveEligibility = Boolean(result?.eligibility);
   const reasonForCandidate = (candidate: Candidate | undefined) =>
     candidateReasonOf(candidate, requiresLiveEligibility);
@@ -434,9 +463,22 @@ function WorkerAssignmentDialog({
       let attempt = 0;
       while (true) {
         try {
-          return {
-            value: await assignmentOptions(bridge, optionsLeadId, candidateIds, removalRevision),
-          };
+          const value = await assignmentOptions(
+            bridge,
+            optionsLeadId,
+            candidateIds,
+            removalRevision,
+          );
+          if (
+            value.reason === "delegation-paused" &&
+            value.capable &&
+            optionsLeadId === session.id &&
+            isCurrent()
+          ) {
+            const pause = await manualDelegationPause(bridge, session.id);
+            if (pause) return { value: { ...value, ...pause } };
+          }
+          return { value };
         } catch (error) {
           // Failure code, retry policy, and recovery kind do not depend on UI locale;
           // display phrases are localized in render so locale sync never re-reads eligibility.
@@ -543,6 +585,8 @@ function WorkerAssignmentDialog({
     resumeSessions: readonly { id: string; title: string }[] = [],
     onSettled?: () => void,
   ) {
+    const resuming = params.operation === "lead-resume-if-paused";
+    if (resuming && !delegationResume.canSubmit) return;
     const attemptedWorkers = Array.isArray(params.workers)
       ? params.workers.filter((id): id is string => typeof id === "string")
       : [];
@@ -554,7 +598,18 @@ function WorkerAssignmentDialog({
     const stillCurrent = () => requestScope.current === scopeKey;
     let sent = false;
     try {
-      const command = { sessionId: session.id, ...params };
+      if (resuming) {
+        const resumed = await delegationResume.resume();
+        if (!stillCurrent() || !dialogOpenRef.current || resumed.outcome === "superseded") return;
+        if (resumed.outcome === "changed") throw new Error(REMOTE_ERROR_CODES.staleState);
+        onChanged?.();
+        reload();
+        return;
+      }
+      const command = {
+        sessionId: session.id,
+        ...params,
+      };
       const workspaceResumeTickets = resumeSessions.length
         ? await createWorkspaceResumeConfirmation(dialogs.confirm)(
             { ...command, operation: "lead-assign-workers" },
@@ -604,7 +659,7 @@ function WorkerAssignmentDialog({
         attemptedWorkers,
         ownerLeadId,
       });
-      if (sent) reload();
+      if (sent || resuming) reload({ preserveSelection: resuming });
     } finally {
       onSettled?.();
       setBusy(false);
@@ -867,6 +922,25 @@ function WorkerAssignmentDialog({
       : [];
   const remaining = options ? Math.max(0, options.remaining - workers.length) : 0;
   const displayedCandidates = result ? candidates.filter(({ candidate }) => candidate) : candidates;
+  const displayedAssigned = displayedCandidates.flatMap(({ candidate }) =>
+    candidate?.assigned ? [candidate.sessionId] : [],
+  );
+  const ambiguousAssignment = displayedAssigned.some(
+    (id) => sessions.filter((row) => !row.remote && matchesSessionId(row, id)).length !== 1,
+  );
+  const displayReady =
+    !ambiguousAssignment && completeDelegationDisplay(result?.resumeDisplay, displayedAssigned);
+  const delegationResume = useDelegationResume({
+    client: desktopProjectAgentClient,
+    sessionId: session.id,
+    scope: JSON.stringify([requestKey, currentResponse?.issueId]),
+    allowed: optionsLeadId === session.id && resumeEvidence?.intent === "resume-if-paused",
+    hostSupportsResume: true,
+    evidence: resumeEvidence,
+    displayReady,
+    validateDisplay: () =>
+      dialogOpenRef.current && currentResponse?.issueId === activeReadIssueIdRef.current,
+  });
   const isUntrustedWorkspace = (reason: string | null | undefined) =>
     reason === REMOTE_ERROR_CODES.devinWorkspaceUntrusted;
   // Authorize trust actions only from the current fresh options response, never cached `previous`.
@@ -1015,12 +1089,30 @@ function WorkerAssignmentDialog({
       );
     }
     if (recovery === "resume-delegation") {
+      if (!delegationResume.canSubmit) {
+        return (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => {
+              if (onOpenLeadPanel) {
+                closeDialog();
+                onOpenLeadPanel(session.id);
+              } else reload({ preserveSelection: true });
+            }}
+          >
+            {onOpenLeadPanel ? management.openLeadPanel : management.refresh}
+          </Button>
+        );
+      }
       return (
         <Button
+          key={delegationResume.key}
           variant="outline"
           size="sm"
           disabled={busy}
-          onClick={() => void change({ operation: "lead-resume" })}
+          onClick={() => void change({ operation: "lead-resume-if-paused" })}
         >
           {management.resume}
         </Button>
@@ -1179,12 +1271,32 @@ function WorkerAssignmentDialog({
               </div>
             )}
           </DialogHeader>
+          {resumeEvidence?.requiresHostUpdate && (
+            <p className="text-sm text-muted-foreground">{management.resumeUpgradeHost}</p>
+          )}
+          {delegationResume.outcomeUnknown && !actionFailure && (
+            <p role="status" className="text-sm text-muted-foreground">
+              {projectAgentReasonPhrase(locale, "control-outcome-unconfirmed")}
+            </p>
+          )}
+          {displayReady && result?.resumeDisplay && resumeEvidence?.guard && (
+            <DelegationResumeScopeDetails
+              locale={locale}
+              display={result.resumeDisplay}
+              workspaces={workspaces}
+              showMembers={false}
+            />
+          )}
           {visibleActionFailure && (
             <div
               role="alert"
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-sm text-destructive-text"
             >
-              <span>{projectAgentReasonPhrase(locale, visibleActionFailure.failure.code)}</span>
+              <span>
+                {visibleActionFailure.failure.code === REMOTE_ERROR_CODES.staleState
+                  ? management.resumeStateChanged
+                  : projectAgentReasonPhrase(locale, visibleActionFailure.failure.code)}
+              </span>
               {renderRecovery(visibleActionFailure.failure.recovery, {
                 targetLeadId: actionOwnerLeadId,
                 trustTargetSessionId: actionTrustTargetId,

@@ -11,6 +11,7 @@ import {
   type CodexAppServerSession,
 } from "./codex-app-server";
 import { codexAccountModelRejection } from "./codex-turn-error";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import { projectManagedModels, type ManagedModelOption } from "./codex-managed-models";
 import { requireCodexTurnMode } from "./codex-model-settings";
 import {
@@ -1291,6 +1292,7 @@ export async function requestCodexModelWrite(
   onRefusal: ((step: string) => void) | undefined,
   timeout?: number,
   onResult?: (result: unknown) => void,
+  source?: EffectSourceCheck,
 ) {
   let written = false;
   try {
@@ -1298,8 +1300,8 @@ export async function requestCodexModelWrite(
       beforeWrite();
       written = true;
     };
-    return await (onResult
-      ? session.request(method, params, write, timeout, onResult)
+    return await (onResult || source
+      ? session.request(method, params, write, timeout, source, onResult)
       : session.request(method, params, write, timeout));
   } catch (error) {
     if (written && isCodexAccountModelRejection(error)) onRefusal?.(method);

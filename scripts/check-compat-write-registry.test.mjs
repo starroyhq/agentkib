@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   copyFileSync,
-  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -22,7 +21,12 @@ import {
   validateCompatWriteRegistry,
 } from "./check-compat-write-registry.mjs";
 import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-write-ports.mjs";
-import { executeCompatWitnesses } from "./run-compat-write-witnesses.mjs";
+import {
+  executeCompatWitnesses,
+  executeRegisteredMemberBaselines,
+  prepareWriteWitnessWorktree,
+  removeWriteWitnessWorktree,
+} from "./run-compat-write-witnesses.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const registry = JSON.parse(readFileSync(join(root, registryPath), "utf8"));
@@ -92,12 +96,25 @@ test("detects an unguarded AGY native approval reply in the named refusal assert
     [
       ["allow", "red"],
       ["withhold", "red"],
+      ["physical", "red"],
     ],
   );
   const refusal = result.mutations.find(({ kind }) => kind === "withhold");
   assert.equal(refusal.directional, true);
   assert.match(refusal.detail, /^AssertionError: withhold-native-approval-reply:/);
   assert.equal(result.completed, true);
+});
+
+test("executes every positive, refusal and physical case of the evidenced write members", () => {
+  const ports = registry.writePorts.filter(({ members }) => members?.length);
+  const results = executeRegisteredMemberBaselines(registry);
+  assert.equal(
+    results.length,
+    ports.reduce((count, port) => count + (port.physicalWrite ? 3 : 2), 0),
+  );
+  const failed = results.filter(({ result }) => result !== "passed");
+  assert.deepEqual(failed, []);
+  assert.ok(results.every(({ names }) => names.length > 0));
 });
 
 test("detects a source marker removed from a real temporary copy", () => {
@@ -199,53 +216,79 @@ function copyToFixture(fixtureRoot, path) {
   copyFileSync(join(root, path), target);
 }
 
+function runCli(fixtureRoot, args = [], env = {}) {
+  const result = spawnSync(process.execPath, ["scripts/check-compat-write-registry.mjs", ...args], {
+    cwd: fixtureRoot,
+    env: {
+      ...process.env,
+      COMPAT_WRITE_REGISTRY_HARD_GATE: "0",
+      COMPAT_WRITE_REGISTRY_BASE_SHA: "",
+      ...env,
+    },
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const prefix = "Compatibility write-port reconciliation ";
+  const line = result.stdout?.split("\n").find((entry) => entry.startsWith(prefix));
+  assert.ok(line, result.stderr || result.error?.message);
+  return { ...result, report: JSON.parse(line.slice(prefix.length)) };
+}
+
 function withCliFixture(files, verify) {
   const fixtureRoot = mkdtempSync(join(tmpdir(), "compat-write-registry-cli-"));
+  const physicalFiles = registry.writePorts
+    .filter((port) => files.includes(port.callPoint.file) && port.members)
+    .flatMap((port) => [
+      ...(port.physicalWitness ? [port.physicalWitness.file] : []),
+      ...port.members.flatMap((member) => [
+        `packages/backend/src/${member.file}`,
+        ...(member.guards ?? (member.guard ? [member.guard] : [])).map(
+          ({ file }) => `packages/backend/src/${file}`,
+        ),
+      ]),
+    ]);
   try {
     for (const file of [
       "scripts/check-compat-write-registry.mjs",
       "scripts/compat-write-registry-evidence.mjs",
+      "scripts/compat-write-port-transitions.mjs",
       "scripts/compat-write-witness-source.mjs",
       "scripts/scan-compat-write-ports.mjs",
       "scripts/scan-compat-sql-executions.mjs",
       "scripts/run-compat-write-witnesses.mjs",
       "apps/desktop/test/fixtures/transition-write-port-inventory.mjs",
       "apps/desktop/test/fixtures/transition-write-ports.mjs",
+      "apps/desktop/test/fixtures/worker-effect-acp-boundary.mjs",
       "apps/web/package.json",
       "package.json",
-      ...files,
+      ...new Set([...files, ...physicalFiles]),
     ])
       copyToFixture(fixtureRoot, file);
     for (const directory of ["node_modules", "apps/web/node_modules"])
       symlinkSync(join(root, directory), join(fixtureRoot, directory), "dir");
-    const run = (args = [], env = {}) => {
-      const result = spawnSync(
-        process.execPath,
-        ["scripts/check-compat-write-registry.mjs", ...args],
-        {
-          cwd: fixtureRoot,
-          env: {
-            ...process.env,
-            COMPAT_WRITE_REGISTRY_HARD_GATE: "0",
-            COMPAT_WRITE_REGISTRY_BASE_SHA: "",
-            ...env,
-          },
-          encoding: "utf8",
-          maxBuffer: 4 * 1024 * 1024,
-        },
-      );
-      const prefix = "Compatibility write-port reconciliation ";
-      const line = result.stdout?.split("\n").find((entry) => entry.startsWith(prefix));
-      assert.ok(line, result.stderr || result.error?.message);
-      return { ...result, report: JSON.parse(line.slice(prefix.length)) };
-    };
-    verify(fixtureRoot, run);
+    verify(fixtureRoot, (args, env) => runCli(fixtureRoot, args, env));
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
 }
 
 function freezeCliFixture(fixture, fixtureRegistry, reverse) {
+  const selected = fixtureRegistry.writePorts.flatMap(({ members }) => members ?? []);
+  reverse = [
+    ...reverse,
+    ...transitionWritePorts.filter(
+      (row) =>
+        !reverse.includes(row) &&
+        selected.some(
+          ({ file, owner, expression }) =>
+            row.file === file &&
+            row.owner === owner &&
+            (row.expression === expression ||
+              (file === "sessions/queue-evidence-commit.ts" &&
+                row.expression === "mark.run(requestId)")),
+        ),
+    ),
+  ];
   const registryFile = join(fixture, registryPath);
   mkdirSync(dirname(registryFile), { recursive: true });
   writeFileSync(registryFile, JSON.stringify(fixtureRegistry));
@@ -275,6 +318,88 @@ function freezeCliFixture(fixture, fixtureRegistry, reverse) {
     { cwd: fixture },
   );
 }
+
+test("reconciles a real moved SQL site only while its old write is absent and bindings stay identical", () => {
+  withCliFixture([], (fixture, run) => {
+    const backend = join(fixture, "packages/backend/src");
+    const oldFile = "old-receipt.ts";
+    const newFile = "replacement-receipt.ts";
+    const oldPath = join(backend, oldFile);
+    const newPath = join(backend, newFile);
+    const path = join(fixture, "docs/development/compat-write-port-transitions.json");
+    const source = `export function record(db, id, otherId) {
+      db.prepare("UPDATE lead_report_submit_attempts SET phase='dispatched' WHERE request_id=?").run(id);
+    }\n`;
+    const git = (...args) =>
+      execFileSync("git", args, { cwd: fixture, encoding: "utf8", stdio: "pipe" });
+    mkdirSync(backend, { recursive: true });
+    writeFileSync(oldPath, source);
+    freezeCliFixture(fixture, { schemaVersion: 1, writePorts: [] }, []);
+    git("init", "-q");
+    git("add", "packages", "docs", "apps/desktop/test/fixtures");
+    git(
+      "-c",
+      "user.name=Write-port fixture",
+      "-c",
+      "user.email=fixture@example.test",
+      "commit",
+      "-qm",
+      "baseline",
+    );
+    const base = git("rev-parse", "HEAD").trim();
+    const site = {
+      owner: "record",
+      operation: "UPDATE",
+      table: "lead_report_submit_attempts",
+      expression:
+        "UPDATE lead_report_submit_attempts SET phase = 'dispatched' WHERE request_id = ?",
+    };
+    const move = {
+      kind: "same-effect",
+      from: { file: oldFile, ...site },
+      to: { file: newFile, ...site },
+    };
+    const manifest = { schemaVersion: 1, basis: base, moves: [move] };
+    const present = (value) => writeFileSync(path, JSON.stringify(value));
+    const verify = () => run([], { COMPAT_WRITE_REGISTRY_BASE_SHA: base });
+    rmSync(oldPath);
+    writeFileSync(newPath, source);
+    present(manifest);
+    const migrated = verify();
+    assert.equal(migrated.status, 0, migrated.stderr);
+    assert.equal(migrated.report.movedWritePorts.length, 1);
+    assert.equal(migrated.report.rawNewDebt.length, 1);
+    assert.deepEqual(migrated.report.newDebt, []);
+
+    writeFileSync(oldPath, source);
+    assert.match(verify().stderr, /no unique retired predecessor/);
+    rmSync(oldPath);
+
+    writeFileSync(newPath, source.replace(".run(id)", ".run(otherId)"));
+    assert.match(verify().stderr, /different effects, binding or classification/);
+
+    const predicate = "request_id = ? AND phase = 'prepared'";
+    writeFileSync(newPath, source.replace("request_id=?", "request_id=? AND phase='prepared'"));
+    present({
+      ...manifest,
+      moves: [
+        {
+          ...move,
+          to: { ...move.to, expression: site.expression.replace("request_id = ?", predicate) },
+        },
+      ],
+    });
+    assert.match(verify().stderr, /different effects, binding or classification/);
+
+    writeFileSync(newPath, source);
+    present({ ...manifest, moves: [move, move] });
+    assert.match(verify().stderr, /no unique retired predecessor/);
+    present(manifest);
+    const restored = verify();
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.deepEqual(restored.report, migrated.report);
+  });
+});
 
 const refusalPortIds = ["antigravity-native-frame", "managed-command-dispatch"];
 
@@ -359,6 +484,7 @@ test("standalone witness execution rejects unrelated operations and read-only en
     [
       ["antigravity-native-frame", "allow", "passed"],
       ["antigravity-native-frame", "withhold", "invalid"],
+      ["antigravity-native-frame", "physical", "passed"],
       ["managed-command-dispatch", "allow", "passed"],
       ["managed-command-dispatch", "withhold", "invalid"],
     ],
@@ -373,27 +499,54 @@ test("standalone witness execution rejects unrelated operations and read-only en
     [
       ["antigravity-native-frame", "allow", "red", null],
       ["antigravity-native-frame", "withhold", "unexecuted", "write-attempt binding drift"],
+      ["antigravity-native-frame", "physical", "red", null],
       ["managed-command-dispatch", "allow", "red", null],
       ["managed-command-dispatch", "withhold", "unexecuted", "write-attempt binding drift"],
     ],
   );
 });
 
-test("blocks a new unmarked physical write and a synchronized marker and registry deletion", () => {
-  const witnesses = registry.writePorts.flatMap((port) =>
-    [port.allow.witness.file, port.withhold.witness.file, port.physicalWitness?.file].filter(
-      Boolean,
-    ),
-  );
-  withCliFixture([registryPath, debtPath, ...new Set(witnesses)], (fixture, run) => {
-    for (const directory of ["packages/backend/src", "apps/desktop/electron/main"])
-      cpSync(join(root, directory), join(fixture, directory), { recursive: true });
+test("blocks revived and unmarked writes and synchronized marker and registry deletion", () => {
+  const fixture = prepareWriteWitnessWorktree();
+  try {
+    const { basis } = JSON.parse(
+      readFileSync(join(fixture, "docs/development/compat-write-port-transitions.json"), "utf8"),
+    );
+    const run = () => runCli(fixture, [], { COMPAT_WRITE_REGISTRY_BASE_SHA: basis });
     const baseline = run();
     assert.equal(baseline.status, 0, baseline.stderr);
     assert.deepEqual(baseline.report.newDebt, []);
+    assert.deepEqual(
+      baseline.report.retiredWritePorts.map(({ id }) => id),
+      ["codex-owner-wait-delivering"],
+    );
+
+    const ownerWait = join(fixture, "packages/backend/src/agents/codex/owner-wait.ts");
+    const currentOwnerWait = readFileSync(ownerWait, "utf8");
+    const dispatchEntry =
+      "    const markBusinessDispatch = (targetSource: EffectSourceCheck | undefined) => {";
+    assert.equal(currentOwnerWait.split(dispatchEntry).length, 2);
+    const retiredWrite = `    const beforeDispatch = () =>
+      this.#withTable(false, (db) => db
+        .prepare("UPDATE codex_owner_wait SET delivering=1 WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0")
+        .run(request.sessionId, request.requestId, this.deps.bootId));
+${dispatchEntry}
+      if (worker) {
+        beforeDispatch();
+        return;
+      }`;
+    writeFileSync(ownerWait, currentOwnerWait.replace(dispatchEntry, retiredWrite));
+    const revived = run();
+    assert.equal(revived.status, 1, revived.stderr);
+    assert.deepEqual(revived.report.newDebt, []);
+    assert.match(
+      revived.stderr,
+      /retired write-port reappeared: agents\/codex\/owner-wait.ts#beforeDispatch/,
+    );
+    writeFileSync(ownerWait, currentOwnerWait);
 
     const path = join(fixture, "packages/backend/src/sessions/queue-evidence-commit.ts");
-    const marker = "  const changed = database";
+    const marker = "  const mark = database.prepare(";
     const input = readFileSync(path, "utf8");
     const injected = '  database.prepare("UPDATE managed_commands SET phase=phase WHERE 0").run();';
     assert.ok(input.includes(marker));
@@ -437,20 +590,18 @@ test("blocks a new unmarked physical write and a synchronized marker and registr
     assert.equal(restored.status, 0, restored.stderr);
     assert.deepEqual(restored.report, baseline.report);
 
-    const git = (...args) => execFileSync("git", args, { cwd: fixture, encoding: "utf8" });
-    git("init", "--quiet");
-    git("add", "--force", debtPath);
-    const base = git("write-tree").trim();
     const frozenPath = join(fixture, debtPath);
     const frozen = JSON.parse(readFileSync(frozenPath, "utf8"));
     const [existing] = Object.keys(frozen.occurrences);
     frozen.occurrences[existing] += 1;
     writeFileSync(frozenPath, JSON.stringify(frozen));
-    const rebaselined = run([], { COMPAT_WRITE_REGISTRY_BASE_SHA: base });
+    const rebaselined = run();
     assert.equal(rebaselined.status, 1, rebaselined.stderr);
     assert.deepEqual(rebaselined.report.newDebt, []);
     assert.match(rebaselined.stderr, new RegExp(`frozen debt grew: ${existing}`));
-  });
+  } finally {
+    removeWriteWitnessWorktree(fixture);
+  }
 });
 
 function withDispatchWriteFixture(verify) {
@@ -628,9 +779,10 @@ test("hard CLI refuses a debt-only G1 and unproven lifecycle changes to a real r
   const port = structuredClone(
     registry.writePorts.find((entry) => entry.id === "antigravity-native-frame"),
   );
+  delete port.members;
   port.classification = "legacy-registered";
   port.legacy = {
-    physicalWrite: port.callPoint,
+    physicalWrite: port.physicalWrite,
     hContract: {
       action: "send",
       writeSet: "one native frame",
@@ -656,18 +808,20 @@ test("hard CLI refuses a debt-only G1 and unproven lifecycle changes to a real r
   withCliFixture(
     [port.callPoint.file, port.allow.witness.file, port.withhold.witness.file],
     (fixture, run) => {
-      const backendFile = port.callPoint.file.replace("packages/backend/src/", "");
-      const reverse = transitionWritePorts.filter(
-        ({ file, owner }) => file === backendFile && owner === "write",
+      const registered = registry.writePorts.find(({ id }) => id === port.id).members;
+      const reverse = transitionWritePorts.filter(({ file, owner, expression }) =>
+        registered.some(
+          (site) => site.file === file && site.owner === owner && site.expression === expression,
+        ),
       );
-      assert.equal(reverse.length, 1);
+      assert.equal(reverse.length, 2);
       const isolatedRegistry = { schemaVersion: 1, writePorts: [port] };
       freezeCliFixture(fixture, isolatedRegistry, reverse);
 
       const advisory = run();
       assert.equal(advisory.status, 0, advisory.stderr);
       assert.deepEqual(advisory.report.phase, { current: "G1", green: false, next: "G2" });
-      assert.equal(advisory.report.classification.legacyRegistered, 1);
+      assert.equal(advisory.report.classification.legacyRegistered, 2);
       assert.doesNotMatch(advisory.stdout, /ports verified/);
       for (const [args, env] of [
         [["--hard"], {}],

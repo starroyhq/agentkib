@@ -1,3 +1,7 @@
+import type { DelegatedAcpRestart } from "../managed/effect-handoff";
+import { captureWorkerIndexAuthority } from "../sessions/worker-index-authority";
+import type { EffectSourceCheck } from "../managed/effect-permission";
+import type { CodexFollowerControlSelection } from "../sessions/follower-approval-selection";
 import type { AntigravityUpgradeBlockerScope } from "../agents/antigravity/upgrade-blocker-evidence";
 import type { AntigravityRecoveryCheck } from "../sessions/antigravity-recovery-evidence";
 import type { ProjectAgentUrgentTodo } from "@agentkib/runtime-protocol";
@@ -13,6 +17,11 @@ import { isObject, type workerHostQueue } from "../orchestration-worker-state";
 import type { WorkerRestartLease } from "../orchestration-worker-restart-recovery";
 import type { WorkerEvidenceEvent } from "./worker-role-delivery";
 import type { LeadReportTransferAdapter } from "./lead-report-transfer-types";
+import { LeadResumeAffiliations, observeClaudeResumeAffiliation } from "./lead-resume-affiliation";
+import type { ClaudeBridge } from "../agents/claude/claude-bridge";
+import type { ClaudeManagedReadOwner } from "../agents/claude/claude-managed-read";
+import { captureReadDeliveryWriteOwner } from "../sessions/read-delivery-write";
+import path from "node:path";
 import type { QueuedReportTiming } from "./lead-report-wait";
 import type { LeadCallerWait } from "./caller-wait";
 import type {
@@ -26,6 +35,7 @@ export type CodexWorkerSendOptions = {
   /** Register the dispatch only if this creates a send instead of resuming one. */
   beforeNewSend?: () => void;
   callerWait?: LeadCallerWait;
+  beforeWorkerDispatch?: EffectSourceCheck;
 };
 
 export function codexWorkerSendOwner(
@@ -41,6 +51,8 @@ export function codexWorkerSendOwner(
     deviceId,
   };
 }
+
+export const CODEX_OWNER_WAIT_REASON = "codex-waiting-for-owner";
 
 export function deferredCodexSend(
   lane: Lane,
@@ -89,6 +101,37 @@ export function workerCatalogSession(
   };
 }
 
+export function workerCatalogWithResumeAffiliations(
+  store: BackendStore,
+  claude: () => readonly [ClaudeManagedReadOwner | undefined, ClaudeBridge | undefined],
+  codexWorkspace: (id: string) => string | null | undefined,
+) {
+  const index = store.readDeliveryIndex;
+  const dataDir = index && path.dirname(index.entry);
+  const claudeWorkspace = (id: string) => {
+    const [managed, terminal] = claude();
+    return managed?.managedWorkspace(id) ?? terminal?.workspaceOf(id);
+  };
+  const resumeAffiliations = new LeadResumeAffiliations(index, () => {
+    const owner = dataDir ? captureReadDeliveryWriteOwner(dataDir) : undefined;
+    const [managed, terminal] = claude();
+    return (id) =>
+      observeClaudeResumeAffiliation(
+        owner,
+        managed?.captureWorkspaceAffiliation(id),
+        terminal?.captureWorkspaceAffiliation(id),
+      );
+  });
+  return {
+    session: workerCatalogSession(store, claudeWorkspace, codexWorkspace),
+    resumeAffiliations,
+    workerAffiliation: (lane: Lane) =>
+      index
+        ? captureWorkerIndexAuthority(index.entry, lane, (read) => resumeAffiliations.observe(read))
+        : () => false,
+  };
+}
+
 export function workerLaneObservations({
   session,
   providerLive,
@@ -123,6 +166,7 @@ export function workerLaneObservations({
  * The existing session controls and reads. Calls about a Worker go to its assigned provider.
  */
 export type LaneHost = {
+  resumeAffiliations?: LeadResumeAffiliations;
   leadPauseDiagnostic?(
     id: string,
     event: import("../sessions/queue-pause-diagnostics").QueuePauseDiagnostic,
@@ -143,15 +187,23 @@ export type LaneHost = {
   /** Host route restoration is a hint to reobserve, never a write or connection grant. */
   watchNetwork?(recovered: () => void): () => void;
   providerEnabled?(agent: string | undefined): boolean;
+  workerAffiliation?(lane: Lane): () => boolean;
+  workerProvider?(agent: string | undefined): () => boolean;
   hostResources?(): Promise<HostResourceSummary>;
   /** `send`, `steer`, `queue-add`, `stop`, `approve` and `answer` on a lane's session. */
   control(
     value: Record<string, unknown>,
-    intent?: "desktop-owner-handoff" | "codex-worker-turn",
+    intent?: "desktop-owner-handoff" | "codex-worker-turn" | "person-stop",
     interaction?: Record<string, unknown>,
     beforeDispatch?: () => void,
+    codexFollowerSelection?: CodexFollowerControlSelection,
   ): Promise<unknown>;
-  restart?(request: WorkerRestartRequest, beforeDispatch: () => void): Promise<WorkerRestartResult>;
+  restart?(
+    request: WorkerRestartRequest,
+    beforeDispatch: () => void,
+    source: EffectSourceCheck,
+    acpRestart?: DelegatedAcpRestart,
+  ): Promise<WorkerRestartResult>;
   reconcileWorkerRestart?(lease: WorkerRestartLease): Promise<boolean>;
   deferCodexSend?(
     request: Record<string, unknown>,
@@ -162,6 +214,7 @@ export type LaneHost = {
   cancelDeferredCodexSend?(
     owner: DeferredCodexSendOwner,
     requestId: string,
+    source?: EffectSourceCheck,
   ): Promise<boolean | "dismissed">;
   live(sessionId: string, intent?: "send"): Promise<Record<string, unknown>>;
   /** Read-only active Workers not represented by the assignment catalog, when available. */
@@ -241,3 +294,13 @@ export type LaneHost = {
   continuationResult?(sessionId: string): Promise<ConversationReadState | undefined>;
   personSend?(value: Record<string, unknown>): Promise<unknown>;
 };
+
+export function codexWorkerControlAction(
+  intent: "desktop-owner-handoff" | "codex-worker-turn",
+  operation: unknown,
+  proveProvider: () => boolean,
+) {
+  if (!proveProvider() || (intent === "desktop-owner-handoff" && operation !== "send"))
+    throw new Error("session-unavailable");
+  return intent === "desktop-owner-handoff" ? "workerDesktopSend" : "workerTurnSend";
+}

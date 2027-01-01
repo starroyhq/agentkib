@@ -30,6 +30,24 @@ let frameId: number;
 let frames: Map<number, FrameRequestCallback>;
 let positions: WeakMap<Element, number>;
 
+const manualPause = { role: "lead", workers: 1, paused: true, reason: "user-paused" } as const;
+const displayedResumeGuard = {
+  version: 1,
+  pauseId: "11111111-1111-4111-8111-111111111111",
+  context: "a".repeat(64),
+} as const;
+const delegationStatus = (sessionId: string) => ({
+  capable: true,
+  resumeGuardVersion: 1,
+  lead: {
+    ...manualPause,
+    sessionId,
+    workers: [{ sessionId: "worker", name: "Worker already assigned" }],
+    scope: { workspaceIds: [] },
+    resumeGuard: displayedResumeGuard,
+  },
+});
+
 const item = (id: string, content: string, kind = "agent-message") => ({
   id,
   kind,
@@ -103,6 +121,7 @@ beforeEach(() => {
     canSend: false,
     canStop: false,
     message: "Saved draft",
+    client: { projectAgent: vi.fn(), manageProjectAgent: vi.fn() },
     setMessage: vi.fn(),
     scroll: { current: null },
     setModal: vi.fn(),
@@ -156,7 +175,6 @@ it("says the connection is lost in Slot A after two seconds and clears on return
 });
 
 it("keeps a paused delegation's resume and failure per session, and shows only the lost connection when both apply", async () => {
-  const paused = { role: "lead", workers: 1, paused: true } as const;
   let fail!: (error: Error) => void;
   const manageProjectAgent = vi.fn(
     () =>
@@ -168,6 +186,8 @@ it("keeps a paused delegation's resume and failure per session, and shows only t
     ...state,
     access: {
       ...state.access!,
+      status: "approved",
+      projectAgentResumeGuardVersion: 1,
       device: {
         id: "browser",
         name: "Browser",
@@ -177,25 +197,35 @@ it("keeps a paused delegation's resume and failure per session, and shows only t
         advancedControl: true,
       },
     },
-    client: { manageProjectAgent },
+    client: {
+      manageProjectAgent,
+      projectAgent: vi.fn(async (sessionId: string) => delegationStatus(sessionId)),
+    },
     refresh: vi.fn(async () => undefined),
   } as unknown as Session;
   const select = (id: string) =>
     ({
       ...base,
       selected: id,
-      current: { id, agent: "codex", orchestration: paused },
+      current: { id, agent: "codex", orchestration: manualPause },
       live: { ...state.live!, sessionId: id },
     }) as unknown as Session;
   state = select("a");
   const view = reader();
   const resume = () => screen.getByRole("button", { name: /Resume delegation|恢复委派/ });
-  fireEvent.click(resume());
-  expect(manageProjectAgent).toHaveBeenCalledWith({ sessionId: "a", operation: "resume" });
+  await act(async () => {});
+  expect(resume()).toBeEnabled();
+  await act(async () => fireEvent.click(resume()));
+  expect(manageProjectAgent).toHaveBeenCalledExactlyOnceWith({
+    sessionId: "a",
+    operation: "resume-if-paused",
+    expectedPauseId: displayedResumeGuard.pauseId,
+    expectedContext: displayedResumeGuard.context,
+  });
 
   // A's request is still in flight: B's resume is not busy.
   state = select("b");
-  view.update();
+  await act(async () => view.update());
   expect(resume()).toBeEnabled();
 
   const slotText = () =>
@@ -205,8 +235,8 @@ it("keeps a paused delegation's resume and failure per session, and shows only t
   // A's failure does not show on B.
   expect(slotText()).toBe(bText);
   state = select("a");
-  view.update();
-  expect(resume()).toBeEnabled();
+  await act(async () => view.update());
+  expect(resume()).toBeDisabled();
   // Back on A, the failure belongs to A: the slot says more than B's.
   expect(slotText().length).toBeGreaterThan(bText.length);
 
@@ -278,6 +308,85 @@ it.each(["send", "advancedControl"] as const)(
     expect(screen.getByRole("button", { name: "Resume delegation" })).toBeDisabled();
   },
 );
+
+it("discards a pending resume check after the session changes and returns", async () => {
+  let resolveStatus!: (status: ReturnType<typeof delegationStatus>) => void;
+  const status = new Promise<ReturnType<typeof delegationStatus>>((resolve) => {
+    resolveStatus = resolve;
+  });
+  const projectAgent = vi
+    .fn(async (id: string) => delegationStatus(id))
+    .mockImplementationOnce(async (id) => delegationStatus(id))
+    .mockImplementationOnce(() => status);
+  const manageProjectAgent = vi.fn();
+  const base = {
+    ...state,
+    access: {
+      ...state.access!,
+      status: "approved",
+      projectAgentResumeGuardVersion: 1,
+      device: {
+        id: "browser",
+        accessMode: "full",
+        send: true,
+        manage: true,
+        advancedControl: true,
+      },
+    },
+    client: { projectAgent, manageProjectAgent },
+    refresh: vi.fn(),
+  } as unknown as Session;
+  const select = (id: string): Session => ({
+    ...base,
+    selected: id,
+    current: { ...base.current!, id, orchestration: manualPause },
+  });
+  state = select("before");
+  const view = reader();
+  await act(async () => {});
+  expect(screen.getByRole("button", { name: "Resume delegation" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
+  expect(projectAgent.mock.calls).toEqual([["before"], ["before"]]);
+  state = select("away");
+  view.update();
+  state = select("before");
+  view.update();
+  await act(async () => resolveStatus(delegationStatus("before")));
+  expect(manageProjectAgent).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Resume delegation" })).toBeEnabled();
+});
+
+it("keeps a legacy paired host's manual pause visible and offers an upgrade instead of a write", async () => {
+  const projectAgent = vi.fn(async (sessionId: string) => ({
+    capable: true,
+    lead: { ...manualPause, sessionId },
+  }));
+  const manageProjectAgent = vi.fn();
+  state = {
+    ...state,
+    current: { id: state.selected, agent: "codex", orchestration: manualPause },
+    access: {
+      ...state.access!,
+      status: "approved",
+      device: {
+        id: "browser",
+        accessMode: "full",
+        send: true,
+        manage: true,
+        advancedControl: true,
+      },
+    },
+    client: { projectAgent, manageProjectAgent },
+  } as unknown as Session;
+  reader();
+  expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+  expect(
+    await screen.findByText("Update AgentKib on the host to resume delegation here."),
+  ).toBeVisible();
+  expect(screen.getByText("Delegation paused")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+  expect(manageProjectAgent).not.toHaveBeenCalled();
+});
 
 it("shows the return-to-bottom control on Web before new output arrives", () => {
   const view = reader();

@@ -1,4 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
+import type { EffectSourceCheck } from "../managed/effect-permission";
+import { stageEffectPermission } from "../managed/managed-write-epoch";
 import { stableJson } from "./control-fingerprint";
 import { replayQueueEffectReceipt } from "./queue-evidence-row";
 import {
@@ -39,6 +41,7 @@ export function authorizeQueueEvidenceWrite(
 export function dispatchManagedCommandInTransaction(
   database: DatabaseSync,
   requestId: string,
+  source?: EffectSourceCheck,
 ): void {
   const prepared = database
     .prepare("SELECT * FROM managed_commands WHERE request_id=?")
@@ -49,12 +52,11 @@ export function dispatchManagedCommandInTransaction(
     prepared as Parameters<typeof assertPersistedScheduledControlOwnership>[1],
   );
   authorizeQueueEvidenceWrite("dispatch", requestId, String(prepared.request_id), [prepared]);
-  const changed = database
-    .prepare(
-      "UPDATE managed_commands SET phase='dispatched',ledger_row_state='dispatched' WHERE request_id=? AND phase='prepared'",
-    )
-    .run(requestId).changes;
-  if (changed !== 1) throw new Error("control-ledger-not-prepared");
+  const mark = database.prepare(
+    "UPDATE managed_commands SET phase='dispatched',ledger_row_state='dispatched' WHERE request_id=? AND phase='prepared'",
+  );
+  if (source) stageEffectPermission(database, source);
+  if (mark.run(requestId).changes !== 1) throw new Error("control-ledger-not-prepared");
 }
 
 /** Store a local settings change and its receipt together. Neither can survive alone. */

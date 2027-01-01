@@ -23,6 +23,9 @@ import { reportDraftState, type ReportDraftState } from "./lead-report-record";
 import { awaitsProviderResume } from "./report-batch";
 import { departedReportFailure, pruneUnattemptedReports } from "./pruned-report-batches";
 import { retainReportTexts } from "./retained-report-text";
+import { writeLeadReportSubmitGate } from "./lead-report-submit-store";
+import { leadResumePolicy } from "./lead-scope";
+import { stageWorkerAuthorityChange } from "./worker-effect";
 
 type StoredLead = Omit<Lead, "lanes"> & { lanes: unknown[] };
 export type ReportDraftEvidence = {
@@ -460,6 +463,20 @@ export function saveLeadWithReportCommit(
   if (!database.isTransaction || !(next ? validDraft : canRemove))
     throw new Error("managed-report-effect-required");
   writeLeadRow(database, sessionId, before, after);
+  // Every real Lead row commit (including transfer and provider parking) retires a changed policy.
+  const previous = before === null ? null : persistedLead(before);
+  stageWorkerAuthorityChange(database, sessionId, previous, stored);
+  const policy = stored ? leadResumePolicy(stored) : undefined;
+  writeLeadReportSubmitGate(
+    database,
+    sessionId,
+    policy === undefined ? null : stored,
+    !previous && stored
+      ? "registration"
+      : stored?.paused && previous?.paused && leadResumePolicy(previous) !== policy
+        ? "resume-policy"
+        : undefined,
+  );
 }
 
 function writeLeadRow(

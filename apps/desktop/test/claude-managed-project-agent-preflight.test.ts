@@ -239,6 +239,8 @@ it.skipIf(!["darwin", "linux"].includes(process.platform))(
       expect(restart).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({ sessionId: worker, deviceId }),
         expect.any(Function),
+        expect.any(Function),
+        undefined,
       );
     } finally {
       await client.close();

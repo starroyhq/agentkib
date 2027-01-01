@@ -104,6 +104,7 @@ function createQueueReadBoundary(client: WebClient, sessionId: string, authority
       const fingerprint = JSON.stringify([
         queue.paused === true,
         queue.requiresResume === true,
+        queue.reason ?? null,
         queue.unconfirmedItemIds ?? [],
         queue.data,
       ]);

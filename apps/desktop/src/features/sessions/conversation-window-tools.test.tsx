@@ -230,8 +230,8 @@ describe("ConversationWindowTools connection status indicator", () => {
         onStatusInToolbarChange={vi.fn()}
       />,
     );
-    expect(screen.getByText("排队已暂停")).toBeVisible();
-    expect(screen.getByText("委派已暂停")).toBeVisible();
+    expect(screen.getByText("会话队列已暂停")).toBeVisible();
+    expect(screen.getByText("项目 Agent 委派已暂停")).toBeVisible();
     expect(screen.getByText("额度已用完")).toBeVisible();
     expect(host.querySelector("[data-connection-tone]")).not.toBeInTheDocument();
   });
@@ -262,7 +262,7 @@ describe("ConversationWindowTools connection status indicator", () => {
     const view = render(tools());
 
     expect(screen.getByRole("status")).toHaveTextContent(/^用量受限$/);
-    expect(screen.queryByText("排队已暂停")).not.toBeInTheDocument();
+    expect(screen.queryByText("会话队列已暂停")).not.toBeInTheDocument();
     expect(doubles.session.refresh).not.toHaveBeenCalled();
 
     doubles.session.live = {

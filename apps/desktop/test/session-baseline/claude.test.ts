@@ -47,6 +47,8 @@ describe.skipIf(process.platform === "win32")(
           if (program === cli.executable && command === "--version")
             output = "2.1.286 (Claude Code)\n";
           if (program === cli.executable && command === "agents --json") output = "[]\n";
+          if (program === cli.executable && command === "auth status --json")
+            output = '{"loggedIn":true}\n';
           if (output !== undefined)
             return Promise.resolve({
               success: true,
@@ -626,6 +628,64 @@ describe.skipIf(process.platform === "win32")(
       },
     );
 
+    it("requires schedule dispatch authority for a fresh send even with a real permit ID", async () => {
+      const sessionId = await create();
+      const text = "A retained message is only sent through the scheduler";
+      await control(sessionId, "/managed/action", "queue-add", { text });
+      const listing = (await submit({ operation: "schedule-list", sessionId })) as {
+        sessions: Array<{
+          sessionId: string;
+          revision: number;
+          next: { itemId: string; requestId: string; deviceId: string };
+        }>;
+      };
+      const selected = listing.sessions.find((session) => session.sessionId === sessionId)!;
+      const { runtimeBootId } = await live(sessionId);
+      const permit = (await submit({
+        operation: "schedule-prepare",
+        sessionId,
+        ...selected.next,
+        runtimeBootId,
+        expectedRevision: selected.revision,
+      })) as Record<string, unknown>;
+      expect(permit).toMatchObject({ accepted: true, permitId: expect.any(String) });
+
+      const requestId = randomUUID();
+      const attempt = (await submit({
+        operation: "send",
+        sessionId,
+        requestId,
+        deviceId: selected.next.deviceId,
+        runtimeBootId,
+        expectedRevision: permit.expectedRevision,
+        experimentalEnabled: true,
+        input: text,
+        schedulePermitId: permit.permitId,
+      })) as { accepted?: boolean };
+      if (attempt.accepted) await waitForUserFrames(1);
+      expect.soft(attempt).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        error: "control_preflight_rejected",
+        requestId,
+      });
+      await expect.soft(findReceipt(requestId)).resolves.toMatchObject({
+        found: true,
+        status: "not-dispatched",
+        ack: attempt,
+      });
+      expect(userFrames()).toEqual([]);
+
+      await expect(submit({ ...permit, operation: "schedule-dispatch" })).resolves.toMatchObject({
+        accepted: true,
+        requestId: selected.next.requestId,
+      });
+      expect(await waitForUserFrames(1)).toMatchObject([
+        { uuid: selected.next.requestId, message: { content: text } },
+      ]);
+      expect(userFrames()).toHaveLength(1);
+    });
+
     it("passes send and next-priority steering to the CLI, queues locally, and stops", async () => {
       cli.setPlan({ noResult: true });
       const stop = vi.spyOn(ClaudeManagedRunnerProcess.prototype, "stop");
@@ -665,6 +725,7 @@ describe.skipIf(process.platform === "win32")(
         running.turnId,
         expect.any(Number),
         expect.any(Function),
+        undefined,
       );
       expect((stop.mock.contexts[0] as ClaudeManagedRunnerProcess).hasWorker).toBe(false);
       expect(commands()).toEqual([{ subtype: "initialize", hooks: null }]);

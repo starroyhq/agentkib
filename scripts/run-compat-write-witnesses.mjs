@@ -105,6 +105,17 @@ function productionMutation(directory, port, target, kind) {
           "if (false && dispatchedKey)\n        return recordAntigravityPromptTerminal(",
         ),
     };
+  if (port.id === "antigravity-native-frame" && target.kind === "physicalWrite")
+    return {
+      file: join(directory, target.file),
+      requiresAssertion: true,
+      replace: (source) =>
+        replaceOnce(
+          source,
+          "      writer.write(input.bytes, input.acknowledge);",
+          "      writer.write(input.bytes);\n      writer.write(input.bytes, input.acknowledge);",
+        ),
+    };
   if (port.id === "antigravity-native-frame")
     return {
       file: join(directory, target.file),
@@ -261,7 +272,7 @@ function testCommand(directory, witness, reportFile, baselineNames, assertion) {
   return classifyWitnessRun(run, report, relativeFile, pattern, baselineNames, assertion);
 }
 
-function prepareWorktree() {
+export function prepareWriteWitnessWorktree() {
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
   const directory = mkdtempSync(join(tmpdir(), "compat-write-witness-"));
   execFileSync("git", ["worktree", "add", "--detach", directory, head], {
@@ -278,17 +289,19 @@ function prepareWorktree() {
     for (const relative of [
       "node_modules",
       "apps/desktop/node_modules",
+      "apps/web/node_modules",
       "packages/backend/node_modules",
+      "packages/runtime-protocol/node_modules",
     ])
       symlinkSync(join(root, relative), join(directory, relative), "dir");
     return directory;
   } catch (error) {
-    removeWorktree(directory);
+    removeWriteWitnessWorktree(directory);
     throw error;
   }
 }
 
-function removeWorktree(directory) {
+export function removeWriteWitnessWorktree(directory) {
   try {
     execFileSync("git", ["worktree", "remove", "--force", directory], {
       cwd: root,
@@ -358,6 +371,28 @@ function validRefusalSource(directory, witness, target, plan) {
   }
 }
 
+/** Every newly evidenced write point keeps its named production cases in the G0/G1 CI gate. */
+export function executeRegisteredMemberBaselines(registry) {
+  const required = witnessPlans(
+    { writePorts: registry.writePorts.filter(({ members }) => members?.length) },
+    Infinity,
+  );
+  if (!required.length) return [];
+  const directory = prepareWriteWitnessWorktree();
+  const reportFile = join(directory, ".compat-write-witness-vitest.json");
+  try {
+    return required.flatMap(({ port, target, witnesses }) =>
+      witnesses.map(([kind, witness]) => ({
+        id: port.id,
+        kind,
+        ...testCommand(directory, witness, reportFile),
+      })),
+    );
+  } finally {
+    removeWriteWitnessWorktree(directory);
+  }
+}
+
 export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
   if (limit !== Infinity && (!Number.isSafeInteger(limit) || limit < 1))
     throw new Error("compatibility witness limit must be a positive integer");
@@ -367,7 +402,7 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
   const mutations = [];
   const expected = { callPoint: 0, physicalWrite: 0 };
   let missing = 0;
-  const directory = prepareWorktree();
+  const directory = prepareWriteWitnessWorktree();
   const reportFile = join(directory, ".compat-write-witness-vitest.json");
   try {
     for (const { port, target, witnesses } of plans) {
@@ -395,7 +430,7 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
       }
     }
   } finally {
-    removeWorktree(directory);
+    removeWriteWitnessWorktree(directory);
   }
   const count = (status, target) =>
     mutations.filter(

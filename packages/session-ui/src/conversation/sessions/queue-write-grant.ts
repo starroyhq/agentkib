@@ -1,5 +1,6 @@
 import type { SessionAction, SessionQueue, WebClient } from "@agentkib/web-client";
 import { isArchivedQueueItem } from "./archive-queue-model";
+import type { QueueResumeIntent } from "./queue-pause-recovery";
 
 type WriteFields = { queuedSubmissionId?: string; queuedSubmissionIds?: string[] };
 type ReadBoundary = {
@@ -14,10 +15,11 @@ type ReadBoundary = {
   subscribe(listener: () => void): () => void;
 };
 
-type QueueWriteGrant = {
+export type QueueWriteGrant = {
   client: WebClient;
   sessionId: string;
   queue: SessionQueue;
+  started: number;
   isCurrent(): boolean;
   subscribe(listener: () => void): () => void;
 };
@@ -25,7 +27,10 @@ type QueueWriteGrant = {
 const needsQueueRead = (action: SessionAction) =>
   action.startsWith("queue-") && action !== "queue-add";
 
-const requests = new WeakMap<WriteFields, { action: SessionAction; grant: QueueWriteGrant }>();
+const requests = new WeakMap<
+  WriteFields,
+  { action: SessionAction; grant: QueueWriteGrant; resumeIntent: QueueResumeIntent }
+>();
 
 export function matchesQueueRead(queue: SessionQueue, sessionId: string) {
   return (
@@ -51,6 +56,7 @@ export function queueWriteGrant(
     client: scope.client,
     sessionId,
     queue,
+    started,
     isCurrent: () => !signal.aborted && scope.queueCurrent(token),
     subscribe(listener) {
       const unsubscribe = scope.subscribe(listener);
@@ -68,11 +74,20 @@ export function bindQueueAction<T extends WriteFields>(
   action: SessionAction,
   grant: QueueWriteGrant | undefined,
   fields?: T,
+  resumeIntent: QueueResumeIntent = "manual",
 ): T | WriteFields | undefined {
   if (!grant || !needsQueueRead(action)) return fields;
   const input = { ...fields };
-  requests.set(input, { action, grant });
+  requests.set(input, { action, grant, resumeIntent });
   return input;
+}
+
+export function queueActionRead(fields: WriteFields) {
+  return requests.get(fields)?.grant;
+}
+
+export function queueResumeIntent(fields: WriteFields) {
+  return requests.get(fields)?.resumeIntent;
 }
 
 export function queueActionSubscription(fields: WriteFields) {

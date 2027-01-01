@@ -1,3 +1,10 @@
+import { queueActionRead } from "./queue-write-grant";
+import {
+  observeQueueResume,
+  rememberQueueResumeHold,
+  useQueueResumeHolds,
+  type QueueResumeObservation,
+} from "./queue-resume-feedback";
 import {
   useCallback,
   useEffect,
@@ -76,24 +83,80 @@ export type SessionControlNotice = {
   notice?: ControlNotice;
   reason?: NotDispatchedReason;
   source?: PendingControl["kind"];
+  queueResumeObservation?: QueueResumeObservation;
 };
 
+type SetControlNotice = (
+  notice?: ControlNotice,
+  reason?: NotDispatchedReason,
+  source?: PendingControl["kind"],
+  queueResumeObservation?: QueueResumeObservation,
+) => void;
+
 export function useSessionControlNotice(
+  client: WebClient,
+  selected: string,
   setConnectionNotice: Dispatch<SetStateAction<SessionControlNotice>>,
   retryAction: { clear(): void },
 ) {
-  return useCallback(
-    (notice?: ControlNotice, reason?: NotDispatchedReason, source?: PendingControl["kind"]) => {
+  const { clearResumeHold, queueResumeHold, blocksQueueResume } = useQueueResumeHolds(
+    client,
+    selected,
+  );
+  const setNotice = useCallback<SetControlNotice>(
+    (notice, reason, source, queueResumeObservation) => {
+      if (notice === "notDispatched")
+        rememberQueueResumeHold(client, queueResumeObservation, reason);
       if (notice !== "notDispatched") retryAction.clear();
       setConnectionNotice((value) => ({
         ...value,
         notice,
         reason: notice === "notDispatched" ? reason : undefined,
         source: notice ? source : undefined,
+        queueResumeObservation,
       }));
     },
-    [retryAction, setConnectionNotice],
+    [client, retryAction, setConnectionNotice],
   );
+  const clearQueueResumeNotice = useCallback(
+    (observation: QueueResumeObservation) => {
+      clearResumeHold(observation);
+      setConnectionNotice((previous) =>
+        previous.queueResumeObservation === observation ? { online: previous.online } : previous,
+      );
+    },
+    [clearResumeHold, setConnectionNotice],
+  );
+  return {
+    setNotice,
+    clearQueueResumeNotice,
+    queueResumeHold,
+    blocksQueueResume,
+    actionNotice: createActionNotice.bind(undefined, client, setNotice),
+  };
+}
+
+function createActionNotice(
+  client: WebClient,
+  setNotice: SetControlNotice,
+  action: PendingControl["kind"],
+  requestId: string,
+  access: Parameters<typeof observeQueueResume>[1],
+  live: Parameters<typeof observeQueueResume>[2],
+  fields: Parameters<typeof queueActionRead>[0],
+) {
+  return (
+    state: "accepted" | "notDispatched" | "uncertain",
+    reason?: SessionControlNotice["reason"],
+    showResult = true,
+  ) => {
+    const observation =
+      action === "queue-resume" && state !== "uncertain"
+        ? observeQueueResume(requestId, access, live, queueActionRead(fields)?.queue)
+        : undefined;
+    if (showResult) setNotice(state, reason, action, observation);
+    else if (state === "notDispatched") rememberQueueResumeHold(client, observation, reason);
+  };
 }
 
 export type SessionWriteRefusal = {

@@ -28,7 +28,7 @@ export function freezeCompatWriteDebt(debt, registry) {
   };
 }
 
-export function inspectNewDebt(debt, registry, frozen) {
+export function inspectNewDebt(debt, registry, frozen, { explained, bindings } = {}) {
   const digest = /^[a-f0-9]{64}$/;
   if (
     frozen?.schemaVersion !== 1 ||
@@ -43,15 +43,16 @@ export function inspectNewDebt(debt, registry, frozen) {
   }
   const observed = new Map();
   const newDebt = [];
-  for (const { identity, description } of debt) {
+  for (const entry of debt) {
+    const { identity, description } = entry;
     const key = debtKey(identity);
     const count = (observed.get(key) ?? 0) + 1;
     observed.set(key, count);
-    if (count > (frozen.occurrences[key] ?? 0)) newDebt.push(description);
+    if (count > (frozen.occurrences[key] ?? 0) && !explained?.has(entry)) newDebt.push(description);
   }
   const current = new Map(registrationBindings(registry));
   const changedRegistrations = Object.entries(frozen.registered).flatMap(([id, identity]) =>
-    current.get(id) === identity ? [] : [id],
+    current.get(id) === identity || bindings?.has(id) ? [] : [id],
   );
   return { newDebt, changedRegistrations };
 }
@@ -62,9 +63,14 @@ export function frozenDebtGrowth(root, base, frozen) {
   const path = git("ls-tree", base, "--", debtPath);
   if (!path.trim()) return [];
   const historical = JSON.parse(git("show", `${base}:${debtPath}`));
-  return Object.entries(frozen.occurrences).flatMap(([id, count]) =>
-    count > (historical.occurrences[id] ?? 0) ? [`frozen debt grew: ${id}`] : [],
-  );
+  return [
+    ...Object.entries(frozen.occurrences).flatMap(([id, count]) =>
+      count > (historical.occurrences[id] ?? 0) ? [`frozen debt grew: ${id}`] : [],
+    ),
+    ...[...new Set([...Object.keys(historical.registered), ...Object.keys(frozen.registered)])]
+      .filter((id) => historical.registered[id] !== frozen.registered[id])
+      .map((id) => `frozen registration changed: ${id}`),
+  ];
 }
 
 export function witnessExecutionErrors(registry, execution) {

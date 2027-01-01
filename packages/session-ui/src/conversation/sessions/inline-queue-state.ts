@@ -11,10 +11,13 @@ import {
 } from "@agentkib/web-client";
 import {
   canReadSessionQueue,
+  hasPersonStopQueueEvidence,
   queueItemOutstanding,
   queueResumeAccessGranted,
   type registeredSessionQueue,
 } from "../../agents/session-queue";
+
+import { queuePauseReason, type QueueResumeIntent } from "./queue-pause-recovery";
 
 /** A live end-of-pause supersedes any retained capability projection. */
 export function latestSessionSchedule(
@@ -89,6 +92,7 @@ export interface QueueResumableInput {
   readError?: boolean;
   /** Require `access.experimentalEnabled === true` (false keeps older-host disabled UI intact). */
   requireExperimental?: boolean;
+  intent?: QueueResumeIntent;
 }
 
 /** Queue read errors that will not clear on retry (`409 queue_too_large`, `401`, `403`). */
@@ -115,6 +119,19 @@ export function sessionStopPausesQueue(
   return features[STOP_PAUSES_QUEUE_FEATURE]?.available === true;
 }
 
+export function personStoppedQueue(
+  sessionId: string,
+  live?: Live,
+  capabilities?: SessionCapabilities,
+) {
+  if (!sessionStopPausesQueue(capabilities, sessionId)) return false;
+  return hasPersonStopQueueEvidence(
+    live?.sessionId === sessionId ? live : undefined,
+    capabilities,
+    latestSessionSchedule(sessionId, live, capabilities),
+  );
+}
+
 /**
  * Single shared resumability predicate used across the inline queue card, composer primary action,
  * and Slot B deduplication so all three views always agree.
@@ -129,6 +146,7 @@ export function isQueueResumable({
   queueActionAllowed = true,
   readError = false,
   requireExperimental = true,
+  intent = "manual",
 }: QueueResumableInput): boolean {
   if (readError || !queueActionAllowed) return false;
   if (
@@ -146,30 +164,24 @@ export function isQueueResumable({
   const selectedLive = live?.sessionId === sessionId ? live : undefined;
   const schedule = latestSessionSchedule(sessionId, selectedLive, capabilities);
   if (
-    schedule?.paused === false ||
-    schedule?.requiresReconcile === true ||
+    queuePauseReason(
+      sessionId,
+      schedule,
+      queue,
+      personStoppedQueue(sessionId, selectedLive, capabilities),
+    ) !== intent ||
     queueResumeWriteBlocked(
       selectedLive?.reason,
       selectedLive?.sendDisabledReason,
       capabilities.reason,
       capabilities.features.send?.reason,
     ) ||
-    schedule?.reason === "released" ||
-    selectedLive?.state?.lease.reason === "takeover-unconfirmed" ||
-    (schedule?.reason === "usage-limit" && selectedLive?.usageLimit?.continueAt != null)
+    selectedLive?.state?.lease.reason === "takeover-unconfirmed"
   ) {
     return false;
   }
 
-  const snapshotPaused = queue?.paused === true || queue?.requiresResume === true;
-  if (!snapshotPaused && schedule?.paused !== true) return false;
-
-  if (queue) {
-    return (
-      queue.data.some(queueItemOutstanding) || schedule?.reason === "scheduled-input-unconfirmed"
-    );
-  }
-  return hasPendingQueue !== false || schedule?.reason === "scheduled-input-unconfirmed";
+  return queue ? queue.data.some(queueItemOutstanding) : hasPendingQueue !== false;
 }
 
 /**
@@ -323,8 +335,7 @@ export function resolveComposerQueueResume({
     queuePanel?.surface === "managed" &&
     canReadSessionQueue(queuePanel, sessionId, capabilities, access);
   const snapshotFresh = !queueReadableNow || activeSnapshot?.fresh === true;
-  const hasConfirmedSnapshot =
-    Boolean(activeSnapshot?.queue) || selectedSchedule?.reason === "scheduled-input-unconfirmed";
+  const hasConfirmedSnapshot = Boolean(activeSnapshot?.queue);
   const queueResumable =
     stopPausesQueue &&
     !providerDisabled &&

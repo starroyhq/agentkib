@@ -3,6 +3,7 @@ import { REMOTE_ERROR_CODES, type RemoteErrorCode } from "@agentkib/runtime-prot
 import { beginManagedLedgerWrite, openManagedLedger } from "../../managed-ledger";
 import { registerManagedRecordGuard } from "../../managed/transition-write-sink";
 import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
+import { observeDshQueuePauseWrite } from "../../sessions/dsh-queue-pause-epoch";
 import {
   readQueueCommitPreimage,
   type QueueCommitPreimage,
@@ -19,6 +20,7 @@ import {
 import {
   active,
   changedClaudeSchedule,
+  claudeScheduleBlocksWork,
   claudeScheduleSignature,
   normalizeClaudeScheduleStop,
   normalizeStoredSchedule,
@@ -72,6 +74,9 @@ export function commitClaudeHostTransaction<T>(
     const state: ClaudeHostState = row ? JSON.parse(row.record) : freshClaudeHostState(bootId);
     if (state.version !== 1 || !Array.isArray(state.work) || !Number.isSafeInteger(state.revision))
       throw new Error("invalid-Claude-host-state");
+    const stageDshPause = observeDshQueuePauseWrite(dataDir, sessionId, () =>
+      claudeScheduleBlocksWork(state, "queue"),
+    );
     const commit = beginQueueStoreCommit(database, sessionId, row?.record, state, currentBoot);
     const before = scheduling.scheduleChanged && claudeScheduleSignature(state);
     const turnMayHitLimit = scheduling.turnMayHitLimit?.(sessionId) === true;
@@ -124,6 +129,7 @@ export function commitClaudeHostTransaction<T>(
     if (write) {
       commit.stage(state, normalization);
       if (commit.commit()) {
+        stageDshPause?.(database);
         scheduleChanged = !!before && changedClaudeSchedule(before, state);
       }
     }

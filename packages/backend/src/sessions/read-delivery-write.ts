@@ -1,6 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { pathIdentity } from "../paths";
-import type { ReadDeliveryAuthority } from "./read-delivery-coordination";
+import { hasStagedEffectPermissions } from "../managed/managed-write-epoch";
+import { beginWorkerIndexCommit } from "./worker-index-authority";
+import type { ReadDeliveryAuthority, ReadDeliveryWrite } from "./read-delivery-coordination";
 
 const authorities = new Map<string, ReadDeliveryAuthority>();
 
@@ -17,6 +20,16 @@ export function installReadDeliveryWriteAuthority(
   };
 }
 
+/** The local owner witness is usable for a synchronous operation without yielding. */
+export function captureReadDeliveryWriteOwner(dataDir: string) {
+  const key = pathIdentity(dataDir);
+  const authority = authorities.get(key);
+  if (!authority) return;
+  const claim = authority.observe();
+  const current = () => authorities.get(key) === authority && claim();
+  if (current()) return { instance: authority.instance, current };
+}
+
 /** Fence one synchronous publication whose outcome is unknown if its callback throws. */
 export function writeReadDeliveryFacts<T>(dataDir: string, write: () => T): T {
   const authority = authorities.size ? authorities.get(pathIdentity(dataDir)) : undefined;
@@ -28,40 +41,47 @@ export function commitReadDeliveryFacts(
   database: DatabaseSync,
   dataDir: string | undefined,
   publish?: () => void,
-  settlement?: { committed?(): void; unknown?(): void },
+  settlement?: {
+    beforeCommit?(database: DatabaseSync): void;
+    committed?(): void;
+    unknown?(): void;
+  },
 ): void {
   const authority =
     dataDir && authorities.size ? authorities.get(pathIdentity(dataDir)) : undefined;
-  if (!authority) {
+  const protectedWrite = !!settlement?.beforeCommit || hasStagedEffectPermissions(database);
+  const commit = (): ReadDeliveryWrite<{ error: unknown } | undefined> => {
+    let publishIndex: ReturnType<typeof beginWorkerIndexCommit>;
     try {
+      settlement?.beforeCommit?.(database);
+      publishIndex = beginWorkerIndexCommit(database);
       database.exec("COMMIT");
     } catch (error) {
-      if (settlement?.unknown && rollbackOpenWrite(database) === "unknown") settlement.unknown();
-      throw error;
-    }
-    settlement?.committed?.();
-    publish?.();
-    return;
-  }
-  const result = authority.write(() => {
-    try {
-      database.exec("COMMIT");
-    } catch (error) {
-      // Only a confirmed rollback can restore a candidate from this write attempt.
-      const outcome = rollbackOpenWrite(database);
-      if (outcome === "unknown") settlement?.unknown?.();
+      // A pre-commit refusal is definitive only if the write transaction was rolled back.
+      const outcome =
+        authority || protectedWrite || settlement?.unknown || publishIndex
+          ? rollbackOpenWrite(database)
+          : "unknown";
+      publishIndex?.(outcome);
+      if (outcome === "unknown") {
+        settlement?.unknown?.();
+        if (protectedWrite) error = new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+      }
       return { outcome, value: { error } };
     }
+    publishIndex?.("committed");
     settlement?.committed?.();
     try {
       publish?.();
-    } catch {
+    } catch (error) {
+      if (!authority && !protectedWrite) throw error;
       // The write already committed. Abandon its read candidates without reporting
       // business failure, which could trigger a duplicate write by the caller.
       return { outcome: "unknown", value: undefined };
     }
     return { outcome: "committed", value: undefined };
-  });
+  };
+  const result = authority ? authority.write(commit) : commit().value;
   if (result) throw result.error;
 }
 

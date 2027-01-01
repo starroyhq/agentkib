@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   coverageErrors,
   newManualRestrictions,
   restrictedTests,
+  runMacosVitestBatches,
 } from "./test-platform-coverage.mjs";
 
 const file = "apps/desktop/test/example.test.ts";
@@ -116,4 +121,44 @@ test("an unknown prerequisite needs an explicit job and nested guards must agree
     )[0],
     /no declared CI job runs/,
   );
+});
+
+test("runs each declared macOS Vitest file once in two ordered batches", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "ak-macos-batches-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const desktop = fileURLToPath(new URL("../../apps/desktop/", import.meta.url));
+  const files = ["a.test.ts", "b.test.ts", "c.test.ts", "d.test.ts", "e.test.ts"];
+  const calls = [];
+  runMacosVitestBatches(files, directory, (batch, report, index) => {
+    calls.push({ batch, report, index });
+    writeFileSync(
+      report,
+      JSON.stringify({
+        testResults: batch.map((file) => ({
+          name: join(desktop, file),
+          assertionResults: [{ status: "passed" }],
+        })),
+      }),
+    );
+  });
+  assert.deepEqual(calls, [
+    { batch: [files[0], files[2], files[4]], report: join(directory, "results-1.json"), index: 1 },
+    { batch: [files[1], files[3]], report: join(directory, "results-2.json"), index: 2 },
+  ]);
+});
+
+test("reports failure from both macOS Vitest batches without skipping the second", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "ak-macos-batches-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const calls = [];
+  assert.throws(
+    () =>
+      runMacosVitestBatches(["a.test.ts", "b.test.ts"], directory, (batch, report, index) => {
+        calls.push(batch);
+        if (index === 1) throw new Error("ETIMEDOUT");
+        writeFileSync(report, JSON.stringify({ testResults: [] }));
+      }),
+    /macOS Vitest batch 1\/2: ETIMEDOUT\nmacOS Vitest batch 2\/2: b\.test\.ts: no declared macOS tests executed/,
+  );
+  assert.deepEqual(calls, [["a.test.ts"], ["b.test.ts"]]);
 });

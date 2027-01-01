@@ -1,4 +1,5 @@
 import type { LeadReportBatch, LeadReportTarget } from "./orchestration/lead-report-transfer-types";
+import type { EffectSourceCheck } from "./managed/effect-permission";
 import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import {
@@ -143,6 +144,7 @@ export type QueuedReportRouting = Pick<
 >;
 
 export type LeadReportCanSend = (() => boolean) & {
+  assertDeliverySource?: EffectSourceCheck;
   queueRouting?: QueuedReportRouting;
   leadCreatedAt?: string;
   canCommit?(database: DatabaseSync): boolean;

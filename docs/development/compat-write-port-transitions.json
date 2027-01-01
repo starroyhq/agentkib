@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "basis": "71e4c885f8e062b08e9217c0aaabe6a94224f329",
+  "moves": [
+    {
+      "kind": "antigravity-acp-frame",
+      "id": "antigravity-native-frame",
+      "from": {
+        "file": "agents/antigravity/antigravity-acp.ts",
+        "owner": "write",
+        "expression": "this.writer.write(bytes,"
+      },
+      "to": {
+        "file": "agents/acp/frame-write.ts",
+        "owner": "createAcpFrameWriter",
+        "expression": "writer.write(input.bytes, input.acknowledge)"
+      }
+    },
+    {
+      "kind": "same-effect",
+      "from": {
+        "file": "orchestration/lead-report-submit-ledger.ts",
+        "owner": "sealOffers",
+        "expression": "UPDATE lead_report_submit_attempts SET phase = 'abandoned' , evidence = '{\"kind\":\"sealed-before-grant\"}' WHERE registration_id = ? AND phase = 'offered'",
+        "operation": "UPDATE",
+        "table": "lead_report_submit_attempts"
+      },
+      "to": {
+        "file": "orchestration/lead-report-submit-store.ts",
+        "owner": "sealOffers",
+        "expression": "UPDATE lead_report_submit_attempts SET phase = 'abandoned' , evidence = '{\"kind\":\"sealed-before-grant\"}' WHERE registration_id = ? AND phase = 'offered'",
+        "operation": "UPDATE",
+        "table": "lead_report_submit_attempts"
+      }
+    },
+    {
+      "kind": "same-effect",
+      "from": {
+        "file": "orchestration/lead-report-submit-ledger.ts",
+        "owner": "writeLeadReportSubmitGate",
+        "expression": "DELETE FROM lead_report_submit_gates WHERE session_id = ?",
+        "operation": "DELETE FROM",
+        "table": "lead_report_submit_gates"
+      },
+      "to": {
+        "file": "orchestration/lead-report-submit-store.ts",
+        "owner": "writeLeadReportSubmitGate",
+        "expression": "DELETE FROM lead_report_submit_gates WHERE session_id = ?",
+        "operation": "DELETE FROM",
+        "table": "lead_report_submit_gates"
+      }
+    },
+    {
+      "kind": "same-effect",
+      "from": {
+        "file": "orchestration/lead-report-submit-ledger.ts",
+        "owner": "writeLeadReportSubmitGate",
+        "expression": "INSERT INTO lead_report_submit_gates ( session_id , registration_id , generation , lead_created_at , host_boot_id , device_id , reason , pause_id , confirmed , prior_outbox_verified ) VALUES ( ? , ? , ? , ? , ? , ? , ? , ? , ? , ? ) ON CONFLICT ( session_id ) DO UPDATE SET registration_id = excluded . registration_id , generation = excluded . generation , lead_created_at = excluded . lead_created_at , host_boot_id = excluded . host_boot_id , device_id = excluded . device_id , reason = excluded . reason , pause_id = excluded . pause_id , confirmed = excluded . confirmed , prior_outbox_verified = excluded . prior_outbox_verified",
+        "operation": "INSERT INTO",
+        "table": "lead_report_submit_gates"
+      },
+      "to": {
+        "file": "orchestration/lead-report-submit-store.ts",
+        "owner": "writeLeadReportSubmitGate",
+        "expression": "INSERT INTO lead_report_submit_gates ( session_id , registration_id , generation , lead_created_at , host_boot_id , device_id , reason , pause_id , confirmed , prior_outbox_verified ) VALUES ( ? , ? , ? , ? , ? , ? , ? , ? , ? , ? ) ON CONFLICT ( session_id ) DO UPDATE SET registration_id = excluded . registration_id , generation = excluded . generation , lead_created_at = excluded . lead_created_at , host_boot_id = excluded . host_boot_id , device_id = excluded . device_id , reason = excluded . reason , pause_id = excluded . pause_id , confirmed = excluded . confirmed , prior_outbox_verified = excluded . prior_outbox_verified",
+        "operation": "INSERT INTO",
+        "table": "lead_report_submit_gates"
+      }
+    }
+  ],
+  "retirements": [
+    {
+      "id": "codex-owner-wait-delivering",
+      "from": {
+        "file": "agents/codex/owner-wait.ts",
+        "owner": "beforeDispatch",
+        "expression": "UPDATE codex_owner_wait SET delivering = 1 WHERE session_id = ? AND request_id = ? AND boot_id = ? AND delivering = 0",
+        "operation": "UPDATE",
+        "table": "codex_owner_wait"
+      },
+      "replacement": {
+        "file": "agents/codex/owner-wait.ts",
+        "owner": "setDelivering",
+        "expression": "UPDATE codex_owner_wait SET delivering = ? WHERE session_id = ? AND request_id = ? AND boot_id = ? AND delivering = ?",
+        "operation": "UPDATE",
+        "table": "codex_owner_wait"
+      }
+    }
+  ]
+}

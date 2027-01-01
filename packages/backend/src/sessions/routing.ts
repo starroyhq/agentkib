@@ -1,5 +1,6 @@
 import { workspaceResumeConsentSchema } from "../agents/codex/workspace-resume";
 import {
+  isProjectAgentProtectedResumeControlOperation,
   parseSendScope,
   REMOTE_ERROR_CODES,
   REMOTE_ERROR_CONTRACT,
@@ -54,7 +55,8 @@ export function requireHostSessionMethod(
   const { operation } = request;
   if (
     method !== RUNTIME_METHODS.sessionRequest &&
-    (operation === "approval-audit-list" ||
+    (isProjectAgentProtectedResumeControlOperation(operation) ||
+      operation === "approval-audit-list" ||
       operation === "approval-audit-expired" ||
       operation === "notification-worker-status" ||
       operation === "notification-lead-report-wait" ||

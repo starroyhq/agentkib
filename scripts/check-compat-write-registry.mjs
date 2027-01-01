@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { auditTransitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-port-inventory.mjs";
+import { verifyAntigravityFrameHandoff } from "../apps/desktop/test/fixtures/worker-effect-acp-boundary.mjs";
 import { transitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-ports.mjs";
 import {
   debtPath,
@@ -9,6 +10,11 @@ import {
   inspectNewDebt,
   witnessExecutionErrors,
 } from "./compat-write-registry-evidence.mjs";
+import {
+  publishedWriteBindingDrift,
+  reconcileWriteTransitions,
+  verifyRegisteredMembers,
+} from "./compat-write-port-transitions.mjs";
 import { refusalWitnessPlan, testWitness } from "./compat-write-witness-source.mjs";
 import { executeCompatWitnesses } from "./run-compat-write-witnesses.mjs";
 import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-write-ports.mjs";
@@ -166,7 +172,13 @@ export function phaseForReport({
   };
 }
 
-export function physicalReport(registry, physical, reverse) {
+export function physicalReport(registry, physical, reverse, { root = process.cwd() } = {}) {
+  const { members, errors: memberErrors } = verifyRegisteredMembers(
+    registry,
+    physical,
+    reverse,
+    root,
+  );
   const key = (file, owner) =>
     `${file}:${owner
       .replace(/^async /, "")
@@ -247,10 +259,17 @@ export function physicalReport(registry, physical, reverse) {
   const debt = [];
   for (const item of canonical) {
     const ownerKey = key(item.row.file, item.row.owner);
-    const matchedRegistry = registryByKey.get(ownerKey) ?? [];
+    const memberPort = members.get(item.row);
+    const matchedRegistry = memberPort
+      ? [memberPort]
+      : (registryByKey.get(ownerKey) ?? []).filter((port) => !port.members);
     const registryIds = matchedRegistry.map((port) => port.id);
     const reversePorts = bySite.get(site(item.row)) ?? [];
-    const disposition = reversePorts.length === 1 ? reversePorts[0].disposition : undefined;
+    const disposition = memberPort
+      ? "permit"
+      : reversePorts.length === 1
+        ? reversePorts[0].disposition
+        : undefined;
     // A pure entry describes a particular draft mutation, never SQL or a delegate.
     const pureDraft =
       disposition === "pure" &&
@@ -265,6 +284,7 @@ export function physicalReport(registry, physical, reverse) {
     const markDebt = (status) => {
       const { file, owner, line, column, operation, table, expression } = item.row;
       debt.push({
+        row: item.row,
         identity: [
           "physical",
           file,
@@ -305,7 +325,9 @@ export function physicalReport(registry, physical, reverse) {
   const reverseFiles = new Set(reverse.ports.map((port) => port.file));
   const registryOutsideReverse = registry.writePorts
     .filter(
-      (port) => !reverseFiles.has(port.callPoint?.file?.replace(/^packages\/backend\/src\//, "")),
+      (port) =>
+        !reverseFiles.has(port.callPoint?.file?.replace(/^packages\/backend\/src\//, "")) &&
+        ![...members.values()].includes(port),
     )
     .map((port) => port.id);
   const physicalOutsideReverse = physical.rows.filter((row) => !reverseFiles.has(row.file)).length;
@@ -346,6 +368,8 @@ export function physicalReport(registry, physical, reverse) {
   });
   return {
     debt,
+    members,
+    memberErrors,
     rawRows: physical.rows.length,
     canonicalRows: canonical.length,
     duplicateSources: physical.rows.length - canonical.length,
@@ -377,6 +401,18 @@ export function validateCompatWriteRegistry(registry, root = process.cwd()) {
   compareScannedPorts(registry, scanCompatWritePorts(root), errors);
   const ids = new Set();
   const witnessKeys = new Map();
+  function registerWitness(witness, label) {
+    const key = `${witness.file}\0${witness.anchor}`;
+    const registered = witnessKeys.get(key) ?? [];
+    const duplicate = registered.find(
+      ({ caseName }) =>
+        caseName === undefined || witness.caseName === undefined || caseName === witness.caseName,
+    );
+    if (duplicate)
+      errors.push(`${label}: duplicate witness anchor already used by ${duplicate.label}`);
+    registered.push({ caseName: witness.caseName, label });
+    witnessKeys.set(key, registered);
+  }
   for (const [index, port] of registry.writePorts.entries()) {
     const prefix = `writePorts[${index}]`;
     if (!port || typeof port !== "object") {
@@ -396,13 +432,7 @@ export function validateCompatWriteRegistry(registry, root = process.cwd()) {
     validatePortClassification(port, prefix, errors);
     for (const kind of requiredWitnesses) {
       const witness = port[kind]?.witness;
-      if (witness?.file && witness?.anchor) {
-        const key = `${witness.file}\0${witness.anchor}`;
-        const previous = witnessKeys.get(key);
-        if (previous)
-          errors.push(`${prefix}.${kind}: duplicate witness anchor already used by ${previous}`);
-        else witnessKeys.set(key, `${prefix}.${kind}`);
-      }
+      if (witness?.file && witness?.anchor) registerWitness(witness, `${prefix}.${kind}`);
     }
     const call = port.callPoint;
     if (
@@ -464,13 +494,7 @@ export function validateCompatWriteRegistry(registry, root = process.cwd()) {
         `${prefix}: physicalWrite requires physicalWitness file, anchor, entry, operation and callPoint`,
       );
     } else if (physicalWrite) {
-      const key = `${physicalWitness.file}\0${physicalWitness.anchor}`;
-      const previous = witnessKeys.get(key);
-      if (previous)
-        errors.push(
-          `${prefix}.physicalWitness: duplicate witness anchor already used by ${previous}`,
-        );
-      else witnessKeys.set(key, `${prefix}.physicalWitness`);
+      registerWitness(physicalWitness, `${prefix}.physicalWitness`);
       const source = text(root, physicalWitness.file);
       if (source === null)
         errors.push(`${prefix}.physicalWitness: witness file missing ${physicalWitness.file}`);
@@ -526,7 +550,46 @@ export function validateCompatWriteRegistry(registry, root = process.cwd()) {
   return errors;
 }
 
-function main() {
+const antigravityAdapter = "packages/backend/src/agents/antigravity/antigravity-acp.ts";
+const acpWriter = "packages/backend/src/agents/acp/frame-write.ts";
+
+function currentHandoff(root, port) {
+  const adapter = text(root, antigravityAdapter);
+  const writer = text(root, acpWriter);
+  return (
+    port.id === "antigravity-native-frame" &&
+    port.handoff === "antigravity-acp-frame" &&
+    port.callPoint.file === antigravityAdapter &&
+    port.callPoint.symbol === "async #write" &&
+    port.physicalWrite?.file === acpWriter &&
+    port.physicalWrite?.symbol === "createAcpFrameWriter" &&
+    typeof adapter === "string" &&
+    typeof writer === "string" &&
+    verifyAntigravityFrameHandoff(adapter, writer).length === 0
+  );
+}
+
+function verifyRegisteredHandoff(move, previous, _registry, root, port) {
+  if (move.id !== "antigravity-native-frame" || !port || !currentHandoff(root, port)) return false;
+  const old = previous.registry.writePorts.find(({ id }) => id === move.id);
+  const scanned = previous.scanned.ports.filter(({ id }) => id === move.id);
+  return (
+    scanned.length === 1 &&
+    scanned[0].callPoint.file === antigravityAdapter &&
+    scanned[0].callPoint.symbol === "async #write" &&
+    old?.classification === "permit" &&
+    !old.physicalWrite &&
+    old.callPoint.file === antigravityAdapter &&
+    old.callPoint.symbol === "async #write" &&
+    move.from.file === antigravityAdapter.replace("packages/backend/src/", "") &&
+    move.from.owner === "write" &&
+    move.from.expression === "this.writer.write(bytes," &&
+    move.to.file === acpWriter.replace("packages/backend/src/", "") &&
+    move.to.owner === "createAcpFrameWriter"
+  );
+}
+
+async function main() {
   const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
   const registry = JSON.parse(readFileSync(join(root, registryPath), "utf8"));
   const violations = validateCompatWriteRegistry(registry, root);
@@ -540,7 +603,9 @@ function main() {
 
   const reverse = auditTransitionWritePorts(undefined, { diagnosticOnly: true });
   const physical = scanPhysicalWritePorts(root);
-  const { debt, ...report } = physicalReport(registry, physical, reverse);
+  const current = physicalReport(registry, physical, reverse, { root });
+  const { debt, members, memberErrors, ...report } = current;
+  violations.push(...memberErrors);
   const hardGate =
     process.argv.includes("--hard") || process.env.COMPAT_WRITE_REGISTRY_HARD_GATE === "1";
   violations.push(...physical.errors.map((error) => `physical scanner: ${error}`));
@@ -552,12 +617,36 @@ function main() {
   }
 
   const frozen = JSON.parse(readFileSync(join(root, debtPath), "utf8"));
-  const { newDebt, changedRegistrations } = inspectNewDebt(debt, registry, frozen);
+  const base = process.env.COMPAT_WRITE_REGISTRY_BASE_SHA;
+  violations.push(...publishedWriteBindingDrift(root, base, registry, registryPath));
+  const raw = inspectNewDebt(debt, registry, frozen);
+  const transitions = await reconcileWriteTransitions({
+    root,
+    base,
+    current,
+    registry,
+    physical,
+    registryPath,
+    physicalReport,
+    memberPorts: members,
+    verifyHandoff: verifyRegisteredHandoff,
+  });
+  violations.push(...transitions.errors);
+  for (const port of registry.writePorts) {
+    if (port.handoff !== undefined && !currentHandoff(root, port))
+      violations.push(`write-port ${port.id}: physical handoff is missing or inconsistent`);
+  }
+  const explained = new Set(debt.filter(({ row }) => members.has(row)));
+  for (const entry of transitions.explained) explained.add(entry);
+  const { newDebt, changedRegistrations } = inspectNewDebt(debt, registry, frozen, {
+    explained,
+    bindings: transitions.bindings,
+  });
   violations.push(...newDebt.map((detail) => `new write-port debt: ${detail}`));
   violations.push(
     ...changedRegistrations.map((id) => `frozen write-port registration drift: ${id}`),
   );
-  violations.push(...frozenDebtGrowth(root, process.env.COMPAT_WRITE_REGISTRY_BASE_SHA, frozen));
+  violations.push(...frozenDebtGrowth(root, base, frozen));
 
   if (hardGate && !report.phase.green)
     violations.push(`hard gate requires G2 or later (current: ${report.phase.current})`);
@@ -580,6 +669,11 @@ function main() {
       phase: { ...report.phase, green: report.phase.green && violations.length === 0 },
       newDebt,
       changedRegistrations,
+      rawNewDebt: raw.newDebt,
+      rawChangedRegistrations: raw.changedRegistrations,
+      movedWritePorts: transitions.moved,
+      retiredWritePorts: transitions.retired,
+      verifiedMembers: members.size,
     })}`,
   );
   if (violations.length) throw new Error(violations.join("\n"));
@@ -592,7 +686,7 @@ function main() {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    main();
+    await main();
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

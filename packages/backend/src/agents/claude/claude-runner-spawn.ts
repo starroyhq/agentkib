@@ -5,6 +5,7 @@ import path from "node:path";
 import { CLAUDE_BRIDGE_MANAGED_ENV } from "@agentkib/runtime-protocol";
 import { restrictRemotePath } from "../../remote-tls";
 import { spawnClaudeSupervisor, type SupervisedClaudeChild } from "./claude-runner-supervisor";
+import { createNativeProcessStopPort, type NativeProcessStop } from "../../native-process";
 
 export function claudeManagedSpawnEnvironment(
   environment: NodeJS.ProcessEnv,
@@ -30,18 +31,26 @@ export class UnixProcessGroup {
     return new UnixProcessGroup(child.pid);
   }
 
-  async terminate(child: ChildProcess): Promise<void> {
+  async terminate(child: ChildProcess, stop: NativeProcessStop): Promise<void> {
     let failure: unknown;
-    try {
-      process.kill(-this.processGroupId, "SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure = error;
-    }
-    try {
-      child.kill("SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure ??= error;
-    }
+    const terminate = createNativeProcessStopPort(
+      (target: number) => target,
+      (target) => {
+        try {
+          process.kill(-target, "SIGKILL");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure = error;
+        }
+        try {
+          child.kill("SIGKILL");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure ??= error;
+        }
+      },
+    );
+    terminate(stop, this, this.processGroupId, () => {
+      if (child.pid !== this.processGroupId) throw new Error("owned process identity changed");
+    });
     if (child.exitCode === null && child.signalCode === null) {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {

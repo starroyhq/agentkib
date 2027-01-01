@@ -34,6 +34,7 @@ import {
   finishManagedCommand,
   openManagedLedger,
   replayManagedCommand,
+  withManagedLedgerReader,
 } from "../../../packages/backend/src/managed-ledger";
 import {
   projectWorkerReports,
@@ -43,6 +44,7 @@ import {
 import {
   appendClaudeQueuedInput,
   claudeWorkerControlInput,
+  claudeWorkerDispatchInput,
   claudeWorkerQueueBlocked,
 } from "../../../packages/backend/src/agents/claude/claude-host-control-input";
 import { projectClaudeQueue } from "../../../packages/backend/src/agents/claude/claude-host-state-projection";
@@ -64,6 +66,19 @@ async function fixture() {
   const sessionId = randomUUID();
   const store = new ClaudeHostStateStore(directory, randomUUID());
   return { directory, sessionId, store };
+}
+
+function readHostCommand(directory: string, id: string) {
+  return withManagedLedgerReader(
+    directory,
+    (database) =>
+      database
+        .prepare(
+          "SELECT request_id,session_id,device_id,phase,result FROM managed_commands WHERE request_id=?",
+        )
+        .get(id),
+    "no-wait",
+  );
 }
 
 const policy = claudePersonalSendQueuePolicy();
@@ -134,6 +149,140 @@ it("commits two devices' queued sends in ledger order and replays the same recei
     accepted?.ack,
   );
 });
+
+it.each([true, false])(
+  "binds a personal queue append to the current host boot (current %s)",
+  async (current) => {
+    const { directory, sessionId, store } = await fixture();
+    const first = queued({ input: "Already waiting" });
+    store.update(sessionId, (state) => state.work.push(first));
+    const before = store.read(sessionId);
+    const admission = queueAdmission(store, sessionId, {
+      runtimeBootId: current ? store.bootId : randomUUID(),
+    });
+    const submit = () =>
+      store.tryQueuePersonalSend(sessionId, admission, readPersonalInput, policy);
+    if (!current) {
+      expect(submit).toThrow(REMOTE_ERROR_CODES.invalidInput);
+      expect(store.read(sessionId)).toEqual(before);
+      expect(readHostCommand(directory, admission.requestId)).toBeUndefined();
+      return;
+    }
+    const result = submit();
+    expect(result?.ack).toMatchObject({
+      requestId: admission.requestId,
+      queuedSubmission: {
+        id: admission.requestId,
+        clientUserMessageId: admission.requestId,
+        requestId: expect.any(String),
+      },
+    });
+    const tail = store.read(sessionId).work[1];
+    expect(tail).toMatchObject({
+      id: admission.requestId,
+      originRequestId: admission.requestId,
+      requestId: (result?.ack.queuedSubmission as { requestId: string }).requestId,
+      deviceId: admission.deviceId,
+      input: "Personal message",
+    });
+    expect(tail?.requestId).not.toBe(admission.requestId);
+    expect(readHostCommand(directory, admission.requestId)).toMatchObject({
+      request_id: admission.requestId,
+      device_id: admission.deviceId,
+      session_id: sessionId,
+      phase: "resolved",
+    });
+  },
+);
+
+it.each([true, false])(
+  "retains the delegated Claude queue append source until the host commit (current %s)",
+  async (current) => {
+    const { directory, sessionId, store } = await fixture();
+    const leadId = randomUUID();
+    const requestId = randomUUID();
+    const deviceId = "device-a";
+    const now = new Date().toISOString();
+    const registry = new LeadRegistry(directory, store.bootId);
+    const ledger = new WorkerDispatchLedger(registry, () => {});
+    const lead = registry.create({
+      sessionId: leadId,
+      deviceId,
+      createdAt: now,
+      paused: false,
+      reason: null,
+      scope: { workspaceIds: ["workspace"], policies: [], maxLanes: 2, maxAutoTurns: 5 },
+    });
+    const worker = {
+      id: randomUUID(),
+      sessionId,
+      name: "worker-1",
+      agent: "claude-code" as const,
+      workspaceId: "workspace",
+      policyId: null,
+      title: null,
+      createdAt: now,
+      reportedTurns: [],
+      lastReport: null,
+    };
+    registry.registerWorkers(leadId, () => [worker], null);
+    const text = "Delegated queue body";
+    const request = { requestId, operation: "queue-add" as const, text };
+    ledger.registerTask(lead, worker, request, undefined, text.length, undefined)!();
+    ledger.initial(request, { controlOutcome: "accepted" }, "queued");
+    const before = store.read(sessionId);
+    let sourceChecks = 0;
+    const add = claudeWorkerDispatchInput(
+      claudeWorkerControlInput({
+        ...request,
+        deviceId,
+        runtimeBootId: store.bootId,
+        expectedRevision: before.revision,
+      }),
+      () => {
+        if (++sourceChecks === 2 && !current) throw new Error("source no longer current");
+      },
+    );
+    const submit = () =>
+      store.command(sessionId, add, worker.workspaceId, (state, database) =>
+        appendClaudeQueuedInput(add, state, database, sessionId, [], () => text),
+      );
+    const mapping = () =>
+      withManagedLedgerReader(directory, (database) => {
+        if (
+          !database
+            .prepare("SELECT 1 FROM sqlite_schema WHERE name='worker_dispatch_queue_items'")
+            .get()
+        )
+          return;
+        return database
+          .prepare("SELECT work_id FROM worker_dispatch_queue_items WHERE dispatch_id=?")
+          .get(requestId);
+      });
+    if (!current) {
+      expect(submit).toThrow("source no longer current");
+      expect(store.read(sessionId)).toEqual(before);
+      expect(readHostCommand(directory, requestId)).toBeUndefined();
+      expect(mapping()).toBeUndefined();
+      return;
+    }
+    expect(submit()).toMatchObject({
+      accepted: true,
+      queuedSubmission: { clientUserMessageId: requestId, status: "pending" },
+    });
+    const [work] = store.read(sessionId).work;
+    expect(work).toMatchObject({ originRequestId: requestId, deviceId, input: text });
+    expect(work?.requestId).not.toBe(requestId);
+    expect(mapping()).toMatchObject({ work_id: work?.id });
+    expect(readHostCommand(directory, requestId)).toMatchObject({
+      request_id: requestId,
+      session_id: sessionId,
+      device_id: deviceId,
+      phase: "resolved",
+    });
+    expect(sourceChecks).toBe(2);
+  },
+);
 
 it("rejects a queued send whose request ID already identifies a queue item", async () => {
   const { directory, sessionId, store } = await fixture();
@@ -2493,6 +2642,54 @@ describe("Claude scheduler pause recovery", () => {
     store.update(sessionId, (state) => resumeClaudeScheduleQueue(state));
     expect(store.next(sessionId)).toEqual(report);
   });
+
+  it.each([true, false])(
+    "keeps a standalone Claude report separate and verifies its source at commit (current %s)",
+    async (current) => {
+      const { directory, sessionId, store } = await fixture();
+      const earlier = randomUUID();
+      const reportId = randomUUID();
+      const requestId = randomUUID();
+      const deviceId = "device-a";
+      store.addReport(sessionId, deviceId, "Earlier report", earlier);
+      const before = store.read(sessionId);
+      let sourceChecks = 0;
+      const submit = () =>
+        store.addReport(
+          sessionId,
+          deviceId,
+          "Standalone report",
+          reportId,
+          { standalone: true, requestId },
+          () => {
+            if (++sourceChecks === 2 && !current)
+              throw new Error("report source no longer current");
+          },
+        );
+      if (!current) {
+        expect(submit).toThrow("report source no longer current");
+        expect(store.read(sessionId)).toEqual(before);
+        expect(readHostCommand(directory, requestId)).toBeUndefined();
+        return;
+      }
+      expect(submit()).toBe(false);
+      const queue = store.read(sessionId).work;
+      expect(queue).toMatchObject([
+        { input: "Earlier report", workerReportIds: [earlier] },
+        { input: "Standalone report", workerReportIds: [reportId] },
+      ]);
+      expect(queue[1]?.id).not.toBe(queue[0]?.id);
+      expect(queue[1]?.requestId).not.toBe(queue[0]?.requestId);
+      expect(queue[1]?.independentReport).toBeUndefined();
+      expect(readHostCommand(directory, requestId)).toMatchObject({
+        request_id: requestId,
+        session_id: sessionId,
+        device_id: deviceId,
+        phase: "resolved",
+      });
+      expect(sourceChecks).toBe(2);
+    },
+  );
 
   it("keeps a briefing independent and only withdraws the verified pending batch", async () => {
     const { sessionId, store } = await fixture();

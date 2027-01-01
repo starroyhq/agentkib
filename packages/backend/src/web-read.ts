@@ -40,7 +40,6 @@ import {
 import { CodexSessionProvider } from "./agents/codex/session-provider";
 import { DevinSessionProvider } from "./agents/devin/session-provider";
 import { DshHostQueue } from "./agents/dsh/dsh-host-queue";
-import type { ClaudeHostWork } from "./agents/claude/claude-host-state";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
@@ -64,16 +63,23 @@ import { SerialSessionQueue, isSerialQueueControl } from "./sessions/serial-sess
 import type { SessionIndex } from "./session-index";
 import { managedDeleteWithReceipt } from "./sessions/control-receipts";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
-import type { QueuedAcpDispatch } from "./acp-prompt-attachments";
+import { dispatchSerialProvider } from "./sessions/serial-provider-dispatch";
 import type { SessionReaders } from "./session-readers";
 import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
 import { currentTask, trackRuntimeOperation } from "./task-executor";
 import { sessionIdentity } from "./session-store";
 import {
+  dispatchAcpSend,
+  dispatchAcpDecision,
+  runAcpDecision,
+} from "./sessions/acp-dispatch-routing";
+import { enterWorkerProvider } from "./orchestration/worker-effect";
+import {
   admitAcpSend,
   admitManagedControl,
   antigravityManagedControlSchema,
+  controlManagedSerialQueue,
   managedControlEffects,
   managedControlSchema,
   type ApplyManagedControl,
@@ -361,8 +367,15 @@ export class WebReadRequests {
       this.runtimeBootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
-      (value, beforeDispatch, restrictNativePolicy, item, _, queued) =>
-        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item, queued),
+      (...args) =>
+        this.#runOperation(() =>
+          dispatchSerialProvider(args, (id) => this.#serialQueueTarget(id), {
+            antigravity: this.#antigravity,
+            devin: this.#devin,
+            dshAgent: dshProvider.agent,
+            dsh: this.#dshQueue,
+          }),
+        ),
       (id) =>
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
@@ -627,29 +640,10 @@ export class WebReadRequests {
     }
   }
 
-  #dispatchSerialQueue(
-    value: Record<string, unknown>,
-    beforeDispatch: () => void,
-    restrictNativePolicy: boolean,
-    item: ClaudeHostWork,
-    queued?: QueuedAcpDispatch,
-  ) {
-    return this.#runOperation(() => {
-      const target =
-        typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
-      if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
-      if (target.agent === "antigravity")
-        return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy, queued);
-      if (target.agent === this.dshProvider.agent && this.#dshQueue)
-        return this.#dshQueue.dispatch(value, beforeDispatch, item);
-      return this.#devin.control(value, beforeDispatch, restrictNativePolicy, queued);
-    });
-  }
-
-  dshQueueRequest(value: Record<string, unknown> & { sessionId: string }, delegated: boolean) {
+  dshQueueRequest(...args: Parameters<DshHostQueue["request"]>) {
     return this.#runOperation(() => {
       if (!this.#dshQueue) throw new Error("session-unavailable");
-      return this.#dshQueue.request(value, delegated);
+      return this.#dshQueue.request(...args);
     });
   }
 
@@ -802,13 +796,9 @@ export class WebReadRequests {
   managedControl(
     value: unknown,
     restrictNativePolicy = false,
-    {
-      delegated = false,
-      beforeWorkerDispatch,
-      beforePersonSend,
-      report,
-    }: ManagedControlOptions = {},
+    options: ManagedControlOptions = {},
   ) {
+    const { delegated = false, beforeWorkerDispatch, beforePersonSend, report } = options;
     return this.#runOperation(() => {
       if (report && (delegated || beforeWorkerDispatch))
         throw new Error("conflicting-report-control-options");
@@ -820,16 +810,12 @@ export class WebReadRequests {
       if (provider === this.#antigravity && !this.#antigravity.acpEnabled)
         throw new Error(ANTIGRAVITY_ACP_DISABLED);
       const { operation, sessionId } = value;
-      const acp = provider === this.#devin || provider === this.#antigravity ? provider : undefined;
+      const enter = <T>(invoke: () => T) =>
+        enterWorkerProvider(options.beforeProviderEntry, invoke);
+      const acp = [this.#devin, this.#antigravity].find((candidate) => candidate === provider);
       const serial = this.#serialQueueTarget(sessionId) && isSerialQueueControl(operation);
-      if (
-        beforePersonSend &&
-        (!acp ||
-          report ||
-          delegated ||
-          beforeWorkerDispatch ||
-          !(operation === "send" || (operation === "queue-add" && serial)))
-      )
+      const personAcpSend = acp && (operation === "send" || (operation === "queue-add" && serial));
+      if (beforePersonSend && (!personAcpSend || report || delegated || beforeWorkerDispatch))
         throw new Error(REMOTE_ERROR_CODES.runtimeUnavailable);
       const { withQueueStop, observeSettings } = managedControlEffects(
         value,
@@ -842,15 +828,19 @@ export class WebReadRequests {
       );
       if (provider === this.dshProvider) return observeSettings(this.dshProvider.control(value));
       if (serial)
-        return this.#serialQueue.control(
+        return controlManagedSerialQueue(
+          this.#serialQueue,
           value,
-          delegated,
-          report,
           provider.blocksQueueAdd?.bind(provider),
-          beforePersonSend,
+          options,
         );
       const authority = report?.beforeDispatch ?? beforeWorkerDispatch ?? beforePersonSend;
       if (operation === "send" && acp) {
+        const purpose = report
+          ? "report"
+          : delegated || beforeWorkerDispatch
+            ? "worker"
+            : "personal";
         const schema = acp === this.#devin ? managedControlSchema : antigravityManagedControlSchema;
         return admitAcpSend(
           value,
@@ -860,35 +850,54 @@ export class WebReadRequests {
           authority,
           provider.blocksQueueAdd?.bind(provider),
           (direct, execute) => this.#managedControlAdmission(direct, schema, execute),
-          (direct, guard) => {
-            if (acp !== this.#antigravity)
-              return this.#devin.control(direct, guard, restrictNativePolicy);
-            const send = (check?: () => void) =>
-              this.#antigravity.control(
-                direct,
-                check,
-                restrictNativePolicy,
-                undefined,
-                report ? "report" : delegated || beforeWorkerDispatch ? "worker" : "personal",
-              );
-            return delegated && beforeWorkerDispatch && guard
-              ? antigravityWorkerDispatch(send, guard)
-              : send(guard);
-          },
+          (direct, guard) =>
+            dispatchAcpSend(
+              (check) =>
+                acp === this.#antigravity
+                  ? this.#antigravity.control(
+                      direct,
+                      check,
+                      restrictNativePolicy,
+                      undefined,
+                      purpose,
+                    )
+                  : this.#devin.control(direct, check, restrictNativePolicy),
+              guard,
+              purpose === "personal"
+                ? "personal"
+                : { source: report?.beforeDispatch ?? beforeWorkerDispatch },
+              acp === this.#antigravity ? antigravityWorkerDispatch : undefined,
+              options.beforeProviderEntry,
+            ),
         );
       }
-      if (provider === this.#antigravity)
-        return observeSettings(
-          withQueueStop(() => this.#antigravity.control(value, authority, restrictNativePolicy)),
-        );
-      if (value.operation === "settings" && "updateSettings" in provider)
+      if (provider === this.#antigravity) {
+        const guard = dispatchAcpDecision(operation, delegated, authority, beforeWorkerDispatch);
+        // oxfmt-ignore
+        const apply = () => runAcpDecision(operation, guard, () => this.#antigravity.control(value, guard, restrictNativePolicy));
+        return observeSettings(withQueueStop(() => enter(apply)));
+      }
+      if (operation === "settings" && "updateSettings" in provider)
         return observeSettings(provider.updateSettings(value));
       if (provider === this.#codex)
         return withQueueStop(() =>
-          this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch),
+          enter(() =>
+            this.#codex.control(
+              value,
+              restrictNativePolicy,
+              report,
+              beforeWorkerDispatch,
+              options.codexFollowerSelection,
+              delegated,
+            ),
+          ),
         );
-      if (provider === this.#devin && authority)
-        return observeSettings(this.#devin.control(value, authority));
+      if (provider === this.#devin && (authority || delegated)) {
+        const guard = dispatchAcpDecision(operation, delegated, authority, beforeWorkerDispatch);
+        return observeSettings(
+          enter(() => runAcpDecision(operation, guard, () => this.#devin.control(value, guard))),
+        );
+      }
       return observeSettings(withQueueStop(() => provider.control(value)));
     });
   }
@@ -912,7 +921,6 @@ export class WebReadRequests {
     );
   }
 
-  /** A short-lived subscription must be recorded even between retirement timer ticks. */
   observeSession(sessionId: string): void {
     this.#codex.observeSession(sessionId);
   }

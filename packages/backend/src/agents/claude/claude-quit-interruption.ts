@@ -177,7 +177,7 @@ export async function interruptClaudeForQuit(
     const prepare = () => {
       resumeQueue = sources.prepareStop();
     };
-    if (automatic) await runner.restartForDelegation(snapshot.revision, prepare);
+    if (automatic) await runner.restartForDelegation(snapshot.revision, prepare, "cleanup");
     else await runner.stopForQuit(turnId, snapshot.revision, prepare);
     if (runner.hasWorker) return;
     const stopped = runner.snapshot();

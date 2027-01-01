@@ -6,7 +6,7 @@ import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
 import type { NativeHistoryWork } from "./native-history-work";
 import { SessionSubagentSnapshots } from "./session-subagent-snapshots";
-import { withSessionActivities } from "./session-activities";
+import { usesStreamSubagents, withSessionActivities } from "./session-activities";
 import {
   continueCursorNativeImport,
   CursorImportOutcomeUnknownError,
@@ -121,7 +121,12 @@ import { routeLeadReports } from "./agents/lead-report-routing";
 import { claudeWorkerControlInput } from "./agents/claude/claude-host-control-input";
 import { claudeScheduleNeedsUser } from "./agents/claude/claude-schedule-recovery";
 import { OrchestrationService, type LaneHost } from "./orchestration-service";
-import { workerCatalogSession, workerLaneObservations } from "./orchestration/lane-host";
+import {
+  codexWorkerControlAction,
+  workerCatalogWithResumeAffiliations,
+  workerLaneObservations,
+} from "./orchestration/lane-host";
+import { delegatedWorkerControlOptions, enterDelegatedWorker } from "./orchestration/worker-effect";
 import { watchMacHostRouteRecovery } from "./orchestration/worker-network-recovery";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
@@ -137,6 +142,7 @@ import {
   PROJECT_AGENT_LOCAL_OWNER,
 } from "./orchestration-request";
 import { readProjectAgentOverview, recheckLocalWorker } from "./orchestration/cold-worker-recovery";
+import { resumeLeadRequest } from "./orchestration/lead-resume-request";
 import { assignmentProjectLookup } from "./orchestration-assignment-project";
 import { workerEndedTurns } from "./orchestration/worker-ended-turns";
 import { parseDelegationAuthorizationSource } from "./local-runtime-trace";
@@ -210,6 +216,7 @@ import {
   RUNTIME_METHODS,
   sessionCollection,
   managedAgentOf,
+  isProjectAgentProtectedResumeControlOperation,
   type SessionApprovalAuditContext,
   sessionProviderDeclaration,
   type QuitWorkDecision,
@@ -740,6 +747,7 @@ export class TypeScriptBackend {
         this.#methodScheduler = new RuntimeMethodScheduler();
         const databasePath = path.join(dataDir, "agentkib.db");
         const store = new BackendStore(databasePath, {
+          initializeSessionAffiliation: true,
           onWorkspaceRegistryChanged: this.#scope.registryChanged,
           onSessionAttributionChanged: this.#scope.attributionChanged,
         });
@@ -791,10 +799,7 @@ export class TypeScriptBackend {
           readPreferences(dataDir).quota_auto_refresh_enabled === true,
         );
         this.#git = new Git(this.#commands, (id) => store.workspacePath(id), environment);
-        this.#insightRefresh = new InsightRefreshWorker(databasePath, {
-          ...process.env,
-          ...this.environment,
-        });
+        this.#insightRefresh = new InsightRefreshWorker(databasePath, environment);
         this.#obsidian = new ObsidianIntegration(dataDir);
         this.#skills = new SkillsWorker({ ...process.env, ...this.environment }, dataDir, () =>
           store.listWorkspaces(),
@@ -943,6 +948,7 @@ export class TypeScriptBackend {
             } else if (type === "invalidate") this.#dshLanes?.observeTasks(id, payload.domains);
           },
           lead: {
+            registered: (id) => !!this.#orchestration?.registry.observeLead(id),
             sessions: () =>
               (this.#orchestration?.registry.list() ?? [])
                 .map((lead) => lead.sessionId)
@@ -964,8 +970,7 @@ export class TypeScriptBackend {
         const dshProvider = new DshSessionProvider(
           dshBridge,
           this.#workerObserver.controlled,
-          (value, delegated = false) =>
-            this.#withWebRead((owner) => owner.dshQueueRequest(value, delegated)),
+          (...args) => this.#withWebRead((owner) => owner.dshQueueRequest(...args)),
         );
         this.#dshSessionProvider = dshProvider;
         this.#sessions = new SessionReaders(
@@ -1047,8 +1052,7 @@ export class TypeScriptBackend {
           },
         );
         const leadOwner = this.#claudeManaged;
-        // A lead is a Claude Code session AgentKib runs, or one connected from a terminal whose
-        // plugin can take the worker tools; a connected terminal gets its reports there.
+        // Claude Leads can use a managed session or the terminal plugin's Worker tools.
         const claudeExecution = (id: string) => this.#claudeSessionProvider?.executionSource(id);
         const codex = (sessionId: string) => this.#webRead?.codexLeadCapable(sessionId) === true;
         // A DSH session whose DSH gives a lead its tools (plugin 0.8.0), or one AgentKib can start.
@@ -1465,7 +1469,7 @@ export class TypeScriptBackend {
             return carryHistoryDelivery(history, {
               live: withSessionActivities(
                 (await this.#claudeBridge?.displayLive(sessionId, live)) ?? live,
-                this.#usesStreamSubagents(live)
+                usesStreamSubagents(live)
                   ? subagents
                   : this.#currentActivitySubagents(sessionId, live),
               ),
@@ -2404,7 +2408,7 @@ export class TypeScriptBackend {
             confirm,
           )
         : confirm();
-    let resume: ReturnType<OrchestrationService["resumeResult"]> | undefined;
+    let resume: ReturnType<typeof resumeLeadRequest> | undefined;
     let toolsChanged = false;
     switch (operation) {
       case "lead-status":
@@ -2445,9 +2449,10 @@ export class TypeScriptBackend {
       case "lead-pause":
         orchestration.pause(sessionId, "user-paused", params.resumeOnMessage === true);
         break;
-      case "lead-resume": {
-        const resumeWorkspaces = authorizedLeadWorkspaces(params);
-        resume = orchestration.resumeResult(sessionId, deviceId, resumeWorkspaces, workspaceId);
+      case "lead-resume":
+      case "lead-resume-if-paused":
+      case "lead-reauthorize-if-paused": {
+        resume = resumeLeadRequest(orchestration, scope, workspaceId, params);
         break;
       }
       case "lead-update": {
@@ -2502,6 +2507,7 @@ export class TypeScriptBackend {
     if (codex && (operation === "lead-designate" || operation === "lead-release" || toolsChanged))
       await this.#webRead?.restartManagedRunner(sessionId).catch(() => undefined);
     if (operation !== "lead-status") this.#catalogChanged("orchestration");
+    if (isProjectAgentProtectedResumeControlOperation(operation)) return resume;
     if (
       operation === "lead-pause" &&
       params.terminalReportPauseVersion !== 1 &&
@@ -2556,7 +2562,6 @@ export class TypeScriptBackend {
         data?: Array<Record<string, unknown>>;
       }>,
   });
-
   #dshLeadReports = dshLeadReports(
     () => this.#dataDir,
     () => this.#dshSessionProvider,
@@ -2600,9 +2605,9 @@ export class TypeScriptBackend {
     const claudeHostState = new ClaudeHostStateStore(dataDir, claudeBootId);
     const dsh = (sessionId: string) =>
       this.#dshBridge?.handles(sessionId) ? this.#dshBridge : null;
-    const session = workerCatalogSession(
+    const { session, ...affiliations } = workerCatalogWithResumeAffiliations(
       store,
-      (id) => this.#claudeManaged?.managedWorkspace(id) ?? this.#claudeBridge?.workspaceOf(id),
+      () => [this.#claudeManaged, this.#claudeBridge],
       (id) => this.#webRead?.managedWorkspace(id),
     );
     const { live, activeWorkerSummary } = workerLaneObservations({
@@ -2621,6 +2626,7 @@ export class TypeScriptBackend {
     const claudeLimit = (sessionId: string) =>
       usageLimitView(claudeHostState.peek(sessionId)?.usageLimit, claudeBootId);
     return {
+      ...affiliations,
       leadPauseDiagnostic: (id, queuePauseDiagnostic) =>
         this.#sessionStream?.publish(id, "invalidate", { domains: [], queuePauseDiagnostic }),
       terminalLeadOwnsEndpoint: (id) => this.#claudeBridge?.holdsLeadEndpoint(id) === true,
@@ -2649,6 +2655,7 @@ export class TypeScriptBackend {
       antigravityAcpEnabled: antigravityAcpEnabled(this.environment),
       acpWorkerRuntimeBootId: () => this.#webRead?.runtimeBootId,
       providerEnabled: (agent) => this.#providerPolicy?.isEnabled(agent) ?? true,
+      workerProvider: (agent) => this.#providerPolicy!.captureEffect(agent),
       assignmentProjectKey: assignmentProjectLookup(
         store,
         dataDir,
@@ -2691,12 +2698,12 @@ export class TypeScriptBackend {
         Promise.resolve(false),
       deferCodexSend: (...args) =>
         this.#withWebRead((owner) =>
-          (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args),
+          enterDelegatedWorker(args[3]?.beforeWorkerDispatch, () =>
+            (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args),
+          ),
         ),
-      cancelDeferredCodexSend: (binding, requestId) =>
-        this.#withWebRead((owner) =>
-          owner.codexSessionProvider().cancelDeferredCodexSend(binding, requestId),
-        ),
+      cancelDeferredCodexSend: (...args) =>
+        this.#withWebRead((owner) => owner.codexSessionProvider().cancelDeferredCodexSend(...args)),
       refreshWorkerUsageLimit: (id, scope) =>
         this.#withWebRead((owner) => owner.refreshWorkerUsageLimit(id, session(id)?.agent, scope)),
       coldLeadQuotaAvailable: (id) =>
@@ -2744,36 +2751,34 @@ export class TypeScriptBackend {
           (state !== null && claudeScheduleNeedsUser(state))
         );
       },
-      control: (value, intent, interaction, beforeDispatch) => {
+      control: (value, intent, interaction, beforeDispatch, codexFollowerSelection) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
-        if (intent === "desktop-owner-handoff") {
-          if (value.operation !== "send" || session(value.sessionId)?.agent !== "codex")
-            throw new Error("session-unavailable");
-          return this.#withWebRead((owner) =>
-            (owner.codexSessionProvider() as CodexSessionProvider).workerDesktopSend(value),
-          );
-        }
-        if (intent === "codex-worker-turn") {
-          if (session(value.sessionId)?.agent !== "codex") throw new Error("session-unavailable");
-          return this.#withWebRead((owner) =>
-            (owner.codexSessionProvider() as CodexSessionProvider).workerTurnSend(value),
-          );
-        }
         const sessionId = value.sessionId;
-        const dispatch = () => {
+        // oxfmt-ignore
+        const enter = <T>(invoke: () => T) => intent === "person-stop" ? invoke() : enterDelegatedWorker(beforeDispatch, invoke);
+        if (intent && intent !== "person-stop")
+          return this.#withWebRead((owner) => {
+            const provider = owner.codexSessionProvider();
+            const isCodex = () => session(sessionId)?.agent === "codex";
+            const action = codexWorkerControlAction(intent, value.operation, isCodex);
+            return enter(() => provider[action](value, beforeDispatch));
+          });
+        const dispatch = function dispatchWorkerControl(this: TypeScriptBackend) {
           if (dsh(sessionId)) {
             const request = { ...value, sessionId };
-            return this.#dshSessionProvider.orchestrationRequest(request, true, beforeDispatch);
+            return enter(() =>
+              this.#dshSessionProvider.orchestrationRequest(request, !intent, beforeDispatch),
+            );
           }
-          if (session(sessionId)?.agent === "claude-code") {
-            const request = claudeWorkerControlInput(value);
-            return this.#claudeSessionProvider!.native(request, beforeDispatch);
-          }
-          const options = { delegated: true, beforeWorkerDispatch: beforeDispatch };
-          return this.#withWebRead((owner) => owner.managedControl(value, false, options));
+          // oxfmt-ignore
+          if (session(sessionId)?.agent === "claude-code") return intent
+            ? this.#claudeSessionProvider!.native(claudeWorkerControlInput(value))
+            : enter(() => this.#claudeSessionProvider!.nativeWorker(claudeWorkerControlInput(value), beforeDispatch));
+          // oxfmt-ignore
+          return enter(() => this.#withWebRead((owner) => owner.managedControl(value, false, intent ? undefined : delegatedWorkerControlOptions(beforeDispatch, codexFollowerSelection))));
         };
         const source = { kind: "project-agent" as const };
-        return this.#auditApprovalDecision(value, { source }, dispatch, interaction);
+        return this.#auditApprovalDecision(value, { source }, dispatch.bind(this), interaction);
       },
       workerReceipt: (receipt, deviceId) =>
         this.#webRead?.codexSessionProvider().receipt(receipt, deviceId),
@@ -2787,7 +2792,7 @@ export class TypeScriptBackend {
           });
         return settled;
       },
-      restart: async (request, beforeDispatch) => {
+      restart: async (request, verify, source, grant) => {
         const target = session(request.sessionId);
         if (!target || target.workspaceId !== request.workspaceId)
           return {
@@ -2795,11 +2800,14 @@ export class TypeScriptBackend {
             controlOutcome: "not-dispatched",
             reason: "workspace-not-allowed",
           };
-        if (target.agent === "claude-code" && this.#claudeSessionProvider)
-          return this.#claudeSessionProvider.restartWorker(request, beforeDispatch);
-        return this.#withWebRead((owner) =>
-          owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch),
-        );
+        const claude = target.agent === "claude-code" ? this.#claudeSessionProvider : undefined;
+        return claude
+          ? enterDelegatedWorker(source, () => claude.restartWorker(request, verify, source))
+          : this.#withWebRead((owner) =>
+              enterDelegatedWorker(source, () =>
+                owner.sessionProviders.restartWorker(target.agent, request, verify, source, grant),
+              ),
+            );
       },
       events: async (sessionId, limit) => {
         const bridge = dsh(sessionId);
@@ -3643,14 +3651,6 @@ export class TypeScriptBackend {
     writePreference(this.#dataDir!, key, params.preference);
     return this.#preferences();
   }
-  #usesStreamSubagents(live: Record<string, unknown>): boolean {
-    return (
-      live.executionMode === "claude-managed" ||
-      live.executionMode === "codex-managed" ||
-      live.executionMode === "codex-follower"
-    );
-  }
-
   #activityScope(
     sessionId: string,
     live: Record<string, unknown>,
@@ -3686,7 +3686,7 @@ export class TypeScriptBackend {
     return subagents;
   }
   #currentActivitySubagents(sessionId: string, live: Record<string, unknown>) {
-    if (this.#usesStreamSubagents(live)) return this.#childSnapshots.current(sessionId, live);
+    if (usesStreamSubagents(live)) return this.#childSnapshots.current(sessionId, live);
     const scope = this.#activityScope(sessionId, live);
     return scope ? this.#activitySnapshots.current(sessionId, scope) : undefined;
   }
@@ -3722,7 +3722,7 @@ export class TypeScriptBackend {
         state,
         this.#currentActivitySubagents(sessionId, state),
         type === "state" &&
-          (this.#usesStreamSubagents(state) ||
+          (usesStreamSubagents(state) ||
             state.executionMode === DSH_EXECUTION_MODE ||
             state.executionMode === DEVIN_EXECUTION_MODE),
       );

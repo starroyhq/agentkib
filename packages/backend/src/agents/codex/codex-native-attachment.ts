@@ -9,7 +9,6 @@ import { CodexControlError, codexControlRefusal } from "./control-reasons";
 import type { CodexModelTurnObservation, CodexModelTurns } from "./codex-model-turn-observation";
 import {
   acknowledgeDispatchedManagedCommand,
-  annotateManagedCommand,
   claimManagedCommand,
   dispatchManagedCommand,
   managedSessionHasUnknownCommands,
@@ -17,6 +16,10 @@ import {
   readUnknownManagedCommands,
   saveManagedRecord,
 } from "../../managed-ledger";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { stageEffectPermission } from "../../managed/managed-write-epoch";
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
+import { updateCommandEvidencePreservingQueue } from "../../sessions/queue-private-evidence";
 import type { ManagedCodexState } from "./managed-codex-state";
 import { codexWriterLockPath } from "./owner-wait";
 import type { CodexOccupancyPage } from "./codex-turn-occupancy";
@@ -229,21 +232,31 @@ export class CodexNativeAttachment {
     this.dispatched(evidence);
   }
 
-  dispatched(evidence: Record<string, unknown>) {
-    annotateManagedCommand(this.dataDir, this.requestId, { ...evidence, attachmentOnly: true });
-    dispatchManagedCommand(this.dataDir, this.requestId);
+  /* write-port: codex-attachment-evidence */
+  dispatched(evidence: Record<string, unknown>, source?: EffectSourceCheck) {
+    dispatchManagedCommand(this.dataDir, this.requestId, source, (database) => {
+      if (source) stageEffectPermission(database, source);
+      const changed = updateCommandEvidencePreservingQueue(
+        database,
+        this.requestId,
+        { ...evidence, attachmentOnly: true },
+        "prepared",
+      );
+      if (changed !== 1) throw new Error("control-ledger-not-prepared");
+    });
     this.#phase = "awaiting-confirmation";
   }
 
   rejected(error: unknown, accountRestricted: boolean) {
     if (
       this.unconfirmed &&
-      error instanceof CodexAppServerError &&
-      (accountRestricted ||
-        codexWriterBusy(error) ||
-        codexThreadMissing(error) ||
-        error.code === -32601 ||
-        error.code === -32602)
+      (error instanceof LeadCallerAbandonedError ||
+        (error instanceof CodexAppServerError &&
+          (accountRestricted ||
+            codexWriterBusy(error) ||
+            codexThreadMissing(error) ||
+            error.code === -32601 ||
+            error.code === -32602)))
     )
       this.#phase = "refused";
   }
@@ -252,10 +265,10 @@ export class CodexNativeAttachment {
     this.#phase = "confirmed";
   }
 
-  businessDispatch(evidence: Record<string, unknown>) {
+  businessDispatch(evidence: Record<string, unknown>, source?: EffectSourceCheck) {
     if (this.#phase !== "unwritten")
-      acknowledgeDispatchedManagedCommand(this.dataDir, this.requestId, evidence);
-    else dispatchManagedCommand(this.dataDir, this.requestId);
+      acknowledgeDispatchedManagedCommand(this.dataDir, this.requestId, evidence, source);
+    else dispatchManagedCommand(this.dataDir, this.requestId, source);
   }
 
   unresolved(sessionId: string, ignoreOwn: boolean, onlyOwn = false) {

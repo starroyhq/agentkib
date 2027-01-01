@@ -1,3 +1,5 @@
+import type { DelegatedAcpRestart } from "../../managed/effect-handoff";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { scheduledControlAuthority } from "../../sessions/control-claim-observation";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -516,6 +518,7 @@ export class DevinManagedRunner {
       confirmPermission?: boolean;
       requestId?: string;
       queued?: QueuedAcpDispatch;
+      source?: EffectSourceCheck;
       onNativeUserMessage?: (id: string) => boolean;
       onTaskStarted?: (turnId: string) => void;
     } = {},
@@ -604,19 +607,25 @@ export class DevinManagedRunner {
       const prompt = input ?? (await prepare());
       if (this.#closed || expectedRevision !== this.#revision)
         throw new Error("stale-or-disabled-control");
-      promptId = await acp.prompt(session, prompt, () => {
-        binding.assertCurrent();
-        try {
-          beforeDispatch();
-          options.queued?.started(turnId);
-        } catch (error) {
-          // Preserve the host's refusal before ACP writes the prompt.
-          throw new AcpUndispatchedError(
-            error instanceof Error ? error.message : "control-preflight-rejected",
-          );
-        }
-        startedAt = Date.now();
-      });
+      promptId = await acp.prompt(
+        session,
+        prompt,
+        () => {
+          binding.assertCurrent();
+          try {
+            beforeDispatch();
+            options.queued?.started(turnId);
+          } catch (error) {
+            // Preserve the host's refusal before ACP writes the prompt.
+            if (error instanceof AcpUndispatchedError) throw error;
+            throw new AcpUndispatchedError(
+              error instanceof Error ? error.message : "control-preflight-rejected",
+            );
+          }
+          startedAt = Date.now();
+        },
+        options.source,
+      );
     } catch (error) {
       await shutdownDevinAcp(acp);
       // Once the prompt went out, what happened to it is not known.
@@ -668,19 +677,87 @@ export class DevinManagedRunner {
     );
   }
 
-  async stop(turnId: string, expectedRevision: number, beforeDispatch: () => void) {
-    if (expectedRevision !== this.#revision) throw new Error("stale-or-disabled-control");
+  async stop(
+    turnId: string,
+    expectedRevision: number,
+    beforeDispatch: () => void,
+    source?: EffectSourceCheck,
+  ) {
     const acp = this.#acp;
     const session = this.#acpSession;
-    if (this.#status !== "running" || !acp || !session || turnId !== this.#turnId)
-      throw new Error("session-not-running");
-    beforeDispatch();
-    this.#status = "stopping";
-    this.#approvals.clear();
-    this.#revision++;
-    this.#publishState();
-    void acp.cancel(session).catch(() => acp.shutdown());
-    setTimeout(() => this.#acp === acp && acp.shutdown(), STOP_KILL_MS).unref();
+    const originalTurn = () => {
+      if (expectedRevision !== this.#revision) throw new Error("stale-or-disabled-control");
+      if (this.#status !== "running" || this.#acp !== acp || this.#turnId !== turnId)
+        throw new Error("session-not-running");
+    };
+    originalTurn();
+    if (!acp || !session) throw new Error("session-not-running");
+    const markStopping = () => {
+      this.#status = "stopping";
+      this.#approvals.clear();
+      this.#revision++;
+      this.#publishState();
+    };
+    const armStopDeadline = () => {
+      setTimeout(() => this.#acp === acp && acp.shutdown(), STOP_KILL_MS).unref();
+    };
+    if (!source) {
+      beforeDispatch();
+      markStopping();
+      void acp.cancel(session).catch(() => acp.shutdown());
+      armStopDeadline();
+      return;
+    }
+    let entered = false;
+    try {
+      await acp.cancel(session, beforeDispatch, {
+        source: combineEffectSources(source, originalTurn),
+        entered: () => {
+          entered = true;
+          armStopDeadline();
+          markStopping();
+        },
+      });
+    } catch (error) {
+      if (entered) void acp.shutdown();
+      throw error;
+    }
+  }
+
+  async restartForWorker(
+    turnId: string,
+    revision: number,
+    beforeDispatch: () => void,
+    grant: DelegatedAcpRestart,
+  ) {
+    const acp = this.#acp;
+    const session = this.#acpSession;
+    if (!acp || !session) throw new Error("session-not-running");
+    const originalTurn = () => {
+      if (revision !== this.#revision) throw new Error("stale-or-disabled-control");
+      if (
+        this.#acp !== acp ||
+        this.#acpSession !== session ||
+        this.#status !== "running" ||
+        this.#turnId !== turnId
+      )
+        throw new Error("session-not-running");
+    };
+    originalTurn();
+    let entered = false;
+    try {
+      await acp.cancelForRestart(session, grant, beforeDispatch, originalTurn, () => {
+        entered = true;
+        setTimeout(() => this.#acp === acp && acp.shutdown(), STOP_KILL_MS).unref();
+        this.#status = "stopping";
+        this.#approvals.clear();
+        this.#revision++;
+        this.#publishState();
+      });
+    } catch (error) {
+      if (entered) void acp.shutdown();
+      throw error;
+    }
   }
 
   /** Answers a permission request Devin made in this turn with one of the offered options. */
@@ -690,6 +767,7 @@ export class DevinManagedRunner {
     optionId: string,
     expectedRevision: number,
     beforeDispatch?: () => void,
+    source?: EffectSourceCheck,
   ) {
     if (expectedRevision !== this.#revision) throw new Error("stale-or-disabled-control");
     const approval = this.#approvals.get(requestId);
@@ -698,7 +776,23 @@ export class DevinManagedRunner {
       throw new Error("approval-unavailable");
     if (!approval.availableDecisions.includes(optionId))
       throw new Error("approval-option-unavailable");
-    await acp.respondPermission(approval.id, optionId, beforeDispatch);
+    const originalApproval = () => {
+      if (
+        this.#acp !== acp ||
+        this.#turnId !== turnId ||
+        this.#revision !== expectedRevision ||
+        this.#approvals.get(requestId) !== approval
+      )
+        throw new AcpUndispatchedError("approval-not-waiting");
+    };
+    await acp.respondPermission(
+      approval.id,
+      optionId,
+      beforeDispatch,
+      this.#acpSession ?? undefined,
+      undefined,
+      source && combineEffectSources(source, originalApproval),
+    );
     this.#approvals.delete(requestId);
     this.#revision++;
     this.#publishState();

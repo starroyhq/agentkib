@@ -926,16 +926,25 @@ export class MessageLeadReports {
         return "unknown";
       if (!withdraw) return "withdrawable";
       if (typeof row.id !== "string" || !live || (mayWithdraw && !mayWithdraw())) return "unknown";
-      const reply = await this.controls.control({
-        operation: "queue-delete",
-        sessionId,
-        deviceId,
-        requestId: removal.requestId,
-        queuedSubmissionId: row.id,
-        expectedRevision: live.revision,
-        runtimeBootId: live.runtimeBootId,
-        experimentalEnabled: true,
-      });
+      const assertWithdrawal = (database?: DatabaseSync) => {
+        if (mayWithdraw?.(database) === false) throw new Error("control-outcome-unconfirmed");
+      };
+      const reply = await this.controls.control(
+        {
+          operation: "queue-delete",
+          sessionId,
+          deviceId,
+          requestId: removal.requestId,
+          queuedSubmissionId: row.id,
+          expectedRevision: live.revision,
+          runtimeBootId: live.runtimeBootId,
+          experimentalEnabled: true,
+        },
+        mayWithdraw && {
+          beforeDispatch: assertWithdrawal,
+          beforeQueueWithdrawal: assertWithdrawal,
+        },
+      );
       return reply.accepted === true ? "clear" : "unknown";
     } catch {
       return "unknown";

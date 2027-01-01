@@ -21,12 +21,16 @@ export function issueAntigravityWritePermit(
   };
 }
 
-export function authorizeAntigravityFrame(subject: string, deadline: number): void {
+export function authorizeAntigravityFrame(
+  subject: string,
+  deadline: number,
+  observedAt: number,
+): void {
   const decision = transitionAuthority({
     kind: "native-frame",
     subject,
     deadline,
-    observedAt: performance.now(),
+    observedAt,
   });
   if (decision.effect !== "allow-native-write") throw new Error("operation-busy");
   consumeTransitionPermit(decision.permit, "native-write", subject, ["native:frame"]);

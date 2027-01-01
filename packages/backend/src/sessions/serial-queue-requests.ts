@@ -1,3 +1,4 @@
+import { LeadCallerAbandonedError } from "../orchestration/lead-caller-abandoned";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { REMOTE_CONTROL_OUTCOMES, type RemoteErrorCode } from "@agentkib/runtime-protocol";
@@ -57,6 +58,11 @@ const operations = [
 
 export function isSerialQueueControl(operation: unknown): boolean {
   return operations.some((candidate) => candidate === operation);
+}
+
+export function serialQueueCallerRefusal(error: unknown) {
+  if (!(error instanceof LeadCallerAbandonedError)) throw error;
+  return refusal(error.reason);
 }
 
 export function refusal(reason: RemoteErrorCode | "schedule-permit-unavailable") {

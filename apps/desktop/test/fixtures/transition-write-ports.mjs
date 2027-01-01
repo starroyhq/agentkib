@@ -5,8 +5,20 @@ const groups = [
     "agents/antigravity/antigravity-acp.ts",
     "write",
     "permit",
-    permit('authorizeAntigravityFrame(bytes.toString("utf8"), deadline)'),
-    ["this.writer.write(bytes,"],
+    {
+      file: "agents/acp/frame-write.ts",
+      anchor: "consumeAcpRestartFrame(frame.transport, frame.ticket, authorize)",
+    },
+    [
+      'this.#writeFrame( frame, remaining, () => { const error = timeoutError(); onTimeout?.(); this.#poison(error); return error; }, () => onWrite?.(this.#input.position), () => observeD4Write(this.options.observeD4Write, "native-frame", value), authorize, trace, authority, entered, )',
+    ],
+  ],
+  [
+    "agents/acp/frame-write.ts",
+    "createAcpFrameWriter",
+    "permit",
+    permit("port.enter(ticket)"),
+    ["writer.write(input.bytes, input.acknowledge)"],
   ],
   [
     "agents/antigravity/binding-deletion.ts",
@@ -101,7 +113,7 @@ const groups = [
     "permit",
     permit('consumeTransitionPermit(decision.permit, "admit"', "sessions/queue-personal-send.ts"),
     [
-      'appendSessionQueueInput( host, database, { sessionId, runtimeBootId: String(value.runtimeBootId), currentRuntimeBootId: host.bootId, expectedRevision: Number(value.expectedRevision), }, { id: randomUUID(), originRequestId, ...(workerReview && { workerReview }), deviceId, input, requiresAttachments: Array.isArray(value.input), }, "queue-storage-limit", )',
+      'appendSessionQueueInput( host, database, { sessionId, runtimeBootId: String(value.runtimeBootId), currentRuntimeBootId: host.bootId, expectedRevision: Number(value.expectedRevision), }, { id: randomUUID(), originRequestId, ...(workerReview && { workerReview }), deviceId, input, requiresAttachments: Array.isArray(value.input), }, { storageLimitReason: "queue-storage-limit", source: claudeWorkerDispatchCheck(value) }, )',
     ],
   ],
   [
@@ -138,10 +150,10 @@ const groups = [
   [
     "agents/claude/claude-host-state.ts",
     "addReport",
-    "pure",
-    "Independent Claude report, persisted by the standalone Claude transaction.",
+    "permit",
+    permit("stageEffectPermission(database, source)", "sessions/queue-personal-send.ts"),
     [
-      "enqueueLeadReport( state, database, sessionId, deviceId, text, options?.reportIds ?? (reportId ? [reportId] : []), undefined, options?.independent, )",
+      "enqueueLeadReport( state, database, sessionId, deviceId, text, options?.reportIds ?? (reportId ? [reportId] : []), undefined, options?.independent, options?.standalone, source, )",
     ],
   ],
   [
@@ -258,12 +270,21 @@ const groups = [
     ],
   ],
   [
+    "agents/codex/codex-native-attachment.ts",
+    "dispatched",
+    "permit",
+    permit('authorizeQueueEvidenceWrite("retain"', "sessions/queue-private-evidence.ts"),
+    [
+      'updateCommandEvidencePreservingQueue( database, this.requestId, { ...evidence, attachmentOnly: true }, "prepared", )',
+    ],
+  ],
+  [
     "agents/codex/owner-wait.ts",
     "accept",
     "permit",
     permit('consumeTransitionPermit(decision.permit, "settle"', "sessions/control-receipts.ts"),
     [
-      'finishControlReceiptInTransaction(db, { requestId: request.requestId, sessionId: request.sessionId, fingerprint, deviceId: request.deviceId ?? "", evidence, result, })',
+      "finishControlReceiptInTransaction(db, { requestId: request.requestId, sessionId: request.sessionId, fingerprint, deviceId, evidence, result, })",
     ],
   ],
   [
@@ -340,7 +361,7 @@ const groups = [
     "dispatchManagedCommand",
     "permit",
     permit("consumeTransitionPermit(decision.permit, write", "sessions/queue-evidence-commit.ts"),
-    ["dispatchManagedCommandInTransaction(database, requestId)"],
+    ["dispatchManagedCommandInTransaction(database, requestId, source)"],
   ],
   [
     "managed-ledger.ts",
@@ -404,6 +425,15 @@ const groups = [
     permit("authorizeQueueEvidenceWrite("),
     [
       "database .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.outcome','unknown') WHERE request_id=? AND session_id=? AND device_id=? AND phase='resolved' AND claim_version=1 AND json_valid(evidence) AND fingerprint=? AND result IS ? AND evidence IS ? AND json_type(evidence,'$.outcome') IS NULL`)",
+    ],
+  ],
+  [
+    "orchestration/codex-worker-entry-refusal.ts",
+    "recordCodexWorkerEntryRefusal",
+    "permit",
+    permit('consumeTransitionPermit(decision.permit, "settle"', "sessions/control-receipts.ts"),
+    [
+      'finishControlReceiptInTransaction(database, { requestId, sessionId, deviceId, fingerprint, evidence: { executionMode: "codex-managed", operation: request.operation, turnId: request.turnId ?? null, nativeRequestId: null, expectedRevision: request.expectedRevision, runtimeBootId, workspaceId, }, result, })',
     ],
   ],
   [
@@ -588,7 +618,7 @@ const groups = [
   ],
   [
     "orchestration-service.ts",
-    "resumeOnMessage",
+    "userSpoke",
     "pure",
     "Prepare the report or counter delta on the locked lead draft. Only saveLeadWithReportCommit submits the exact persisted version.",
     ["clearLeadAutoTurns(lead)"],
@@ -741,9 +771,7 @@ const groups = [
     "dispatchManagedCommandInTransaction",
     "permit",
     permit("authorizeQueueEvidenceWrite("),
-    [
-      "database .prepare( \"UPDATE managed_commands SET phase='dispatched' WHERE request_id=? AND phase='prepared'\", )",
-    ],
+    ["mark.run(requestId)"],
   ],
   [
     "sessions/queue-evidence-commit.ts",
@@ -767,7 +795,7 @@ const groups = [
     "permit",
     permit('consumeTransitionPermit(decision.permit, "admit"', "sessions/queue-personal-send.ts"),
     [
-      "appendSessionQueueInput( state, database, { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision }, // Keep the admitted input independent of the mutable queue draft. { ...item, input: structuredClone(item.input) }, policy.storageLimitReason, attemptId, )",
+      "appendSessionQueueInput( state, database, { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision }, // Keep the admitted input independent of the mutable queue draft. { ...item, input: structuredClone(item.input) }, { storageLimitReason: policy.storageLimitReason, attemptId }, )",
     ],
   ],
   [
@@ -784,10 +812,7 @@ const groups = [
     "enqueueLeadReport",
     "pure",
     "Change an isolated queue draft owned by the open host transaction. Only writeQueueStoreRecord submits the exact persisted version.",
-    [
-      "waiting.input = input",
-      'state.work.push({ id: sourceId ?? randomUUID(), requestId, deviceId, originDeviceId: deviceId, kind: "report", status: "pending", input: text, requiresAttachments: false, createdAt: new Date().toISOString(), report: null, usage: null, ...(reportIds.length ? { workerReportIds: [...reportIds] } : {}), ...(independent && { independentReport: independent }), })',
-    ],
+    ["waiting.input = input", "state.work.push(work)"],
   ],
   [
     "sessions/queue-personal-send.ts",

@@ -1,33 +1,35 @@
-import type { ChildProcess } from "node:child_process";
 import { readAcpProcessStart } from "../acp/native-launch";
-import type { AntigravityAcp } from "../antigravity/antigravity-acp";
+import type { AcpProcessObservation, AntigravityAcp } from "../antigravity/antigravity-acp";
 
 export const DEVIN_EXIT_WAIT_MS = 2_000;
 
 export type DevinProcess = {
-  client: AntigravityAcp;
+  readonly transportOpen: boolean;
   startedAt: number;
   isAlive(): boolean;
   waitForExit(maxMs: number): Promise<boolean>;
   onExit(listener: () => void): void;
 };
 const children = new Map<number, DevinProcess>();
+const transports = new WeakMap<DevinProcess, AntigravityAcp>();
 
 export function acpStartTime(observation: string | null): number | undefined {
   const start = observation === null ? NaN : Date.parse(observation.slice(0, 24));
   return Number.isFinite(start) ? start : undefined;
 }
 
-export function registerDevinAcpProcess(client: AntigravityAcp, child: ChildProcess) {
+export function registerDevinAcpProcess(client: AntigravityAcp, child: AcpProcessObservation) {
   const pid = child.pid;
   if (pid === undefined) return;
   const waiters = new Set<() => void>();
   let exited = false;
   const entry: DevinProcess = {
-    client,
+    get transportOpen() {
+      return client.transportOpen;
+    },
     // The child already exists when spawn returns, even before a process table read completes.
     startedAt: Date.now(),
-    isAlive: () => child.exitCode === null && child.signalCode === null,
+    isAlive: () => child.isAlive(),
     onExit(listener) {
       if (exited) listener();
       else waiters.add(listener);
@@ -49,7 +51,8 @@ export function registerDevinAcpProcess(client: AntigravityAcp, child: ChildProc
     },
   };
   children.set(pid, entry);
-  child.once("exit", () => {
+  transports.set(entry, client);
+  child.onExit(() => {
     exited = true;
     if (children.get(pid) === entry) children.delete(pid);
     for (const done of waiters) done();
@@ -72,7 +75,7 @@ export function devinAcpProcess(pid: number): DevinProcess | undefined {
 export function devinWriterPid(client: AntigravityAcp | null): number | undefined {
   const pid = client?.childPid;
   const entry = pid === undefined ? undefined : children.get(pid);
-  return entry && entry.client === client && entry.isAlive() ? pid : undefined;
+  return entry && transports.get(entry) === client && entry.isAlive() ? pid : undefined;
 }
 
 export async function shutdownDevinAcp(client: AntigravityAcp): Promise<void> {

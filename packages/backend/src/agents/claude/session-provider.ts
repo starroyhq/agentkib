@@ -14,6 +14,7 @@ import {
   type TypedSessionProvider,
 } from "../../session-provider";
 import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import { quitWorkBlocked, type NoteQuitWorkReason } from "../../sessions/quit-work-result";
 import { withProviderCapabilities } from "../../sessions/providers";
 import { legacySessionFields, sessionQuerySchema } from "../../sessions/routing";
@@ -21,7 +22,7 @@ import { validateClaudeControl } from "../../sessions/validate/claude-code";
 import type { UsageLimitView } from "../../usage-limit";
 import type { ClaudeBridge, ClaudeTerminalHandoverSource } from "./claude-bridge";
 import { claudeExecutionSource, projectClaudeWorkerTerminalLive } from "./claude-execution";
-import { claudeWorkerControlInput, claudeWorkerDecisionInput } from "./claude-host-control-input";
+import { claudeWorkerControlInput, claudeWorkerDispatchInput } from "./claude-host-control-input";
 import { object } from "./claude-managed-io";
 import {
   ClaudeHostControlPreflightError,
@@ -549,9 +550,21 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   /** Worker and compatibility callers use the native result, independent of the person's bookkeeping. */
-  native(value: Record<string, unknown>, beforeDecisionDispatch?: () => void): Promise<unknown> {
-    if (beforeDecisionDispatch && (value.operation === "approve" || value.operation === "answer"))
-      value = claudeWorkerDecisionInput(value, beforeDecisionDispatch);
+  nativeWorker(
+    value: Record<string, unknown>,
+    source: EffectSourceCheck | undefined,
+  ): Promise<unknown> {
+    if (!source)
+      return Promise.resolve({
+        accepted: false,
+        requestId: value.requestId,
+        controlOutcome: "not-dispatched",
+        reason: REMOTE_ERROR_CODES.leadUnavailable,
+      });
+    return this.native(claudeWorkerDispatchInput(value, source));
+  }
+
+  native(value: Record<string, unknown>): Promise<unknown> {
     const route = this.#route(value);
     return route
       ? route.run(value)
@@ -675,6 +688,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   restartWorker(
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
+    source: EffectSourceCheck,
   ): Promise<WorkerRestartResult> {
     const { sessionId, requestId } = request;
     if (this.#terminalOwnsSession(sessionId))
@@ -684,7 +698,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
         requestId,
         reason: "worker-restart-user-only",
       });
-    return this.managed.restartWorker(request, beforeDispatch);
+    return this.managed.restartWorker(request, beforeDispatch, source);
   }
 
   contextUsage(sessionId: string) {

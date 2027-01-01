@@ -26,6 +26,23 @@ export type PendingControl = {
     | "reconcile"
     | SessionAction;
 };
+
+export function pendingSessionAction(
+  kind: SessionAction,
+  requestId: string,
+  sessionId: string,
+  live: { runtimeBootId?: string; workspaceId?: string | null },
+): PendingControl {
+  return {
+    kind,
+    requestId,
+    sessionId,
+    ...(kind === "queue-resume" && {
+      runtimeBootId: live.runtimeBootId,
+      workspaceId: live.workspaceId ?? undefined,
+    }),
+  };
+}
 export function hasUnconfirmedSettings(
   pending: readonly PendingControl[],
   id: string,

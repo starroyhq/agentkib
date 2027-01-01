@@ -10,6 +10,7 @@ import { readClaudeManagedCompletion } from "../../../packages/backend/src/agent
 import * as macSystem from "../../../packages/backend/src/mac-boot-identity";
 import * as macOwnedProcesses from "../../../packages/backend/src/mac-owned-process-tree";
 import { createHash, randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { withPersonStop } from "../../../packages/backend/src/sessions/person-stop";
 import {
   appendFileSync,
@@ -649,6 +650,20 @@ async function next(owner: ClaudeManagedReadOwner, id: string) {
   };
   return list.sessions[0]!;
 }
+function registerScheduleReportLead(
+  owner: ClaudeManagedReadOwner,
+  sessionId: string,
+  deviceId: string,
+) {
+  new LeadRegistry(owner.dataDir, owner.bootId).create({
+    sessionId,
+    deviceId,
+    scope: { ...LEAD_DEFAULTS, workspaceIds: ["workspace"], policies: [] },
+    createdAt: new Date().toISOString(),
+    paused: false,
+    reason: null,
+  });
+}
 async function prepare(owner: ClaudeManagedReadOwner, id: string) {
   const selected = await next(owner, id);
   expect(selected.next).not.toBeNull();
@@ -797,6 +812,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               sessionId: claude ? sessionId : "review-author",
               operation: "send",
             }),
+            undefined,
+            undefined,
+            expect.any(Function),
           );
         } else {
           expect(nativeControl).not.toHaveBeenCalled();
@@ -817,6 +835,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       "revoke",
       "auto-turn-limit",
       "auto-turn-runaway",
+      "pause and resume after scheduled mark",
     ] as const)("checks a review again before scheduled stdin: %s", async (outcome) => {
       const f = fixture("2.1.286", 0, "turn-control-gate");
       const { sessionId } = await create(f.owner);
@@ -861,7 +880,35 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         authority.registry.update(lead, (current) => {
           current.deviceId = "replacement-device";
         });
-      const sent = await dispatch(f.owner, permit);
+      let committed = 0;
+      const exec = DatabaseSync.prototype.exec;
+      let dispatchDatabase: DatabaseSync | undefined;
+      const observer =
+        outcome === "pause and resume after scheduled mark"
+          ? vi
+              .spyOn(DatabaseSync.prototype, "exec")
+              .mockImplementation(function (this: DatabaseSync, sql) {
+                if (
+                  sql === "BEGIN IMMEDIATE" &&
+                  !dispatchDatabase &&
+                  new Error().stack?.includes("dispatchManagedCommand")
+                )
+                  dispatchDatabase = this;
+                exec.call(this, sql);
+                if (this !== dispatchDatabase || sql !== "COMMIT") return;
+                committed++;
+                authority.registry.update(lead, (current) => {
+                  current.paused = true;
+                  current.reason = "user-paused";
+                });
+                authority.registry.update(lead, (current) => {
+                  current.paused = false;
+                  current.reason = null;
+                });
+              })
+          : undefined;
+      const sent = await dispatch(f.owner, permit).finally(() => observer?.mockRestore());
+      if (observer) expect(committed).toBe(1);
       const shouldDeliver = outcome === "deliver" || outcome === "auto-turn-limit";
       if (shouldDeliver) {
         expect(sent).toMatchObject({ accepted: true });
@@ -871,7 +918,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await expect.poll(async () => (await review()).status).toBe("running");
         f.releaseResult(permit.requestId);
         await expect.poll(async () => (await f.owner.live(sessionId, true)).status).toBe("idle");
-      } else expect(sent).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      } else {
+        expect.soft(sent).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        if (observer && (sent as { accepted?: boolean })?.accepted) {
+          await f.waitForResultGate(permit.requestId);
+          f.releaseResult(permit.requestId);
+        }
+      }
       expect(
         f
           .frames()
@@ -1901,12 +1954,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         vi.spyOn(
           macOwnedProcesses.MacOwnedProcessTree.prototype,
           "terminate",
-        ).mockImplementationOnce(
-          async function (this: macOwnedProcesses.MacOwnedProcessTree, child) {
-            await terminate.call(this, child);
-            throw new Error("fixture late reap");
-          },
-        );
+        ).mockImplementationOnce(async function (
+          this: macOwnedProcesses.MacOwnedProcessTree,
+          ...args
+        ) {
+          await terminate.apply(this, args);
+          throw new Error("fixture late reap");
+        });
         await expect(
           control(f.owner, f.id, "send", { requestId: turnId, text: "Native completed input" }),
         ).resolves.toMatchObject({ accepted: true });
@@ -2020,16 +2074,20 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         );
         const locked = record().snapshot;
         await expect(
-          owner.restartWorker({
-            sessionId: id,
-            requestId: randomUUID(),
-            deviceId: "desktop-local",
-            workspaceId: "workspace",
-            runtimeBootId: owner.bootId,
-            expectedRevision: locked.revision,
-            experimentalEnabled: true,
-            turnId: requestId,
-          }),
+          owner.restartWorker(
+            {
+              sessionId: id,
+              requestId: randomUUID(),
+              deviceId: "desktop-local",
+              workspaceId: "workspace",
+              runtimeBootId: owner.bootId,
+              expectedRevision: locked.revision,
+              experimentalEnabled: true,
+              turnId: requestId,
+            },
+            vi.fn(),
+            vi.fn(),
+          ),
         ).resolves.toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
         const live = await owner.request({
           operation: "live",
@@ -2153,12 +2211,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         vi.spyOn(
           macOwnedProcesses.MacOwnedProcessTree.prototype,
           "terminate",
-        ).mockImplementationOnce(
-          async function (this: macOwnedProcesses.MacOwnedProcessTree, child) {
-            await terminate.call(this, child);
-            throw new Error("fixture late reap of unfinished turn");
-          },
-        );
+        ).mockImplementationOnce(async function (
+          this: macOwnedProcesses.MacOwnedProcessTree,
+          ...args
+        ) {
+          await terminate.apply(this, args);
+          throw new Error("fixture late reap of unfinished turn");
+        });
         const exitProof = vi
           .spyOn(macOwnedProcesses, "macOwnedExitConfirmed")
           .mockReturnValue(false);
@@ -2791,6 +2850,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           if (live.status === "idle" && live.lastOutcome === "succeeded") finished.resolve();
         });
         const { id, owner } = f;
+        registerScheduleReportLead(owner, id, "lead-owner");
         const before = await owner.live(id, true);
         await expect(
           f.take({
@@ -4753,6 +4813,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             }),
           ).resolves.toMatchObject({ accepted: true });
         } else if (takeover === "pending report") {
+          registerScheduleReportLead(owner, id, leadOwner());
           await expect(owner.adoptExitedTerminal(id, bridge, leadOwner, () => true)).resolves.toBe(
             true,
           );
@@ -5437,15 +5498,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         const beforeStdin = deferred<void>();
         const allowStdin = deferred<void>();
         const writeStdin = claudeSendTrace.writeClaudeStdin;
-        vi.spyOn(claudeSendTrace, "writeClaudeStdin").mockImplementation(
-          async (stdin, data, user) => {
-            if (user && JSON.parse(data.toString()).uuid === permit.requestId) {
-              beforeStdin.resolve();
-              await allowStdin.promise;
-            }
-            return writeStdin(stdin, data, user);
-          },
-        );
+        vi.spyOn(claudeSendTrace, "writeClaudeStdin").mockImplementation(async (...args) => {
+          const [, data, user] = args;
+          if (user && JSON.parse(data.toString()).uuid === permit.requestId) {
+            beforeStdin.resolve();
+            await allowStdin.promise;
+          }
+          return writeStdin(...args);
+        });
         const queue = () => f.owner.request({ operation: "queue-list", sessionId });
         const itemId = permit.itemId;
         f.conversationPublished.mockClear();
@@ -7780,6 +7840,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
       const { sessionId } = await create(f.owner);
       const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      registerScheduleReportLead(f.owner, sessionId, "browser-device-a");
       host.addReport(sessionId, "browser-device-a", "Synthetic Worker result", randomUUID());
       const pending = host.read(sessionId).work[0]!;
       host.pause(sessionId, "scheduled-outcome-unknown");
@@ -7819,6 +7880,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
       await done.promise;
       const deviceId = "browser-device-a";
+      registerScheduleReportLead(f.owner, sessionId, deviceId);
       f.owner.queueReport(sessionId, deviceId, "One report", randomUUID());
       const captured = deferred<ClaudeManagedRunnerProcess>();
       const nativePrepare = ClaudeManagedRunnerProcess.prototype.prepare;
@@ -7943,6 +8005,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           goal: "Recovered goal objective",
         }[kind];
         const reportId = randomUUID();
+        if (kind === "report") registerScheduleReportLead(f.owner, sessionId, deviceId);
         if (kind === "report" && timing === "persisted before restart")
           f.owner.queueReport(sessionId, deviceId, text, reportId);
         if (kind === "queue") await control(f.owner, sessionId, "queue-add", { deviceId, text });

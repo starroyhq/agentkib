@@ -1,10 +1,14 @@
-import type { ProjectAgentWorkerEligibility } from "@agentkib/runtime-protocol";
+import type {
+  ProjectAgentResumeGuard,
+  ProjectAgentWorkerEligibility,
+} from "@agentkib/runtime-protocol";
 import { ANTIGRAVITY_ACP_DISABLED } from "../agents/antigravity/acp-enabled";
 import type { Lane, Lead, LeadRegistry } from "../orchestration-registry";
 import type { LaneHost } from "../orchestration-service";
 import { workerStatus } from "../orchestration-worker-state";
 import { pendingReportCount } from "../report-delivery";
 import type { LeadReportWait } from "./lead-report-wait";
+import { leadResumeMembership, leadScopePolicy, type LeadScope } from "./lead-scope";
 import {
   withWorkerAdmissionClock,
   workerAdmissionDeadline,
@@ -14,8 +18,25 @@ import { workerContinuation } from "./worker-continue";
 import { hasUnknownWorkerCommand } from "./worker-unknown-preservation";
 import { workerNoticeView } from "./worker-notice";
 import { sameWorker } from "./worker-reads";
+import type { LeadResumeGuards } from "./lead-resume-guard";
 
 type Live = Record<string, unknown> | null;
+
+export function observedOverviewGuard(
+  initial: ProjectAgentResumeGuard | undefined,
+  current: ProjectAgentResumeGuard | undefined,
+  complete: boolean,
+) {
+  if (
+    complete &&
+    initial &&
+    current &&
+    initial.version === current.version &&
+    initial.pauseId === current.pauseId &&
+    initial.context === current.context
+  )
+    return current;
+}
 
 type OverviewSource = {
   matchesWorkspace(lane: Lane, live?: Live): boolean;
@@ -32,8 +53,9 @@ type OverviewSource = {
   settings(lane: Lane, live: Live): Promise<unknown>;
   leadLimitNeedsUser(sessionId: string): boolean;
   reportWait(lead: Lead, visibleLaneIds?: ReadonlySet<string>): LeadReportWait | undefined;
-  scope(lead: Lead, workspaceId?: string): unknown;
+  scope(lead: Lead, workspaceId?: string): LeadScope;
   reviews(lead: Lead, workers: ReadonlySet<string>): object;
+  resumeObservation?: () => ReturnType<LeadResumeGuards["observe"]>;
 };
 
 export async function leadOverview(
@@ -45,8 +67,10 @@ export async function leadOverview(
   workspaceId?: string,
   authorizedWorkspaceIds?: readonly string[],
 ): Promise<Record<string, unknown> | null> {
-  const lead = registry.observeLead(sessionId);
+  const initial = enabled ? source.resumeObservation?.() : undefined;
+  const lead = initial ? initial.lead : registry.observeLead(sessionId);
   if (!lead) return null;
+  const initialMembership = leadResumeMembership(lead.lanes);
   const authorized = authorizedWorkspaceIds && new Set(authorizedWorkspaceIds);
   const resolveWorkspace = () => lanes.session(sessionId)?.workspaceId ?? workspaceId;
   const canReadLead = () => {
@@ -100,7 +124,8 @@ export async function leadOverview(
       };
     }),
   );
-  const current = registry.observeLead(sessionId);
+  const observation = enabled ? source.resumeObservation?.() : undefined;
+  const current = observation ? observation.lead : registry.observeLead(sessionId);
   if (
     !current ||
     current.createdAt !== lead.createdAt ||
@@ -131,9 +156,28 @@ export async function leadOverview(
       },
     ];
   });
+  const displayedLanes = visible.map(({ lane }) => lane);
+  const scope = source.scope(
+    authorized ? { ...current, lanes: displayedLanes } : current,
+    resolveWorkspace(),
+  );
+  const currentMembership = leadResumeMembership(current.lanes);
+  // An asynchronous overview can present fewer Workers than the final Lead holds.
+  // Only a complete, unchanged presentation may carry the final snapshot's guard.
+  const guard = observedOverviewGuard(
+    initial?.guard,
+    observation?.guard,
+    !!observation?.scope &&
+      observation.affiliation === initial?.affiliation &&
+      currentMembership !== undefined &&
+      currentMembership === initialMembership &&
+      currentMembership === leadResumeMembership(displayedLanes) &&
+      JSON.stringify(leadScopePolicy(scope)) === JSON.stringify(leadScopePolicy(observation.scope)),
+  );
   const reportWait = enabled && source.reportWait(current, authorized ? visibleIds : undefined);
   return withWorkerAdmissionClock({
     sessionId,
+    ...(guard && { resumeGuard: guard }),
     ...(enabled &&
       current.paused &&
       lanes.terminalReportPause && {
@@ -147,9 +191,7 @@ export async function leadOverview(
       current.paused &&
       current.reason === "usage-limit" &&
       !source.leadLimitNeedsUser(current.sessionId) && { recovering: true }),
-    scope: authorized
-      ? source.scope({ ...current, lanes: visible.map(({ lane }) => lane) }, resolveWorkspace())
-      : source.scope(current, workspaceId),
+    scope,
     autoTurns: current.autoTurns,
     ...(current.autoTurnWarning && { autoTurnWarning: current.autoTurnWarning }),
     ...workerNoticeView(current.notice),

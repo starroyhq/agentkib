@@ -4702,7 +4702,7 @@ describe("Worker control outcomes", () => {
     expect(calls).toEqual([]);
   });
 
-  it("tracks a real MCP client timeout until the lead tool returns", async () => {
+  it("keeps a timed-out MCP caller retired after the tool returns", async () => {
     const { lanes } = host();
     const entered = Promise.withResolvers<LeadCallerWait | undefined>();
     const release = Promise.withResolvers<void>();
@@ -4746,8 +4746,8 @@ describe("Worker control outcomes", () => {
     expect(() => callerWait!.assertWaiting()).toThrow("lead-unavailable");
     release.resolve();
     await client.ping();
-    expect(callerWait?.abandoned()).toBe(false);
-    expect(() => callerWait!.assertWaiting()).not.toThrow();
+    expect(callerWait?.abandoned()).toBe(true);
+    expect(() => callerWait!.assertWaiting()).toThrow("lead-unavailable");
   });
 
   it("records a lost MCP write result separately from a read failure", async () => {
@@ -6558,6 +6558,11 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
         expect.objectContaining({ requestId: result.requestId, text: "Finish the review" }),
         owner,
         false,
+        {
+          beforeNewSend: undefined,
+          callerWait: undefined,
+          beforeWorkerDispatch: expect.any(Function),
+        },
       );
       const waiting = { status: "waiting-for-owner", reason: "codex-waiting-for-owner" };
       expect(parse(await orchestration.call(LEAD, "worker_list", {})).workers).toMatchObject([
@@ -6580,7 +6585,7 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
         requestId: result.requestId,
         cancelled: true,
       });
-      expect(cancel).toHaveBeenCalledExactlyOnceWith(owner, result.requestId);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(owner, result.requestId, expect.any(Function));
       expect(calls).toEqual([]);
       const bookkeeping = trace.mock.calls
         .map(([event]) => event)
@@ -6688,7 +6693,11 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
         outcome: "unknown",
         reason: "control-outcome-unconfirmed",
       });
-      expect(cancel).toHaveBeenCalledExactlyOnceWith(owner, requestId);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(
+        owner,
+        requestId,
+        source === "tool" ? expect.any(Function) : undefined,
+      );
       expect(current.read(WORKER)).toBeUndefined();
       expect(readControlReceipt(root, { requestId, deviceId: DEVICE })).toMatchObject({
         found: true,
@@ -6727,6 +6736,11 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
       expect.objectContaining({ operation: "send" }),
       expect.objectContaining({ sessionId: WORKER }),
       false,
+      {
+        beforeNewSend: undefined,
+        callerWait: undefined,
+        beforeWorkerDispatch: expect.any(Function),
+      },
     );
     expect(calls).toEqual([]);
 
@@ -6740,6 +6754,11 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
       expect.objectContaining({ operation: "send" }),
       expect.objectContaining({ sessionId: WORKER }),
       true,
+      {
+        beforeNewSend: undefined,
+        callerWait: undefined,
+        beforeWorkerDispatch: expect.any(Function),
+      },
     );
   });
 

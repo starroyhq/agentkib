@@ -77,7 +77,6 @@ function DesktopPanel({
   locale = "en-US",
   sessions,
   providerDisabled,
-  providerHandlesQuota,
   compactDrawerMode,
   recoveryAccess,
   platformComponents,
@@ -85,7 +84,6 @@ function DesktopPanel({
   locale?: string;
   sessions?: { id: string; agent: string }[];
   providerDisabled?: boolean;
-  providerHandlesQuota?: boolean;
   compactDrawerMode?: boolean;
   recoveryAccess?: Access;
   platformComponents?: Partial<typeof components>;
@@ -110,7 +108,6 @@ function DesktopPanel({
         workerRecheckAccess={recoveryAccess}
         device={recoveryAccess?.device}
         providerDisabled={providerDisabled}
-        providerHandlesQuota={providerHandlesQuota}
         compactDrawerMode={compactDrawerMode}
         sessions={sessions}
       />
@@ -144,6 +141,7 @@ function WebPanel({
         formatCatalogTime={() => "2026/12/07 13:51:04"}
         client={panelClient}
         device={{ id: "test", name: "Test", send: false, approve: false, ...device }}
+        resumeGuardVersion={1}
         todoSource={todoSource}
         releaseOnly={releaseOnly}
         sessions={sessions}
@@ -170,6 +168,17 @@ const agent = (overrides: Record<string, unknown> = {}) => ({
   },
 });
 
+const pauseGuards = {
+  first: { version: 1, pauseId: "5cf092fe-7baf-4e6e-9fac-2c03e2c7af01", context: "1".repeat(64) },
+  second: { version: 1, pauseId: "5cf092fe-7baf-4e6e-9fac-2c03e2c7af02", context: "2".repeat(64) },
+  denied: { version: 1, pauseId: "5cf092fe-7baf-4e6e-9fac-2c03e2c7af03", context: "3".repeat(64) },
+};
+const guardedPause = (proof: keyof typeof pauseGuards = "first", reason = "user-paused") => ({
+  resumeGuardVersion: 1,
+  ...agent({ paused: true, reason, resumeGuard: pauseGuards[proof] }),
+});
+const applied = { resumeOutcome: "applied" };
+
 const lead = {
   sessionId: "lead-1",
   paused: false,
@@ -187,6 +196,7 @@ const full = {
 } as const;
 
 beforeEach(() => {
+  for (const guard of Object.values(pauseGuards)) guard.pauseId = crypto.randomUUID();
   request.mockReset();
   choose.mockReset();
   projectAgent.mockReset();
@@ -435,15 +445,170 @@ it("keeps the host notice visible without a countdown when the overview has no h
   expect(screen.getByText("Current notice").parentElement).toHaveTextContent(/^Current notice$/);
 });
 
-it.each([false, true])(
-  "shows Devin quota but no manual delegation resume in the desktop panel (compact: %s)",
-  async (compactDrawerMode) => {
-    request.mockResolvedValue(agent({ paused: true, reason: "usage-limit", recovering: true }));
-    render(<DesktopPanel providerHandlesQuota compactDrawerMode={compactDrawerMode} />);
-    expect(await screen.findByText(/usage limit/i)).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+it.each([
+  [false, "usage-limit", /usage limit/i],
+  [true, "usage-limit", /usage limit/i],
+  [false, "authorization-changed", /device’s access changed/i],
+  [true, "authorization-changed", /device’s access changed/i],
+] as const)(
+  "shows %s compact panel restrictions for %s without ordinary resume",
+  async (compactDrawerMode, reason, label) => {
+    request.mockResolvedValue(agent({ paused: true, reason }));
+    render(<DesktopPanel compactDrawerMode={compactDrawerMode} />);
+    expect(await screen.findByText(label)).toBeVisible();
+    const resume = screen.queryByRole("button", { name: "Resume delegation" });
+    if (resume) fireEvent.click(resume);
+    expect(resume).toBeNull();
+    expect(request.mock.calls.map(([body]) => body.operation)).not.toContain("lead-resume");
   },
 );
+
+it.each([false, true])(
+  "requires a new click when the displayed pause is replaced in the %s compact panel",
+  async (compactDrawerMode) => {
+    const newProof = compactDrawerMode
+      ? { ...pauseGuards.second, pauseId: pauseGuards.first.pauseId }
+      : pauseGuards.second;
+    const next = {
+      resumeGuardVersion: 1,
+      ...agent({ paused: true, reason: "user-paused", resumeGuard: newProof }),
+    };
+    request
+      .mockResolvedValueOnce(guardedPause("first"))
+      .mockResolvedValueOnce(next)
+      .mockResolvedValueOnce(next)
+      .mockResolvedValueOnce(next)
+      .mockResolvedValueOnce(applied)
+      .mockResolvedValueOnce(agent());
+    render(<DesktopPanel compactDrawerMode={compactDrawerMode} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Resume delegation" }));
+    expect(request.mock.calls.map(([body]) => body.operation)).toEqual([
+      "lead-status",
+      "lead-status",
+      "lead-status",
+    ]);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Delegation state changed");
+    await userEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
+    expect(request).toHaveBeenCalledWith({
+      operation: "lead-resume-if-paused",
+      sessionId: "lead-1",
+      expectedPauseId: newProof.pauseId,
+      expectedContext: newProof.context,
+    });
+  },
+);
+
+it.each([false, true])(
+  "requires explicit reauthorization instead of ordinary resume in the %s compact panel",
+  async (compactDrawerMode) => {
+    request
+      .mockResolvedValueOnce(guardedPause("denied", "authorization-changed"))
+      .mockResolvedValueOnce(guardedPause("denied", "authorization-changed"))
+      .mockResolvedValueOnce(applied)
+      .mockResolvedValueOnce(agent());
+    render(<DesktopPanel compactDrawerMode={compactDrawerMode} />);
+    const authorize = await screen.findByRole("button", { name: "Reauthorize delegation" });
+    expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+    await userEvent.click(authorize);
+    expect(request).toHaveBeenCalledWith({
+      operation: "lead-reauthorize-if-paused",
+      sessionId: "lead-1",
+      expectedPauseId: pauseGuards.denied.pauseId,
+      expectedContext: pauseGuards.denied.context,
+    });
+  },
+);
+
+it("explains an older host's manual pause without submitting an unguarded resume", async () => {
+  request.mockResolvedValue(agent({ paused: true, reason: "user-paused" }));
+  render(<DesktopPanel />);
+  expect(
+    await screen.findByText("Update AgentKib on the host to resume delegation here."),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+  expect(request.mock.calls.map(([body]) => body.operation)).toEqual(["lead-status"]);
+});
+
+it.each(["read failed", "wrong session", "malformed overview"] as const)(
+  "withdraws the rendered resume when the next Project Agent status is %s",
+  async (mode) => {
+    const current = guardedPause();
+    request.mockResolvedValueOnce(current);
+    if (mode === "read failed") request.mockRejectedValueOnce(new Error("Status unavailable"));
+    if (mode === "wrong session")
+      request.mockResolvedValueOnce({ ...current, lead: { ...current.lead, sessionId: "other" } });
+    if (mode === "malformed overview")
+      request.mockResolvedValueOnce({ ...current, lead: { ...current.lead, workers: null } });
+    vi.useFakeTimers();
+    try {
+      render(<DesktopPanel />);
+      await act(async () => {});
+      expect(screen.getByRole("button", { name: "Resume delegation" })).toBeEnabled();
+      await act(async () => vi.advanceTimersByTimeAsync(5_000));
+      expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+      expect(request.mock.calls.map(([body]) => body.operation)).toEqual([
+        "lead-status",
+        "lead-status",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([
+  ["a lost IPC response", () => Promise.reject(new TypeError("IPC response lost"))],
+  ["an unclassified gateway failure", () => Promise.reject(new ApiError(502, "request_failed"))],
+  ["contradictory evidence", () => Promise.resolve({ ...applied, controlOutcome: "unknown" })],
+] as const)("only reads the same pause back after %s", async (_label, dispatch) => {
+  request
+    .mockResolvedValueOnce(guardedPause())
+    .mockResolvedValueOnce(guardedPause())
+    .mockImplementationOnce(dispatch)
+    .mockResolvedValueOnce(guardedPause());
+  render(<DesktopPanel />);
+  await userEvent.click(await screen.findByRole("button", { name: "Resume delegation" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Outcome unconfirmed");
+  expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
+  expect(request.mock.calls.map(([body]) => body.operation)).toEqual([
+    "lead-status",
+    "lead-status",
+    "lead-resume-if-paused",
+    "lead-status",
+  ]);
+});
+
+it.each([false, true])(
+  "retires ordinary resume when authorization changes under a %s compact panel",
+  async (compactDrawerMode) => {
+    request
+      .mockResolvedValueOnce(guardedPause())
+      .mockResolvedValueOnce(agent({ paused: true, reason: "authorization-changed" }));
+    render(<DesktopPanel compactDrawerMode={compactDrawerMode} />);
+    const resume = await screen.findByRole("button", { name: "Resume delegation" });
+    await userEvent.click(resume);
+    expect(request.mock.calls.map(([body]) => body.operation)).toEqual([
+      "lead-status",
+      "lead-status",
+      "lead-status",
+    ]);
+    expect(await screen.findByText(/access changed/i)).toBeVisible();
+    expect(screen.getByText(/Delegation state changed/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Resume delegation" })).not.toBeInTheDocument();
+  },
+);
+
+it("keeps a stale resume notice visible when the former Lead is no longer assigned", async () => {
+  request.mockResolvedValueOnce(guardedPause()).mockResolvedValueOnce({ lead: null });
+  render(<DesktopPanel compactDrawerMode />);
+  await userEvent.click(await screen.findByRole("button", { name: "Resume delegation" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Delegation state changed");
+  expect(request.mock.calls.map(([body]) => body.operation)).toEqual([
+    "lead-status",
+    "lead-status",
+  ]);
+});
 
 it("binds desktop designation to the scope that was previewed and does not offer it on Web", async () => {
   const status = {
@@ -865,6 +1030,8 @@ it.each([-3_600_000, 3_600_000])(
       const status = (hostNow: number, paused: boolean) => ({
         ...agent({
           paused,
+          reason: paused ? "user-paused" : null,
+          ...(paused ? { resumeGuard: pauseGuards.first } : {}),
           workers: [
             {
               sessionId: "waiting",
@@ -874,14 +1041,15 @@ it.each([-3_600_000, 3_600_000])(
             },
           ],
         }),
+        resumeGuardVersion: 1,
         hostNow,
       });
+      let paused = false;
       const transport = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         if (String(input).endsWith("/access"))
           return Response.json({ status: "approved", csrfToken: "fixture", protocolVersion: 2 });
-        return Response.json(
-          init?.method === "POST" ? status(hostStart + jump, true) : status(hostStart, false),
-        );
+        if (init?.method === "POST") paused = true;
+        return Response.json(status(paused ? hostStart + jump : hostStart, paused));
       });
       const panelClient = new WebClient(transport);
       await panelClient.access();
@@ -897,7 +1065,7 @@ it.each([-3_600_000, 3_600_000])(
         transport.mock.calls
           .filter(([path]) => String(path).includes("/managed/project-agent"))
           .map(([, init]) => init?.method),
-      ).toEqual(["GET", "POST"]);
+      ).toEqual(["GET", "POST", "GET"]);
     } finally {
       cleanup();
       vi.useRealTimers();
@@ -1627,21 +1795,28 @@ describe("Project Agent panel on desktop", () => {
       fireEvent.click(row);
       expect(choose).toHaveBeenCalledWith("codex-1");
 
-      request.mockResolvedValueOnce(agent({ paused: true, reason: "auto-turn-limit" }));
+      request.mockResolvedValueOnce(guardedPause()).mockResolvedValueOnce(guardedPause());
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Pause delegation" }));
       });
-      expect(request).toHaveBeenLastCalledWith({ operation: "lead-pause", sessionId: "lead-1" });
-      expect(
-        screen.getByText(
-          "Delegation paused at the limit of automatic turns. Send this session a message to go on.",
-        ),
-      ).toBeInTheDocument();
-      request.mockResolvedValueOnce(agent());
+      expect(request.mock.calls.slice(-2).map(([body]) => body)).toEqual([
+        { operation: "lead-pause", sessionId: "lead-1" },
+        { operation: "lead-status", sessionId: "lead-1" },
+      ]);
+      expect(screen.getByText("Delegation is paused.")).toBeInTheDocument();
+      request
+        .mockResolvedValueOnce(guardedPause())
+        .mockResolvedValueOnce(applied)
+        .mockResolvedValueOnce(agent());
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Resume delegation" }));
       });
-      expect(request).toHaveBeenLastCalledWith({ operation: "lead-resume", sessionId: "lead-1" });
+      expect(request).toHaveBeenCalledWith({
+        operation: "lead-resume-if-paused",
+        sessionId: "lead-1",
+        expectedPauseId: pauseGuards.first.pauseId,
+        expectedContext: pauseGuards.first.context,
+      });
 
       openLeadMenu();
       fireEvent.click(screen.getByRole("menuitem", { name: "Stop being a Project Agent" }));
@@ -2242,10 +2417,8 @@ describe("Project Agent panel on Web", () => {
     async (reason) => {
       projectAgent.mockResolvedValueOnce(agent({ paused: true, recovering: true, reason }));
       render(<WebPanel device={full} />);
-      const resume = await screen.findByRole("button", { name: "Resume delegation" });
-      expect(resume).toBeDisabled();
-      expect(resume).toHaveAttribute("aria-busy", "true");
-      fireEvent.click(resume);
+      await screen.findByText("0 workers · Delegation paused");
+      expect(screen.queryByRole("button", { name: "Resume delegation" })).toBeNull();
       expect(manageProjectAgent).not.toHaveBeenCalled();
       expect(screen.queryByText("Resuming delegation…")).not.toBeInTheDocument();
       expect(screen.queryByText(/desktop session directory/)).not.toBeInTheDocument();
@@ -2422,7 +2595,7 @@ describe("Project Agent panel on Web", () => {
   });
 
   it("renders the resume button label centered without an empty spinner slot until busy", async () => {
-    projectAgent.mockResolvedValueOnce(agent({ paused: true, reason: "user-paused" }));
+    projectAgent.mockResolvedValue(guardedPause());
     render(<WebPanel device={full} />);
     const resume = await screen.findByRole("button", { name: "Resume delegation" });
     expect(resume).toHaveAttribute("aria-busy", "false");
@@ -2446,7 +2619,7 @@ describe("Project Agent panel on Web", () => {
       expect(resume.querySelector("[data-resume-spinner]")).not.toBeNull();
       expect(screen.getByRole("button", { name: "Resume delegation" })).toBe(resume);
       await act(async () => {
-        resolveResume(agent());
+        resolveResume(applied);
       });
     } finally {
       vi.useRealTimers();

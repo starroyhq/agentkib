@@ -54,6 +54,8 @@ import {
   supportedStartupCleanupKind,
 } from "./claude-startup-ownership";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { reserveClaudeRestartHandoff } from "./claude-managed-stop";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import {
   hasClaudeLeaseReceipts,
@@ -96,6 +98,8 @@ import {
   assertClaudeScheduleInput,
   appendClaudeQueuedInput,
   claudeNativeDispatch,
+  claudeNativeFailureReceipt,
+  claudeWorkerDispatchCheck,
   isClaudeWorkerControl,
 } from "./claude-host-control-input";
 import {
@@ -144,6 +148,7 @@ import {
   writeClaudeRecord,
   type ClaudeRecord,
 } from "./claude-managed-record";
+import { ClaudeManagedAffiliation } from "./claude-managed-affiliation";
 import {
   claudeAcceptedReceipt,
   claudeHasPendingOwnership,
@@ -218,7 +223,6 @@ import {
   type ClaudeResumeProof,
 } from "./claude-transcript-proof";
 import { conversationReadKey, ReadStateLedger } from "../../read-state-ledger";
-import type { ReadStateTarget } from "../../conversation-read-state";
 import {
   ClaudeOwnershipCache,
   ClaudeSessionOwnerProbe,
@@ -355,6 +359,13 @@ import {
   withClaudeScheduleActionPause,
   type ClaudeSchedulePermit,
 } from "./claude-schedule-recovery";
+import {
+  claimClaudeScheduledWork,
+  claudeSchedulePrepared,
+  claudeScheduledSend,
+  sameClaudeScheduleTarget,
+  schedulePermitSource,
+} from "./claude-schedule-handoff";
 import { createClaudeUsageLimitAccountReader } from "./claude-usage-limit-account";
 import { createClaudeGoalReportEndpoint } from "./claude-goal-report";
 import { projectContextUsage } from "../../context-usage";
@@ -369,6 +380,7 @@ import {
   type ClaudeRunnerSnapshot,
   validateClaudeContent,
 } from "./claude-managed-runner";
+import { ClaudeWorkerSourceRefused } from "./claude-runner-errors";
 import {
   finishManagedCommand,
   readUnknownManagedCommands,
@@ -421,6 +433,14 @@ type ClaudeManagedOperationScope = {
 /** Manages Claude session ownership, CLI runners, and read-side state. */
 export class ClaudeManagedReadOwner {
   #sendAdmissions = new ClaudeSendAdmissions();
+  readonly #affiliations = new ClaudeManagedAffiliation({
+    available: () => !this.#shuttingDown,
+    file: (id) => this.#path(id),
+    load: (id) => this.#load(id),
+    validate: (record) => this.#validate(record),
+    transcript: ({ nativeId, workspace }) =>
+      this.sessions.verifiedClaudeControlTarget(nativeId, workspace),
+  });
   /** The installation managed sessions run; `value` is its version line when it qualifies. */
   #installation = new ClaudeInstallationObserver();
   #startupDiscovery = new ClaudeStartupDiscovery();
@@ -1084,6 +1104,8 @@ export class ClaudeManagedReadOwner {
       claudeNativeControlFingerprint(value),
     );
     if (receipt.previous) return receipt.previous;
+    if (value.schedulePermitId && !scheduled)
+      throw new ClaudeUndispatchedError("schedule-permit-unavailable");
     if (value.runtimeBootId !== this.bootId)
       throw new ClaudeUndispatchedError(
         typeof value.sendAdmission === "string" ? "stale-runtime-boot" : "runtime-restarted",
@@ -1332,9 +1354,9 @@ export class ClaudeManagedReadOwner {
     let dispatched = false;
     let nativeAccepted = false;
     let queuedUserInput = false;
-    const dispatchInput = claudeNativeDispatch(this.dataDir, id, value, () => {
+    const dispatchInput = claudeNativeDispatch(this.dataDir, id, value, (source) => {
       if (operation === "steer") this.#login.assertDispatch(record);
-      measureClaudeSendStage("receiptMs", receipt.dispatch);
+      measureClaudeSendStage("receiptMs", () => receipt.dispatch(source));
       dispatched = true;
     });
     let runner = existingRunner;
@@ -1342,7 +1364,6 @@ export class ClaudeManagedReadOwner {
       runner = this.#newRunner(record, { leadTools }, quit?.launch);
       if (quit) this.#runnerSelections.set(runner, this.#hostState.read(id).settings);
     }
-
     const quitSources = quit && this.#quitResumeSources(id);
     try {
       switch (operation) {
@@ -1377,7 +1398,6 @@ export class ClaudeManagedReadOwner {
                 this.#hostState.dispatched(id, permit.item.id);
                 queuedUserInput = permit.item.kind === "queue";
                 this.#login.recoveryDispatched(record, permit.item);
-                this.#permits.delete(value.schedulePermitId);
               }
               if (semanticSend)
                 this.#sendHistory.beforeWrite(
@@ -1406,6 +1426,7 @@ export class ClaudeManagedReadOwner {
                     requestId,
                   )
               : undefined,
+            claudeWorkerDispatchCheck(value),
           );
           try {
             await dispatch;
@@ -1425,12 +1446,22 @@ export class ClaudeManagedReadOwner {
             value.turnId,
             runner.snapshot().revision,
             dispatchInput,
+            claudeWorkerDispatchCheck(value),
           );
           break;
         case "stop":
           if (typeof value.turnId !== "string") throw new Error("missing-turn");
-          if (!(await runner.stop(value.turnId, runner.snapshot().revision, dispatchInput))) {
+          if (
+            !(await runner.stop(
+              value.turnId,
+              runner.snapshot().revision,
+              dispatchInput,
+              claudeWorkerDispatchCheck(value),
+            ))
+          ) {
             if (!dispatched) throw new ClaudeUndispatchedError("stale-Claude-revision");
+            if (claudeWorkerDispatchCheck(value))
+              throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
             break;
           }
           nativeAccepted = true;
@@ -1459,6 +1490,7 @@ export class ClaudeManagedReadOwner {
             value.decision,
             runner.snapshot().revision,
             dispatchInput,
+            claudeWorkerDispatchCheck(value),
           );
           break;
         case "answer":
@@ -1470,6 +1502,7 @@ export class ClaudeManagedReadOwner {
             runner.snapshot().revision,
             value.answerNotes,
             dispatchInput,
+            claudeWorkerDispatchCheck(value),
           );
           break;
         default:
@@ -1516,27 +1549,13 @@ export class ClaudeManagedReadOwner {
       } else {
         record.snapshot = previousSnapshot;
       }
-      const unknown =
-        nativeAccepted ||
-        dispatched ||
-        (operation === "send" &&
-          !(error instanceof ClaudeUndispatchedError) &&
-          current?.snapshot.status === "outcome-unknown");
-      const reason = error instanceof Error ? error.message : String(error);
-      const result = {
-        accepted: false,
-        completed: false,
-        requestId,
-        sessionId: id,
-        runtimeBootId: this.bootId,
-        controlOutcome: unknown ? "unknown" : "not-dispatched",
-        error:
-          operation === "stop" && !dispatched && reason === "stale Claude turn"
-            ? "stale-Claude-revision"
-            : reason,
-        ...(value.publicInputHash ? { publicInputHash: value.publicInputHash } : {}),
-      };
-      if (!unknown) measureClaudeSendStage("receiptMs", () => receipt.finish(result));
+      const result = claudeNativeFailureReceipt(id, requestId, this.bootId, value, error, {
+        dispatched,
+        nativeAccepted,
+        runnerUnknown: operation === "send" && current?.snapshot.status === "outcome-unknown",
+      });
+      if (result.controlOutcome === "not-dispatched")
+        measureClaudeSendStage("receiptMs", () => receipt.finish(result));
       if (rolledBackQuit) {
         const restored = await this.#live(id, true).catch(() => null);
         if (restored) this.publishLiveState(id, restored);
@@ -2127,8 +2146,10 @@ export class ClaudeManagedReadOwner {
             reason === REMOTE_ERROR_CODES.staleClaudeRevision && { reason }),
           ...(value.operation === "queue-delete" &&
             reason === REMOTE_ERROR_CODES.queueItemUnavailableDetail && { reason }),
-          ...(error instanceof ClaudeUndispatchedError &&
-            reason === REMOTE_ERROR_CODES.authorizationChanged && { reason }),
+          ...(error instanceof ClaudeWorkerSourceRefused
+            ? { reason: error.reason }
+            : error instanceof ClaudeUndispatchedError &&
+              reason === REMOTE_ERROR_CODES.authorizationChanged && { reason }),
         }));
         if (result.controlOutcome !== "not-dispatched") throw error;
         throw new ClaudeHostControlPreflightError(
@@ -2814,21 +2835,18 @@ export class ClaudeManagedReadOwner {
     if (dispatch) {
       assertClaudeScheduleDispatchPermit(permit, id, value, generation);
       try {
-        return await this.#control(
-          {
-            operation: "send",
-            sessionId: id,
-            requestId: value.requestId,
-            deviceId: value.deviceId,
-            runtimeBootId: this.bootId,
-            expectedRevision: value.expectedRevision,
-            experimentalEnabled: true,
-            input: permit.item.input,
-            schedulePermitId: value.permitId,
-          },
-          id,
-          { scheduled: permit },
+        const source = schedulePermitSource(
+          permit,
+          () =>
+            this.#permits.get(value.permitId) === permit &&
+            permit.generation === this.#scheduleGeneration(id, value.deviceId),
+          () =>
+            !!sameClaudeScheduleTarget(record, this.#load(id)) &&
+            permit.loginGeneration === this.#login.generation(record),
         );
+        return await this.#control(claudeScheduledSend(value, this.bootId, permit, source), id, {
+          scheduled: permit,
+        });
       } finally {
         this.#permits.delete(value.permitId);
         this.#hostState.releaseClaim(id, permit.item.id);
@@ -2840,11 +2858,7 @@ export class ClaudeManagedReadOwner {
     const loginGeneration = this.#login.generation(record);
     if (generation !== this.#scheduleGeneration(id, value.deviceId))
       throw new Error("schedule-paused");
-    const item = this.#hostState.claim(id, value.itemId, value.deviceId);
-    if (item.requestId !== value.requestId) {
-      this.#hostState.releaseClaim(id, item.id);
-      throw new Error("stale-schedule-item");
-    }
+    const { item, source } = claimClaudeScheduledWork(this.#hostState, record, value);
     try {
       let options: { mcpConfig?: Record<string, unknown> } = {};
       await this.#retireForSelectedSettings(id);
@@ -2880,7 +2894,8 @@ export class ClaudeManagedReadOwner {
         throw new Error("schedule-paused");
       const permitId = randomUUID();
       const expiresAt = Date.now() + 15_000;
-      this.#permits.set(permitId, {
+      const permit = {
+        source,
         loginGeneration,
         sessionId: id,
         generation,
@@ -2888,18 +2903,9 @@ export class ClaudeManagedReadOwner {
         expiresAt,
         revision: Number(latest.revision),
         turnId: latest.turnId,
-      });
-      return {
-        accepted: true,
-        permitId,
-        itemId: item.id,
-        requestId: item.requestId,
-        deviceId: item.deviceId,
-        sessionId: id,
-        runtimeBootId: this.bootId,
-        expectedRevision: latest.revision,
-        expiresAt,
       };
+      this.#permits.set(permitId, permit);
+      return claudeSchedulePrepared(permitId, permit, this.bootId);
     } catch (error) {
       this.#hostState.releaseClaim(id, item.id);
       await this.#goalEndpoints.get(id)?.close();
@@ -3966,6 +3972,7 @@ export class ClaudeManagedReadOwner {
       this.#automaticReconciliation.forget(sessionId);
       try {
         unlinkSync(this.#path(sessionId));
+        this.#affiliations.removed(sessionId);
         this.#attributionChanged?.({ sessions: [sessionId], nativeIds: [nativeId] });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -4927,33 +4934,17 @@ export class ClaudeManagedReadOwner {
     return this.#hostState.projectLocalTitles(rows);
   }
 
-  /** The workspace a managed session belongs to, also before its first turn is indexed. */
   managedWorkspace(id: string): string | null {
-    if (!sessionIdPattern.test(id)) return null;
-    const record = this.#load(id);
-    return record && !record.released ? record.workspaceId : null;
+    return this.#affiliations.workspace(id);
   }
+  readonly readWorkspaceAffiliation = this.#affiliations.readWorkspace;
+  readonly observeWorkspaceAffiliation = this.#affiliations.observe;
+  readonly captureWorkspaceAffiliation = this.#affiliations.capture;
   recordPersonStop = (id: string) =>
     preserveWorkerOutcome(() => this.managedWorkspace(id) && this.#hostState.stopUserSchedule(id));
 
-  readStateTarget(id: string): ReadStateTarget | null {
-    if (!sessionIdPattern.test(id)) return null;
-    const record = this.#load(id);
-    if (!record || (record.released && record.adopted)) return null;
-    this.#validate(record);
-    let transcript: string | null = null;
-    try {
-      transcript = this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace);
-    } catch {
-      /* A fresh turn may not have a transcript yet. */
-    }
-    return {
-      provider: "claude-code",
-      home: record.home,
-      nativeId: record.nativeId,
-      workspace: record.workspace,
-      transcript,
-    };
+  readStateTarget(id: string) {
+    return this.#affiliations.readStateTarget(id);
   }
 
   managedNativeIds(): Set<string> {
@@ -4984,11 +4975,15 @@ export class ClaudeManagedReadOwner {
   #save(record: ClaudeRecord, attributionChanged = false): void {
     pruneClaudeWriterCleanup(record);
     const runner = this.#runners.get(record.id);
+    const stored = runner?.state.contextReading?.forStorage(record, runner) ?? record;
     this.#privateDirectory(true);
     writeClaudeRecord(
       this.#path(record.id),
-      runner?.state.contextReading?.forStorage(record, runner) ?? record,
-      attributionChanged ? this.#attributionChanged : undefined,
+      stored,
+      this.#affiliations.replacement(
+        stored,
+        attributionChanged ? this.#attributionChanged : undefined,
+      ),
     );
     if (
       hasUnconfirmedClaudeSnapshot(record) &&
@@ -5666,19 +5661,16 @@ export class ClaudeManagedReadOwner {
   restartWorker(
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
+    source: EffectSourceCheck,
   ): Promise<WorkerRestartResult> {
     const { sessionId: id, requestId, deviceId } = request;
     return this.#serializeSession(id, async () => {
       const refused = (
         reason: string,
         controlOutcome: "not-dispatched" | "unknown" = "not-dispatched",
-      ): WorkerRestartResult => ({
-        accepted: false,
-        controlOutcome,
-        requestId,
-        reason,
-      });
+      ): WorkerRestartResult => ({ accepted: false, controlOutcome, requestId, reason });
       let dispatched = false;
+      const stop = reserveClaudeRestartHandoff(source);
       let finishReceipt: ((result: Record<string, unknown>) => void) | undefined;
       let replay: WorkerRestartResult | undefined;
       try {
@@ -5700,7 +5692,6 @@ export class ClaudeManagedReadOwner {
         if (receipt.previous) return receipt.previous as WorkerRestartResult;
         if (this.#shuttingDown) return refused("session-unavailable");
         if (request.runtimeBootId !== this.bootId) return refused("stale-runtime-boot");
-
         const record = this.#load(id);
         if (!record || record.released || this.#isSessionBridged(record))
           return refused("worker-restart-user-only");
@@ -5744,7 +5735,7 @@ export class ClaudeManagedReadOwner {
         )
           return refused("stale-Claude-revision");
 
-        await runner.restartForDelegation(snapshot.revision, () => {
+        const dispatch = () => {
           const prior = receipt.claim(id, deviceId, {
             operation: value.operation,
             workspaceId: record.workspaceId,
@@ -5759,9 +5750,10 @@ export class ClaudeManagedReadOwner {
           }
           finishReceipt = receipt.finish;
           beforeDispatch();
-          receipt.dispatch();
+          receipt.dispatch(source);
           dispatched = true;
-        });
+        };
+        await runner.restartForDelegation(snapshot.revision, dispatch, stop.handoff);
         if (runner.hasWorker) throw new Error("control-outcome-unconfirmed");
         if (snapshot.status !== "idle" && snapshot.turnId) {
           new ReadStateLedger(this.dataDir).record(
@@ -5796,7 +5788,8 @@ export class ClaudeManagedReadOwner {
         return result;
       } catch (error) {
         if (replay) return replay;
-        if (dispatched) return refused("control-outcome-unconfirmed", "unknown");
+        if (stop.unknownAfter(dispatched, error))
+          return refused("control-outcome-unconfirmed", "unknown");
         const result = refused(error instanceof Error ? error.message : "worker-restart-failed");
         finishReceipt?.(result);
         return result;

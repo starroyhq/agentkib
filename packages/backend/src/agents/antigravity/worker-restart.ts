@@ -1,3 +1,4 @@
+import { finishDelegatedAcpRestart, type DelegatedAcpRestart } from "../../managed/effect-handoff";
 import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import type { AntigravitySharedBindings } from "./shared-binding";
@@ -35,6 +36,7 @@ export async function restartSharedAntigravityWorker(
   request: WorkerRestartRequest,
   record: AntigravityRunnerRecord,
   verify: () => void,
+  grant: DelegatedAcpRestart,
 ): Promise<WorkerRestartResult> {
   const { requestId, sessionId, deviceId, workspaceId, runtimeBootId, expectedRevision } = request;
   const result = (controlOutcome: WorkerRestartResult["controlOutcome"], reason?: string) => ({
@@ -124,10 +126,11 @@ export async function restartSharedAntigravityWorker(
         throw new AcpUndispatchedError("stale-or-disabled-control");
       dispatchManagedCommand(dataDir, requestId);
       dispatched = true;
-    });
+    }, grant);
+    finishDelegatedAcpRestart(grant);
     outcome = result("accepted");
   } catch (error) {
-    outcome = dispatched
+    outcome = finishDelegatedAcpRestart(grant)
       ? result("unknown", "control-outcome-unconfirmed")
       : result("not-dispatched", error instanceof Error ? error.message : "worker-restart-failed");
   }

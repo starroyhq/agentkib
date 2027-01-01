@@ -1,3 +1,4 @@
+import type { DelegatedAcpRestart } from "./managed/effect-handoff";
 import {
   CODEX_MENU_COMMANDS,
   isSessionProviderAgent,
@@ -17,6 +18,7 @@ import {
   type SessionQuestionReplyFields,
 } from "@agentkib/runtime-protocol";
 import { z } from "zod";
+import type { EffectSourceCheck } from "./managed/effect-permission";
 import type { WorkerRestartLease } from "./orchestration-worker-restart-recovery";
 import type { LocalAgentAccountStatus } from "./local-runtime-ipc";
 import type { WorkerRestartRequest, WorkerRestartResult } from "./orchestration-service";
@@ -63,6 +65,8 @@ interface SessionExecutor {
   restartWorker?(
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
+    source?: EffectSourceCheck,
+    acpRestart?: DelegatedAcpRestart,
   ): Promise<WorkerRestartResult>;
   refreshWorkerUsageLimit?(sessionId: string, scope?: "cold-lead"): Promise<boolean>;
   queue?(request: Extract<SessionProviderRequest, { operation: "queue-list" }>): Promise<unknown>;
@@ -601,8 +605,17 @@ export class SessionProviderRegistry {
     this.#providers = providers;
   }
 
-  restartWorker(agent: unknown, request: WorkerRestartRequest, verify: () => void) {
-    return this.get(agent)?.restartWorker?.(request, verify) ?? unsupportedWorkerRestart();
+  restartWorker(
+    agent: unknown,
+    request: WorkerRestartRequest,
+    verify: () => void,
+    source?: EffectSourceCheck,
+    acpRestart?: DelegatedAcpRestart,
+  ) {
+    return (
+      this.get(agent)?.restartWorker?.(request, verify, source, acpRestart) ??
+      unsupportedWorkerRestart()
+    );
   }
 
   runningSessionIds(inspect?: (id: string) => void): Set<string> {

@@ -1,4 +1,7 @@
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
+import { workerToolReason } from "../../orchestration-tool-results";
 import type { DshBridgeCommand } from "@agentkib/runtime-protocol";
+import type { DshCommandResult } from "./dsh-command-delivery";
 import {
   personalSendAdmission,
   type PersonalSendAdmission,
@@ -11,6 +14,39 @@ export type DshPersonalSendQueue = (
 
 export const dshRefusal = (error: string | undefined) =>
   error === "session/writer-held" ? "dsh-session-in-use" : error;
+
+export function dshUndelivered(type: DshBridgeCommand["type"], error: unknown) {
+  const reason =
+    error instanceof LeadCallerAbandonedError
+      ? error.reason
+      : type === "answer"
+        ? workerToolReason(error)
+        : undefined;
+  return { ok: false as const, error: reason ?? "not-dispatched", beforeHandoff: true as const };
+}
+
+export function classifyDshStop(
+  result: DshCommandResult,
+  nativeId: string,
+  turn: number,
+): DshCommandResult {
+  if (result.ok) {
+    const receipt = result.value as {
+      sessionId?: unknown;
+      turn?: unknown;
+      accepted?: unknown;
+    } | null;
+    if (receipt?.sessionId === nativeId && receipt.turn === turn && receipt.accepted === true)
+      return result;
+  } else if (
+    result.beforeHandoff ||
+    ["stale-turn", "dsh-stop-unavailable", "not-dispatched"].includes(result.error ?? "")
+  ) {
+    return result;
+  }
+  // A failure without proof that it preceded the native handoff leaves the original stop unknown.
+  return { ok: false, error: "unknown" };
+}
 
 export function queueDshPlainSend(
   queue: DshPersonalSendQueue | undefined,

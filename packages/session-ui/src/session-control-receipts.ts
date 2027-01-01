@@ -1,3 +1,4 @@
+import { isQueueResumeRefusal } from "./conversation/sessions/queue-pause-recovery";
 import { sessionDegradationMemory } from "./conversation/sessions/session-control-notice";
 import { useEffect, useRef } from "react";
 import {
@@ -31,6 +32,19 @@ import {
   matchesSourceSessionInputReceipt,
 } from "./session-continuation-drafts";
 import { canDeleteLockedQueue, sessionQueuePanel } from "./agents/session-queue";
+
+export function sessionActionRefusalReason(
+  action: SessionAction,
+  agent?: string,
+  refusal?: ApiError,
+) {
+  if (action === "queue-resume" && refusal) {
+    const { reason, code } = refusal;
+    if (reason && isQueueResumeRefusal(reason)) return reason;
+    if (isQueueResumeRefusal(code)) return code;
+  }
+  return sessionControlRefusalReason(agent, refusal?.code);
+}
 
 export function useTerminalFormInvalidation(
   live: Live | undefined,
@@ -585,7 +599,7 @@ export function dispatchSessionAction(
   return client.sessionAction(action, body, managed);
 }
 
-export async function readPendingControlReceipt(client: WebClient, entry: SessionControlPending) {
+export async function readPendingControlReceipt(client: WebClient, entry: PendingControl) {
   const receipt = await client.receipt(entry.requestId).catch((error: unknown) => {
     // Access loss is a session error. An unavailable settings receipt can be read again.
     if (
@@ -596,6 +610,17 @@ export async function readPendingControlReceipt(client: WebClient, entry: Sessio
     return undefined;
   });
   if (!receipt?.found) return;
+  if (
+    entry.kind === "queue-resume" &&
+    receipt.recovery === undefined &&
+    ((entry.runtimeBootId &&
+      receipt.runtimeBootId &&
+      entry.runtimeBootId !== receipt.runtimeBootId) ||
+      (entry.workspaceId && receipt.workspaceId && entry.workspaceId !== receipt.workspaceId) ||
+      (receipt.ack?.requestId && receipt.ack.requestId !== entry.requestId) ||
+      (receipt.ack?.sessionId && receipt.ack.sessionId !== entry.sessionId))
+  )
+    return;
   if (settledReceipt(receipt, entry)) return receipt;
   // Retirement releases this client's fence but does not establish what the command did.
   if (

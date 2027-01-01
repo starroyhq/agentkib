@@ -18,11 +18,7 @@ import {
 import type { catalogCopy } from "../../catalog-copy";
 import { SessionDetailOperations } from "../../session-detail-operations";
 import { useSessionPlatform } from "../../session-platform";
-import {
-  resolveSessionProvider,
-  sessionProviderControlsDisabled,
-  providerHandlesQuotaRecovery,
-} from "../../session-provider";
+import { resolveSessionProvider, sessionProviderControlsDisabled } from "../../session-provider";
 import { SessionInfoGroup } from "../catalog/session-details-dialog";
 import { ProjectAgentPanel, type ProjectAgentPanelClient } from "./project-agent-panel";
 import {
@@ -59,6 +55,7 @@ export function SessionOperations({
       embedded?: boolean;
       current?: ConversationSessionSummary;
       currentWorkspace?: ConversationWorkspaceSummary;
+      workspaces?: readonly ConversationWorkspaceSummary[];
       sessions?: readonly ConversationSessionSummary[];
       sourceTitle?: (id: string) => string | undefined;
       liveText?: string;
@@ -171,10 +168,11 @@ export function SessionOperations({
                   }
                   workerRecheckAccess={access ?? undefined}
                   device={access?.device}
-                  providerHandlesQuota={session.online && providerHandlesQuotaRecovery(currentLive)}
+                  resumeGuardVersion={access?.projectAgentResumeGuardVersion}
                   providerDisabled={providerDisabled}
                   releaseOnly={releaseOnlyLead}
                   sessions={session.sessions}
+                  workspaces={session.workspaces}
                   compactDrawerMode={compactDrawerMode && provider?.projectAgent?.lead === true}
                   onOpenWorkerDrawer={
                     compactDrawerMode && provider?.projectAgent?.lead === true

@@ -63,6 +63,14 @@ jobs:
           ARCHITECTURE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: node scripts/check-architecture.mjs --base "$ARCHITECTURE_BASE_SHA"
 
+      - name: Check compatibility write-port registry
+        env:
+          COMPAT_WRITE_REGISTRY_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: node scripts/check-compat-write-registry.mjs
+
+      - name: Test compatibility write-port registry and witnesses
+        run: node --test scripts/check-compat-write-registry.test.mjs scripts/scan-compat-write-ports.test.mjs
+
       - name: Test release startup checks
         run: node --test .github/scripts/*.test.mjs
 

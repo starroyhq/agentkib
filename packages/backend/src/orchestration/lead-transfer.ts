@@ -293,6 +293,7 @@ export function readLeadTransferReplay(
 }
 
 /** The caller owns the connection and has reserved both sessions before entering this write. */
+/* write-port: lead-transfer-commit */
 export function commitLeadTransfer(
   database: DatabaseSync,
   dataDir: string,

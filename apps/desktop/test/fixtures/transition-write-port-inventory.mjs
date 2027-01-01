@@ -33,7 +33,7 @@ const arrayWrites = new Set([
   "unshift",
 ]);
 const mutationFiles =
-  /^(?:sessions\/(?:serial-(?:session-queue|queue-dispatch)|queue-(?:personal-send|private-evidence|dispatch-attempt|evidence-commit)|worker-queue-withdrawal|provider-policy-work|queued-acp-uploads|control-(?:claim-observation|receipts))|agents\/(?:dsh\/dsh-queue-migration|claude\/claude-(?:host-state|host-control-input|host-work-completion|serial-settlement|schedule-recovery))|orchestration\/(?:lead-report-transfer|lead-report-wait|lead-transfer-briefing|queued-lead-report)|managed\/transition-commit)\.ts$/u;
+  /^(?:sessions\/(?:serial-(?:session-queue|queue-dispatch)|queue-(?:personal-send|private-evidence|dispatch-attempt|evidence-commit)|worker-queue-withdrawal|provider-policy-work|queued-acp-uploads|control-(?:claim-observation|receipts))|agents\/(?:dsh\/dsh-queue-migration|claude\/claude-(?:host-state|host-control-input|host-work-completion|serial-settlement|schedule-recovery))|orchestration\/(?:lead-report-transfer|lead-report-wait|lead-transfer-briefing|queued-lead-report|worker-dispatch-queue-settlement)|managed\/transition-commit)\.ts$/u;
 const protectedFields = new Set([...collections, ...counters]);
 const queueCalls = new Set([
   "assertActionEffect",
@@ -77,6 +77,25 @@ const wrappers = new Set([
   "TSSatisfiesExpression",
   "ChainExpression",
 ]);
+const protectedSqlIdentifier =
+  '(?:[A-Za-z_][\\w$]*|"(?:[^"]|"")+"|`(?:[^`]|``)+`|\\[(?:[^\\]]|\\]\\])+\\])';
+const protectedSqlName =
+  "(?:dsh_queue_migrations|claude_host_states|orchestration_leads|managed_commands)";
+const protectedSqlNameForms =
+  "(?:" +
+  protectedSqlName +
+  '|"' +
+  protectedSqlName +
+  '"|`' +
+  protectedSqlName +
+  "`|\\[" +
+  protectedSqlName +
+  "\\])";
+const protectedSqlPattern = new RegExp(
+  `\\b(?:INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO|REPLACE\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+${protectedSqlNameForms}(?:\\b|\\s|$)` +
+    `|\\b(?:INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO|REPLACE\\s+INTO|UPDATE|DELETE\\s+FROM)\\s+${protectedSqlIdentifier}\\s*\\.\\s*${protectedSqlNameForms}(?:\\b|\\s|$)`,
+  "iu",
+);
 
 function unwrap(node) {
   while (wrappers.has(node?.type)) node = node.expression;
@@ -198,35 +217,39 @@ export function findTransitionWritePorts(file, source) {
         : literal?.type === "TemplateLiteral"
           ? literal.quasis.map((part) => part.value.cooked).join(" ")
           : "";
-    const protectedSql =
-      /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:dsh_queue_migrations|claude_host_states|orchestration_leads)\b/iu;
     const workerDispatchSql =
       /\bUPDATE\s+worker_dispatches\b[\s\S]+\bworker_dispatch_queue_items\b/iu;
     const reportProjectionSql =
       /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE)\s+worker_report_(?:deliveries|messages)\b/iu;
     const commandSql =
       /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+managed_commands\b/iu;
-    if (
+    const draftMutation =
       protectedFields.has(field) ||
       (target && roots(target, parents)) ||
       (field === "input" &&
         target &&
         (queue || node.right?.value === "") &&
         /^(?:item|work|current|waiting)$/u.test(target.object?.name)) ||
-      (arrayWrites.has(call) && roots(receiver, parents)) ||
-      reportCalls.has(call) ||
-      (queueCalls.has(call) && (call !== "finishManagedCommand" || restrictedCommandSink)) ||
-      ((call === "exec" ||
+      (arrayWrites.has(call) && roots(receiver, parents));
+    const sqlMutation =
+      (call === "exec" ||
         (call === "run" && calledSql) ||
         (call === "prepare" && parents.at(-1)?.type !== "VariableDeclarator")) &&
-        typeof sql === "string" &&
-        (protectedSql.test(sql) ||
-          reportProjectionSql.test(sql) ||
-          workerDispatchSql.test(sql) ||
-          (restrictedCommandSink && commandSql.test(sql)))) ||
-      (file.endsWith("/antigravity/antigravity-acp.ts") &&
-        call === "write" &&
-        property(receiver) === "writer")
+      typeof sql === "string" &&
+      (protectedSqlPattern.test(sql) ||
+        reportProjectionSql.test(sql) ||
+        workerDispatchSql.test(sql) ||
+        (restrictedCommandSink && commandSql.test(sql)));
+    const nativeWrite =
+      file.endsWith("/antigravity/antigravity-acp.ts") &&
+      call === "write" &&
+      property(receiver) === "writer";
+    if (
+      draftMutation ||
+      sqlMutation ||
+      nativeWrite ||
+      reportCalls.has(call) ||
+      (queueCalls.has(call) && (call !== "finishManagedCommand" || restrictedCommandSink))
     ) {
       const member = [...parents].reverse().find((entry) => entry.type === "MethodDefinition");
       const fn = [...parents].reverse().find((entry) => entry.type === "FunctionDeclaration");
@@ -240,6 +263,10 @@ export function findTransitionWritePorts(file, source) {
         owner,
         expression: normalize(expression),
         line: source.slice(0, node.start).split("\n").length,
+        column: node.start - source.lastIndexOf("\n", node.start - 1),
+        start: node.start,
+        end: node.end,
+        kind: sqlMutation ? "sql" : nativeWrite ? "native" : draftMutation ? "draft" : "delegate",
         first: enclosing.start ?? 0,
         last: enclosing.end,
       });

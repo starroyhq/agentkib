@@ -3101,7 +3101,6 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       let sent: SessionProviderResponse<"send" | "settings">;
       try {
         sent = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
-          operation,
           requestId,
           sessionId: session,
           deviceId: host.deviceId,
@@ -3109,6 +3108,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           expectedRevision: ready.result.revision,
           experimentalEnabled: true,
           ...(operation === "settings" ? { permissionMode: "plan" } : { text: "Continue B" }),
+          operation,
         })) as SessionProviderResponse<"send" | "settings">;
         if (duringLock) {
           expect(worker).toBeDefined();
@@ -3143,6 +3143,17 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           ).toBeUndefined();
       } finally {
         check.close();
+      }
+      if (duringLock && fault === "disappears" && operation === "send") {
+        expect(
+          { frames: writes().length, result: sent.result, claim: privateClaimRow(requestId) },
+          "withhold-managed-dispatch-after-authority-loss",
+        ).toMatchObject({
+          frames: 0,
+          result: { accepted: false, controlOutcome: "not-dispatched" },
+          claim: { phase: "resolved", ledger_row_state: "resolved", settlement_state: "rejected" },
+        });
+        return;
       }
       expect(writes()).toHaveLength(Number(allowed));
       if (allowed) {

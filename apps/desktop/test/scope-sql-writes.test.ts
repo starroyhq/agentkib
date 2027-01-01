@@ -29,7 +29,7 @@ const writers = new Map([
 const interpolation = "\0";
 const target = String.raw`(?:"[^"]+"|'[^']+'|\[[^\]]+\]|\x60[^\x60]+\x60|[\w$\x00]+)`;
 const sqlWrite = new RegExp(
-  String.raw`\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE(?:\s+INTO)?|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(${target})(?:\s*\.\s*(${target}))?`,
+  String.raw`\b(INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE(?:\s+INTO)?|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+(${target})(?:\s*\.\s*(${target}))?`,
   "giu",
 );
 
@@ -52,22 +52,14 @@ interface Syntax {
   quasis?: { value: { cooked: string } }[];
 }
 
-function writesTrackedTable(node: Syntax, leadingStatusTarget: boolean): boolean {
+function sqlWriteMatches(node: Syntax): Iterable<RegExpMatchArray> {
   const sql =
-    node.type === "Literal" && typeof node.value === "string"
+    (node.type === "Literal" || node.type === "StringLiteral") && typeof node.value === "string"
       ? node.value
       : node.type === "TemplateLiteral"
         ? node.quasis?.map(({ value }) => value.cooked).join(interpolation)
         : undefined;
-  if (!sql) return false;
-  for (const match of sql.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/gu, " ").matchAll(sqlWrite)) {
-    const [, unqualified, qualified] = match;
-    const table = (qualified ?? unqualified!).replace(/^["'`\[]|["'`\]]$/gu, "").toLowerCase();
-    // Unknown dynamic targets need review even when their template spells no protected name.
-    if (leadingStatusTarget && match.index === 0 && table === interpolation) continue;
-    if (table.includes(interpolation) || trackedTables.has(table)) return true;
-  }
-  return false;
+  return sql ? sql.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/gu, " ").matchAll(sqlWrite) : [];
 }
 
 function memberOf(node: Syntax | undefined, name: string, propertyType: string) {
@@ -84,6 +76,7 @@ type Location = { owner: string; className?: string; transaction: string; sqlArg
 
 function inspectSqlWrites(file: string, source: string) {
   const sites = new Set<string>();
+  const activitySites: string[] = [];
   const helperCalls = new Set<string>();
   const writer = writers.get(file);
   const program = parseAst(source, { lang: "ts" }, file);
@@ -126,8 +119,16 @@ function inspectSqlWrites(file: string, source: string) {
       owner === "failure" &&
       sqlArg === node &&
       source.slice(node.start, node.end).startsWith("`INSERT INTO ${statusTable(workspace)}(");
-    if (writesTrackedTable(node, sourceStatusWrite))
-      sites.add(`${file}:${owner}:${sqlArg === node ? transaction : ""}`);
+    for (const match of sqlWriteMatches(node)) {
+      const [, statement, unqualified, qualified] = match;
+      const table = (qualified ?? unqualified!).replace(/^["'`\[]|["'`\]]$/gu, "").toLowerCase();
+      // Unknown dynamic targets need review even when their template spells no protected name.
+      if (sourceStatusWrite && match.index === 0 && table === interpolation) continue;
+      if (table.includes(interpolation) || trackedTables.has(table))
+        sites.add(`${file}:${owner}:${sqlArg === node ? transaction : ""}`);
+      if (table === "managed_session_activity_v1")
+        activitySites.push(`${file}:${owner}:${statement!.split(/\s/u, 1)[0]!.toUpperCase()}`);
+    }
     if (type === "CallExpression" && writer && className === writer.className) {
       const { callee, arguments: args = [] } = node;
       const [first, ...rest] = args;
@@ -168,25 +169,21 @@ function inspectSqlWrites(file: string, source: string) {
     for (const child of Object.values(node)) inspect(child, location);
   }
   inspect(program, { owner: "<module>", transaction: "" });
-  return { sites: [...sites], helperCalls: [...helperCalls] };
+  return { sites: [...sites], helperCalls: [...helperCalls], activitySites };
 }
 
 it("confines registration and session-scope SQL to versioned transactions", () => {
   const tracked = readdirSync(backend, { recursive: true }).flatMap((file) => {
     if (!file.endsWith(".ts")) return [];
     const source = readFileSync(path.join(backend, file), "utf8");
-    return /\b(?:insert|replace|update|delete)\b/iu.test(source)
-      ? [inspectSqlWrites(file, source)]
-      : [];
+    if (!/\b(?:insert|replace|update|delete)\b/iu.test(source)) return [];
+    return [inspectSqlWrites(file, source)];
   });
   expect(tracked.flatMap(({ sites }) => sites).sort()).toEqual([
     "session-store.ts:clear:writeAttribution",
     "session-store.ts:forget:writeAttribution",
     "session-store.ts:replaceRows:",
     "session-store.ts:sync:writeAttribution",
-    "sessions/activity-storage.ts:removeManagedActivity:",
-    "sessions/activity-storage.ts:removeManagedActivityOwners:",
-    "sessions/activity-storage.ts:saveManagedActivity:",
     "sessions/session-scope-registry.ts:advanceGeneration:",
     "sessions/session-scope-registry.ts:registerInTransaction:",
     "sessions/session-scope-registry.ts:revokeInTransaction:",
@@ -200,6 +197,14 @@ it("confines registration and session-scope SQL to versioned transactions", () =
     "workspace-store.ts:restoreExcludedWorkspace:writeRegistry",
     "workspace-store.ts:syncDiscovery:writeRegistry",
     "workspace-store.ts:upsert:",
+  ]);
+  // The activity table has its own scope. Count each static statement while
+  // keeping the same full-file scan for workspace and session tables.
+  expect(tracked.flatMap(({ activitySites }) => activitySites).sort()).toEqual([
+    "sessions/activity-storage.ts:removeManagedActivity:DELETE",
+    "sessions/activity-storage.ts:removeManagedActivityOwners:DELETE",
+    "sessions/activity-storage.ts:saveManagedActivity:INSERT",
+    "sessions/activity-storage.ts:saveManagedActivity:UPDATE",
   ]);
   expect(tracked.flatMap(({ helperCalls }) => helperCalls).sort()).toEqual([
     "session-store.ts:sync:writeAttribution:replaceRows",

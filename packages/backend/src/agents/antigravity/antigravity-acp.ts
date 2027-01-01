@@ -1188,6 +1188,7 @@ export class AntigravityAcp {
       },
     );
   }
+  /* write-port: antigravity-native-frame */
   async #write(
     value: unknown,
     beforeDispatch?: () => void,
@@ -1439,7 +1440,6 @@ export class AntigravityAcp {
     } else if (!this.#child) this.options.afterExit?.();
   }
 }
-
 /** Read only the handshake. Callers verify their native identity and close the probe client. */
 export async function initializeAcpProbe(
   client: AntigravityAcp,

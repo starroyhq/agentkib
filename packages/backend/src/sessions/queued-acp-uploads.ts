@@ -362,6 +362,7 @@ function commitUploadTransition(
   }
 }
 
+/* write-port: queued-upload-evidence */
 export function queuedUploadDispatch(
   dataDir: string,
   environment: NodeJS.ProcessEnv,

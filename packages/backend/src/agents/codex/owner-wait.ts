@@ -261,6 +261,7 @@ export class CodexOwnerWait {
     );
   }
 
+  /* write-port: codex-owner-wait */
   accept(
     entry: OwnerWaitEntry,
     fingerprint: string,

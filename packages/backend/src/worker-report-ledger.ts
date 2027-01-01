@@ -233,6 +233,7 @@ export function workerReportAllowsMerge(
   }
 }
 
+/* write-port: worker-report-retain */
 export function bindWorkerReportMessageInTransaction(
   database: DatabaseSync,
   sessionId: string,

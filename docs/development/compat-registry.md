@@ -4,6 +4,28 @@
 
 在手机 App 发布到 TestFlight 前，手机端以 0.35.0 及以上主机为兼容范围。只为更早主机服务的分支标为可删，并在删除前核对 0.35.0 的契约。远程 Web 有外部用户，Web 与主机之间的现有兼容照常保留。桌面旧数据格式的迁移保留至 0.38.0（含），移除前核对从受支持版本升级的数据。
 
+## Mechanical write-port registry
+
+受保护生产写口另有机器可读登记 [compat-write-port-registry.json](compat-write-port-registry.json)。物理 SQL 写入和持久化委托是扫描地基，`write-port` 只作辅助定位。校验器读取 `transition-write-port-inventory` 的 207 行反向清单，生成 canonical `physicalId`、分类计数、`missing/stale/missingPermits` 和 G0/G1/G2 阶段，并报告物理扫描、registry、反向清单三方差异。登记支持 `permit`、`legacy-registered`、`exempt-read`、`migrated` 和 `retired`。`legacy-registered` 逐组绑定物理写点、H 动作/写集/回滚/未知语义、owner/物理库/影响范围/兼容版本、迁移与退休条件、compat 期限与清退状态，禁止消费 D 许可。G0/G1 输出 advisory 债务报告，G2 起硬闸。见证终审由 `run-compat-write-witnesses.mjs` 在临时 worktree 执行真实正例和生产调用点变异，区分 `red` 检出与 `invalid` 编译/转换失败，只有真实测试断言失败计入检出率。
+
+## 2026-12-31 main 重基快照
+
+在 `origin/main@e951b1ede` 上重放 #1252 后，`node scripts/check-compat-write-registry.mjs` 的扫描结果为 `physicalWrites=394`、`reverseInventoryRows=207`、`missing=36`、`stale=12`、`missingPermits=0`、`unclassified=153`。M3 抽取后的 `worker-dispatch-queue-settlement.ts` 已作为物理写口登记，`worker_dispatches` 的 settlement 条件包含 `lane_id`，旧 `worker-dispatch-ledger.ts` 仅保留调用点投影。
+
+G0/G1 的 advisory 只容纳 [冻结的历史债务](compat-write-port-debt.json)。校验每次从生产代码重新扫描。新写入、原写入条件漂移、既有登记绑定被移除或改写、扫描异常均非零退出。债务指纹按写入表达式和归属计数，源码行号只用于定位。CI 对照 Git 基线禁止扩大历史债务记录。清债时以物理写口和迁移证据更新记录。历史债务仍参与阶段计算。
+
+反向清单的纯计算条目只覆盖同一文件、同一归属、同一 AST 区间的草稿状态变更。SQL、原生帧和委托各自核验。SQL 报告区分确证写入 `confirmed-write`、疑似写入 `suspected-write` 和不可证 `unproven`。后两类保留独立坐标，新增须处理，冻结的历史项仍阻止阶段推进。确定的只读语句、纯配置调用和可证明未触达语句的容器投影不产生写债。容器证明限于可追踪的局部普通数据字段和固定数组下标（含标准 `at`）。访问器、容器逃逸或改写使相关证明失效。运行时写者授权仍负责约束实际副作用。
+
+SQL 字段取值以准备语句时为准。局部普通字段在同一基本块内取最后一次可证赋值，无法确定顺序的同字段改写保留为 `unproven`。固定密集数组对两种固定越界下标采用同一边界判断。异步解包可能读取自有 `then` getter 时保留疑似写坐标。
+
+G0 的 CI 登记门用来拦截可识别写口的无心漏登。任意深的访问器或回调、动态生成、反射、代理、内建替换及跨进程副作用属于运行时写者授权的范围。现有 `iterate` 候选仍沿用保守拦截，登记该候选时应区分取得迭代器与消费产生的实际写入证据。
+
+活跃写口登记中的 `migrated`、`retired` 和 `exempt-read` 是待核声明。现有登记只能验证调用点和已有写入见证，缺少 D 接管、物理写点消失、只读或物理域不相交的独立证明时，门报告 `unprovenLifecycle` 并退出非零。
+
+`--hard` 与 `COMPAT_WRITE_REGISTRY_HARD_GATE=1` 都要求达到 G2。G2 须通过每条 allow、withhold 及已登记物理写口的基准与变异。拒写方向须单独改动目标生产判定，并由登记的独立结果或后像断言检出。通用变异的断言失败仍可用于诊断，拒写专项证据不足会阻止通过。当显式传入 `--execute-witnesses` 时，G0/G1 也会执行这一核验。物理项缺失、未执行、仍绿，以及非断言异常和无效变异都阻止该轮通过。
+
+专项拒写登记的 `operation` 表示实际入口动作，物理写点仍由 `callPoint` 指定。校验器和执行器共用生产变异方案，核对测试调用的入口、参数化实例、实际动作及具名断言读取的调用结果。绑定无法静态确认时，登记门退出非零，执行器不给该方向计分。
+
 ## Tracked branches
 
 | `packages/backend/src/agents/dsh/dsh-bridge.ts` | `Compatibility: Embedded DSH adapters can enumerate registered leads.` | 内嵌桥适配器尚未提供单会话登记查询时，按已有登记列表识别原 Lead。两条路径共用原控制端、能力和连续租期核验。 | 保留给实现 sessions 而未实现 registered 的内嵌适配器和隔离夹具。发布宿主使用 registered。 | 内嵌适配器与夹具均改用逐会话登记查询，确认普通读和已知失效仍使用相同判据后删除。 |
@@ -100,8 +122,8 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 | `packages/session-ui/src/message-render-boundary.tsx` | `Plaintext fallback for a failed message render.` | 单条消息渲染失败时显示可见正文的纯文本或本地化提示，保留同一会话的其他消息和操作。 | 使用此共享会话渲染器的桌面与 Web 版本。 | 共享会话渲染器提供替代的单消息错误隔离，并在桌面与 Web 验证故障消息降级、相邻消息可操作和诊断仅记录一次后移除此分支。 |
 | `packages/backend/src/agents/claude/claude-bridge-reports.ts` | `Compatibility: Persisted terminal timing has no proof of full batch attribution.` | 终端队列现有的扁平来源不证明每个片段的归属。恢复文件时保留本机计时和交付，远端只采用在本次宿主运行内核实的来源。 | 0.38.0 及以前的队列和所有仍采用现有计时形状的读写版本。 | 受支持的读写版本均能保存并辨认整批归因证明，且无未经证明的旧待发条目后移除此恢复兜底。 |
 | `packages/web-client/src/conversation-event.ts` | `Compatibility: Older hosts omit the Worker dispatch projection.` | `worker_dispatch` 为可选字段。旧宿主及没有宿主派活证据的事件仍是普通工具行或消息，旧客户端按原事件字段显示。 | U208 前的受支持宿主和现有桌面、Web、手机客户端。 | 所有受支持的宿主和客户端都识别该字段后移除这条版本兼容说明。普通事件仍可缺省。 |
-| `packages/backend/src/orchestration/worker-dispatch-ledger.ts` | `Compatibility: Older ledgers have no dispatch projection table.` | 派活从第一次记录起写入独立的可选表。旧宿主忽略该表，降级期间的派活仍显示普通工具记录，升级后不回填。回执读取沿用已登记的同一派活范围。表或记录确实缺失时允许既有回执的操作类型，表不可读则保留未知。 | 未创建派活投影表的受支持宿主及新宿主从未派活的账本。 | 保留至 0.38.0（含）。确认所有受支持的升级与回退起点均初始化该表，且往返夹具能读原有派活后再评估。 |
-| `packages/backend/src/orchestration/worker-dispatch-ledger.ts` | `Compatibility: Older queues have no dispatch item mapping.` | v1 队列正文和字段沿用原格式，旧宿主仍可派发。新宿主按 Worker 会话和稳定队列项关联派活，缺少对应时保留主控卡的原状态。 | U208 前的受支持宿主及其队列。 | 至少保留到 0.38.0（含）。有受支持的旧起点时保留缺对应兜底。 |
+| `packages/backend/src/orchestration/worker-dispatch-queue-settlement.ts` | `Compatibility: Older ledgers have no dispatch projection table.` | 派活从第一次记录起写入独立的可选表。旧宿主忽略该表，降级期间的派活仍显示普通工具记录，升级后不回填。回执读取沿用已登记的同一派活范围。表或记录确实缺失时允许既有回执的操作类型，表不可读则保留未知。 | 未创建派活投影表的受支持宿主及新宿主从未派活的账本。 | 保留至 0.38.0（含）。确认所有受支持的升级与回退起点均初始化该表，且往返夹具能读原有派活后再评估。 |
+| `packages/backend/src/orchestration/worker-dispatch-queue-settlement.ts` | `Compatibility: Older queues have no dispatch item mapping.` | v1 队列正文和字段沿用原格式，旧宿主仍可派发。新宿主按 Worker 会话、`lane_id` 和稳定队列项关联派活，缺少对应时保留主控卡的原状态。 | U208 前的受支持宿主及其队列。 | 至少保留到 0.38.0（含）。有受支持的旧起点时保留缺对应兜底。 |
 | `packages/backend/src/orchestration/worker-send-receipt.ts` | `Compatibility: Missing execution-mode evidence stays unknown.` | 旧回执缺少提供方和执行模式时，不再用宽松旧路径推断已受理或未派发。保留原请求号和未知状态，避免在证据不足时换号重发。 | 缺少 `executionMode` 证据的旧派工回执。 | 所有受支持的派工回执都带提供方和执行模式，并完成旧账本往返核验后，再评估是否移除登记。 |
 | `packages/backend/src/agents/devin/devin-session-management.ts` | `compatibility` | 删除依据原生 ACP 能力声明。旧 CLI 缺少删除能力时仍可读会话和使用其他已开放操作。重命名的私有方法还需通过 CLI 版本和原生拒绝判断。 | 仍支持的 Devin CLI 3000.14 起。 | 支持范围内的 Devin CLI 都提供并经实测核对管理操作后，重新评估缺能力的兼容分支。 |
 | `packages/backend/src/agents/claude/claude-login-work.ts` | `Compatibility: Older Claude queues treat login continues as ordinary continues.` | 续跑沿用既有 `continue` 类型。新宿主用现有队列 ID 的保留前缀标识应先派发的登录续跑。旧宿主能读回该项，降级启动会按旧队列优先级派发。 | 支持从 P26 之前的宿主读写 v1 Claude 队列。 | 所有支持的降级版本均能保持登录续跑优先级后，重新核对往返夹具和登记。 |

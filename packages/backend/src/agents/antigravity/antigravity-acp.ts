@@ -1356,6 +1356,7 @@ export class AntigravityAcp {
       },
     );
   }
+  /* write-port: antigravity-native-frame */
   async #write(
     route: AcpWriteRoute,
     value: unknown,

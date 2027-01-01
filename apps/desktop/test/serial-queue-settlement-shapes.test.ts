@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +29,7 @@ import {
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
 import { holdUsageLimit } from "../../../packages/backend/src/usage-limit";
 import { AttachmentStore } from "../electron/main/web/attachments";
+import { writeQueuedUploadEvidence } from "../../../packages/backend/src/sessions/queued-upload-write";
 import { acceptScheduledFixture } from "./fixtures/persist-scheduled-claim";
 import { seedSerialQueueFixture } from "./fixtures/seed-serial-queue-fixture";
 
@@ -356,6 +358,31 @@ it.each(itemCases)(
     expect(f.native).toEqual([request.requestId]);
   },
 );
+
+it("writes queued upload evidence through the registered physical write root", () => {
+  const directory = mkdtempSync(join(tmpdir(), "ak-upload-physical-"));
+  const database = openManagedLedger(directory, true);
+  if (!database) throw new Error("missing database");
+  try {
+    beginManagedLedgerWrite(database);
+    expect(() =>
+      writeQueuedUploadEvidence(
+        database,
+        {
+          action: "attachment-started",
+          requestId: "fixture-request",
+          before: "before",
+          after: "after",
+        },
+        { action: "queue-evidence-write", subject: "fixture", permitId: "fixture" } as never,
+      ),
+    ).toThrow("control-outcome-unconfirmed");
+  } finally {
+    if (database.isTransaction) database.exec("ROLLBACK");
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 const quotas = ["without reset time", "expired", "active"] as const;
 type Quota = (typeof quotas)[number];

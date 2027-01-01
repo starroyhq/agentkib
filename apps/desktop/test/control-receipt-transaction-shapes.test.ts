@@ -476,6 +476,47 @@ it.each(["prepared", "dispatched", "native recovery"] as const)(
   },
 );
 
+it("settles a prepared managed command through the registered settlement root", async () => {
+  const { open, before } = await fixture({ ...rows[1], evidence: serialEvidence });
+  const database = open();
+  try {
+    beginManagedLedgerWrite(database);
+    expect(() =>
+      resolvePreparedManagedCommand(database, owner.sessionId, {
+        requestId: owner.requestId,
+        result: declined,
+      }),
+    ).not.toThrow();
+    database.exec("COMMIT");
+    expect(loadReceipt(database)).toMatchObject({
+      request_id: owner.requestId,
+      phase: "resolved",
+      result: JSON.stringify(declined),
+    });
+  } finally {
+    database.close();
+  }
+  expect(before).toMatchObject({ phase: "prepared" });
+});
+
+it("withholds an unproven prepared managed command at the registered settlement root", async () => {
+  const { open, before } = await fixture({ ...rows[1], evidence: serialEvidence });
+  const database = open();
+  try {
+    beginManagedLedgerWrite(database);
+    expect(() =>
+      resolvePreparedManagedCommand(database, owner.sessionId, {
+        requestId: owner.requestId,
+        result: accepted,
+      }),
+    ).toThrow("control-outcome-unconfirmed");
+    database.exec("COMMIT");
+    expect(loadReceipt(database)).toEqual(before);
+  } finally {
+    database.close();
+  }
+});
+
 const nativeReceiptStyles = { codex: "implicit", dsh: "explicit" } as const;
 
 type EvidenceFixture = Pick<StoredReceipt, "evidence" | "encodedEvidence"> & {

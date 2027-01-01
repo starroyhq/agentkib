@@ -37,6 +37,7 @@ export function authorizeQueueEvidenceWrite(
   consumeTransitionPermit(decision.permit, write, subject, [`command:${write}`]);
 }
 
+/* write-port: managed-command-dispatch */
 export function dispatchManagedCommandInTransaction(
   database: DatabaseSync,
   requestId: string,
@@ -64,6 +65,7 @@ export type PreparedSettingsReceipt = {
   result: Record<string, unknown>;
 };
 
+/* write-port: managed-command-settlement */
 export function resolvePreparedManagedCommand(
   database: DatabaseSync,
   sessionId: string,

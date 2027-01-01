@@ -202,6 +202,10 @@ export function physicalReport(registry, physical, reverse) {
   const canonical = canonicalPhysicalRows(physical.rows);
   const physicalKeys = new Set(physical.rows.map((row) => key(row.file, row.owner)));
   const physicalOnly = { permit: 0, pure: 0, removed: 0, unclassified: 0 };
+  const sqlWriteConfidence = { "confirmed-write": 0, "suspected-write": 0, unproven: 0 };
+  for (const { row } of canonical) {
+    if (Object.hasOwn(sqlWriteConfidence, row.confidence)) sqlWriteConfidence[row.confidence] += 1;
+  }
   const unresolvedSql = canonical.flatMap(({ row }) =>
     row.unresolved
       ? [
@@ -211,6 +215,7 @@ export function physicalReport(registry, physical, reverse) {
             line: row.line,
             column: row.column,
             expression: row.expression,
+            confidence: row.confidence,
           },
         ]
       : [],
@@ -346,6 +351,7 @@ export function physicalReport(registry, physical, reverse) {
     duplicateSources: physical.rows.length - canonical.length,
     physicalWrites: physical.rows.length,
     physicalScanErrors: physical.errors,
+    sqlWriteConfidence,
     unresolvedSql,
     reverseInventoryRows: transitionWritePorts.length,
     reverseInventoryObserved: reverse.total,

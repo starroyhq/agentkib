@@ -425,101 +425,215 @@ function propertyReference(node, parent) {
   );
 }
 
-// Follow the statement value, including any enclosing literal fields, until a
-// known execution or a proved discard. Every other use leaves an open write
-// obligation even when another use of this same statement was resolved.
+// Only literal own data fields participate in precise projection.
+function containerShape(node) {
+  if (
+    node.type === "ArrayExpression" &&
+    node.elements.every((element) => element && element.type !== "SpreadElement")
+  )
+    return { kind: "array", start: node.start, length: node.elements.length };
+  if (node.type === "ObjectExpression") {
+    const names = new Set();
+    const fields = new Set();
+    for (const property of node.properties) {
+      if (property.type !== "Property" || property.computed)
+        return { kind: "opaque", start: node.start };
+      const key = String(keyName(property.key));
+      if (key === "__proto__" || names.has(key)) return { kind: "opaque", start: node.start };
+      names.add(key);
+      if (property.kind === "init") fields.add(key);
+    }
+    return { kind: "record", start: node.start, fields, dataOnly: fields.size === names.size };
+  }
+  return { kind: "opaque", start: node.start };
+}
+
+function literalIndex(node) {
+  const value = unwrap(node);
+  if (value?.type === "Literal" && Number.isSafeInteger(value.value)) return value.value;
+  const number = unwrap(value?.argument);
+  if (
+    value?.type === "UnaryExpression" &&
+    value.operator === "-" &&
+    number?.type === "Literal" &&
+    Number.isSafeInteger(number.value)
+  )
+    return -number.value;
+}
+
+function arrayAt(call, length) {
+  if (call.arguments.length !== 1) return;
+  const index = literalIndex(call.arguments[0]);
+  if (index === undefined) return;
+  const absolute = index < 0 ? index + length : index;
+  return absolute < 0 || absolute >= length ? null : String(absolute);
+}
+
+function writesProjection(node, parentOf) {
+  for (let parent = parentOf(node); parent; node = parent, parent = parentOf(node)) {
+    if (
+      (parent.type === "AssignmentExpression" ||
+        parent.type === "ForOfStatement" ||
+        parent.type === "ForInStatement") &&
+      parent.left === node
+    )
+      return true;
+    if (
+      parent.type === "UpdateExpression" ||
+      (parent.type === "UnaryExpression" && parent.operator === "delete")
+    )
+      return true;
+    if (
+      !wrappers.has(parent.type) &&
+      parent.type !== "ArrayPattern" &&
+      parent.type !== "ObjectPattern" &&
+      !(parent.type === "RestElement" && parent.argument === node) &&
+      !(parent.type === "AssignmentPattern" && parent.left === node) &&
+      !(
+        parent.type === "Property" &&
+        parent.value === node &&
+        parentOf(parent)?.type === "ObjectPattern"
+      )
+    )
+      return false;
+  }
+  return false;
+}
+
+// Follow the statement capability, not just the SQL text. If any use can
+// change a container's shape, do not grant a precise projection elsewhere
+// from the same literal, even when that other use was seen first.
 function preparedUses(prepared, module) {
-  const calls = new Set();
-  const escapes = new Set();
-  const visited = new WeakMap();
+  const shapes = new WeakMap();
+  const invalidated = new Set();
+  const projections = new Set();
   const parentOf = (node) => module.parents.get(node);
 
-  function follow(node, path) {
-    const parent = parentOf(node);
-    if (!parent || path.length > 64) {
-      escapes.add(parent ?? node);
-      return;
-    }
-    const state = JSON.stringify(path);
-    const previous = visited.get(node) ?? new Set();
-    if (previous.has(state)) return;
-    previous.add(state);
-    visited.set(node, previous);
-
-    if (wrappers.has(parent.type)) return follow(parent, path);
-    if (parent.type === "AwaitExpression") return follow(parent, path);
-    if (
-      parent.type === "ExpressionStatement" ||
-      (parent.type === "UnaryExpression" && parent.operator === "void")
-    )
-      return;
-    if (parent.type === "ConditionalExpression") {
-      if (parent.test !== node) follow(parent, path);
-      return;
-    }
-    if (parent.type === "LogicalExpression") {
-      // An actual statement (or its containing object) is truthy. It cannot
-      // escape when it is only the left-hand test of an && expression.
-      if (parent.right === node || parent.operator !== "&&") follow(parent, path);
-      return;
-    }
-
-    if (parent.type === "VariableDeclarator" && parent.init === node) {
-      const declaration = parentOf(parent);
-      const id = parent.id;
-      if (declaration?.kind === "const" && id.type === "Identifier") {
-        if (parentOf(declaration)?.type === "ExportNamedDeclaration") escapes.add(id);
-        const owner = scopeBinding(id, module);
-        if (owner) {
-          for (const reference of module.references.get(id.name) ?? []) {
-            if (reference === id || propertyReference(reference, parentOf(reference))) continue;
-            if (scopeBinding(reference, module) === owner) follow(reference, path);
-          }
-          return;
-        }
-      }
-    }
-
-    if (parent.type === "Property" && parent.value === node) {
-      const object = parentOf(parent);
-      const name = (!parent.computed || parent.key.type === "Literal") && keyName(parent.key);
-      if (name !== false && name !== undefined && object?.type === "ObjectExpression")
-        return follow(object, [String(name), ...path]);
-    }
-    if (parent.type === "ArrayExpression") {
-      const index = parent.elements.indexOf(node);
-      if (index >= 0 && !parent.elements.some((element) => element?.type === "SpreadElement"))
-        return follow(parent, [String(index), ...path]);
-    }
-    if (parent.type === "MemberExpression" && parent.object === node) {
-      const name = memberName(parent);
-      if (name !== undefined) {
-        let invocation = parentOf(parent);
-        while (wrappers.has(invocation?.type)) invocation = parentOf(invocation);
-        const call = invocation?.type === "CallExpression" && unwrap(invocation.callee) === parent;
-        const tag =
-          invocation?.type === "TaggedTemplateExpression" && unwrap(invocation.tag) === parent;
-        if (path.length) {
-          if (String(name) === path[0]) follow(parent, path.slice(1));
-          // A disjoint field read does not carry the statement. A method
-          // invocation can use the entire container as its receiver.
-          else if (call || tag) escapes.add(invocation);
-          return;
-        }
-        if (call) {
-          if (terminals.has(name)) {
-            calls.add(invocation);
-            return;
-          }
-          if (statementConfiguration.has(name)) return;
-        }
-      }
-    }
-    escapes.add(parent);
+  function frame(node, key) {
+    if (!shapes.has(node)) shapes.set(node, containerShape(node));
+    return { key, shape: shapes.get(node) };
   }
 
-  follow(prepared, []);
-  return { calls, escapes };
+  function trace(discoverInstability) {
+    const calls = new Set();
+    const escapes = new Set();
+    const visited = new WeakMap();
+
+    function escape(node, path) {
+      escapes.add(node);
+      if (discoverInstability) for (const { shape } of path) invalidated.add(shape);
+    }
+
+    function follow(node, path) {
+      const parent = parentOf(node);
+      if (!parent || path.length > 64) return escape(parent ?? node, path);
+      const state = JSON.stringify(path.map(({ key, shape }) => [key, shape.start]));
+      const previous = visited.get(node) ?? new Set();
+      if (previous.has(state)) return;
+      previous.add(state);
+      visited.set(node, previous);
+
+      if (wrappers.has(parent.type) || parent.type === "AwaitExpression")
+        return follow(parent, path);
+      if (
+        parent.type === "ExpressionStatement" ||
+        (parent.type === "UnaryExpression" && parent.operator === "void")
+      )
+        return;
+      if (parent.type === "ConditionalExpression") {
+        if (parent.test !== node) follow(parent, path);
+        return;
+      }
+      if (parent.type === "LogicalExpression") {
+        // A statement and its containers are truthy.
+        if (parent.right === node || parent.operator !== "&&") follow(parent, path);
+        return;
+      }
+
+      if (parent.type === "VariableDeclarator" && parent.init === node) {
+        const declaration = parentOf(parent);
+        const id = parent.id;
+        if (declaration?.kind === "const" && id.type === "Identifier") {
+          if (parentOf(declaration)?.type === "ExportNamedDeclaration") escape(id, path);
+          const owner = scopeBinding(id, module);
+          if (owner) {
+            for (const reference of module.references.get(id.name) ?? []) {
+              if (reference === id || propertyReference(reference, parentOf(reference))) continue;
+              if (scopeBinding(reference, module) === owner) follow(reference, path);
+            }
+            return;
+          }
+        }
+      }
+
+      if (parent.type === "Property" && parent.value === node) {
+        const object = parentOf(parent);
+        if (object?.type === "ObjectExpression")
+          return follow(object, [frame(object, String(keyName(parent.key))), ...path]);
+      }
+      if (parent.type === "ArrayExpression") {
+        const index = parent.elements.indexOf(node);
+        if (index >= 0) return follow(parent, [frame(parent, String(index)), ...path]);
+      }
+      if (parent.type === "MemberExpression" && parent.object === node) {
+        const name = memberName(parent);
+        let use = parentOf(parent);
+        while (wrappers.has(use?.type)) use = parentOf(use);
+        const call = use?.type === "CallExpression" && unwrap(use.callee) === parent;
+        const tag = use?.type === "TaggedTemplateExpression" && unwrap(use.tag) === parent;
+        if (!path.length) {
+          if (call && terminals.has(name)) {
+            calls.add(use);
+            return;
+          }
+          if (call && statementConfiguration.has(name)) return;
+          return escape(parent, path);
+        }
+
+        const [{ key, shape }, ...rest] = path;
+        const site = call || tag ? use : parent;
+        if (writesProjection(parent, parentOf) || shape.kind === "opaque")
+          return escape(site, path);
+        if (shape.kind === "array" && name === "length" && !call && !tag) return;
+        if (!discoverInstability && invalidated.has(shape)) return escape(site, path);
+
+        if (shape.kind === "array" && call && name === "at") {
+          const selected = arrayAt(use, shape.length);
+          if (selected === undefined) {
+            escapes.add(use);
+            return;
+          }
+          projections.add(shape);
+          if (selected === key) follow(use, rest);
+          return;
+        }
+
+        // An unknown selection from a data-only container may return the
+        // statement without handing the container itself to another caller.
+        if (name === undefined && !call && !tag && (shape.kind === "array" || shape.dataOnly)) {
+          escapes.add(site);
+          return;
+        }
+        const ownData =
+          shape.kind === "array"
+            ? typeof name !== "undefined" &&
+              /^(?:0|[1-9][0-9]*)$/.test(String(name)) &&
+              Number(name) < shape.length
+            : shape.fields.has(String(name));
+        if (!ownData || ((call || tag) && String(name) !== key)) return escape(site, path);
+        projections.add(shape);
+        if (String(name) === key) follow(parent, rest);
+        return;
+      }
+      escape(parent, path);
+    }
+
+    follow(prepared, []);
+    return { calls, escapes };
+  }
+
+  const initial = trace(true);
+  return [...projections].some((shape) => invalidated.has(shape)) ? trace(false) : initial;
 }
 
 function coordinate(module, node) {
@@ -576,6 +690,7 @@ export function scanSqlExecutions(sources) {
       );
       // Once a prepare value escapes, an opaque string input is a possible
       // write regardless of the name used for the receiver.
+      const confidence = writeExpressions.size ? "suspected-write" : "unproven";
       if (previews.some((preview) => preview.includes(unknown))) writeExpressions.add(unknown);
       if (!writeExpressions.size) return;
       for (const escape of usages.escapes) {
@@ -588,6 +703,7 @@ export function scanSqlExecutions(sources) {
           statement,
           expression: `${sourceText(module, call)} → ${sourceText(module, escape)} : ${[...writeExpressions].sort().join(" | ")}`,
           execution: sourceText(module, escape),
+          confidence,
           source: "sql",
           unresolved: true,
         });
@@ -627,13 +743,15 @@ export function scanSqlExecutions(sources) {
       const execution = sourceText(module, call.callee);
       for (const { expressions, ...match } of matches.values()) {
         const expression = [...expressions].sort().join(" | ");
+        const unresolved = expression.includes(unknown);
         rows.push({
           ...location,
           ...match,
           expression,
           execution,
+          confidence: unresolved ? "suspected-write" : "confirmed-write",
           source: "sql",
-          ...(expression.includes(unknown) ? { unresolved: true } : {}),
+          ...(unresolved ? { unresolved: true } : {}),
         });
       }
       if (!candidate.generic && unresolvedPreview) {
@@ -643,6 +761,7 @@ export function scanSqlExecutions(sources) {
           table: unknown,
           expression: sourceText(module, candidate.input),
           execution,
+          confidence: "unproven",
           source: "sql",
           unresolved: true,
         });

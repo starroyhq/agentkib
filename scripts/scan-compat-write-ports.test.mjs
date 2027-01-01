@@ -57,11 +57,11 @@ function dispatchSiteRows(directory) {
   );
 }
 
-for (const [method, call] of [
-  ["at", `writes.at(0)?.get(${dispatchArgs})`],
-  ["forEach", `writes.forEach((stmt) => stmt.get(${dispatchArgs}))`],
-]) {
-  test(`retains the obligation when ${method} consumes a prepared statement array`, (t) => {
+test("counts a write through a proved array position and retains a forEach escape", (t) => {
+  for (const [call, confidence] of [
+    [`writes.at(0)?.get(${dispatchArgs})`, "confirmed-write"],
+    [`writes.forEach((stmt) => stmt.get(${dispatchArgs}))`, "suspected-write"],
+  ]) {
     const directory = temporaryBackend(t);
     const before = dispatchSiteRows(directory);
     mutate(
@@ -76,12 +76,91 @@ for (const [method, call] of [
     );
     const after = dispatchSiteRows(directory);
     assert.equal(after.length, before.length + 1);
-    const unresolved = after.find((row) => row.unresolved);
-    assert.ok(unresolved);
-    assert.match(unresolved.execution, new RegExp(`^writes\\.${method}\\(`));
-    assert.match(unresolved.expression, /UPDATE managed_commands/u);
-  });
-}
+    const candidate = after.find(({ execution }) => execution.startsWith("writes."));
+    assert.equal(candidate?.confidence, confidence);
+    assert.equal(Boolean(candidate.unresolved), confidence === "suspected-write");
+    assert.match(candidate.expression, /UPDATE managed_commands/u);
+  }
+});
+
+test("an accessor cannot clear a prepared write from the owning object's use", (t) => {
+  for (const [field, confidence] of [
+    ["stmt", "confirmed-write"],
+    ["extra", "suspected-write"],
+  ]) {
+    const directory = temporaryBackend(t);
+    const before = dispatchSiteRows(directory);
+    mutate(
+      directory,
+      create,
+      dispatchAssignment,
+      `if (privateDispatch) {
+        const writes = {
+          stmt: database.prepare(${dispatchSql}),
+          get extra() { return this.stmt; },
+        };
+        writes.${field}.get(${dispatchArgs});
+      }
+      ${dispatchAssignment}`,
+    );
+    const after = dispatchSiteRows(directory);
+    assert.equal(after.length, before.length + 1);
+    assert.equal(
+      after.find(({ execution }) => execution.startsWith(`writes.${field}`))?.confidence,
+      confidence,
+    );
+  }
+});
+
+test("fixed container selectors distinguish reads, configuration and discarded values", (t) => {
+  for (const call of [
+    "writes.at(1)?.get()",
+    "writes.at(-1)?.get()",
+    "writes.at(0)?.setReadBigInts(false)",
+    "writes.at(2)?.get()",
+    "holder.other.get()",
+  ]) {
+    const directory = temporaryBackend(t);
+    const before = dispatchSiteRows(directory);
+    mutate(
+      directory,
+      create,
+      dispatchAssignment,
+      `const write = database.prepare(${dispatchSql});
+      const reads = database.prepare("SELECT 1");
+      const writes = [write, reads];
+      const holder = { stmt: write, other: reads };
+      ${call};
+      ${dispatchAssignment}`,
+    );
+    assert.deepEqual(
+      dispatchSiteRows(directory).map(({ expression, execution }) => ({ expression, execution })),
+      before.map(({ expression, execution }) => ({ expression, execution })),
+    );
+  }
+});
+
+test("a changed or escaped array cannot certify its originally read-only position", (t) => {
+  for (const mutation of ["alias[1] = alias[0];", "mutateArray(alias);", ""]) {
+    const directory = temporaryBackend(t);
+    const selector = mutation ? "1" : "Number(key.requestId)";
+    mutate(
+      directory,
+      create,
+      dispatchAssignment,
+      `const writes = [database.prepare(${dispatchSql}), database.prepare("SELECT 1")];
+      const alias = writes;
+      alias.at(${selector})?.get(${dispatchArgs});
+      ${mutation}
+      ${dispatchAssignment}`,
+    );
+    const candidate = dispatchSiteRows(directory).find(
+      ({ execution }) => execution === `alias.at(${selector})`,
+    );
+    assert.equal(candidate?.confidence, "suspected-write");
+    assert.equal(candidate.unresolved, true);
+  }
+});
 
 for (const suffix of [" ", ";"]) {
   test(`keeps an unresolved SQL fragment after adding ${JSON.stringify(suffix)}`, (t) => {
@@ -124,16 +203,27 @@ test("an unresolved write cannot account for an opaque companion statement", (t)
 
 test("a sole write stays visible after replacing its execution shape", (t) => {
   const before = dispatchSiteRows(temporaryBackend(t));
-  for (const replacement of [
-    `const writes = [database.prepare(${dispatchSql})];
+  for (const [replacement, confidence] of [
+    [
+      `const writes = [database.prepare(${dispatchSql})];
      const updated = writes.at(0)?.get(${dispatchArgs});`,
-    `const updated = database.prepare(${dispatchSql}.trim() + " ").get(${dispatchArgs});`,
+      "confirmed-write",
+    ],
+    [
+      `const writes = { stmt: database.prepare(${dispatchSql}), get extra() { return this.stmt; } };
+     const updated = writes.extra.get(${dispatchArgs});`,
+      "suspected-write",
+    ],
+    [
+      `const updated = database.prepare(${dispatchSql}.trim() + " ").get(${dispatchArgs});`,
+      "unproven",
+    ],
   ]) {
     const directory = temporaryBackend(t);
     mutate(directory, create, dispatchAssignment, replacement);
     const after = dispatchSiteRows(directory);
     assert.equal(after.length, before.length);
-    assert.equal(after.filter((row) => row.unresolved).length, 1);
+    assert.equal(after[0]?.confidence, confidence);
   }
 });
 

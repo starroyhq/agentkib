@@ -45,6 +45,7 @@ function requestIdOf(result: Record<string, unknown>): string | null | "invalid"
  * use one unique native evidence match, which preserves their older empty-ID
  * receipt shape without allowing a session-wide scan.
  */
+/* write-port: antigravity-private-terminal-completion */
 export function observeManagedCommandCompletion(
   database: DatabaseSync,
   dataDir: string,

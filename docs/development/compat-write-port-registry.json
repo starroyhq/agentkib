@@ -1789,6 +1789,64 @@
           "call": "database\n    .prepare(`INSERT INTO schema_meta(key, value)\n      SELECT ?, epoch FROM ${table} WHERE kind='library' AND subject_id=?`)\n    .run(table, instance)"
         }
       ]
+    },
+    {
+      "id": "antigravity-private-terminal-completion",
+      "classification": "permit",
+      "version": "0.42.x+",
+      "callPoint": {
+        "file": "packages/backend/src/sessions/managed-command-completion.ts",
+        "symbol": "observeManagedCommandCompletion"
+      },
+      "members": [
+        {
+          "file": "sessions/managed-command-completion.ts",
+          "owner": "observeManagedCommandCompletion",
+          "operation": "UPDATE",
+          "table": "managed_commands",
+          "expression": "UPDATE managed_commands SET ledger_row_state = 'resolved' , preservation_state = ? , settlement_state = ? , evidence = COALESCE ( ? , evidence ) WHERE request_id = ?",
+          "call": "database\n          .prepare(\n            \"UPDATE managed_commands SET ledger_row_state='resolved',preservation_state=?,settlement_state=?,evidence=COALESCE(?,evidence) WHERE request_id=?\",\n          )\n          .run(\n            submittedPreservationState(completed),\n            submittedSettlementState(completed),\n            durableEvidence,\n            row.request_id,\n          )",
+          "guards": [
+            {
+              "file": "sessions/managed-command-completion.ts",
+              "owner": "observeManagedCommandCompletion",
+              "expression": "authorizeQueueEvidenceWrite(\"settle\", row.request_id, row.request_id, [\n        sessionId,\n        row,\n        expectedEvidence,\n        completed,\n        durableEvidence,\n      ])"
+            },
+            {
+              "file": "sessions/managed-command-completion.ts",
+              "owner": "observeManagedCommandCompletion",
+              "expression": "provenCompletion && completionEvidence !== parsedEvidence\n          ? JSON.stringify(completionEvidence)\n          : null"
+            }
+          ]
+        }
+      ],
+      "allow": {
+        "witness": {
+          "file": "apps/desktop/test/session-baseline/antigravity.test.ts",
+          "anchor": "reads the original strict-private continuation after a backend restart with its terminal witness %s",
+          "caseName": "reads the original strict-private continuation after a backend restart with its terminal witness present",
+          "entry": "finishPrivateCreate",
+          "operation": "observeManagedCommandCompletion",
+          "callPoint": {
+            "file": "packages/backend/src/sessions/managed-command-completion.ts",
+            "symbol": "observeManagedCommandCompletion"
+          }
+        }
+      },
+      "withhold": {
+        "witness": {
+          "file": "apps/desktop/test/session-baseline/antigravity.test.ts",
+          "anchor": "reads the original strict-private continuation after a backend restart with its terminal witness %s",
+          "caseName": "reads the original strict-private continuation after a backend restart with its terminal witness unproven intent",
+          "entry": "finishPrivateCreate",
+          "operation": "observeManagedCommandCompletion",
+          "callPoint": {
+            "file": "packages/backend/src/sessions/managed-command-completion.ts",
+            "symbol": "observeManagedCommandCompletion"
+          }
+        }
+      },
+      "retirement": "Retire this write only when the replacement commits the same native terminal proof with the completion for the original request."
     }
   ]
 }

@@ -130,6 +130,17 @@ function* sources(directory) {
   }
 }
 
+export function backendTransitionFiles() {
+  const directory = resolve(root, backend);
+  return Array.from(sources(directory), (file) => relative(directory, file).replaceAll("\\", "/"));
+}
+
+export function readBackendTransitionFile(file) {
+  return readFileSync(resolve(root, backend, file), "utf8");
+}
+
+export { callName, importedNames, parseSync, property, unwrap, walk };
+
 export function findTransitionWritePorts(file, source) {
   const { program, errors } = parseSync(file, source);
   if (errors.length) throw new Error(`${file}: ${errors[0].message}`);

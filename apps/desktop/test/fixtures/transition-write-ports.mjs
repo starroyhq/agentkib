@@ -340,7 +340,7 @@ const groups = [
     "dispatchManagedCommand",
     "permit",
     permit("consumeTransitionPermit(decision.permit, write", "sessions/queue-evidence-commit.ts"),
-    ["dispatchManagedCommandInTransaction(database, requestId)"],
+    ["dispatchManagedCommandInTransaction(database, requestId, source)"],
   ],
   [
     "managed-ledger.ts",
@@ -404,6 +404,15 @@ const groups = [
     permit("authorizeQueueEvidenceWrite("),
     [
       "database .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.outcome','unknown') WHERE request_id=? AND session_id=? AND device_id=? AND phase='resolved' AND claim_version=1 AND json_valid(evidence) AND fingerprint=? AND result IS ? AND evidence IS ? AND json_type(evidence,'$.outcome') IS NULL`)",
+    ],
+  ],
+  [
+    "orchestration/codex-worker-entry-refusal.ts",
+    "recordCodexWorkerEntryRefusal",
+    "permit",
+    permit('consumeTransitionPermit(decision.permit, "settle"', "sessions/control-receipts.ts"),
+    [
+      'finishControlReceiptInTransaction(database, { requestId, sessionId, deviceId, fingerprint, evidence: { executionMode: "codex-managed", operation: request.operation, turnId: request.turnId ?? null, nativeRequestId: null, expectedRevision: request.expectedRevision, runtimeBootId, workspaceId, }, result, })',
     ],
   ],
   [

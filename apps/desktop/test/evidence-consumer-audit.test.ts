@@ -23,7 +23,17 @@ import {
 import {
   auditTransitionWritePorts,
   findTransitionWritePorts,
+  readBackendTransitionFile,
 } from "./fixtures/transition-write-port-inventory.mjs";
+import { auditWorkerEffectPorts } from "./fixtures/worker-effect-obligations.mjs";
+import { workerEffectPorts } from "./fixtures/worker-effect-ports.mjs";
+import {
+  independentPhysicalPortOwners,
+  workerEffectAnchors,
+  workerEffectPhases,
+  workerEffectTitlePattern,
+  workerEffectWitnesses,
+} from "./fixtures/worker-effect-witnesses.mjs";
 
 it("rejects an unregistered mutation through an aliased report collection in a new module", () => {
   expect(
@@ -61,6 +71,143 @@ it("reports static inventory drift for a duplicate write or a removed anchor", (
   expect(removed.drift.missingPermits.length).toBeGreaterThan(base.drift.missingPermits.length);
 });
 
+it("matches observed Worker effect ports with their concrete declarations in both directions", () => {
+  const inventory = auditWorkerEffectPorts();
+  expect(inventory.total).toBe(workerEffectPorts.length);
+  expect(inventory.unregistered).toEqual([]);
+  expect(inventory.stale).toEqual([]);
+});
+
+it("reports new physical writers while following local receiver and bound method aliases", () => {
+  const scan = auditWorkerEffectPorts({
+    files: ["agents/dsh/extra.ts"],
+    expected: [],
+    read: () => `export function handoff(stdin: Writable, bytes: Buffer) {
+      const output = stdin;
+      output.write(bytes);
+      const flush = output.write.bind(output);
+      flush(bytes);
+    }`,
+  });
+  expect(scan.unregistered).toMatchObject([
+    { file: "agents/dsh/extra.ts", owner: "handoff", effect: "write", method: "write" },
+    { file: "agents/dsh/extra.ts", owner: "handoff", effect: "write", method: "write" },
+  ]);
+});
+
+it.each([
+  {
+    file: "orchestration-service.ts",
+    label: "loses the original selection before the audit",
+    original: "captureCodexFollowerApproval(lane.sessionId, live, approval)",
+    changed: "captureCodexFollowerApproval(lane.sessionId, current, approval)",
+    port: "captureCodexFollowerApproval",
+  },
+  {
+    file: "orchestration/worker-effect.ts",
+    label: "drops the individual request lifetime while composing the effect",
+    original: "combineEffectSources(authority, caller?.assertSource, caller?.assertWaiting)",
+    changed: "combineEffectSources(authority, caller?.assertSource)",
+    port: "withEffectPreparation",
+  },
+  {
+    file: "agents/claude/claude-bridge.ts",
+    label: "omits a turn retirement observation",
+    original: "connection.steerTurn?.invalidate();",
+    changed: "void connection.steerTurn;",
+    port: "invalidate",
+    missing: true,
+  },
+  {
+    file: "agents/dsh/dsh-command-delivery.ts",
+    label: "duplicates a physical handoff",
+    original: "() => response.end(body)",
+    changed: "() => { response.end(body); response.end(body); }",
+    port: "end",
+    extra: true,
+  },
+  {
+    file: "agents/dsh/dsh-idle-admission.ts",
+    label: "keeps the same final call while dropping the pause dependency",
+    original: "[this.dependencies.target, this.dependencies.drain, valid]",
+    changed: "[this.dependencies.target, valid]",
+    port: "checks",
+  },
+  {
+    file: "agents/dsh/dsh-command-delivery.ts",
+    label: "accepts a physical write as an already-evaluated argument",
+    original: "() => response.end(body)",
+    changed: "response.end(body)",
+    port: "end",
+  },
+  {
+    file: "agents/dsh/dsh-command-delivery.ts",
+    label: "waits inside the synchronous handoff callback",
+    original: "() => response.end(body)",
+    changed: "async () => { await wait(); response.end(body); }",
+    port: "deliverEffect",
+  },
+])(
+  "detects static effect drift when a route $label",
+  ({ file, original, changed, port, missing, extra }) => {
+    const expected = workerEffectPorts.filter(([expectedFile]) => expectedFile === file);
+    const source = readBackendTransitionFile(file);
+    expect(source).toContain(original);
+    const scan = auditWorkerEffectPorts({
+      files: [file],
+      expected,
+      read: () => source.replace(original, changed),
+    });
+    if (!extra) expect(scan.stale).toContainEqual(expect.objectContaining({ method: port }));
+    if (!missing)
+      expect(scan.unregistered).toContainEqual(expect.objectContaining({ method: port }));
+  },
+);
+
+it("classifies first change, root commit and Provider entry as separate test witnesses", () => {
+  const keys = workerEffectWitnesses.map(({ file, title }) => `${file}:${title}`);
+  expect(new Set(keys).size).toBe(keys.length);
+  expect(
+    workerEffectWitnesses
+      .filter(({ obligation }) => obligation.startsWith("L1"))
+      .map(({ stage }) => stage),
+  ).toEqual(["first-change", "root-commit", "provider-entry"]);
+  for (const members of Map.groupBy(workerEffectWitnesses, (item) => item.obligation).values()) {
+    const [first] = members;
+    expect(members.some(({ verdict }) => verdict === "withhold")).toBe(true);
+    if (first && !first.obligation.startsWith("L1"))
+      expect(members.some(({ verdict }) => verdict === "allow")).toBe(true);
+  }
+});
+
+it("declares the required call sites for each apply phase independently of the reverse census", () => {
+  for (const [obligation, selectors] of Object.entries(workerEffectPhases)) {
+    for (const [file, owner, method, receiver] of selectors) {
+      expect(
+        workerEffectPorts.filter(
+          ([path, scope, , name, object]) =>
+            path === file &&
+            scope === owner &&
+            name === method &&
+            (receiver === undefined || object === receiver),
+        ),
+        `${obligation}: ${file}#${owner}.${method}`,
+      ).toHaveLength(1);
+    }
+  }
+});
+
+it("classifies raw physical ports by a registered handoff or independent owner", () => {
+  const independent = new Set<string>();
+  for (const [file, owner, effect, , , , handoff] of workerEffectPorts) {
+    if (effect !== "write" || handoff) continue;
+    const key = `${file}#${owner}`;
+    expect(independentPhysicalPortOwners.has(key), key).toBe(true);
+    independent.add(key);
+  }
+  expect(independent).toEqual(new Set(independentPhysicalPortOwners.keys()));
+});
+
 it("collects every named evidence anchor across the desktop and filesystem projects", async () => {
   const require = createRequire(import.meta.url);
   const directory = mkdtempSync(join(tmpdir(), "agentkib-audit-collect-"));
@@ -80,8 +227,8 @@ it("collects every named evidence anchor across the desktop and filesystem proje
         "--no-cache",
         "--no-fsModuleCache",
         `--json=${listing}`,
-        `--testNamePattern=${auditTitlePattern}`,
-        ...auditFiles,
+        `--testNamePattern=${auditTitlePattern}|${workerEffectTitlePattern}`,
+        ...new Set([...auditFiles, ...workerEffectAnchors.map(({ file }) => `test/${file}`)]),
       ],
       { cwd: fileURLToPath(new URL("..", import.meta.url)), timeout: 30_000 },
     );
@@ -89,7 +236,7 @@ it("collects every named evidence anchor across the desktop and filesystem proje
       file: string;
       name: string;
     }[];
-    for (const { file, title } of auditAnchors) {
+    for (const { file, title } of [...auditAnchors, ...workerEffectAnchors]) {
       expect(
         cases.filter(
           (item) =>

@@ -85,6 +85,23 @@
         "operation": "UPDATE",
         "table": "codex_owner_wait"
       }
+    },
+    {
+      "id": "antigravity-private-terminal-completion",
+      "from": {
+        "file": "sessions/managed-command-completion.ts",
+        "owner": "observeManagedCommandCompletion",
+        "expression": "UPDATE managed_commands SET ledger_row_state = 'resolved' , preservation_state = ? , settlement_state = ? WHERE request_id = ?",
+        "operation": "UPDATE",
+        "table": "managed_commands"
+      },
+      "replacement": {
+        "file": "sessions/managed-command-completion.ts",
+        "owner": "observeManagedCommandCompletion",
+        "expression": "UPDATE managed_commands SET ledger_row_state = 'resolved' , preservation_state = ? , settlement_state = ? , evidence = COALESCE ( ? , evidence ) WHERE request_id = ?",
+        "operation": "UPDATE",
+        "table": "managed_commands"
+      }
     }
   ]
 }

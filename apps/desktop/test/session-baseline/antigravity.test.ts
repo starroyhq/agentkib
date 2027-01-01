@@ -1739,7 +1739,70 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         expect(promptFrames()).toHaveLength(2);
         return;
       }
-      await finishPrivateCreate(session, prompt);
+      if (witness === "present") {
+        const beforeTerminal = privateClaimRow(requestId);
+        expect(beforeTerminal).toBeDefined();
+        expect(JSON.parse(String(beforeTerminal?.result))).toMatchObject({
+          requestId,
+          sessionId: session,
+          deviceId,
+          accepted: true,
+          completed: false,
+        });
+        expect(JSON.parse(String(beforeTerminal?.evidence))).not.toHaveProperty(
+          "agyPromptTerminal",
+        );
+        const prepare = DatabaseSync.prototype.prepare;
+        const exec = DatabaseSync.prototype.exec;
+        let writer: DatabaseSync | undefined;
+        const observations: {
+          step: string;
+          inside: ReturnType<typeof readPrivateClaimRow>;
+          outside: ReturnType<typeof privateClaimRow>;
+        }[] = [];
+        const capture = (step: string, database: DatabaseSync) => {
+          observations.push({
+            step,
+            inside: readPrivateClaimRow(database, requestId),
+            outside: privateClaimRow(requestId),
+          });
+        };
+        const beforeEvidenceWrite = vi
+          .spyOn(DatabaseSync.prototype, "prepare")
+          .mockImplementation(function (this: DatabaseSync, sql) {
+            if (
+              sql.startsWith(
+                "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state=",
+              )
+            ) {
+              writer = this;
+              capture("evidence write", this);
+            }
+            return prepare.call(this, sql);
+          });
+        const beforeCommit = vi
+          .spyOn(DatabaseSync.prototype, "exec")
+          .mockImplementation(function (this: DatabaseSync, sql) {
+            if (this === writer && sql === "COMMIT") capture("commit", this);
+            exec.call(this, sql);
+          });
+        try {
+          await finishPrivateCreate(session, prompt);
+        } finally {
+          beforeCommit.mockRestore();
+          beforeEvidenceWrite.mockRestore();
+        }
+        expect(observations.map(({ step }) => step)).toEqual(["evidence write", "commit"]);
+        for (const { inside, outside } of observations) {
+          expect(outside).toEqual(beforeTerminal);
+          expect(inside?.submitted_intent_snapshot).toBe(beforeTerminal?.submitted_intent_snapshot);
+          expect(JSON.parse(String(inside?.result))).toMatchObject({ requestId, completed: true });
+        }
+        expect(observations[0]?.inside?.evidence).toBe(beforeTerminal?.evidence);
+        expect(observations[1]?.inside).toEqual(privateClaimRow(requestId));
+      } else {
+        await finishPrivateCreate(session, prompt);
+      }
 
       const settled = privateClaimRow(requestId);
       expect(settled).toMatchObject({
@@ -4134,15 +4197,19 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     if (pendingRequestId) expect(privateClaimRow(pendingRequestId)).toEqual(pending);
   });
 
-  function privateClaimRow(requestId: string) {
-    const db = privateLedger();
-    try {
-      return db
-        .prepare(`
+  function readPrivateClaimRow(db: DatabaseSync, requestId: string) {
+    return db
+      .prepare(`
         SELECT phase,ledger_row_state,preservation_state,settlement_state,result,evidence,submitted_intent_snapshot
         FROM managed_commands WHERE request_id=?
       `)
-        .get(requestId);
+      .get(requestId);
+  }
+
+  function privateClaimRow(requestId: string) {
+    const db = privateLedger();
+    try {
+      return readPrivateClaimRow(db, requestId);
     } finally {
       db.close();
     }

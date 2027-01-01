@@ -10,6 +10,7 @@ import {
 
 import { createHash, randomUUID } from "node:crypto";
 import { withCodexWorkerContext } from "./worker-context";
+import { codexWorkerStopControlSource, runWithCodexWorkerStop } from "./worker-stop-authority";
 import {
   checkedCodexExecutionDirectory,
   checkedCodexManagedHome,
@@ -840,7 +841,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     request: SettingsControl,
     restricted: boolean,
     beforeAdd: () => void,
-    beforeStart: () => void,
+    beforeStart: EffectSourceCheck,
   ) {
     const id = request.sessionId;
     const record = readCodexHostQueueRecord(this.host.dataDir, id);
@@ -848,11 +849,14 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const nativeId = record.native_id;
     const home = this.#assertManagedHome(record);
     const cwd = this.#managedCwd(record);
-    const blocked = () => {
-      beforeStart();
+    const assertAvailable = () => {
       this.host.assertOpen();
       if (this.#usageLimits.blocksHostQueue(id))
         throw new Error(REMOTE_ERROR_CODES.workerUsageLimited);
+    };
+    const blocked = () => {
+      beforeStart();
+      assertAvailable();
     };
     blocked();
     const runner = await this.#hostQueueRunner(record, request, blocked, restricted);
@@ -922,12 +926,15 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       input,
       hasNativeQueue: hostQueueMode(runner) === "native-atomic",
       guard,
-      assertHandoff: () => {
-        assertTarget();
-        blocked();
-        if (this.#managedRunners.get(id) !== runner || runner.retiring || runner.leaseReleased)
-          throw new Error("stale-or-disabled-control");
-      },
+      assertHandoff: combineEffectSources(
+        withEffectPreparation(assertTarget),
+        beforeStart,
+        withEffectPreparation(() => {
+          assertAvailable();
+          if (this.#managedRunners.get(id) !== runner || runner.retiring || runner.leaseReleased)
+            throw new Error("stale-or-disabled-control");
+        }),
+      ),
       consumeModelPermission: permit.consume,
       recheckModel: permit.recheck,
       attempt: this.#usageLimits.hostQueueAttempt(request, restricted, beforeAdd),
@@ -1000,16 +1007,20 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy);
       const queued = this.#hostQueue.control(value, false, enqueue, report, beforeControlDispatch);
       if (queued) return queued;
-      const result = this.host.admitControl(value, (request, fingerprint) =>
-        this.#codexControl(request, fingerprint, {
-          restrictNativePolicy,
-          report,
-          codexFollowerSelection,
-          ...(value.operation === "approve" || value.operation === "answer"
-            ? { beforeDecisionDispatch: beforeControlDispatch }
-            : { beforeWorkerDispatch: beforeControlDispatch }),
-        }),
-      );
+      const result = this.host.admitControl(value, (request, fingerprint) => {
+        const apply = () =>
+          this.#codexControl(request, fingerprint, {
+            restrictNativePolicy,
+            report,
+            codexFollowerSelection,
+            ...(request.operation === "approve" || request.operation === "answer"
+              ? { beforeDecisionDispatch: beforeControlDispatch }
+              : { beforeWorkerDispatch: beforeControlDispatch }),
+          });
+        return delegated && request.operation === "stop"
+          ? runWithCodexWorkerStop(request.turnId, beforeControlDispatch, apply)
+          : apply();
+      });
       return value.operation === "settings" && typeof value.sessionId === "string"
         ? this.#hostQueue.serial.observeSettings(value.sessionId, result)
         : result;
@@ -4080,7 +4091,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       workerRestart?.source,
       ownerWaitDispatch?.source,
       report && withEffectPreparation(() => report.beforeDispatch()),
-      beforeWorkerDispatch ?? beforeDecisionDispatch ?? callerWait?.assertSource,
+      codexWorkerStopControlSource(
+        beforeWorkerDispatch ?? beforeDecisionDispatch ?? callerWait?.assertSource,
+      ),
       callerWait?.assertSource ? undefined : callerWait?.assertWaiting,
     );
     if (!workerRestart && this.#restartingWorkers.has(request.sessionId))

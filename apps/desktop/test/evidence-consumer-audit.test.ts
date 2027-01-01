@@ -644,10 +644,34 @@ it("requires the registered Claude, Codex, DSH and common sealed port boundaries
 
 it.each([
   {
-    file: "sessions/dsh-queued-effect.ts",
-    original: "combineEffectSources(check, report)",
-    changed: "combineEffectSources(check, undefined)",
+    file: "sessions/serial-session-queue.ts",
+    original: "beforeScheduledControlWrite(assertBoundPermit, recordLocalRefusal)",
+    changed: "beforeScheduledControlWrite(assertPermit, recordLocalRefusal)",
     routes: ["RAgyReportWire"],
+  },
+  {
+    file: "sessions/dsh-queued-effect.ts",
+    original: "combineEffectSources(check, report, dshReport)",
+    changed: "combineEffectSources(check, report, undefined)",
+    routes: ["RDshOrdinaryReport"],
+  },
+  {
+    file: "sessions/serial-session-queue.ts",
+    original: "combineEffectSources(assertPermit, permit.workerEffect)",
+    changed: "combineEffectSources(assertPermit, undefined)",
+    routes: ["RCodexNativeQueue"],
+  },
+  {
+    file: "agents/codex/session-provider.ts",
+    original: "runWithCodexWorkerStop(request.turnId, beforeControlDispatch, apply)",
+    changed: "runWithCodexWorkerStop(request.turnId, undefined, apply)",
+    routes: ["LStopCodexSource"],
+  },
+  {
+    file: "sessions/dsh-queued-effect.ts",
+    original: "combineEffectSources(check, report, dshReport)",
+    changed: "combineEffectSources(check, undefined, dshReport)",
+    routes: ["RAgyReportWire", "RDshOrdinaryReport"],
   },
   {
     file: "sessions/serial-queue-reservation.ts",

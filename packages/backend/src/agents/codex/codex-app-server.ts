@@ -6,6 +6,7 @@ import { windowsProcessTree, type NativeProcessTree } from "../../native-process
 import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import { lexicalPathIdentity } from "../../paths";
 import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { codexWorkerStopWriteSource } from "./worker-stop-authority";
 import { createEffectPort, EffectNotEntered } from "../../managed/effect-port";
 
 const REQUEST_FRAME_LIMIT = 4 * 1024 * 1024;
@@ -210,7 +211,7 @@ export class CodexAppServerSession extends EventEmitter {
     });
     try {
       onDispatch?.();
-      this.#write(frame, beforeWrite);
+      this.#write(frame, codexWorkerStopWriteSource(method, params, beforeWrite));
       const value = await response;
       if (value.error !== undefined) {
         if (value.error instanceof Error) throw value.error;

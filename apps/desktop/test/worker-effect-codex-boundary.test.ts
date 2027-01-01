@@ -19,7 +19,51 @@ it("fails when an entire Codex transfer registration disappears", () => {
   );
 });
 
+it("fails when the delegated Codex Stop transfer slot disappears", () => {
+  const { "provider.stop-transfer": _, ...slots } = codexBoundarySlots;
+  expect(auditCodexWriteBoundary({ slots }).errors).toContain(
+    "missing Codex registration: provider.stop-transfer",
+  );
+});
+
+it("fails when the native queue handoff registration disappears", () => {
+  const { "host-queue.provider-source": _, ...slots } = codexBoundarySlots;
+  expect(auditCodexWriteBoundary({ slots }).errors).toContain(
+    "missing Codex registration: host-queue.provider-source",
+  );
+});
+
 it.each([
+  {
+    file: "agents/codex/session-provider.ts",
+    original: "beforeWorkerDispatch: beforeControlDispatch",
+    replacement: "beforeWorkerDispatch: undefined",
+    error: "provider.stop-transfer",
+  },
+  {
+    file: "agents/codex/session-provider.ts",
+    original: "runWithCodexWorkerStop(request.turnId, beforeControlDispatch, apply)",
+    replacement: "runWithCodexWorkerStop(request.turnId, undefined, apply)",
+    error: "provider.stop-root",
+  },
+  {
+    file: "agents/codex/codex-app-server.ts",
+    original: "this.#write(frame, codexWorkerStopWriteSource(method, params, beforeWrite))",
+    replacement: "this.#write(frame, beforeWrite)",
+    error: "app.request",
+  },
+  {
+    file: "agents/codex/codex-follower-connection.ts",
+    original: "codexWorkerStopWriteSource(method, params, beforeWrite),",
+    replacement: "beforeWrite,",
+    error: "follower.request",
+  },
+  {
+    file: "agents/codex/worker-stop-authority.ts",
+    original: "    !includesEffectSource(source, action.source) ||",
+    replacement: "",
+    error: "missing Codex predicate !source || !includesEffectSource",
+  },
   {
     file: "agents/codex/codex-app-server.ts",
     original: "beforeWrite ? [beforeWrite, this.#assertWritable] : [this.#assertWritable]",
@@ -61,6 +105,36 @@ it.each([
     original: "ownerWaitDispatch: { ...dispatch, source }",
     replacement: "ownerWaitDispatch: { ...dispatch, source: undefined }",
     error: "provider.wait",
+  },
+  {
+    file: "agents/claude/claude-host-state.ts",
+    original: "captureCodexQueueWorkerEffect(this.dataDir, database, scope, workerTaskRequestId)",
+    replacement: "undefined",
+    error: "host-queue.capture-request",
+  },
+  {
+    file: "sessions/serial-session-queue.ts",
+    original: "combineEffectSources(assertPermit, permit.workerEffect)",
+    replacement: "combineEffectSources(assertPermit)",
+    error: "host-queue.serial-source",
+  },
+  {
+    file: "agents/codex/session-provider.ts",
+    original: "this.#dispatchHostQueue(request, restricted, beforeAdd, beforeStart)",
+    replacement: "this.#dispatchHostQueue(request, restricted, beforeAdd, undefined)",
+    error: "host-queue.provider-forward",
+  },
+  {
+    file: "agents/codex/session-provider.ts",
+    original: "withEffectPreparation(assertTarget),\n        beforeStart,",
+    replacement: "withEffectPreparation(assertTarget),",
+    error: "host-queue.provider-source",
+  },
+  {
+    file: "agents/codex/codex-host-queue.ts",
+    original: "combineEffectSources(assertHandoff, checkNativeSettings)",
+    replacement: "combineEffectSources(checkNativeSettings)",
+    error: "host-queue.handoff",
   },
   {
     file: "agents/codex/codex-host-queue.ts",

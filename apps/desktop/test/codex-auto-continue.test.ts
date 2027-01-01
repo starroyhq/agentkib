@@ -1283,7 +1283,14 @@ describe("cold Codex Worker dispatch account preflight", () => {
     },
   );
 
-  it.each(["before stdin", "after stdin", "valid", "panel"] as const)(
+  it.each([
+    "before stdin",
+    "after stdin",
+    "valid",
+    "panel",
+    "missing handoff source",
+    "unrelated handoff source",
+  ] as const)(
     "uses this Worker stop's permission at the Codex App Server interrupt (%s)",
     async (window) => {
       const { f, service, leadId, deviceId } = await leadWithColdWorker();
@@ -1325,6 +1332,8 @@ describe("cold Codex Worker dispatch account preflight", () => {
             cancelled = true;
           };
         }
+        if (window === "missing handoff source") args[4] = undefined;
+        if (window === "unrelated handoff source") args[4] = () => {};
         return real.request(...args);
       });
       const result =
@@ -1337,12 +1346,7 @@ describe("cold Codex Worker dispatch account preflight", () => {
                 })
               ).text,
             );
-      const accepted = window !== "before stdin";
-      expect(result).toMatchObject(
-        accepted
-          ? { accepted: true }
-          : { accepted: false, reason: "lead-unavailable", controlOutcome: "not-dispatched" },
-      );
+      const accepted = window === "after stdin" || window === "valid" || window === "panel";
       expect(frames).toEqual(
         accepted
           ? [
@@ -1353,6 +1357,11 @@ describe("cold Codex Worker dispatch account preflight", () => {
               },
             ]
           : [],
+      );
+      expect(result).toMatchObject(
+        accepted
+          ? { accepted: true }
+          : { accepted: false, reason: "lead-unavailable", controlOutcome: "not-dispatched" },
       );
       expect(readControlReceipt(f.root, { requestId: result.requestId, deviceId })).toMatchObject({
         operation: "stop",
@@ -19440,6 +19449,258 @@ describe("a managed Codex turn that meets the usage limit", () => {
           clientUserMessageId: request.requestId,
           input: [expect.objectContaining({ text: "Hosted input" })],
         });
+    },
+  );
+
+  it.each([
+    "continuous authorization",
+    "pause",
+    "pause then resume",
+    "pause then resume at start handoff",
+    "pause then resume before dispatch",
+    "pause after start",
+    "unconfirmed withdrawal",
+  ] as const)(
+    "preserves a Codex native queue attempt across the add reply (%s)",
+    async (change) => {
+      const f = fixture();
+      f.setServerUserAgent("agentkib/0.167.0");
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const workerId = f.summary.id;
+      const leadId = "project-agent";
+      const lead = new OrchestrationService(
+        f.root,
+        "fixture-boot",
+        {
+          control: (request, _intent, _interaction, source) =>
+            provider.workerTurnSend(request, source),
+          live: f.live,
+          events: async () => [],
+          session: (id) =>
+            id === workerId ? { agent: "codex", workspaceId: "workspace", title: null } : null,
+          managed: async () => true,
+          workspaces: () => [{ id: "workspace", name: "Fixture" }],
+        },
+        (id) => id === leadId,
+      );
+      cleanups.push(() => lead.close());
+      await lead.assignWorkers({
+        sessionId: leadId,
+        deviceId: "fixture",
+        workspaceId: "workspace",
+        workers: [workerId],
+      });
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const queued = JSON.parse(
+        (
+          await lead.call(leadId, "worker_send", {
+            worker: "worker-1",
+            mode: "queue",
+            text: "Hosted input",
+          })
+        ).text,
+      );
+      expect(queued).toMatchObject({
+        accepted: true,
+        operation: "queue-add",
+        requestId: expect.any(String),
+      });
+      const resident = f.servers.at(-1)!;
+      resident.complete();
+
+      const scheduled = async () => {
+        const [row] = await provider.ownerWaitScheduleList();
+        expect(row).toMatchObject({ hostQueue: true, next: { itemId: expect.any(String) } });
+        return {
+          agent: "codex",
+          hostQueue: true,
+          sessionId: row!.sessionId,
+          runtimeBootId: row!.runtimeBootId,
+          expectedRevision: row!.revision,
+          itemId: row!.next!.itemId,
+          requestId: row!.next!.requestId,
+          deviceId: row!.next!.deviceId,
+        };
+      };
+      type Scheduled = Awaited<ReturnType<typeof scheduled>>;
+      const dispatch = async (request: Scheduled, afterPrepare?: () => void) => {
+        const permit = await provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-prepare",
+        });
+        expect(permit).toMatchObject({ accepted: true });
+        afterPrepare?.();
+        return provider.ownerWaitSchedule({
+          ...request,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+        });
+      };
+      const original = await scheduled();
+      const readReceipt = () =>
+        readControlReceipt(f.root, { requestId: queued.requestId, deviceId: "fixture" });
+      const acceptance = readReceipt();
+      expect(acceptance).toMatchObject({ status: "accepted", operation: "queue-add" });
+
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        exitCode: null,
+        signalCode: null,
+      });
+      const wire = Reflect.construct(CodexAppServerSession, [child]) as CodexAppServerSession;
+      const frames: { id: unknown; method: string; params: Record<string, unknown> }[] = [];
+      const pauseStates: (boolean | undefined)[] = [];
+      const pause = () => {
+        lead.pause(leadId);
+        pauseStates.push(lead.status(leadId)?.paused);
+      };
+      const resume = () => {
+        lead.resume(leadId, "fixture");
+        pauseStates.push(lead.status(leadId)?.paused);
+      };
+      const withdraw = change !== "continuous authorization" && change !== "pause after start";
+      const confirmWithdrawal = change !== "unconfirmed withdrawal";
+      const unissued = change === "pause then resume before dispatch";
+      const nativeMethods = [
+        "turn/start",
+        "thread/queue/add",
+        "thread/queue/start",
+        "thread/queue/delete",
+      ];
+      child.stdin.on("data", (bytes: Buffer) => {
+        const frame = JSON.parse(bytes.toString()) as (typeof frames)[number];
+        frames.push(frame);
+        const reply = (result: unknown) =>
+          child.stdout.write(JSON.stringify({ id: frame.id, result }) + "\n");
+        if (frame.method === "thread/queue/add") {
+          const firstAttempt = frame.params.clientUserMessageId === original.requestId;
+          setImmediate(() => {
+            if (firstAttempt && withdraw && change !== "pause then resume at start handoff") {
+              pause();
+              if (change !== "pause") resume();
+            }
+            setImmediate(() =>
+              reply({
+                queuedSubmission: {
+                  id: firstAttempt ? "staged-input" : "retried-input",
+                  clientUserMessageId: frame.params.clientUserMessageId,
+                },
+              }),
+            );
+          });
+        } else if (frame.method === "thread/queue/delete") {
+          reply({ deleted: confirmWithdrawal });
+        } else {
+          if (change === "pause after start") pause();
+          reply({ turn: { id: "hosted-turn", status: "inProgress" } });
+        }
+      });
+      cleanups.push(() => {
+        child.emit("close", 0);
+        child.stdin.destroy();
+        child.stdout.destroy();
+      });
+      const native = resident as unknown as CodexAppServerSession;
+      const requestNative = native.request.bind(native);
+      vi.spyOn(native, "request").mockImplementation((...args) => {
+        if (!nativeMethods.includes(args[0])) return requestNative(...args);
+        if (
+          change === "pause then resume at start handoff" &&
+          frames.length === 1 &&
+          args[0] === "thread/queue/start"
+        ) {
+          const mark = args[2];
+          args[2] = () => {
+            mark?.();
+            pause();
+            resume();
+          };
+        }
+        return wire.request(...args);
+      });
+
+      const result = await dispatch(
+        original,
+        unissued
+          ? () => {
+              pause();
+              resume();
+            }
+          : undefined,
+      );
+      expect.soft(result).toMatchObject({
+        accepted: !withdraw,
+        controlOutcome: withdraw ? (confirmWithdrawal ? "not-dispatched" : "unknown") : "accepted",
+        ...(confirmWithdrawal ? { scheduleNative: !unissued } : { schedulePaused: true }),
+      });
+      if (unissued) expect(frames).toEqual([]);
+      else {
+        expect(frames.map(({ method }) => method)).toEqual([
+          "thread/queue/add",
+          withdraw ? "thread/queue/delete" : "thread/queue/start",
+        ]);
+        expect(frames[0]?.params).toMatchObject({
+          threadId: nativeId,
+          clientUserMessageId: original.requestId,
+          input: [expect.objectContaining({ text: "Hosted input" })],
+        });
+        expect(frames[1]?.params).toMatchObject({
+          threadId: nativeId,
+          queuedSubmissionId: "staged-input",
+        });
+      }
+      expect(pauseStates).toEqual(
+        change === "continuous authorization"
+          ? []
+          : change === "pause" || change === "pause after start"
+            ? [true]
+            : [true, false],
+      );
+      if (!withdraw) return;
+
+      expect(readReceipt()).toEqual(acceptance);
+      const queue = await f.web.managedQueueList({ operation: "queue-list", sessionId: workerId });
+      expect(queue).toMatchObject({
+        paused: !confirmWithdrawal,
+        data: [{ id: original.itemId, status: confirmWithdrawal ? "pending" : "unknown" }],
+      });
+      if (!confirmWithdrawal) {
+        expect(queue.data[0]?.requestId).toBe(original.requestId);
+        expect(
+          (await provider.ownerWaitScheduleList()).find(({ sessionId }) => sessionId === workerId)
+            ?.next,
+        ).toBeFalsy();
+        expect(frames).toHaveLength(2);
+        return;
+      }
+      if (change === "pause") {
+        expect(
+          (await provider.ownerWaitScheduleList()).find(({ sessionId }) => sessionId === workerId)
+            ?.next,
+        ).toBeFalsy();
+        resume();
+      }
+      const firstFrameCount = frames.length;
+      const retry = await scheduled();
+      expect(retry.itemId).toBe(original.itemId);
+      expect(retry.requestId).not.toBe(original.requestId);
+      expect(await dispatch(retry)).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+      expect(frames.slice(firstFrameCount)).toMatchObject([
+        {
+          method: "thread/queue/add",
+          params: {
+            threadId: nativeId,
+            clientUserMessageId: retry.requestId,
+            input: [{ type: "text", text: "Hosted input" }],
+          },
+        },
+        {
+          method: "thread/queue/start",
+          params: { threadId: nativeId, queuedSubmissionId: "retried-input" },
+        },
+      ]);
+      expect(readReceipt()).toEqual(acceptance);
     },
   );
 

@@ -1,4 +1,8 @@
-import type { EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  combineEffectSources,
+  mapEffectRejection,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { LeadReportDispatch } from "../../message-lead-reports";
 import { codexServerVersion } from "./codex-runtime-preflight";
@@ -464,15 +468,10 @@ export class CodexHostQueue {
     let dispatched = false;
     let turnDispatched = false;
     const checkNativeSettings = () => nativeSettings.recheck();
-    const handoff = () => {
-      try {
-        assertHandoff();
-        checkNativeSettings();
-      } catch (error) {
-        if (error instanceof Error) throw new CodexAppServerWriteNotEntered(error);
-        throw error;
-      }
-    };
+    const handoff = mapEffectRejection(
+      combineEffectSources(assertHandoff, checkNativeSettings),
+      (error) => (error instanceof Error ? new CodexAppServerWriteNotEntered(error) : error),
+    );
     const begin = () => {
       attempt.beforeWrite();
       // A queued draft becomes account activity once this dispatch owns a native write.

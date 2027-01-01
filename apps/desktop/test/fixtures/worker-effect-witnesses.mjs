@@ -19,6 +19,39 @@ const nativeWindow = "handoff";
 
 export const workerEffectWitnesses = [
   ...cases(
+    integration,
+    "RDshOrdinaryReport",
+    "original report source",
+    "DSH ordinary Lead report idle admission (%s)",
+    [
+      ["steady", "allow"],
+      ["paused before poll", "withhold"],
+      ["paused and resumed after prepare", "withhold"],
+      ["paused", "withhold"],
+      ["paused and resumed", "withhold"],
+      ["after", "settle"],
+      ["followup unconfirmed", "settle"],
+      ["report proof lost before prepare", "withhold"],
+      ["legacy report marker without origin", "withhold"],
+    ],
+    "darwin",
+  ),
+  ...cases(
+    cancelled,
+    "RCodexNativeQueue",
+    "original attempt continuity",
+    "preserves a Codex native queue attempt across the add reply (%s)",
+    [
+      ["continuous authorization", "allow"],
+      ["pause", "withhold"],
+      ["pause then resume", "withhold"],
+      ["pause then resume at start handoff", "withhold"],
+      ["pause then resume before dispatch", "withhold"],
+      ["pause after start", "settle"],
+      ["unconfirmed withdrawal", "withhold"],
+    ],
+  ),
+  ...cases(
     "antigravity-shared-worker-host.test.ts",
     "RAgyReportWire",
     "final-frame",
@@ -160,6 +193,7 @@ export const workerEffectWitnesses = [
       ["reselected before dispatch", "withhold"],
       ["disconnected after dispatch", "withhold"],
       ["person after pause", "allow"],
+      ["missing follower source", "withhold"],
     ],
     "darwin",
   ),
@@ -219,6 +253,8 @@ export const workerEffectWitnesses = [
       ["after stdin", "settle"],
       ["valid", "allow"],
       ["panel", "allow"],
+      ["missing handoff source", "withhold"],
+      ["unrelated handoff source", "withhold"],
     ],
   ),
   ...cases(
@@ -512,7 +548,13 @@ const codexAttachment = "agents/codex/codex-native-attachment.ts";
 
 const codexStdin = [
   [codexModelWrite, "requestCodexModelWrite", "request", "session", [4, "source"]],
-  [codexAppServer, "request", "write", "this", [1, "beforeWrite"]],
+  [
+    codexAppServer,
+    "request",
+    "write",
+    "this",
+    [1, "codexWorkerStopWriteSource(method, params, beforeWrite)"],
+  ],
   [codexAppServer, "write", "enter", "this.#frames", [0, "ticket"]],
   [codexAppServer, "<module>", "write", "this.#child.stdin!"],
 ];

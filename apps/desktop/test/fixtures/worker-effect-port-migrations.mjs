@@ -222,6 +222,7 @@ export const workerEffectPortMigrations = [
     [
       [1, "write", "call", "deliverEffect"],
       [2, "write", "write", "write"],
+      [4, "request", "call", "write"],
     ],
     [
       [
@@ -233,6 +234,14 @@ export const workerEffectPortMigrations = [
         null,
       ],
       ["<module>", "write", "write", "this.#child.stdin!", ["frame"], null],
+      [
+        "request",
+        "call",
+        "write",
+        "this",
+        ["frame", "codexWorkerStopWriteSource(method, params, beforeWrite)"],
+        null,
+      ],
       [
         "write",
         "call",
@@ -315,7 +324,7 @@ export const workerEffectPortMigrations = [
         "effectSource",
         null,
         [
-          "combineEffectSources( workerRestart?.source, ownerWaitDispatch?.source, report && withEffectPreparation(() => report.beforeDispatch()), beforeWorkerDispatch ?? beforeDecisionDispatch ?? callerWait?.assertSource, callerWait?.assertSource ? undefined : callerWait?.assertWaiting, )",
+          "combineEffectSources( workerRestart?.source, ownerWaitDispatch?.source, report && withEffectPreparation(() => report.beforeDispatch()), codexWorkerStopControlSource( beforeWorkerDispatch ?? beforeDecisionDispatch ?? callerWait?.assertSource, ), callerWait?.assertSource ? undefined : callerWait?.assertWaiting, )",
         ],
         null,
       ],
@@ -696,7 +705,14 @@ export const workerEffectPortMigrations = [
         ["dataDir", "scope", "item", "reports", "dispatchAt"],
         null,
       ],
-      ["captureDshQueuedEffect", "call", "combineEffectSources", null, ["check", "report"], null],
+      [
+        "captureDshQueuedEffect",
+        "call",
+        "combineEffectSources",
+        null,
+        ["check", "report", "dshReport"],
+        null,
+      ],
     ],
   ],
   [
@@ -769,6 +785,33 @@ export const workerEffectPortMigrations = [
         ],
         null,
       ],
+      [
+        "captureDshQueuedReportEffect",
+        "call",
+        "captureQueuedWorkerEffect",
+        null,
+        ["dataDir", "scope.sessionId", '""'],
+        null,
+      ],
+      [
+        "captureDshQueuedReportEffect",
+        "call",
+        "captureQueuedWorkerEffect",
+        null,
+        ["dataDir", "scope.sessionId", "lane"],
+        null,
+      ],
+      [
+        "captureDshQueuedReportEffect",
+        "call",
+        "withEffectPreparation",
+        null,
+        [
+          '() => { if (!withManagedLedgerReader(dataDir, assertCustody, "no-wait")) throw custodyRefused("report-hold"); }',
+          'continuity ? mapEffectRejection(continuity, () => new Error("schedule-permit-unavailable")) : undefined',
+        ],
+        null,
+      ],
     ],
   ],
   [
@@ -821,7 +864,7 @@ export const workerEffectPortMigrations = [
           "claimed",
           "() => this.send( sendRequest, beforeNativeDispatch, request.restrictNativePolicy !== false || queueEditIsCrossDevice(permit.item.editedByDeviceId, request.deviceId), permit.item, nativeEffect?.check ?? assertCurrent, attachment, )",
           "codex ? undefined : verifyBeforeMark",
-          "codex ? undefined : { ...sendRequest, key: scope.key, itemId: permit.item.id, frozenProof: permit.frozenProof, fingerprint: scheduledSendFingerprint(sendRequest, mode), workspaceId: scope.workspaceId, nativeId: scope.nativeId, executionMode: mode, assertPermit: beforeScheduledControlWrite(assertPermit, recordLocalRefusal), }",
+          "codex ? undefined : { ...sendRequest, key: scope.key, itemId: permit.item.id, frozenProof: permit.frozenProof, fingerprint: scheduledSendFingerprint(sendRequest, mode), workspaceId: scope.workspaceId, nativeId: scope.nativeId, executionMode: mode, assertPermit: beforeScheduledControlWrite(assertBoundPermit, recordLocalRefusal), }",
         ],
         null,
       ],

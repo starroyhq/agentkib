@@ -80,7 +80,11 @@ import {
   type PersonalSendAdmission,
 } from "./queue-personal-send";
 import type { ManagedControlRequest } from "./control-admission";
-import type { EffectSourceCheck } from "../managed/effect-permission";
+import {
+  combineEffectSources,
+  withEffectPreparation,
+  type EffectSourceCheck,
+} from "../managed/effect-permission";
 import { messageText } from "../session-events";
 import { readyForSerialSend, requiresAcpQueue } from "./serial-send-replan";
 import {
@@ -123,23 +127,18 @@ import {
   assertSerialQueueCustody,
   assertSerialQueueReportReady,
   assertSerialQueueWorkerTask,
+  scopeChecksQueuedReports,
   scopeRequiresReportCustody,
   serialQueueCustodyRefusal,
   serialQueueReportBlocked,
-  type SerialQueueReservation,
 } from "./serial-queue-reservation";
 import { recordProviderQueuePause, type QueuePauseDiagnostic } from "./queue-pause-diagnostics";
 import { applySerialQueuePause, applySerialQueueResume } from "./serial-queue-resume";
 import { captureDshQueuedEffect } from "./dsh-queued-effect";
 type State = Record<string, unknown>;
-type Permit = {
-  reservation: SerialQueueReservation;
+type Permit = ReturnType<ClaudeHostStateStore["reserveSerial"]> & {
   scope: QueueScope;
-  item: ClaudeHostWork;
   revision: number;
-  expiresAt: number;
-  frozenProof?: import("./queue-private-evidence").FrozenQueueProof;
-  workerTaskRequestId?: string;
   sending?: boolean;
   revoked?: boolean;
 };
@@ -752,7 +751,7 @@ export class SerialSessionQueue {
             receipt.projectAgentLeadCreatedAt = leadGeneration;
             receipt.projectAgentReportRouting = report?.queueRouting;
           }
-          if (antigravity && report && typeof input === "string") {
+          if (report && typeof input === "string" && scopeChecksQueuedReports(scope)) {
             const members = readWorkerReportRequestMembers(
               database,
               scope.sessionId,
@@ -974,7 +973,6 @@ export class SerialSessionQueue {
     return this.#store.tryQueuePersonalSend(scope.key, admission, () => input, {}, boot, scope)
       ?.ack;
   }
-
   #assertNoSerialPreflight(scope: QueueScope) {
     if (
       !this.codex &&
@@ -982,7 +980,6 @@ export class SerialSessionQueue {
     )
       throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
   }
-
   #releasePermit(id: string, permit: Permit): void {
     permit.revoked = true;
     this.#forgetPermit(id, permit);
@@ -1048,7 +1045,7 @@ export class SerialSessionQueue {
             : null;
         const available =
           next &&
-          (!scopeRequiresReportCustody(scope) ||
+          (!scopeChecksQueuedReports(scope) ||
             withManagedLedgerReader(this.#store.dataDir, (database) =>
               serialQueueReportBlocked(database, scope, next, this.queuedReports?.()),
             ) === false)
@@ -1210,53 +1207,57 @@ export class SerialSessionQueue {
       heldByLead ||= refusal.kind === "lead-paused";
       reportToReturn ??= refusal.returnedReport;
     };
-    const assertPermit = () => {
-      permit.revoked ||= permit.expiresAt < Date.now();
-      if (
-        permit.revoked ||
-        this.#permits.get(request.permitId) !== permit ||
-        this.scope(scope.sessionId)?.key !== scope.key
-      )
+    const assertPermit: EffectSourceCheck = (clock) => {
+      permit.revoked ||= permit.expiresAt < (clock?.wall ?? Date.now());
+      if (permit.revoked || this.#permits.get(request.permitId) !== permit)
         throw new Error("schedule-permit-unavailable");
     };
-    const assertCurrent = () => {
-      if (codex && this.#state(scope)?.paused) throw new Error("schedule-paused");
+    const assertBoundPermit = () => {
       assertPermit();
-      try {
-        if (
-          !withManagedLedgerReader(this.#store.dataDir, (database) => {
-            if (this.#store.isWorkerItemHeld(database, scope.key, permit.item)) {
-              heldByLead = true;
-              throw new Error(REMOTE_ERROR_CODES.delegationPaused);
-            }
-            if (codex)
-              assertSerialQueueCustody(
-                database,
-                scope,
-                permit.item,
-                permit.workerTaskRequestId,
-                this.queuedReports?.(),
-                false,
-              );
-            else {
-              assertSerialQueueWorkerTask(database, scope, permit.workerTaskRequestId);
-              assertSerialQueueReportReady(database, scope, permit.item, this.queuedReports?.());
-              assertSerialPreflight(
-                database,
-                scope.key,
-                permit.item,
-                serialQueueReceiptScope(scope),
-              );
-            }
-            return true;
-          })
-        )
-          throw new Error(REMOTE_ERROR_CODES.receiptUnavailable);
-      } catch (error) {
-        observeCustodyRefusal(error);
-        throw error;
-      }
+      if (this.scope(scope.sessionId)?.key !== scope.key)
+        throw new Error("schedule-permit-unavailable");
     };
+    const assertCurrent = withEffectPreparation(
+      () => {
+        if (codex && this.#state(scope)?.paused) throw new Error("schedule-paused");
+        assertBoundPermit();
+        try {
+          if (
+            !withManagedLedgerReader(this.#store.dataDir, (database) => {
+              if (this.#store.isWorkerItemHeld(database, scope.key, permit.item)) {
+                heldByLead = true;
+                throw new Error(REMOTE_ERROR_CODES.delegationPaused);
+              }
+              if (codex)
+                assertSerialQueueCustody(
+                  database,
+                  scope,
+                  permit.item,
+                  permit.workerTaskRequestId,
+                  this.queuedReports?.(),
+                  false,
+                );
+              else {
+                assertSerialQueueWorkerTask(database, scope, permit.workerTaskRequestId);
+                assertSerialQueueReportReady(database, scope, permit.item, this.queuedReports?.());
+                assertSerialPreflight(
+                  database,
+                  scope.key,
+                  permit.item,
+                  serialQueueReceiptScope(scope),
+                );
+              }
+              return true;
+            })
+          )
+            throw new Error(REMOTE_ERROR_CODES.receiptUnavailable);
+        } catch (error) {
+          observeCustodyRefusal(error);
+          throw error;
+        }
+      },
+      combineEffectSources(assertPermit, permit.workerEffect),
+    );
     let attachment: ReturnType<typeof queuedUploadDispatch> | undefined;
     let localUnwritten = true;
     const claimed: ObservedClaim = { registered: false };
@@ -1346,7 +1347,7 @@ export class SerialSessionQueue {
               workspaceId: scope.workspaceId,
               nativeId: scope.nativeId,
               executionMode: mode,
-              assertPermit: beforeScheduledControlWrite(assertPermit, recordLocalRefusal),
+              assertPermit: beforeScheduledControlWrite(assertBoundPermit, recordLocalRefusal),
             },
       );
       adapterReturned = true;
@@ -1447,8 +1448,7 @@ export class SerialSessionQueue {
       this.#quotaRetries.delete(scope.key);
     let schedulePaused = false;
     const reason = result.reason ?? result.error;
-    let rejection: ReturnType<typeof scheduleRejection>;
-    rejection = scheduleRejection(reason, result.controlOutcome);
+    let rejection = scheduleRejection(reason, result.controlOutcome);
     if (!codex) {
       const settlement = this.#store.settleSerialDispatch({
         original: permit.item,

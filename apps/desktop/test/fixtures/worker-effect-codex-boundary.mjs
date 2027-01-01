@@ -10,10 +10,14 @@ const app = "agents/codex/codex-app-server.ts";
 const follower = "agents/codex/codex-follower-connection.ts";
 const bridge = "agents/codex/codex-follower-bridge.ts";
 const provider = "agents/codex/session-provider.ts";
+const stop = "agents/codex/worker-stop-authority.ts";
 const wait = "agents/codex/owner-wait.ts";
 const affiliation = "agents/codex/owner-wait-affiliation.ts";
 const hostQueue = "agents/codex/codex-host-queue.ts";
 const hostQueueSettings = "agents/codex/codex-host-queue-settings.ts";
+const queueStore = "agents/claude/claude-host-state.ts";
+const serialQueue = "sessions/serial-session-queue.ts";
+const queueWorker = "sessions/codex-queue-worker-effect.ts";
 const authority = "sessions/worker-index-authority.ts";
 
 const compact = (value) => value?.replace(/\s+/gu, "");
@@ -28,7 +32,13 @@ export const codexBoundarySlots = Object.freeze({
     "beforeWrite ? [beforeWrite, this.#assertWritable] : [this.#assertWritable]",
   ],
   "app.enter": [app, "write", "this.#frames.enter", 0, "ticket"],
-  "app.request": [app, "request", "this.#write", 1, "beforeWrite"],
+  "app.request": [
+    app,
+    "request",
+    "this.#write",
+    1,
+    "codexWorkerStopWriteSource(method, params, beforeWrite)",
+  ],
   "app.response": [app, "respond", "this.#write", 1, "beforeWrite"],
   "model.request": [
     "agents/codex/codex-account-model-access.ts",
@@ -38,6 +48,29 @@ export const codexBoundarySlots = Object.freeze({
     "source",
   ],
   "provider.delegated": ["web-read.ts", "managedControl", "this.#codex.control", 5, "delegated"],
+  "provider.stop-root": [provider, "control", "runWithCodexWorkerStop", 1, "beforeControlDispatch"],
+  "provider.stop-turn": [provider, "control", "runWithCodexWorkerStop", 0, "request.turnId"],
+  "provider.stop-execute": [provider, "control", "runWithCodexWorkerStop", 2, "apply"],
+  "provider.stop-transfer": [
+    provider,
+    "control",
+    "this.#codexControl",
+    2,
+    `{ restrictNativePolicy, report, codexFollowerSelection,
+      ...(request.operation === "approve" || request.operation === "answer"
+          ? { beforeDecisionDispatch: beforeControlDispatch }
+          : { beforeWorkerDispatch: beforeControlDispatch }),
+    }`,
+  ],
+  "provider.stop-source": [
+    provider,
+    "codexControl",
+    "codexWorkerStopControlSource",
+    0,
+    "beforeWorkerDispatch ?? beforeDecisionDispatch ?? callerWait?.assertSource",
+  ],
+  "stop.scope": [stop, "runWithCodexWorkerStop", "workerStop.run", 0, "action"],
+  "stop.consume": [stop, "codexWorkerStopWriteSource", "combineEffectSources", 1, "consume"],
   "provider.business": [provider, "codexControl", "requestCodexModelWrite", 7, "writeSource"],
   "provider.attach": [provider, "attachManagedRunner", "requestCodexModelWrite", 7, "effectSource"],
   "provider.answer": [provider, "codexControl", "runner.session.respond", 2, "writeSource"],
@@ -69,6 +102,98 @@ export const codexBoundarySlots = Object.freeze({
     "ownerWaitDispatch?.markBusinessDispatch",
     0,
     "effectSource",
+  ],
+  "host-queue.capture-db": [
+    queueStore,
+    "reserveSerial",
+    "captureCodexQueueWorkerEffect",
+    1,
+    "database",
+  ],
+  "host-queue.capture-scope": [
+    queueStore,
+    "reserveSerial",
+    "captureCodexQueueWorkerEffect",
+    2,
+    "scope",
+  ],
+  "host-queue.capture-request": [
+    queueStore,
+    "reserveSerial",
+    "captureCodexQueueWorkerEffect",
+    3,
+    "workerTaskRequestId",
+  ],
+  "host-queue.read-owner": [
+    queueWorker,
+    "captureCodexQueueWorkerEffect",
+    "readQueuedWorkerTaskOwner",
+    2,
+    "workerTaskRequestId",
+  ],
+  "host-queue.lead": [
+    queueWorker,
+    "captureCodexQueueWorkerEffect",
+    "captureQueuedWorkerEffect",
+    1,
+    "owner.leadId",
+  ],
+  "host-queue.lane": [
+    queueWorker,
+    "captureCodexQueueWorkerEffect",
+    "captureQueuedWorkerEffect",
+    2,
+    "owner.laneId",
+  ],
+  "host-queue.serial-source": [
+    serialQueue,
+    "schedule",
+    "combineEffectSources",
+    1,
+    "permit.workerEffect",
+  ],
+  "host-queue.serial-current": [
+    serialQueue,
+    "schedule",
+    "withEffectPreparation",
+    1,
+    "combineEffectSources(assertPermit, permit.workerEffect)",
+  ],
+  "host-queue.serial-forward": [
+    serialQueue,
+    "schedule",
+    "this.send",
+    4,
+    "nativeEffect?.check ?? assertCurrent",
+  ],
+  "host-queue.provider-forward": [
+    provider,
+    "constructor",
+    "this.#dispatchHostQueue",
+    3,
+    "beforeStart",
+  ],
+  "host-queue.provider-source": [
+    provider,
+    "dispatchHostQueue",
+    "this.#hostQueue.dispatch",
+    [0, "assertHandoff"],
+    `combineEffectSources(
+        withEffectPreparation(assertTarget),
+        beforeStart,
+        withEffectPreparation(() => {
+          assertAvailable();
+          if (this.#managedRunners.get(id) !== runner || runner.retiring || runner.leaseReleased)
+            throw new Error("stale-or-disabled-control");
+        }),
+      )`,
+  ],
+  "host-queue.handoff": [
+    hostQueue,
+    "dispatch",
+    "mapEffectRejection",
+    0,
+    "combineEffectSources(assertHandoff, checkNativeSettings)",
   ],
   "host-queue.turn-source": [hostQueue, "dispatch", "requestCodexModelWrite", 7, "handoff"],
   "host-queue.settings-source": [
@@ -109,7 +234,13 @@ export const codexBoundarySlots = Object.freeze({
     "beforeWrite ? [beforeWrite, this.#assertWritable] : [this.#assertWritable]",
   ],
   "follower.enter": [follower, "write", "this.#frames.enter", 0, "ticket"],
-  "follower.request": [follower, "request", "this.#write", 2, "beforeWrite"],
+  "follower.request": [
+    follower,
+    "request",
+    "this.#write",
+    2,
+    "codexWorkerStopWriteSource(method, params, beforeWrite)",
+  ],
   "follower.native": [
     bridge,
     "mutate",
@@ -127,6 +258,13 @@ const requiredSlotKeys = [
   "app.response",
   "model.request",
   "provider.delegated",
+  "provider.stop-root",
+  "provider.stop-turn",
+  "provider.stop-execute",
+  "provider.stop-transfer",
+  "provider.stop-source",
+  "stop.scope",
+  "stop.consume",
   "provider.business",
   "provider.attach",
   "provider.answer",
@@ -135,6 +273,18 @@ const requiredSlotKeys = [
   "provider.wait",
   "provider.wait-attachment",
   "provider.wait-business",
+  "host-queue.capture-db",
+  "host-queue.capture-scope",
+  "host-queue.capture-request",
+  "host-queue.read-owner",
+  "host-queue.lead",
+  "host-queue.lane",
+  "host-queue.serial-source",
+  "host-queue.serial-current",
+  "host-queue.serial-forward",
+  "host-queue.provider-forward",
+  "host-queue.provider-source",
+  "host-queue.handoff",
   "host-queue.turn-source",
   "host-queue.settings-source",
   "host-queue.settings-write",
@@ -205,6 +355,17 @@ function hasFragment(checks, actual, fragments) {
     if (!compact(actual).includes(compact(fragment))) checks.push(fragment);
 }
 
+function argumentAt(args, position) {
+  if (!Array.isArray(position)) return args[position];
+  const [index, field] = position;
+  const argument = unwrap(args[index]);
+  if (argument?.type !== "ObjectExpression") return;
+  const properties = argument.properties.filter(
+    (node) => node.type === "Property" && !node.computed && node.key.name === field,
+  );
+  return properties.length === 1 ? properties[0].value : undefined;
+}
+
 export function auditCodexWriteBoundary({
   readSource = readBackendTransitionFile,
   slots = codexBoundarySlots,
@@ -252,7 +413,7 @@ export function auditCodexWriteBoundary({
       }
       for (const [key, [path, method, call, position, argument]] of Object.entries(slots)) {
         if (path !== file || owner(ancestors) !== method || callee !== compact(call)) continue;
-        if (compact(code(node.arguments[position])) === compact(argument)) {
+        if (compact(code(argumentAt(node.arguments, position))) === compact(argument)) {
           counts.set(key, (counts.get(key) ?? 0) + 1);
           observed.add(key);
         }
@@ -269,13 +430,20 @@ export function auditCodexWriteBoundary({
       hasFragment(missing, source, [
         "if (delegated && !beforeControlDispatch) throw new LeadCallerAbandonedError();",
         'if (ownerWaitDispatch?.kind === "worker" && !ownerWaitDispatch.source)',
-        "combineEffectSources(workerRestart?.source, ownerWaitDispatch?.source,",
+        'delegated && request.operation === "stop" ? runWithCodexWorkerStop(request.turnId, beforeControlDispatch, apply) : apply()',
         "prepareOwnerWaitTarget(dispatch.source,",
-        "assertHandoff: () => { assertTarget(); blocked();",
       ]);
-    if (file === hostQueue)
+    if (file === stop)
       hasFragment(missing, source, [
-        "const handoff = () => { try { assertHandoff(); checkNativeSettings();",
+        "if (!source) refuseStop(); const action: StopAuthority = { source, turnId, available: true };",
+        "return !action || (source && includesEffectSource(source, action.source)) ? source : refuseStop;",
+        "!source || !includesEffectSource(source, action.source) || !action.turnId",
+        "(params as Record<string, unknown>)[key] !== action.turnId",
+        "if (!action.available) refuseStop(); action.available = false;",
+      ]);
+    if (file === queueStore)
+      hasFragment(missing, source, [
+        "return { item, frozenProof, workerTaskRequestId, workerEffect, reportEffect, ...this.#reservations.add(scope, request, item, workerTaskRequestId), };",
       ]);
     if (file === wait)
       hasFragment(missing, source, [

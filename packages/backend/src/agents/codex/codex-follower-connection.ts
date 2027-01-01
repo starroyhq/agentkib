@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { nativeBindings } from "../../native-files";
 import { versionAtLeast } from "../../native-version";
 import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { codexWorkerStopWriteSource } from "./worker-stop-authority";
 import { createEffectPort, EffectNotEntered } from "../../managed/effect-port";
 
 const CLIENT_TYPE = "agentkib-codex-bridge";
@@ -242,7 +243,12 @@ export class CodexFollowerConnection {
         timeoutMs: 2500,
       };
       if (ownerClientId !== undefined) request.targetClientId = ownerClientId;
-      await this.#write(request, onDispatch, beforeWrite, writeStarted);
+      await this.#write(
+        request,
+        onDispatch,
+        codexWorkerStopWriteSource(method, params, beforeWrite),
+        writeStarted,
+      );
       const deadline =
         Date.now() + (method === "thread-owner-discovery" ? 12_000 : READ_TIMEOUT_MS);
       while (Date.now() < deadline) {

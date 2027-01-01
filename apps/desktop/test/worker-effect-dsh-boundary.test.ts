@@ -114,6 +114,30 @@ describe("DSH effect boundary", () => {
       id: "capture-drain",
     },
     {
+      file: "agents/claude/claude-host-state.ts",
+      expression: "reportEffect = captureDshQueuedReportEffect(",
+      replacement: "reportEffect = undefined; captureDshQueuedReportEffect(",
+      id: "capture-ordinary-report",
+    },
+    {
+      file: "sessions/dsh-queued-effect.ts",
+      expression: "combineEffectSources(check, report, dshReport)",
+      replacement: "combineEffectSources(check, report)",
+      id: "compose-ordinary-report-drain",
+    },
+    {
+      file: "sessions/serial-queue-reservation.ts",
+      expression: "dshQueuedReportVerdict(current, scope, selected, reports, origin ?? undefined)",
+      replacement: "dshQueuedReportVerdict(current, scope, selected, reports)",
+      id: "match-ordinary-report-custody",
+    },
+    {
+      file: "sessions/serial-queue-reservation.ts",
+      expression: "return item.workerReportIds?.length ||",
+      replacement: "return",
+      id: "hold-marked-report-without-origin",
+    },
+    {
       file: "sessions/serial-session-queue.ts",
       expression: "nativeEffect?.check ?? assertCurrent,",
       replacement: "assertCurrent,",
@@ -185,7 +209,12 @@ describe("DSH effect boundary", () => {
   });
 
   it("rejects removed DSH registrations even when the production code still matches", () => {
-    const removed = new Set(["provider-delegated", "poll-ticket", "idle-ticket"]);
+    const removed = new Set([
+      "provider-delegated",
+      "compose-ordinary-report-drain",
+      "poll-ticket",
+      "idle-ticket",
+    ]);
     const registrations = dshEffectSlots.filter(({ id }) => !removed.has(id));
     expect(auditDshEffectBoundary({ registrations }).missingOwners).toEqual([...removed]);
     expect(auditDshEffectBoundary({ registrations: [] }).missingOwners).toEqual(

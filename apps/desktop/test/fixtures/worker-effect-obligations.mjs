@@ -56,7 +56,25 @@ export const workerEffectTransferObligations = {
     "captureDshQueuedEffect(1 2 3 5,authority 5,refused) captureSerialQueueReportEffect(0 1 2 3 4) " +
       "queuedLeadReportOrigin(0 1 2 3) captureQueuedWorkerEffect(0 1 2) captureQueuedWorkerEffect(0 1 2) " +
       "withEffectPreparation(1,callee 1,0) serialQueueReportCustody(0 1 2 3 4 5) " +
-      "refused(receiver 0) isDeepStrictEqual(0 1) combineEffectSources(0 1)",
+      "refused(receiver 0) isDeepStrictEqual(0 1) combineEffectSources(0 1) " +
+      "observeControlClaim(4,alternate,assertPermit,callee 4,alternate,assertPermit,0) scope(0)",
+  ],
+  RDshOrdinaryReport: [
+    "accepted ordinary report / R / idle report delivery / DSH / original report source",
+    "captureDshQueuedReportEffect(0 1 2 3 4) queuedLeadReportOrigin(0 1 2 3) " +
+      "dshQueuedReportVerdict(0 1 2 3 4) captureQueuedWorkerEffect(0 1 2) captureQueuedWorkerEffect(0 1 2) " +
+      "withEffectPreparation(1,test 1,consequent,callee 1,consequent,0 1,alternate) mapEffectRejection(0) combineEffectSources(0 1 2)",
+  ],
+  RCodexNativeQueue: [
+    "accepted Worker queue item / R / native queue add and start / Codex / original attempt continuity",
+    "captureCodexQueueWorkerEffect(0 1 2 3) readQueuedWorkerTaskOwner(0 1 2) captureQueuedWorkerEffect(0 1 2) " +
+      "withEffectPreparation(1,callee 1,0 1,1) send(4) combineEffectSources(1) " +
+      "mapEffectRejection(0,callee 0,0 0,1)",
+  ],
+  LStopCodexSource: [
+    "delegated Worker stop / L / interrupt / Codex App Server and follower / native handoff",
+    "runWithCodexWorkerStop(0 1 2) codexWorkerStopControlSource(0) codexWorkerStopWriteSource(0 1 2) " +
+      "codexWorkerStopWriteSource(0 1 2) includesEffectSource(0 1) combineEffectSources(0 1)",
   ],
   ReportWithdrawal: [
     "Lead transfer / report / queue-delete / non-ACP-verification host / transaction",

@@ -161,6 +161,91 @@ export const dshEffectSlots = [
     "schedule",
     "captureDshQueuedEffect(this, scope, permit, () => dispatchedAt, verifyBeforeMark, { authority: this.queuedReports?.(), refused: observeCustodyRefusal })",
   ),
+  checks(
+    "capture-ordinary-report",
+    "agents/claude/claude-host-state.ts",
+    "reserveSerial",
+    "reportEffect = captureDshQueuedReportEffect( this.dataDir, database, scope, item, this.scheduling.queuedReports?.() )",
+  ),
+  slot(
+    "keep-report-in-transaction",
+    "agents/claude/claude-host-state.ts",
+    "reserveSerial",
+    "Property",
+    "reportEffect",
+    "this.#transaction",
+  ),
+  slot(
+    "return-report-with-reservation",
+    "agents/claude/claude-host-state.ts",
+    "reserveSerial",
+    "Property",
+    "reportEffect",
+  ),
+  call(
+    "schedule-report-reservation",
+    "sessions/serial-session-queue.ts",
+    "schedule",
+    "this.#permits.set(permitId, { ...reservation, scope, revision: request.expectedRevision })",
+  ),
+  slot(
+    "dsh-captured-report-required",
+    "sessions/dsh-queued-effect.ts",
+    "captureDshQueuedEffect",
+    "IfStatement",
+    "scopeUsesDshReportEffect(scope) && !reportEffect",
+    'throw new Error("schedule-permit-unavailable");',
+  ),
+  call(
+    "compose-ordinary-report-drain",
+    "sessions/dsh-queued-effect.ts",
+    "captureDshQueuedEffect",
+    "combineEffectSources(check, report, dshReport)",
+  ),
+  call(
+    "observe-ordinary-report-refusal",
+    "sessions/dsh-queued-effect.ts",
+    "captureDshQueuedEffect",
+    "mapEffectRejection(reportEffect, (error) => { if (error instanceof Error) reports.refused(error); return error; })",
+  ),
+  call(
+    "match-ordinary-report-custody",
+    "sessions/serial-queue-reservation.ts",
+    "captureDshQueuedReportEffect",
+    "dshQueuedReportVerdict(current, scope, selected, reports, origin ?? undefined)",
+  ),
+  slot(
+    "hold-marked-report-without-origin",
+    "sessions/serial-queue-reservation.ts",
+    "dshQueuedReportVerdict",
+    "IfStatement",
+    "origin === undefined",
+    'return item.workerReportIds?.length || hasWorkerReportRequest(database, scope.sessionId, originRequestId ?? "", item.id) ? "hold" : "ordinary";',
+  ),
+  call(
+    "ordinary-report-authorization",
+    "sessions/serial-queue-reservation.ts",
+    "dshQueuedReportVerdict",
+    "reports.check(database, { ...origin, sessionId: scope.sessionId, deviceId: item.deviceId, itemId: item.id, attemptRequestId: item.requestId, originRequestId, text: item.input }, scope, false)",
+  ),
+  call(
+    "match-ordinary-report-lead",
+    "sessions/serial-queue-reservation.ts",
+    "captureDshQueuedReportEffect",
+    'captureQueuedWorkerEffect(dataDir, scope.sessionId, "")',
+  ),
+  call(
+    "match-ordinary-report-lanes",
+    "sessions/serial-queue-reservation.ts",
+    "captureDshQueuedReportEffect",
+    "captureQueuedWorkerEffect(dataDir, scope.sessionId, lane)",
+  ),
+  call(
+    "keep-ordinary-report-continuity",
+    "sessions/serial-queue-reservation.ts",
+    "captureDshQueuedReportEffect",
+    'mapEffectRejection(continuity, () => new Error("schedule-permit-unavailable"))',
+  ),
   call(
     "forward-drain",
     "sessions/serial-session-queue.ts",
@@ -306,6 +391,7 @@ export const dshEffectSlots = [
 const requiredPaths = [
   "worker-provider provider-host-queue provider-delegated provider-missing-source missing-provider-origin provider-host-forward backend-host-forward backend-host-queue queue-delegated queue-route queue-authority delegated-control require-source bound-target delegated-source command-admission",
   "report-provider report-host-queue report-native report-missing report-source queue-append queue-item report-withdrawal-commit report-update-commit",
+  "capture-ordinary-report keep-report-in-transaction return-report-with-reservation schedule-report-reservation dsh-captured-report-required compose-ordinary-report-drain observe-ordinary-report-refusal match-ordinary-report-custody hold-marked-report-without-origin ordinary-report-authorization match-ordinary-report-lead match-ordinary-report-lanes keep-ordinary-report-continuity",
   "capture-drain forward-drain backend-schedule-forward schedule-provider drain-source drain-control bind-drain",
   "control-command control-next-command register-command original-waiter original-waiter-bind poll poll-prepare poll-original-waiters poll-ticket poll-physical",
   "idle-offer idle-forward idle-checks idle-ticket idle-physical idle-denial",
@@ -493,6 +579,7 @@ export function auditDshEffectBoundary({
       }
       const match = slots.find((item) => {
         if (item.owner !== owner || item.type !== node.type) return false;
+        if (node.type === "Property" && parent?.type !== "ObjectExpression") return false;
         if (node.type === "IfStatement")
           return code(node.test) === item.expression && code(node.consequent) === item.boundary;
         return (

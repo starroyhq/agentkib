@@ -1,13 +1,19 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeHostWork } from "../agents/claude/claude-host-state-record";
 import { withManagedLedgerReader } from "../managed-ledger";
-import { combineEffectSources, withEffectPreparation } from "../managed/effect-permission";
+import {
+  combineEffectSources,
+  mapEffectRejection,
+  withEffectPreparation,
+  type EffectSourceCheck,
+} from "../managed/effect-permission";
 import { readQueuedWorkerTaskOwner } from "../orchestration-turn-sources";
 import { captureQueuedWorkerEffect } from "../orchestration/worker-effect";
 import { watchDshQueuePause } from "./dsh-queue-pause-epoch";
 import { sameQueuedDispatchAttempt } from "./serial-queue-dispatch";
 import {
   captureSerialQueueReportEffect,
+  scopeUsesDshReportEffect,
   type SerialQueueReportHandoff,
 } from "./serial-queue-reservation";
 import type { SerialQueueScope } from "./serial-queue-requests";
@@ -19,16 +25,20 @@ export function captureDshQueuedEffect(
   {
     item,
     workerTaskRequestId,
+    reportEffect,
     expiresAt,
   }: {
     item: ClaudeHostWork;
     workerTaskRequestId?: string;
+    reportEffect?: EffectSourceCheck;
     expiresAt: number;
   },
   dispatchAt: () => number | undefined,
   verifyBeforeMark: () => void,
   reports: SerialQueueReportHandoff,
 ) {
+  if (scopeUsesDshReportEffect(scope) && !reportEffect)
+    throw new Error("schedule-permit-unavailable");
   const { dataDir } = host.stateStore;
   const readOwner = (requestId: string) =>
     withManagedLedgerReader(
@@ -78,5 +88,11 @@ export function captureDshQueuedEffect(
       worker?.(clock);
     },
   );
-  return { check: combineEffectSources(check, report), release: pause.release };
+  const dshReport =
+    reportEffect &&
+    mapEffectRejection(reportEffect, (error) => {
+      if (error instanceof Error) reports.refused(error);
+      return error;
+    });
+  return { check: combineEffectSources(check, report, dshReport), release: pause.release };
 }

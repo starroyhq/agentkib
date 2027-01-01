@@ -1126,6 +1126,7 @@ describe("Codex quit continuation through the backend runtime", () => {
         "before selection",
         "reselected before dispatch",
         "disconnected after dispatch",
+        "missing follower source",
         "person after pause",
       ] as const)(
         "keeps the first Codex follower selection for Worker stop (%s)",
@@ -1241,21 +1242,25 @@ describe("Codex quit continuation through the backend runtime", () => {
           });
           const reselected = timing === "reselected before dispatch";
           const disconnected = timing === "disconnected after dispatch";
+          const missingSource = timing === "missing follower source";
           let changedDuringControl = false;
-          if (reselected) {
+          if (reselected || missingSource) {
             const mutate = CodexFollowerBridge.prototype.mutate;
             vi.spyOn(CodexFollowerBridge.prototype, "mutate").mockImplementation(async function (
               this: CodexFollowerBridge,
               ...args
             ) {
               if (!changedDuringControl && args[0] === interrupt) {
-                const previous = this.selectedState;
-                expect(previous?.settingsWriteScope).toBe(expectedGeneration);
-                await this.select(threadId);
-                expect(this.selectedState?.settingsWriteScope).not.toBe(expectedGeneration);
-                expect(this.selectedState?.revision).toBe(4);
-                expect(this.selectedState?.activeTurn()).toBe(turnId);
                 changedDuringControl = true;
+                if (missingSource) args[4] = undefined;
+                else {
+                  const previous = this.selectedState;
+                  expect(previous?.settingsWriteScope).toBe(expectedGeneration);
+                  await this.select(threadId);
+                  expect(this.selectedState?.settingsWriteScope).not.toBe(expectedGeneration);
+                  expect(this.selectedState?.revision).toBe(4);
+                  expect(this.selectedState?.activeTurn()).toBe(turnId);
+                }
               }
               return mutate.apply(this, args);
             });
@@ -1337,15 +1342,16 @@ describe("Codex quit continuation through the backend runtime", () => {
           const result = await stop();
           expect(picked).toBe(true);
           expect(result.requestId).toEqual(expect.any(String));
-          if (swappedAfterSelection || reselected || disconnected) {
+          if (swappedAfterSelection || reselected || disconnected || missingSource) {
             expect.soft(peers.map((peer) => frames(peer).length)).toEqual(peers.map(() => 0));
+            if (missingSource) expect(changedDuringControl).toBe(true);
             if (reselected || disconnected) {
               expect(changedDuringControl).toBe(true);
               expect.soft(commits).toEqual(disconnected ? [result.requestId] : []);
             }
             expect.soft(result).toMatchObject({
               accepted: false,
-              reason: "stale-or-disabled-control",
+              reason: missingSource ? "lead-unavailable" : "stale-or-disabled-control",
               controlOutcome: "not-dispatched",
             });
             expect

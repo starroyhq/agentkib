@@ -7982,6 +7982,337 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
+    it
+      .skipIf(process.platform !== "darwin")
+      .each([
+        "steady",
+        "paused before poll",
+        "paused and resumed after prepare",
+        "paused",
+        "paused and resumed",
+        "after",
+        "followup unconfirmed",
+        "report proof lost before prepare",
+        "legacy report marker without origin",
+      ] as const)(
+      "DSH ordinary Lead report idle admission (%s)",
+      async (change) => {
+        writeFileSync(join(data, "preferences.json"), '{"session_index_enabled":true}');
+        const worker = await create();
+        const { socketPath, post, register, report, services: baseServices } = dshTestClient();
+        const token = await register(randomUUID(), {
+          ...baseServices,
+          leadTools: true,
+          idlePrompt: true,
+        });
+        const target = "dsh-project-agent";
+        await report(token, target, Date.now(), true, true);
+        const store = new BackendStore(join(data, "agentkib.db"));
+        const lead = store.sessions.id("deepseek-harness", target);
+        store.close();
+        if (!lead) throw new Error("Missing indexed DSH Lead");
+        const local = (operation: string, input: object = {}) =>
+          rpc("claude.managed", {
+            operation,
+            sessionId: lead,
+            deviceId: "agentkib-local-owner",
+            ...input,
+          });
+        expect(await local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+          lead: { sessionId: lead, paused: false },
+        });
+        await awaitTurnResult(worker, async () => {
+          const result = JSON.parse(
+            await callLeadTool({ socketPath, token }, DSH_BRIDGE_PATHS.leadCall, {
+              sessionId: target,
+              name: "worker_send",
+              input: { worker: "worker-1", text: "DSH delegated report proof" },
+            }),
+          );
+          expect(result).toMatchObject({ accepted: true });
+        });
+        const queued = () =>
+          withManagedLedgerReader(data, (db) =>
+            db
+              .prepare(`
+          SELECT json_extract(item.value,'$.id') AS itemId,
+          json_extract(item.value,'$.originRequestId') AS origin,
+          json_extract(item.value,'$.input') AS text,
+          json_extract(item.value,'$.workerReportIds') AS members,
+          json_extract(item.value,'$.requestId') AS attempt,
+          json_extract(receipt.evidence,'$.projectAgentLeadCreatedAt') AS generation,
+          json_extract(receipt.evidence,'$.projectAgentReportRouting.sourceLaneIds[0]') AS lane,
+          json_extract(receipt.evidence,'$.operation') AS operation
+          FROM claude_host_states host, json_each(host.record,'$.work') item
+          JOIN managed_commands receipt ON receipt.request_id=json_extract(item.value,'$.originRequestId')
+          WHERE receipt.session_id=? AND json_extract(item.value,'$.status')='pending' AND receipt.phase='resolved'
+        `)
+              .get(lead),
+          );
+        await expect.poll(queued, { timeout: 8000 }).toMatchObject({
+          operation: "queue-add",
+          generation: expect.any(String),
+          lane: expect.any(String),
+        });
+        const row = queued()!;
+        await report(token, target, Date.now(), false);
+        const getSchedule = async () =>
+          (
+            await rpc("claude.managed", { operation: "schedule-list", serialOnly: true })
+          ).sessions.find((entry: { sessionId: string }) => entry.sessionId === lead);
+        const prepareRequest = (scheduled: Awaited<ReturnType<typeof getSchedule>>) => ({
+          sessionId: lead,
+          deviceId: "agentkib-local-owner",
+          itemId: scheduled.next.itemId,
+          requestId: scheduled.next.requestId,
+          runtimeBootId: scheduled.runtimeBootId,
+          expectedRevision: scheduled.revision,
+        });
+        const prepare = async () => {
+          const scheduled = await getSchedule();
+          expect(scheduled?.next).toMatchObject({
+            itemId: row.itemId,
+            originRequestId: row.origin,
+            requestId: expect.any(String),
+          });
+          const claim = prepareRequest(scheduled);
+          const plan = await rpc("claude.managed", { ...claim, operation: "schedule-prepare" });
+          expect(plan).toMatchObject({ accepted: true, permitId: expect.any(String) });
+          return {
+            ...claim,
+            operation: "schedule-dispatch",
+            permitId: plan.permitId,
+            expectedRevision: plan.expectedRevision,
+          };
+        };
+        const pollCommands = async () =>
+          (await post(DSH_BRIDGE_PATHS.poll, { token })).commands.filter(
+            (command) => command.type === "idle-prompt",
+          );
+        const pause = async () => expect((await local("lead-pause")).lead.paused).toBe(true);
+        const resume = async () => expect((await local("lead-resume")).lead.paused).toBe(false);
+        type Message = { id: string; source: { rpcId: string }; content: { text: string }[] };
+        const messages: Message[] = [];
+        const agent = {
+          id: target,
+          session: {
+            header: { id: target },
+            get seq() {
+              return messages.length;
+            },
+            eventAt: (position: number) => messages[position],
+          },
+          inbox: { nextTurn: [], nextStep: [] },
+          runMaintenance: async (run: (signal: AbortSignal) => unknown) =>
+            run(new AbortController().signal),
+          followup: (message: Message) => {
+            messages.push(message);
+            if (change === "followup unconfirmed") throw new Error("acknowledgment lost");
+          },
+        };
+        const services = {
+          agents: { get: () => agent },
+          attachments: { admitPromptContent: async (parts: unknown[]) => parts },
+          workspaceRegistry: { archivedSessionIds: [] },
+        };
+        const take = async (command: Awaited<ReturnType<typeof pollCommands>>[number]) => {
+          expect(command.source).toMatchObject({ requestId: row.origin, messageId: row.itemId });
+          const permit = { token, commandId: command.commandId, permit: command.permit };
+          let granted = false;
+          const outcome = await startIdlePrompt(command, {
+            permits: createIdlePromptPermits(() => command.permit.generation),
+            service: (name: keyof typeof services) => services[name],
+            resolveAgent: async () => agent,
+            readContent: async (parts: unknown[]) => parts,
+            authorize: async () => {
+              granted = (await post(DSH_BRIDGE_PATHS.idleAdmission, permit)).authorized === true;
+              if (granted && change === "after") await pause();
+              return granted;
+            },
+          });
+          expect((await post(DSH_BRIDGE_PATHS.idleAdmission, permit)).authorized).toBe(false);
+          await post(DSH_BRIDGE_PATHS.result, {
+            token,
+            commandId: command.commandId,
+            ok: true,
+            value: outcome,
+          });
+          return granted;
+        };
+        const attemptReceipt = (id: string) =>
+          withManagedLedgerReader(data, (db) =>
+            db.prepare("SELECT phase, result FROM managed_commands WHERE request_id=?").get(id),
+          );
+        const original = attemptReceipt(row.origin as string);
+        expect(original).toMatchObject({ phase: "resolved", result: expect.any(String) });
+        if (
+          change === "report proof lost before prepare" ||
+          change === "legacy report marker without origin"
+        ) {
+          expect(JSON.parse(String(row.members))).toEqual([expect.any(String)]);
+          let preservedAttempt = row.attempt as string;
+          if (change === "legacy report marker without origin") {
+            // Use the earlier admission format whose original request independently verifies
+            // the queue item even after the unrelated report proof disappears.
+            preservedAttempt = randomUUID();
+            const fixtureDb = new DatabaseSync(managedLedgerPath(data));
+            try {
+              fixtureDb.exec("BEGIN IMMEDIATE");
+              expect(
+                fixtureDb
+                  .prepare(`
+                    UPDATE managed_commands
+                    SET evidence=json_remove(evidence,'$.queueProofV1','$.queueTailV1'),
+                      result=json_set(result,'$.queuedSubmission.requestId',?)
+                    WHERE session_id=? AND request_id=?
+                  `)
+                  .run(preservedAttempt, lead, row.origin).changes,
+              ).toBe(1);
+              expect(
+                fixtureDb
+                  .prepare(`
+                    WITH entry AS (
+                      SELECT host.session_id AS sessionId, item.key AS itemIndex
+                      FROM claude_host_states host, json_each(host.record,'$.work') item
+                      WHERE json_extract(item.value,'$.id')=?
+                    )
+                    UPDATE claude_host_states
+                    SET record=json_set(record,
+                      '$.work['||(SELECT itemIndex FROM entry)||'].requestId',?)
+                    WHERE session_id=(SELECT sessionId FROM entry)
+                  `)
+                  .run(row.itemId, preservedAttempt).changes,
+              ).toBe(1);
+              fixtureDb.exec("COMMIT");
+            } finally {
+              fixtureDb.close();
+            }
+          }
+          const preservedReceipt = attemptReceipt(row.origin as string);
+          const scheduled = await getSchedule();
+          expect(scheduled?.next).toMatchObject({
+            itemId: row.itemId,
+            requestId: preservedAttempt,
+          });
+          const staleOffer = prepareRequest(scheduled);
+          const database = openManagedLedger(data)!;
+          try {
+            database.exec("BEGIN IMMEDIATE");
+            expect(
+              database
+                .prepare(`
+                UPDATE managed_commands SET evidence=json_remove(evidence,
+                  '$.projectAgentLeadCreatedAt', '$.projectAgentReportRouting')
+                WHERE session_id=? AND request_id=?
+              `)
+                .run(lead, row.origin).changes,
+            ).toBe(1);
+            expect(
+              database
+                .prepare(`
+                DELETE FROM worker_report_messages
+                WHERE session_id=? AND proof_type='request' AND proof_id=?
+              `)
+                .run(lead, row.origin).changes,
+            ).toBe(1);
+            expect(
+              database
+                .prepare(`
+                DELETE FROM worker_report_message_lanes
+                WHERE session_id=? AND proof_type='request' AND proof_id=?
+              `)
+                .run(lead, row.origin).changes,
+            ).toBe(1);
+            database.exec("COMMIT");
+          } finally {
+            database.close();
+          }
+
+          expect(await getSchedule()).toMatchObject({ pending: true, next: null });
+          await expect(
+            rpc("claude.managed", { ...staleOffer, operation: "schedule-prepare" }),
+          ).rejects.toThrow("control-outcome-unconfirmed");
+          expect(await pollCommands()).toEqual([]);
+          expect(queued()).toMatchObject({
+            itemId: row.itemId,
+            origin: row.origin,
+            attempt: preservedAttempt,
+            text: row.text,
+            members: row.members,
+            generation: null,
+            lane: null,
+          });
+          expect(attemptReceipt(row.origin as string)).toEqual(preservedReceipt);
+          expect(attemptReceipt(preservedAttempt)).toBeUndefined();
+          return;
+        }
+        const attempt = await prepare();
+        if (change === "paused and resumed after prepare") {
+          await pause();
+          await resume();
+        }
+        const pending = rpc("claude.managed", attempt);
+        if (change === "paused before poll") await pause();
+        const beforePoll =
+          change === "paused before poll" || change === "paused and resumed after prepare";
+        const commands = await pollCommands();
+        expect(commands).toHaveLength(beforePoll ? 0 : 1);
+        if (change === "paused" || change === "paused and resumed") await pause();
+        if (change === "paused and resumed") await resume();
+        const granted = beforePoll ? false : await take(commands[0]);
+        const response = await pending;
+        const allowed = change === "steady" || change === "after";
+        const unknown = change === "followup unconfirmed";
+        expect(granted).toBe(allowed || unknown);
+        expect(messages).toHaveLength(allowed || unknown ? 1 : 0);
+        expect(response).toMatchObject({
+          accepted: allowed,
+          controlOutcome: allowed ? "accepted" : unknown ? "unknown" : "not-dispatched",
+        });
+        expect(attemptReceipt(row.origin as string)).toEqual(original);
+        const retired = attemptReceipt(attempt.requestId);
+        if (unknown) {
+          expect(retired).toEqual({ phase: "dispatched", result: null });
+          const retained = withManagedLedgerReader(data, (db) =>
+            db
+              .prepare(`
+              SELECT json_extract(item.value, '$.requestId') AS attempt
+              FROM claude_host_states host, json_each(host.record, '$.work') item
+              WHERE json_extract(item.value, '$.id')=?
+                AND json_extract(item.value, '$.status')='unknown'
+            `)
+              .get(row.itemId),
+          );
+          expect(retained).toEqual({ attempt: attempt.requestId });
+          expect((await getSchedule())?.next).toBeNull();
+        } else if (!allowed) {
+          expect(retired).toMatchObject({ phase: "resolved", result: expect.any(String) });
+          expect(JSON.parse(String(retired?.result))).toMatchObject({
+            requestId: attempt.requestId,
+            sessionId: lead,
+            controlOutcome: "not-dispatched",
+          });
+          if (change === "paused" || change === "paused before poll") {
+            expect((await getSchedule())?.next).toBeNull();
+            await resume();
+          }
+          const retry = await prepare();
+          expect(retry.itemId).toBe(attempt.itemId);
+          expect(retry.requestId).not.toBe(attempt.requestId);
+          const next = rpc("claude.managed", retry);
+          const fresh = await pollCommands();
+          expect(fresh).toHaveLength(1);
+          expect(await take(fresh[0])).toBe(true);
+          expect(await next).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+          expect(attemptReceipt(attempt.requestId)).toEqual(retired);
+        }
+        expect(messages).toMatchObject([
+          { id: row.itemId, source: { rpcId: row.origin }, content: [{ text: row.text }] },
+        ]);
+        expect(attemptReceipt(row.origin as string)).toEqual(original);
+      },
+      25000,
+    );
     async function terminalLeadHandover(desktopSends: boolean, signal?: AbortSignal) {
       const { nativeId, sessionId, transcript } = await terminalSession(desktopSends);
       const worker = await create();

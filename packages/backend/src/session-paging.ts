@@ -85,6 +85,8 @@ type WitnessState = "unopposed" | "compatible" | "insufficient" | "disproved";
 type PendingPageWitness = PageWitness & {
   blockScope: string;
   status: WitnessState;
+  reservedBytes: number;
+  opening?: true;
   owner?: PageDependency;
 };
 type SnapshotConflictKind = "version" | "prefix";
@@ -221,6 +223,7 @@ function* fingerprint(
   fresh = false,
   rollout?: SessionLogRollout,
   pageWitness?: PageWitness,
+  retainOpening?: (witness: PageWitness, bytes: number) => void,
 ): ReadSteps<string> {
   if (rollout) {
     const witness = fingerprintSessionLog(length, fresh);
@@ -236,7 +239,10 @@ function* fingerprint(
   const hash = createHash("sha256");
   for (const range of ranges) {
     const bytes = (yield { ...range, fresh, witnessFor: pageWitness?.snapshot }) as Buffer;
-    pageWitness?.windows.push({ position: range.position, bytes });
+    if (pageWitness) {
+      pageWitness.windows.push({ position: range.position, bytes });
+      if (pageWitness.windows.length === 1) retainOpening?.(pageWitness, count * ranges.length);
+    }
     hash.update(bytes);
   }
   return hash.digest("hex");
@@ -513,9 +519,22 @@ export class SessionPaging {
         }
         const bindSnapshot = (snapshot: Snapshot, samples?: PageWitness) => {
           if (!dependency) return;
+          const opening = dependency.witness;
+          if (opening?.opening) {
+            opening.opening = undefined;
+            if (opening.status === "disproved")
+              this.#invalidateSnapshot(snapshot, dependency.scope, "prefix");
+          }
           this.#bindPageDependency(dependency, snapshot);
           if (samples && !dependency.witness)
             dependency.witness = this.#registerWitness(samples, dependency.scope, dependency);
+        };
+        const retainOpening = (samples: PageWitness, bytes: number) => {
+          if (!dependency) return;
+          const opening = this.#registerWitness(samples, dependency.scope, dependency, bytes);
+          if (!opening) throw new Error("TRANSCRIPT_SCAN_STATE_LIMIT");
+          opening.opening = true;
+          dependency.witness = opening;
         };
         const verify = async () => {
           if (!read) return;
@@ -537,6 +556,7 @@ export class SessionPaging {
             prepared?.source,
             read,
             bindSnapshot,
+            retainOpening,
           ).catch(async (error: unknown) => {
             if (read?.current() && error instanceof TranscriptSnapshotConflict) {
               this.#invalidateSnapshot(error.snapshot, read.scope, error.kind);
@@ -753,6 +773,7 @@ export class SessionPaging {
     blockSource?: ClaudeBlockSource,
     read?: ClaudeLogRead,
     bindSnapshot?: (snapshot: Snapshot, samples?: PageWitness) => void,
+    retainOpening?: (witness: PageWitness, bytes: number) => void,
   ): Promise<PageCandidate> {
     const generation = this.#generation;
     const page = this.#readPage(
@@ -767,6 +788,7 @@ export class SessionPaging {
       cursor === null,
       blockSource,
       bindSnapshot,
+      retainOpening,
     );
     let next = page.next();
     const observeWindow = read
@@ -808,6 +830,7 @@ export class SessionPaging {
     firstScreen = false,
     claudeBlockSource?: ClaudeBlockSource,
     bindSnapshot?: (snapshot: Snapshot, samples?: PageWitness) => void,
+    retainOpening?: (witness: PageWitness, bytes: number) => void,
   ): ReadSteps<PageCandidate> {
     const { toolOutput, rollout, claudeSourceReadBytes = 0, ...toolContext } = context;
     if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid event limit");
@@ -839,7 +862,7 @@ export class SessionPaging {
       };
       const opening: PageWitness | undefined =
         claudeBlockSource && !rollout ? { snapshot, windows: [], fresh: false } : undefined;
-      snapshot.fingerprint = yield* fingerprint(length, false, rollout, opening);
+      snapshot.fingerprint = yield* fingerprint(length, false, rollout, opening, retainOpening);
       bindSnapshot?.(snapshot, opening);
       state = {
         ...initialEventState(format, toolContext),
@@ -1142,18 +1165,24 @@ export class SessionPaging {
     witness: PageWitness,
     blockScope: string,
     owner?: PageDependency,
+    reservedBytes = witness.windows.reduce((total, range) => total + range.bytes.length, 0),
   ): PendingPageWitness | undefined {
-    const bytes = witness.windows.reduce((total, range) => total + range.bytes.length, 0);
-    if (this.#cachedBytes() + this.#pendingWitnessBytes + bytes > MAX_CACHE_BYTES) return;
-    const pending: PendingPageWitness = { ...witness, blockScope, status: "unopposed", owner };
+    if (this.#cachedBytes() + this.#pendingWitnessBytes + reservedBytes > MAX_CACHE_BYTES) return;
+    const pending: PendingPageWitness = {
+      ...witness,
+      blockScope,
+      status: "unopposed",
+      owner,
+      reservedBytes,
+    };
     this.#pendingWitnesses.add(pending);
-    this.#pendingWitnessBytes += bytes;
+    this.#pendingWitnessBytes += reservedBytes;
     return pending;
   }
 
   #releaseWitness(witness?: PendingPageWitness): void {
     if (!witness || !this.#pendingWitnesses.delete(witness)) return;
-    for (const range of witness.windows) this.#pendingWitnessBytes -= range.bytes.length;
+    this.#pendingWitnessBytes -= witness.reservedBytes;
     witness.windows = [];
     witness.status = "insufficient";
   }
@@ -1178,8 +1207,8 @@ export class SessionPaging {
       if (result === "disproved") {
         witness.status = result;
         disproved = true;
-        this.#invalidateSnapshot(snapshot, blockScope, "prefix");
-      } else if (evidence === "conflict" && witness.status !== "insufficient") {
+        if (!witness.opening) this.#invalidateSnapshot(snapshot, blockScope, "prefix");
+      } else if (evidence === "conflict" && !witness.opening && witness.status !== "insufficient") {
         witness.status = result;
       }
     }
@@ -1219,7 +1248,7 @@ export class SessionPaging {
     }
     for (const witness of this.#pendingWitnesses) {
       if (cachedBytes + size + this.#pendingWitnessBytes <= MAX_CACHE_BYTES) break;
-      if (!witness.owner?.joinedReaders) this.#releaseWitness(witness);
+      if (!witness.opening && !witness.owner?.joinedReaders) this.#releaseWitness(witness);
     }
     if (cachedBytes + size + this.#pendingWitnessBytes > MAX_CACHE_BYTES)
       throw new Error("TRANSCRIPT_SCAN_STATE_LIMIT");

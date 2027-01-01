@@ -102,8 +102,18 @@ it.each([
 it.each([
   [
     "initial fingerprint receives the opening witness",
-    "fingerprint(length, false, rollout, opening)",
+    "fingerprint(length, false, rollout, opening, retainOpening)",
     "fingerprint(length, false, rollout)",
+  ],
+  [
+    "first collected window joins the original witness",
+    "retainOpening?.(pageWitness, count * ranges.length)",
+    "retainOpening?.(pageWitness, count)",
+  ],
+  [
+    "opening witness belongs to the original dependency with reserved bytes",
+    "this.#registerWitness(samples, dependency.scope, dependency, bytes)",
+    "this.#registerWitness(samples, dependency.scope, undefined, bytes)",
   ],
   [
     "comparison receives the observed windows",
@@ -125,6 +135,36 @@ it.each([
     "this.#retainPageWitness(dependency, active.dependency)",
     "this.#retainPageWitness(dependency, undefined)",
   ],
+  [
+    "ordinary reads construct the original window observer",
+    "witnessFor && observeWindow\n",
+    "fresh && witnessFor && observeWindow\n",
+  ],
+  [
+    "ordinary reads receive the observer before fresh-only sampling",
+    "const { bytesRead } = fresh\n",
+    "const { bytesRead } = !fresh\n",
+  ],
+  [
+    "consumer records the original witness owner",
+    "consumer.sharedWitnessOwner = owner;",
+    "consumer.sharedWitnessOwner = consumer;",
+  ],
+  [
+    "borrow counts against the original owner",
+    "owner.joinedReaders++;",
+    "consumer.joinedReaders++;",
+  ],
+  [
+    "release selects the recorded witness owner",
+    "const owner = dependency.sharedWitnessOwner;",
+    "const owner = dependency;",
+  ],
+  [
+    "release decrements the original owner",
+    "owner.joinedReaders--;",
+    "dependency.joinedReaders--;",
+  ],
 ] as const)("matches the required production slot for %s", (stage, expression, replacement) => {
   const file = "session-paging.ts";
   const source = readClaudePageCaptureFile(file);
@@ -140,7 +180,11 @@ it.each([
 it.each([
   ["fingerprint yields the original snapshot", "fingerprint", "yield"],
   ["initial fingerprint receives the opening witness", "readPage", "witness-call"],
+  ["first collected window joins the original witness", "fingerprint", "call"],
   ["comparison receives the observed windows", "recordPrefixEvidence", "witness-call"],
+  ["ordinary reads construct the original window observer", "readExactAsync", "binding"],
+  ["borrow counts against the original owner", "retainPageWitness", "update"],
+  ["release decrements the original owner", "releasePageWitness", "update"],
 ] as const)("rejects deletion of the %s registration", (stage, method, kind) => {
   const expected = claudePageCaptureRegistrations.filter((slot) => slot.stage !== stage);
   const result = auditClaudePageCapture({ expected });

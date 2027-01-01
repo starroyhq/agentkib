@@ -28,6 +28,24 @@ const requiredWitnessSlots = [
   ["last validation receives the collection decision", "readPage", "witness-call"],
   ["validation fingerprints with its original witness", "validate", "witness-call"],
   ["initial fingerprint receives the opening witness", "readPage", "witness-call"],
+  ["load forwards the opening callback to the transcript parser", "readTranscript", "witness-call"],
+  [
+    "transcript parser forwards the opening callback to the page generator",
+    "readTranscriptPage",
+    "witness-call",
+  ],
+  ["first collected window joins the original witness", "fingerprint", "call"],
+  ["only the first window starts opening retention", "fingerprint", "condition-shape"],
+  [
+    "opening witness belongs to the original dependency with reserved bytes",
+    "readTranscript",
+    "call",
+  ],
+  ["mark witness as opening before assigning it to the dependency", "readTranscript", "assignment"],
+  ["first opening stores the witness on the original dependency", "readTranscript", "assignment"],
+  ["settle the opening witness after the full fingerprint", "readTranscript", "assignment"],
+  ["completed opening applies disproof to its bound snapshot", "readTranscript", "call"],
+  ["opening witnesses cannot be reclaimed by page publication", "publishPage", "condition-shape"],
   ["comparison receives the observed windows", "recordPrefixEvidence", "witness-call"],
   ["registered windows belong to original dependency", "readTranscript", "call"],
   ["coalesced waiter takes the original witness", "readBackgroundPage", "call"],
@@ -37,6 +55,17 @@ const requiredWitnessSlots = [
   ["cache holds its producer's witness", "cachePage", "assignment"],
   ["cache eviction releases its witness claim", "evictCachedPage", "assignment"],
   ["witness remains live while cached or borrowed", "releaseIdlePageWitness", "condition-shape"],
+  ["ordinary reads construct the original window observer", "readExactAsync", "binding"],
+  [
+    "ordinary reads receive the observer before fresh-only sampling",
+    "readExactAsync",
+    "read-branch",
+  ],
+  ["consumer records the original witness owner", "retainPageWitness", "assignment"],
+  ["borrow counts against the original owner", "retainPageWitness", "update"],
+  ["release selects the recorded witness owner", "releasePageWitness", "binding"],
+  ["release clears the consumer's witness owner", "releasePageWitness", "assignment"],
+  ["release decrements the original owner", "releasePageWitness", "update"],
   ["physical window keeps original snapshot", "readExactAsync", "call"],
   ["cached-capable read passes its physical observer", "readExactAsync", "call", "awaited"],
   ["descriptor block receives its physical observer", "acquire", "call", "awaited", log],
@@ -167,11 +196,13 @@ const pagingCalls = new Set([
   "bindPageDependency",
   "bindSnapshot",
   "registerWitness",
+  "retainOpening",
   "retainPageWitness",
   "hasPageWitness",
   "releaseIdlePageWitness",
   "evictCachedPage",
   "releasePageWitness",
+  "releaseWitness",
   "pageDependencyCurrent",
   "recordPrefixEvidence",
   "invalidateSnapshot",
@@ -196,6 +227,16 @@ const pagingPorts = [
   ["source observer reaches descriptor", "readTranscript", "openSessionLog(file, read)"],
   ["bind original snapshot", "readTranscript", "this.#bindPageDependency(dependency, snapshot)"],
   [
+    "completed opening applies disproof to its bound snapshot",
+    "readTranscript",
+    'this.#invalidateSnapshot(snapshot, dependency.scope, "prefix")',
+  ],
+  [
+    "opening witness belongs to the original dependency with reserved bytes",
+    "readTranscript",
+    "this.#registerWitness(samples, dependency.scope, dependency, bytes)",
+  ],
+  [
     "registered windows belong to original dependency",
     "readTranscript",
     "this.#registerWitness(samples, dependency.scope, dependency)",
@@ -211,6 +252,29 @@ const pagingPorts = [
     "readTranscript",
     "this.#registerWitness(independent, read.scope)",
   ],
+  [
+    "replace the prior witness with independently verified ticket data",
+    "readTranscript",
+    "this.#releaseWitness(dependency?.witness)",
+  ],
+  ["clear releases each outstanding witness", "clear", "this.#releaseWitness(witness)"],
+  [
+    "finish releases the temporary verification witness",
+    "readTranscript",
+    "this.#releaseWitness(witness)",
+  ],
+  [
+    "errors release the temporary verification witness",
+    "readTranscript",
+    "this.#releaseWitness(witness)",
+    "finally",
+  ],
+  [
+    "release an unborrowed witness",
+    "releaseIdlePageWitness",
+    "this.#releaseWitness(dependency.witness)",
+  ],
+  ["capacity reclaims only eligible witnesses", "publishPage", "this.#releaseWitness(witness)"],
   [
     "full or version mismatch",
     "readTranscript",
@@ -242,6 +306,11 @@ const pagingPorts = [
   ],
   ["upper owner receives original check", "readTranscript", "bindHistoryDelivery(page, check)"],
   ["peer observation invalidates byte reuse", "readTranscriptPage", "fd.invalidateReusableBytes()"],
+  [
+    "first collected window joins the original witness",
+    "fingerprint",
+    "retainOpening?.(pageWitness, count * ranges.length)",
+  ],
   [
     "native byte observation before next awaited window",
     "readExactAsync",
@@ -496,6 +565,142 @@ const logPorts = [
 
 const witnessSlots = [
   site(
+    "transfer the independent witness out of the page candidate",
+    paging,
+    "readTranscript",
+    "delivery.candidate.witness = undefined",
+    undefined,
+    "assignment",
+  ),
+  site(
+    "detach replaced proof from its original dependency",
+    paging,
+    "readTranscript",
+    "dependency.witness = undefined",
+    undefined,
+    "assignment",
+  ),
+  site(
+    "detach released proof from its original dependency",
+    paging,
+    "releaseIdlePageWitness",
+    "dependency.witness = undefined",
+    undefined,
+    "assignment",
+  ),
+  site(
+    "load forwards the opening callback to the transcript parser",
+    paging,
+    "readTranscript",
+    "this.#readTranscriptPage(fd, file, cursor, limit, format, context, retain, imageScope, imageScanBudget, prepared?.source, read, bindSnapshot, retainOpening)",
+    undefined,
+    "witness-call",
+  ),
+  site(
+    "transcript parser forwards the opening callback to the page generator",
+    paging,
+    "readTranscriptPage",
+    "this.#readPage(file, cursor, limit, format, context, retain, imageScope, imageScanBudget, cursor === null, blockSource, bindSnapshot, retainOpening)",
+    undefined,
+    "witness-call",
+  ),
+  site(
+    "only the first window starts opening retention",
+    paging,
+    "fingerprint",
+    "if (pageWitness.windows.length === 1) retainOpening?.(pageWitness, count * ranges.length);",
+    undefined,
+    "condition-shape",
+  ),
+  site(
+    "mark witness as opening before assigning it to the dependency",
+    paging,
+    "readTranscript",
+    "opening.opening = true",
+    undefined,
+    "assignment",
+  ),
+  site(
+    "first opening stores the witness on the original dependency",
+    paging,
+    "readTranscript",
+    "dependency.witness = opening",
+    undefined,
+    "assignment",
+  ),
+  site(
+    "settle the opening witness after the full fingerprint",
+    paging,
+    "readTranscript",
+    "opening.opening = undefined",
+    undefined,
+    "assignment",
+  ),
+  site(
+    "opening witnesses cannot be reclaimed by page publication",
+    paging,
+    "publishPage",
+    "if (!witness.opening && !witness.owner?.joinedReaders) this.#releaseWitness(witness);",
+    undefined,
+    "condition-shape",
+  ),
+  site(
+    "ordinary reads construct the original window observer",
+    paging,
+    "readExactAsync",
+    "observeRead = witnessFor && observeWindow ? (position: number, bytes: Buffer) => observeWindow(witnessFor, { position, bytes }) : undefined",
+    undefined,
+    "binding",
+  ),
+  site(
+    "ordinary reads receive the observer before fresh-only sampling",
+    paging,
+    "readExactAsync",
+    "fresh ? await fd.readCurrent(buffer, filled, count - filled, position + filled) : await fd.read(buffer, filled, count - filled, position + filled, observeRead)",
+    undefined,
+    "read-branch",
+  ),
+  site(
+    "consumer records the original witness owner",
+    paging,
+    "retainPageWitness",
+    "consumer.sharedWitnessOwner = owner",
+    undefined,
+    "assignment",
+  ),
+  site(
+    "borrow counts against the original owner",
+    paging,
+    "retainPageWitness",
+    "owner.joinedReaders++",
+    undefined,
+    "update",
+  ),
+  site(
+    "release selects the recorded witness owner",
+    paging,
+    "releasePageWitness",
+    "owner = dependency.sharedWitnessOwner",
+    undefined,
+    "binding",
+  ),
+  site(
+    "release clears the consumer's witness owner",
+    paging,
+    "releasePageWitness",
+    "dependency.sharedWitnessOwner = undefined",
+    undefined,
+    "assignment",
+  ),
+  site(
+    "release decrements the original owner",
+    paging,
+    "releasePageWitness",
+    "owner.joinedReaders--",
+    undefined,
+    "update",
+  ),
+  site(
     "cache holds its producer's witness",
     paging,
     "cachePage",
@@ -523,7 +728,7 @@ const witnessSlots = [
     "initial fingerprint receives the opening witness",
     paging,
     "readPage",
-    "fingerprint(length, false, rollout, opening)",
+    "fingerprint(length, false, rollout, opening, retainOpening)",
     undefined,
     "witness-call",
   ),
@@ -600,6 +805,14 @@ const mustPrecede = [
   ["capture before opening", "source observer reaches descriptor"],
   ["physical window keeps original snapshot", "cached-capable read passes its physical observer"],
   [
+    "ordinary reads construct the original window observer",
+    "ordinary reads receive the observer before fresh-only sampling",
+  ],
+  ["consumer records the original witness owner", "borrow counts against the original owner"],
+  ["release selects the recorded witness owner", "release clears the consumer's witness owner"],
+  ["release clears the consumer's witness owner", "release decrements the original owner"],
+  ["release decrements the original owner", "waiter release frees an idle witness"],
+  [
     "native descriptor provides observed physical bytes",
     "only actual bytes reach the physical observer",
   ],
@@ -610,6 +823,20 @@ const mustPrecede = [
   ["cache holds its producer's witness", "background cache entry has captured dependency"],
   ["cache eviction releases its witness claim", "cache eviction frees an unborrowed witness"],
   ["initial fingerprint receives the opening witness", "fresh snapshot before validation"],
+  ["fingerprint yields the original snapshot", "first collected window joins the original witness"],
+  [
+    "settle the opening witness after the full fingerprint",
+    "completed opening applies disproof to its bound snapshot",
+  ],
+  ["completed opening applies disproof to its bound snapshot", "bind original snapshot"],
+  [
+    "opening witness belongs to the original dependency with reserved bytes",
+    "mark witness as opening before assigning it to the dependency",
+  ],
+  [
+    "mark witness as opening before assigning it to the dependency",
+    "first opening stores the witness on the original dependency",
+  ],
   ["comparison receives the observed windows", "peer disproof reaches sibling dependencies"],
   ["last check", "each consumer releases its borrowed witness after handoff"],
   ["coalesced waiter takes the original witness", "coalesced waiter awaits the original producer"],
@@ -680,9 +907,28 @@ function collect(file, source) {
           node.type === "VariableDeclarator" &&
           node.id.name === "collectWitness" &&
           "binding") ||
+        (method === "readExactAsync" &&
+          node.type === "VariableDeclarator" &&
+          node.id.name === "observeRead" &&
+          "binding") ||
+        (method === "readExactAsync" &&
+          node.type === "ConditionalExpression" &&
+          [unwrap(node.consequent), unwrap(node.alternate)].some(
+            (branch) =>
+              branch.type === "AwaitExpression" &&
+              ["read", "readCurrent"].includes(property(unwrap(branch.argument)?.callee)),
+          ) &&
+          "read-branch") ||
+        (method === "releasePageWitness" &&
+          node.type === "VariableDeclarator" &&
+          node.id.name === "owner" &&
+          "binding") ||
         (method === "readPage" &&
           node.type === "CallExpression" &&
           property(node.callee) === "validate" &&
+          "witness-call") ||
+        (((method === "readTranscript" && property(callee) === "readTranscriptPage") ||
+          (method === "readTranscriptPage" && property(callee) === "readPage")) &&
           "witness-call") ||
         (((["validate", "readPage"].includes(method) && nameOf(callee) === "fingerprint") ||
           (method === "recordPrefixEvidence" && nameOf(callee) === "comparePageWitness")) &&
@@ -692,9 +938,23 @@ function collect(file, source) {
           node.id.name === "witness" &&
           "binding") ||
         (node.type === "AssignmentExpression" &&
-          property(node.left) === "cachedWitness" &&
+          (["cachedWitness", "sharedWitnessOwner", "joinedReaders"].includes(property(node.left)) ||
+            (method === "readTranscript" &&
+              (property(node.left) === "opening" ||
+                (property(node.left) === "witness" &&
+                  unwrap(node.right)?.type !== "CallExpression"))) ||
+            (method === "releaseIdlePageWitness" && property(node.left) === "witness")) &&
           "assignment") ||
+        (node.type === "UpdateExpression" &&
+          property(node.argument) === "joinedReaders" &&
+          "update") ||
         (method === "releaseIdlePageWitness" && node.type === "IfStatement" && "condition-shape") ||
+        (node.type === "IfStatement" &&
+          ((method === "fingerprint" &&
+            nameOf(unwrap(node.consequent.expression)?.callee) === "retainOpening") ||
+            (method === "publishPage" &&
+              property(unwrap(node.consequent.expression)?.callee) === "releaseWitness")) &&
+          "condition-shape") ||
         (method === "readBackgroundPage" &&
           node.type === "AwaitExpression" &&
           code(node.argument) === "active.pending" &&

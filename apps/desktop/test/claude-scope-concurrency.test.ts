@@ -2181,3 +2181,165 @@ for (const route of [
     );
   }
 }
+
+// Reader B can disprove A while A holds only its first fingerprint window.
+for (const source of ["first", "tickets", "witness"] as const) {
+  for (const fault of ["EIO", "pending"] as const) {
+    it.each(["changed", "stable", "unrelated"] as const)(
+      "R10 between windows source=" + source + " " + fault + " %s",
+      async (mode) => {
+        const { file, entry, page, evict } = nativeFixture();
+        const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
+        const short = Buffer.from(
+          entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Shared tail"),
+        );
+        const extension = Buffer.from(entry(4, "Long-only row"));
+        writeFileSync(file, short);
+
+        const tickets: string[] = [];
+        let scope: string | undefined;
+        if (source !== "first") {
+          for (const label of ["issued ticket", "same snapshot alias"]) {
+            const issued = await page(label);
+            expect(issued.next_cursor).toEqual(expect.any(String));
+            tickets.push(issued.next_cursor!);
+            scope = scopeOf(issued);
+          }
+          expect(tickets[0]).not.toBe(tickets[1]);
+          await evict();
+        }
+        const finishWitness =
+          source === "witness"
+            ? await holdAfterNativeClose(file, "independent witness", evict, () =>
+                page("independent witness", tickets[0]),
+              )
+            : undefined;
+
+        const windowSize = 4096;
+        const headPosition = short.indexOf("Shared head");
+        const extensionPosition = short.length + extension.indexOf("Long-only row");
+        const shortTail = short.length - windowSize;
+        const longLength = short.length + extension.length;
+        const longTail = longLength - windowSize;
+        const pauseA = latch();
+        const pauseB = latch();
+        const observedWindows: Array<{ reader: string; text: string }> = [];
+        let observedBPrefix = false;
+        let atShortTail = false;
+        let atLongTail = false;
+        let issuedByA = 0;
+        const recordSet = Map.prototype.set;
+        let pendingA: Promise<{ value: ConversationEventPage } | { error: unknown }> | undefined;
+        let pendingB: typeof pendingA;
+        try {
+          io.afterRead = ({ file: path, request: reader, position, size, bytes }) => {
+            if (path !== file || position !== 0 || (reader !== "A" && reader !== "B")) return;
+            if (reader === "B" && size === longLength) observedBPrefix = true;
+            if (size === windowSize)
+              observedWindows.push({
+                reader,
+                text: bytes.subarray(headPosition, headPosition + "Shared head".length).toString(),
+              });
+          };
+          io.beforeRead = ({ file: path, request: reader, size, position }) => {
+            if (path !== file || size !== windowSize) return;
+            if (reader === "A" && position === shortTail && !atShortTail) {
+              atShortTail = true;
+              return pauseA.hold();
+            }
+            if (reader === "B" && position === longTail && !atLongTail) {
+              atLongTail = true;
+              if (fault === "pending") return pauseB.hold();
+              throw Object.assign(new Error("B tail EIO"), { code: "EIO" });
+            }
+          };
+          Map.prototype.set = function <K, V>(this: Map<K, V>, key: K, value: V) {
+            const result = recordSet.call(this, key, value);
+            if (
+              request.getStore()?.name === "A" &&
+              typeof key === "string" &&
+              key.startsWith("history-v1-") &&
+              value &&
+              typeof value === "object" &&
+              "state" in value &&
+              "created" in value
+            )
+              issuedByA++;
+            return result;
+          } as typeof Map.prototype.set;
+
+          pendingA = outcome(page("A", null, 2, true));
+          await waitForIo(pauseA.waiting, pendingA);
+          expect(observedWindows).toEqual([{ reader: "A", text: "Shared head" }]);
+
+          if (mode === "changed") overwriteNativeText(file, headPosition, "Edited part");
+          appendFileSync(file, extension);
+          if (mode === "unrelated") overwriteNativeText(file, extensionPosition, "Long-only cut");
+          pendingB = outcome(page("B", null, 2, true));
+          if (fault === "pending") await waitForIo(pauseB.waiting, pendingB);
+          else expect(await pendingB).toMatchObject({ error: { code: "EIO" } });
+          expect(atLongTail).toBe(true);
+          if (mode === "changed") {
+            expect(observedWindows).toEqual([
+              { reader: "A", text: "Shared head" },
+              { reader: "B", text: "Edited part" },
+            ]);
+          } else {
+            expect(observedBPrefix).toBe(true);
+            expect(observedWindows).not.toContainEqual({ reader: "B", text: "Edited part" });
+          }
+
+          const witness = await finishWitness?.();
+          if (mode === "changed") overwriteNativeText(file, headPosition, "Shared head");
+          if (mode === "unrelated") overwriteNativeText(file, extensionPosition, "Long-only row");
+          appendFileSync(file, entry(5, "Restored and appended"));
+          expect(readFileSync(file).subarray(0, short.length)).toEqual(short);
+
+          // Finish A and check the existing tickets before B's tail read can return.
+          pauseA.release();
+          const result = await pendingA;
+          const issued = "value" in result ? result.value.next_cursor : null;
+          const old = await Promise.all(
+            tickets.map((ticket) => outcome(page("old ticket", ticket))),
+          );
+          const next = issued ? await outcome(page("next page", issued)) : undefined;
+
+          pauseB.release();
+          await pendingB;
+          const fresh = await page("new healthy page", null, 6);
+          expect(fresh.events.map(({ content }) => content)).toContain("Shared head");
+          if (scope !== undefined) expect(scopeOf(fresh)).toBe(scope);
+
+          if (mode === "changed") {
+            const stalePage = { error: expect.objectContaining({ message: stale }) };
+            expect.soft(result).toEqual(stalePage);
+            if (witness) expect.soft(witness).toEqual(stalePage);
+            for (const alias of old) expect.soft(alias).toEqual(stalePage);
+            expect.soft(issuedByA).toBe(0);
+            expect.soft(issued).toBeNull();
+            expect.soft(next).toBeUndefined();
+          } else {
+            const sharedPage = {
+              value: {
+                events: expect.arrayContaining([
+                  expect.objectContaining({ content: "Shared head" }),
+                ]),
+              },
+            };
+            expect(result).toMatchObject(sharedPage);
+            if (witness) expect(witness).toMatchObject(sharedPage);
+            for (const alias of old) expect(alias).toMatchObject(sharedPage);
+            expect(issuedByA).toBe(1);
+            expect(next).toMatchObject({ value: { events: [{ content: "Opening row" }] } });
+          }
+        } finally {
+          Map.prototype.set = recordSet;
+          io.afterRead = io.beforeRead = undefined;
+          pauseA.release();
+          pauseB.release();
+          await Promise.all([pendingA, pendingB, finishWitness?.()]);
+        }
+      },
+    );
+  }
+}

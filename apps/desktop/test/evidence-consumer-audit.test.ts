@@ -26,7 +26,8 @@ import {
   readBackendTransitionFile,
 } from "./fixtures/transition-write-port-inventory.mjs";
 import { auditWorkerEffectPorts } from "./fixtures/worker-effect-obligations.mjs";
-import { workerEffectPorts } from "./fixtures/worker-effect-ports.mjs";
+import { auditAcpRestartBoundary } from "./fixtures/worker-effect-acp-boundary.mjs";
+import { originalWorkerEffectPorts, workerEffectPorts } from "./fixtures/worker-effect-ports.mjs";
 import {
   auditSharedWorkerEffects,
   auditWorkerEffectTransfers,
@@ -78,6 +79,7 @@ it("reports static inventory drift for a duplicate write or a removed anchor", (
 
 it("matches observed Worker effect ports with their concrete declarations in both directions", () => {
   const inventory = auditWorkerEffectPorts();
+  expect(originalWorkerEffectPorts).toHaveLength(279);
   expect(inventory.total).toBe(workerEffectPorts.length);
   expect(inventory.unregistered).toEqual([]);
   expect(inventory.stale).toEqual([]);
@@ -108,6 +110,131 @@ it("matches independently required Worker source and target transfers against pr
     routeDrift: [],
   });
   expect(matches.length).toBeGreaterThan(0);
+});
+
+it("closes ACP restart declarations, issuance, process ownership and the physical write", () => {
+  expect(auditAcpRestartBoundary()).toEqual({
+    undeclaredRoutes: [],
+    missingRoutes: [],
+    misplaced: [],
+    missingOwners: [],
+  });
+});
+
+it.each([
+  {
+    file: "orchestration-service.ts",
+    original: "issueDelegatedAcpRestart(request, acpHost, source)",
+    changed: "issueDelegatedAcpRestart(request, acpHost, undefined)",
+    routes: ["LRestartDevinCancel", "LRestartAgyClose", "LRestartAgyResume"],
+  },
+  {
+    file: "agents/devin/devin-managed-runner.ts",
+    original: "acp.cancelForRestart(session, grant, beforeDispatch, originalTurn,",
+    changed: "acp.cancelForRestart(session, undefined, beforeDispatch, originalTurn,",
+    routes: ["LRestartDevinCancel"],
+  },
+  {
+    file: "agents/antigravity/antigravity-acp.ts",
+    original: 'step: "agy-close",',
+    changed: 'step: "agy-resume",',
+    routes: ["LRestartAgyClose"],
+  },
+  {
+    file: "agents/antigravity/antigravity-acp.ts",
+    original:
+      'await this.#write(\n      route,\n      { jsonrpc: "2.0", id: request, method, params },',
+    changed:
+      'await this.#write(\n      "ordinary",\n      { jsonrpc: "2.0", id: request, method, params },',
+    routes: ["LRestartAgyClose", "LRestartAgyResume"],
+  },
+  {
+    file: "agents/antigravity/antigravity-acp.ts",
+    original: "acknowledgeAcpRestartClose(pending.restartClose, this.#restartPort);",
+    changed: "acknowledgeAcpRestartClose(undefined, this.#restartPort);",
+    routes: ["LRestartAgyResume"],
+  },
+])(
+  "rejects a changed ACP restart binding in $file for $routes",
+  ({ file, original, changed, routes }) => {
+    const source = readBackendTransitionFile(file);
+    expect(source).toContain(original);
+    const result = auditWorkerEffectTransfers({
+      routes: workerEffectTransferRoutes,
+      read: (at: string) =>
+        at === file ? source.replace(original, changed) : readBackendTransitionFile(at),
+    });
+    expect([...new Set(result.mismatched.map(({ id }) => id))]).toEqual(routes);
+  },
+);
+
+it.each(["LRestartDevinCancel", "LRestartAgyClose", "LRestartAgyResume"] as const)(
+  "rejects removing the independent ACP obligation %s",
+  (id) => {
+    const routes = { ...workerEffectTransferRoutes };
+    delete (routes as Partial<typeof routes>)[id];
+    expect(auditWorkerEffectTransfers({ routes }).missingRoutes).toEqual([id]);
+  },
+);
+
+it.each([
+  {
+    file: "agents/antigravity/antigravity-acp.ts",
+    original: "  get compatibility()",
+    changed: "  get frameTransport() { return this.#writer; }\n  get compatibility()",
+    message: "raw ACP writer escape",
+  },
+  {
+    file: "agents/antigravity/antigravity-acp.ts",
+    original: "options.onSpawn?.(client, client.#process.observe())",
+    changed: "options.onSpawn?.(client, child)",
+    message: "non-observational ACP process exposure",
+  },
+  {
+    file: "orchestration-service.ts",
+    original: "  async #restart(lead:",
+    changed:
+      "  alternateIssuer(request, acpHost, source) { return issueDelegatedAcpRestart(request, acpHost, source); }\n  async #restart(lead:",
+    message: "#alternateIssuer: issueDelegatedAcpRestart",
+  },
+  {
+    file: "orchestration-service.ts",
+    original: "  async #restart(lead:",
+    changed: "  restartIssuer() { return issueDelegatedAcpRestart; }\n  async #restart(lead:",
+    message: "escaped ACP capability issueDelegatedAcpRestart",
+  },
+  {
+    file: "agents/acp/frame-write.ts",
+    original: "write(encoded);",
+    changed: "nextTick(); write(encoded);",
+    message: "restart write does not immediately follow its frame consumption",
+  },
+])("rejects an ACP capability boundary change in $file", ({ file, original, changed, message }) => {
+  const source = readBackendTransitionFile(file);
+  expect(source).toContain(original);
+  const result = auditAcpRestartBoundary({
+    read: (at: string) =>
+      at === file ? source.replace(original, changed) : readBackendTransitionFile(at),
+  });
+  expect(result.misplaced).toEqual(expect.arrayContaining([expect.stringContaining(message)]));
+});
+
+it("refuses a newly declared restart provider without an accountable transport mode", () => {
+  const source = readFileSync(
+    new URL("../../../packages/runtime-protocol/src/session-providers.ts", import.meta.url),
+    "utf8",
+  );
+  const original = 'projectAgentWorkerActions: ["send", "queue", "steer", "stop"],';
+  expect(source).toContain(original);
+  expect(
+    auditAcpRestartBoundary({
+      files: [],
+      providers: source.replace(
+        original,
+        'projectAgentWorkerActions: ["send", "queue", "steer", "stop", "restart"],',
+      ),
+    }).undeclaredRoutes,
+  ).toEqual(["deepseek-harness:unclassified"]);
 });
 
 it("rejects loss of a whole transfer obligation even with unchanged production calls", () => {
@@ -156,8 +283,8 @@ it.each([
   },
   {
     file: "index.ts",
-    old: "claude.restartWorker(request, beforeDispatch, source)",
-    replacement: "claude.restartWorker(request, beforeDispatch)",
+    old: "claude.restartWorker(request, verify, source)",
+    replacement: "claude.restartWorker(request, verify)",
     route: "LRestartClaudeProvider",
     slot: "restartWorker",
   },

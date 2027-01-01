@@ -1,3 +1,4 @@
+import type { DelegatedAcpRestart } from "../managed/effect-handoff";
 import { captureWorkerIndexAuthority } from "../sessions/worker-index-authority";
 import type { EffectSourceCheck } from "../managed/effect-permission";
 import type { CodexFollowerControlSelection } from "../sessions/follower-approval-selection";
@@ -201,6 +202,7 @@ export type LaneHost = {
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
     source: EffectSourceCheck,
+    acpRestart?: DelegatedAcpRestart,
   ): Promise<WorkerRestartResult>;
   reconcileWorkerRestart?(lease: WorkerRestartLease): Promise<boolean>;
   deferCodexSend?(

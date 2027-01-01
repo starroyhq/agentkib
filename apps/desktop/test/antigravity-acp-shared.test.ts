@@ -23,6 +23,16 @@ import {
 
 import { nativeAcpPermission } from "../../../packages/backend/src/agents/acp/permission-request";
 
+import { writeAcpFrame } from "../../../packages/backend/src/agents/acp/frame-write";
+import {
+  acknowledgeAcpRestartClose,
+  bindAcpRestart,
+  finishDelegatedAcpRestart,
+  issueDelegatedAcpRestart,
+  sealAcpRestartFrame,
+  type AcpRestartFrame,
+} from "../../../packages/backend/src/managed/effect-handoff";
+
 const cwd = process.cwd();
 const endTurn = { stopReason: "end_turn" };
 
@@ -88,6 +98,7 @@ function peer(
     }
   };
   return {
+    reader,
     client,
     frames,
     reply,
@@ -545,7 +556,7 @@ it("reports each written turn separately after transport failure", async () => {
   const a = await f.client.prompt("A", "A");
   const b = await f.client.prompt("B", "B");
   const waiting = f.client.prompt("C", "C").catch((error: unknown) => error);
-  f.client.reader.destroy(new Error("fixture I/O failure"));
+  f.reader.destroy(new Error("fixture I/O failure"));
   expect(await f.client.nextEvent()).toMatchObject({
     type: "request-unknown",
     id: a,
@@ -635,7 +646,7 @@ it("keeps approval attached to A while the peer slot drains, but drops it on rea
   f.reply(await d, endTurn);
   expect(await f.client.nextEvent()).toMatchObject({ sessionId: "D" });
   expect(f.client.activePromptId("A")).toBe(a);
-  f.client.reader.destroy(new Error("fixture disconnect"));
+  f.reader.destroy(new Error("fixture disconnect"));
   expect(await f.client.nextEvent()).toMatchObject({
     type: "request-unknown",
     id: a,
@@ -1384,4 +1395,79 @@ it("settles a repair in the context of its original write", async () => {
   const next = await context.run("next", () => f.client.resumeSession("target", cwd));
   f.reply(next);
   expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: next });
+});
+
+it("consumes only an issued frame for the fixed ACP port and the next acknowledged step", async () => {
+  const frames: string[] = [];
+  const writer = new Writable({
+    write(chunk, _encoding, done) {
+      frames.push(String(chunk));
+      done();
+    },
+  });
+  const port = {};
+  const otherPort = {};
+  const request = {};
+  const current = () => {};
+  const grant = issueDelegatedAcpRestart(request, "antigravity", current);
+  const target = bindAcpRestart(grant, port, "antigravity", "original", current);
+  const send = (transport: object, ticket: AcpRestartFrame) =>
+    writeAcpFrame(
+      writer,
+      { transport, ticket },
+      1000,
+      () => new Error("expired"),
+      current,
+      current,
+      current,
+    );
+  const close = sealAcpRestartFrame(
+    target,
+    port,
+    "agy-close",
+    "original",
+    "session/close",
+    "close",
+  );
+  await expect(send(port, {} as AcpRestartFrame)).rejects.toThrow("authorization failed");
+  await expect(send(port, structuredClone(close))).rejects.toThrow("authorization failed");
+  await expect(send(otherPort, close)).rejects.toThrow("authorization failed");
+  expect(frames).toEqual([]);
+  expect(() => issueDelegatedAcpRestart(request, "antigravity", current)).toThrow("not-dispatched");
+
+  await send(port, close);
+  await expect(send(port, close)).rejects.toThrow("authorization failed");
+  expect(() =>
+    sealAcpRestartFrame(target, port, "agy-resume", "original", "session/resume", "resume"),
+  ).toThrow("not-dispatched");
+  expect(frames).toEqual(["close"]);
+  acknowledgeAcpRestartClose(target, port);
+  expect(() =>
+    sealAcpRestartFrame(target, port, "agy-resume", "another", "session/resume", "resume"),
+  ).toThrow("not-dispatched");
+  const resume = sealAcpRestartFrame(
+    target,
+    port,
+    "agy-resume",
+    "original",
+    "session/resume",
+    "resume",
+  );
+  await send(port, resume);
+  expect(finishDelegatedAcpRestart(grant)).toBe(true);
+  expect(frames).toEqual(["close", "resume"]);
+
+  const devin = issueDelegatedAcpRestart({}, "devin", current);
+  const devinTarget = bindAcpRestart(devin, port, "devin", "original", current);
+  const cancel = sealAcpRestartFrame(
+    devinTarget,
+    port,
+    "devin-cancel",
+    "original",
+    "session/cancel",
+    "cancel",
+  );
+  expect(finishDelegatedAcpRestart(devin)).toBe(false);
+  await expect(send(port, cancel)).rejects.toThrow("authorization failed");
+  expect(frames).toEqual(["close", "resume"]);
 });

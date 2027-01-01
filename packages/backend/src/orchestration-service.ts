@@ -1,3 +1,8 @@
+import {
+  delegatedAcpRestartHost,
+  finishDelegatedAcpRestart,
+  issueDelegatedAcpRestart,
+} from "./managed/effect-handoff";
 import type { WorkerQuotaAuthority } from "./sessions/lane-observer";
 import {
   enqueueLeadReportDraft,
@@ -2946,6 +2951,9 @@ export class OrchestrationService {
       turnId: typeof live.turnId === "string" && live.turnId ? live.turnId : null,
       experimentalEnabled: true,
     };
+    const acpHost = delegatedAcpRestartHost(lane.agent);
+    if (acpHost && !callerWait) return refuse(REMOTE_ERROR_CODES.leadUnavailable);
+    const acpRestart = acpHost ? issueDelegatedAcpRestart(request, acpHost, source) : undefined;
     this.#workerRestarts.add(lane.sessionId);
     let reserved = false;
     let laterRetry: number | null = null;
@@ -2979,6 +2987,7 @@ export class OrchestrationService {
           reserved = true;
         },
         source,
+        acpRestart,
       );
     } catch (error) {
       outcome = {
@@ -2987,6 +2996,7 @@ export class OrchestrationService {
         reason: error instanceof Error ? error.message : "worker-restart-failed",
       };
     } finally {
+      if (acpRestart) finishDelegatedAcpRestart(acpRestart);
       this.#workerRestarts.delete(lane.sessionId);
     }
     if (laterRetry !== null) return this.#restartAttention(lead, lane, laterRetry);

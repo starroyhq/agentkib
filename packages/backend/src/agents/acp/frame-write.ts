@@ -1,4 +1,5 @@
 import type { Writable } from "node:stream";
+import { consumeAcpRestartFrame, type AcpRestartFrame } from "../../managed/effect-handoff";
 import {
   deliverEffect,
   EffectDelivery,
@@ -19,7 +20,7 @@ export class AcpFrameNotWritten extends Error {
 
 export function writeAcpFrame(
   writer: Writable,
-  bytes: Buffer,
+  frame: Buffer | { transport: object; ticket: AcpRestartFrame },
   remaining: number,
   expire: () => Error,
   prepare: () => void,
@@ -33,27 +34,36 @@ export function writeAcpFrame(
     const timer = setTimeout(() => reject(expire()), Math.max(0, remaining));
     prepare();
     const delivery = new EffectDelivery();
+    let restartEntered = false;
+    const write = (bytes: Buffer) => {
+      let returned = false;
+      try {
+        writer.write(bytes, (error) => {
+          clearTimeout(timer);
+          if (error) reject(error);
+          else {
+            delivered();
+            resolve();
+          }
+        });
+        returned = true;
+      } finally {
+        if (returned || restartEntered) entered?.();
+      }
+    };
     try {
-      deliverEffect(
-        source ? [source, authorize] : [authorize],
-        () => {
-          writer.write(bytes, (error) => {
-            clearTimeout(timer);
-            if (error) reject(error);
-            else {
-              delivered();
-              resolve();
-            }
-          });
-          entered?.();
-        },
-        [delivery],
-      );
+      if (Buffer.isBuffer(frame)) {
+        deliverEffect(source ? [source, authorize] : [authorize], () => write(frame), [delivery]);
+      } else {
+        const encoded = consumeAcpRestartFrame(frame.transport, frame.ticket, authorize);
+        restartEntered = true;
+        write(encoded);
+      }
     } catch (error) {
       clearTimeout(timer);
-      reject(delivery.pending ? new AcpFrameNotWritten(error) : error);
+      reject(delivery.pending && !restartEntered ? new AcpFrameNotWritten(error) : error);
     } finally {
-      if (!delivery.pending) trace?.("possibly-written");
+      if (!delivery.pending || restartEntered) trace?.("possibly-written");
     }
   });
 }

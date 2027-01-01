@@ -1,3 +1,6 @@
+import { issueDelegatedAcpRestart } from "../../../packages/backend/src/managed/effect-handoff";
+import type { WorkerRestartRequest } from "../../../packages/backend/src/orchestration-service";
+import type { SessionProviderRegistry } from "../../../packages/backend/src/session-provider";
 import { delegatedWorkerControlOptions } from "../../../packages/backend/src/orchestration/worker-effect";
 import * as quotaWrite from "../../../packages/backend/src/agents/antigravity/usage-limit-state";
 import {
@@ -3300,8 +3303,8 @@ it("registers both Workers before their first prompt and closes or restarts only
   const { runtimeBootId, revision, turnId } = await f.live(b.sessionId);
   const authorize = vi.fn();
   expect(
-    await f.web.sessionProviders.restartWorker(
-      "antigravity",
+    await restartFixtureWorker(
+      f.web.sessionProviders,
       {
         sessionId: b.sessionId,
         workspaceId,
@@ -3595,8 +3598,8 @@ it("classifies shared history contention during a session restart as a busy read
   await f.finishTurn(sessionId);
   const { runtimeBootId, revision, turnId } = await f.live(sessionId);
   const closing = f.holdNextClose();
-  const restarted = f.web.sessionProviders.restartWorker(
-    "antigravity",
+  const restarted = restartFixtureWorker(
+    f.web.sessionProviders,
     {
       sessionId,
       workspaceId,
@@ -8987,8 +8990,8 @@ it.each([
           observe: (id) => provider.workerLive(id),
           control: (request, _intent, _interaction, verify) =>
             web.managedControl(request, false, { delegated: true, beforeWorkerDispatch: verify }),
-          restart: (request, verify) =>
-            web.sessionProviders.restartWorker("antigravity", request, verify),
+          restart: (request, verify, source, grant) =>
+            web.sessionProviders.restartWorker("antigravity", request, verify, source, grant),
         },
         (id) => id === leadId,
       );
@@ -13115,8 +13118,8 @@ it.each(
       db.exec(`CREATE TRIGGER lose_restart BEFORE UPDATE OF result ON managed_commands
         WHEN NEW.request_id='${id}' BEGIN SELECT RAISE(ABORT,'synthetic lost final write'); END`);
     }
-    const restart = f.web.sessionProviders.restartWorker(
-      "antigravity",
+    const restart = restartFixtureWorker(
+      f.web.sessionProviders,
       {
         sessionId,
         workspaceId,
@@ -18305,3 +18308,13 @@ it.each([
   },
   20_000,
 );
+
+function restartFixtureWorker(
+  providers: SessionProviderRegistry,
+  request: WorkerRestartRequest,
+  verify: () => void,
+) {
+  const source = () => {};
+  const grant = issueDelegatedAcpRestart(request, "antigravity", source);
+  return providers.restartWorker("antigravity", request, verify, source, grant);
+}

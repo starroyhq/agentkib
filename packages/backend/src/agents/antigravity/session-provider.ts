@@ -1,3 +1,5 @@
+import { matchesDelegatedAcpRestart, type DelegatedAcpRestart } from "../../managed/effect-handoff";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import type { AntigravityQuotaSendSource } from "./quota-terminal-ownership";
 import {
   antigravityNativePublisher,
@@ -792,7 +794,12 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const resident = this.#attachments.get(lease.sessionId)?.runner;
     return reconcileSharedAntigravityRestart(this.host.dataDir, lease, resident, this.#shared);
   }
-  async restartWorker(request: WorkerRestartRequest, beforeDispatch: () => void) {
+  async restartWorker(
+    request: WorkerRestartRequest,
+    beforeDispatch: () => void,
+    _source?: EffectSourceCheck,
+    grant?: DelegatedAcpRestart,
+  ) {
     const { sessionId, workspaceId } = request;
     const reject = (reason: string) => ({
       accepted: false,
@@ -800,6 +807,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       reason,
     });
     if (this.supportTier === "shallow") return reject("shallow-support-operation-disabled");
+    if (!matchesDelegatedAcpRestart(grant, request, "antigravity")) return reject("not-dispatched");
     if (
       request.runtimeBootId !== this.host.runtimeBootId ||
       !request.experimentalEnabled ||
@@ -814,23 +822,29 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (managedSessionHasUnknownCommands(this.host.dataDir, sessionId))
       return reject("control-outcome-unconfirmed");
     await this.#checkWritable(true, true);
-    return restartSharedAntigravityWorker(this.host.dataDir, request, record, () => {
-      if (
-        !this.acpEnabled ||
-        this.#deletion.active(sessionId) ||
-        this.#attachments.get(sessionId) !== record ||
-        this.host.launchRevision?.() !== record.launchRevision
-      )
-        throw new AcpUndispatchedError("stale-or-disabled-control");
-      this.#targets.verifyBinding(sessionId, record);
-      assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
-      if (
-        this.#dispatchStore.version(record.nativeId, false, binding).cliDatabaseIdentity !==
-        record.idleCliVersion.cliDatabaseIdentity
-      )
-        throw new AcpUndispatchedError("session-open-elsewhere");
-      beforeDispatch();
-    });
+    return restartSharedAntigravityWorker(
+      this.host.dataDir,
+      request,
+      record,
+      () => {
+        if (
+          !this.acpEnabled ||
+          this.#deletion.active(sessionId) ||
+          this.#attachments.get(sessionId) !== record ||
+          this.host.launchRevision?.() !== record.launchRevision
+        )
+          throw new AcpUndispatchedError("stale-or-disabled-control");
+        this.#targets.verifyBinding(sessionId, record);
+        assertNoPendingAntigravityRepair(this.host.dataDir, sessionId);
+        if (
+          this.#dispatchStore.version(record.nativeId, false, binding).cliDatabaseIdentity !==
+          record.idleCliVersion.cliDatabaseIdentity
+        )
+          throw new AcpUndispatchedError("session-open-elsewhere");
+        beforeDispatch();
+      },
+      grant,
+    );
   }
   // oxfmt-ignore
   workerAssignment = (id: string) => workerProbe(this.#targets, id, this.acpEnabled, this.#live.bind(this), this.#writerRefusal.bind(this));

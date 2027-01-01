@@ -1,3 +1,4 @@
+import { issueDelegatedAcpRestart } from "../../../packages/backend/src/managed/effect-handoff";
 import { delegatedWorkerControlOptions } from "../../../packages/backend/src/orchestration/worker-effect";
 // @vitest-environment node
 import {
@@ -3780,7 +3781,12 @@ describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker"
     const { requestId, deviceId } = request;
     return {
       admit,
-      send: () => provider.restartWorker(request, admit),
+      send: () => {
+        const source = () => {};
+        const attempt = { ...request };
+        const grant = issueDelegatedAcpRestart(attempt, "devin", source);
+        return provider.restartWorker(attempt, admit, source, grant);
+      },
       receipt: () => readControlReceipt(f.root, { requestId, deviceId }),
     };
   }
@@ -3870,14 +3876,13 @@ describe.runIf(process.platform !== "win32")("restart of a managed Devin Worker"
     const f = fixture();
     f.turn({ hold: true });
     expect(await f.send("Running work")).toMatchObject({ accepted: true });
-    const nativeStop = DevinManagedRunner.prototype.stop;
-    const stop = vi.spyOn(DevinManagedRunner.prototype, "stop").mockImplementation(async function (
-      this: DevinManagedRunner,
-      ...args
-    ) {
-      await nativeStop.call(this, ...args);
-      throw new Error("stop-acknowledgement-lost");
-    });
+    const nativeRestart = DevinManagedRunner.prototype.restartForWorker;
+    const stop = vi
+      .spyOn(DevinManagedRunner.prototype, "restartForWorker")
+      .mockImplementation(async function (this: DevinManagedRunner, ...args) {
+        await nativeRestart.call(this, ...args);
+        throw new Error("stop-acknowledgement-lost");
+      });
     const { admit, send, receipt } = await restart(f);
     expect(await send()).toMatchObject({ accepted: false, controlOutcome: "unknown" });
     expect(receipt()).toMatchObject({ status: "unknown" });

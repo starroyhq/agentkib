@@ -1,3 +1,4 @@
+import type { DelegatedAcpRestart } from "./managed/effect-handoff";
 import {
   CODEX_MENU_COMMANDS,
   isSessionProviderAgent,
@@ -65,6 +66,7 @@ interface SessionExecutor {
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
     source?: EffectSourceCheck,
+    acpRestart?: DelegatedAcpRestart,
   ): Promise<WorkerRestartResult>;
   refreshWorkerUsageLimit?(sessionId: string, scope?: "cold-lead"): Promise<boolean>;
   queue?(request: Extract<SessionProviderRequest, { operation: "queue-list" }>): Promise<unknown>;
@@ -608,8 +610,12 @@ export class SessionProviderRegistry {
     request: WorkerRestartRequest,
     verify: () => void,
     source?: EffectSourceCheck,
+    acpRestart?: DelegatedAcpRestart,
   ) {
-    return this.get(agent)?.restartWorker?.(request, verify, source) ?? unsupportedWorkerRestart();
+    return (
+      this.get(agent)?.restartWorker?.(request, verify, source, acpRestart) ??
+      unsupportedWorkerRestart()
+    );
   }
 
   runningSessionIds(inspect?: (id: string) => void): Set<string> {

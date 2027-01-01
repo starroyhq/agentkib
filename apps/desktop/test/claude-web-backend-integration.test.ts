@@ -19,6 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { Socket } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
@@ -64,6 +65,7 @@ import { WebAccessService, createWebControlState } from "../electron/main/web/se
 import { ClaudeHostScheduler } from "../electron/main/web/claude-scheduler";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import { SessionStore } from "../../../packages/backend/src/session-store";
+import { SessionProviderRegistry } from "../../../packages/backend/src/session-provider";
 import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
 import { ClaudeSessionProvider } from "../../../packages/backend/src/agents/claude/session-provider";
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
@@ -99,6 +101,7 @@ import conversationBlockReplay from "../../../packages/runtime-protocol/test/fix
 import { connectRuntimeClaudeTerminal } from "./fixtures/claude-bridge";
 import { claudeRelayEnabled, startClaudeRelay } from "./fixtures/claude-relay-harness";
 import { seedLeadFixture } from "./fixtures/seed-lead-fixture";
+import { fakeDevinAcp } from "./fixtures/fake-devin-acp";
 
 interface TranscriptReads {
   file: string;
@@ -5489,6 +5492,180 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         });
       return { restore: () => observer.mockRestore(), commits: () => commits };
     }
+
+    it.each([
+      { boundary: "35,000 ms after commit", age: 35_000, accepted: true },
+      { boundary: "35,001 ms after commit", age: 35_001, accepted: false },
+      { boundary: "paused after commit", pause: "stay", accepted: false },
+      { boundary: "pause and resume after commit", pause: "resume", accepted: false },
+      { boundary: "expires after the native cancel", expiresAfter: true, accepted: true },
+      { boundary: "registry omits the restart grant", withoutGrant: true, accepted: false },
+    ] as const)(
+      "checks a delegated Devin restart at its native cancellation ($boundary)",
+      async (testCase) => {
+        const nativeId = "brisk-otter";
+        const text = "Keep this Devin turn active until its restart";
+        const native = join(environment.HOME!, ".local", "share", "devin", "cli");
+        mkdirSync(native, { recursive: true });
+        const db = new DatabaseSync(join(native, "sessions.db"));
+        try {
+          db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, working_directory TEXT NOT NULL,
+            title TEXT, model TEXT NOT NULL, created_at INTEGER NOT NULL,
+            last_activity_at INTEGER NOT NULL, hidden INTEGER NOT NULL DEFAULT 0,
+            main_chain_id INTEGER);
+            CREATE TABLE message_nodes (session_id TEXT, node_id INTEGER, parent_node_id INTEGER,
+              chat_message TEXT, metadata TEXT, created_at INTEGER)`);
+          const now = Math.floor(Date.now() / 1_000);
+          db.prepare("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, 0, 1)").run(
+            nativeId,
+            workspace,
+            "Devin restart fixture",
+            "swe-2-high",
+            now,
+            now,
+          );
+          db.prepare("INSERT INTO message_nodes VALUES (?, 1, NULL, ?, NULL, ?)").run(
+            nativeId,
+            JSON.stringify({ role: "user", content: "Seeded Devin session" }),
+            now,
+          );
+        } finally {
+          db.close();
+        }
+        writeFileSync(
+          join(native, "trusted_workspaces.json"),
+          JSON.stringify({ trusted_paths: [workspace] }),
+        );
+        const devin = fakeDevinAcp(join(directory, "bin"), {
+          models: { families: [{ slug: "swe-2-high", variants: [{ model_uid: "swe-2-high" }] }] },
+        });
+        devin.turn({ sleep: 60 });
+        const lead = await terminalSession();
+        const provider = new BackendStore(join(data, "agentkib.db"));
+        let worker: string;
+        try {
+          worker = provider.sessions.id("devin", nativeId);
+        } finally {
+          provider.close();
+        }
+        const source = await connectTerminal(lead.sessionId, lead.nativeId);
+        const since = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(since);
+        await source.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+        expect(await source.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+          lead: {
+            sessionId: lead.sessionId,
+            paused: false,
+            workers: [{ sessionId: worker }],
+          },
+        });
+        const overview = vi.spyOn(OrchestrationService.prototype, "overview");
+        await source.local("lead-status");
+        const orchestration = overview.mock.contexts.at(-1)!;
+        overview.mockRestore();
+        const sent = await source.postRaw("/v1/lead-call", {
+          name: "worker_send",
+          input: { worker: "worker-1", text },
+        });
+        expect(sent.status).toBe(200);
+        expect(JSON.parse(sent.body.text)).toMatchObject({ accepted: true });
+        const events = () => readFileSync(devin.log, "utf8").trim().split("\n");
+        await expect.poll(events).toContain(`prompt ${text}`);
+        expect(events()).toContain(`load ${nativeId}`);
+        const workerLive = () =>
+          rpc("web.request", { operation: "live", sessionId: worker, experimentalEnabled: true });
+        const active = await workerLive();
+        expect(active).toMatchObject({ status: "running", stopEnabled: true });
+
+        const physical: string[] = [];
+        const originalWrite = Socket.prototype.write;
+        const write = vi.spyOn(Socket.prototype, "write").mockImplementation(function (
+          this: Socket,
+          ...args: Parameters<typeof originalWrite>
+        ) {
+          const written = Reflect.apply(originalWrite, this, args);
+          const line = String(args[0]);
+          if (line.includes('"method":"session/cancel"')) {
+            physical.push(JSON.parse(line).params.sessionId);
+            if ("expiresAfter" in testCase) clock.mockReturnValue(since + 35_001);
+          }
+          return written;
+        });
+        const omitGrant = "withoutGrant" in testCase;
+        const restart = SessionProviderRegistry.prototype.restartWorker;
+        const registry = omitGrant
+          ? vi
+              .spyOn(SessionProviderRegistry.prototype, "restartWorker")
+              .mockImplementation(function (
+                this: SessionProviderRegistry,
+                ...args: Parameters<typeof restart>
+              ) {
+                return Reflect.apply(restart, this, args.slice(0, 4));
+              })
+          : undefined;
+        const commit = afterDispatchCommit(() => {
+          if ("age" in testCase) clock.mockReturnValue(since + testCase.age);
+          if ("pause" in testCase) {
+            expect(orchestration.pause(lead.sessionId).paused).toBe(true);
+            if (testCase.pause === "resume")
+              expect(orchestration.resume(lead.sessionId, "agentkib-local-owner").paused).toBe(
+                false,
+              );
+          }
+        });
+        try {
+          const result = await source.postRaw("/v1/lead-call", {
+            name: "worker_restart",
+            input: { worker: "worker-1" },
+          });
+          expect(result.status).toBe(200);
+          expect.soft(commit.commits()).toBe(omitGrant ? 0 : 1);
+          if (registry) expect(registry).toHaveBeenCalledOnce();
+          const parsed = JSON.parse(result.body.text);
+          const outcome = testCase.accepted ? "accepted" : "not-dispatched";
+          expect.soft(physical).toEqual(testCase.accepted ? [nativeId] : []);
+          if (testCase.accepted) {
+            await expect
+              .poll(() => events().filter((event) => event === "cancel"))
+              .toEqual(["cancel"]);
+            await expect.poll(async () => (await workerLive()).status).toBe("idle");
+          } else {
+            expect.soft(events().filter((event) => event === "cancel")).toEqual([]);
+            expect.soft(await workerLive()).toMatchObject({
+              status: "running",
+              stopEnabled: true,
+              turnId: active.turnId,
+              revision: active.revision,
+            });
+          }
+          expect.soft(parsed).toMatchObject({
+            requestId: expect.any(String),
+            accepted: testCase.accepted,
+            controlOutcome: outcome,
+            ...(!testCase.accepted &&
+              !omitGrant && {
+                reason: "pause" in testCase ? "delegation-paused" : "lead-unavailable",
+              }),
+          });
+          const receipt = readControlReceipt(data, {
+            requestId: parsed.requestId,
+            deviceId: "agentkib-local-owner",
+          });
+          if (omitGrant) expect.soft(receipt).toMatchObject({ found: false });
+          else
+            expect.soft(receipt).toMatchObject({
+              sessionId: worker,
+              operation: "worker-restart",
+              status: outcome,
+            });
+        } finally {
+          commit.restore();
+          registry?.mockRestore();
+          write.mockRestore();
+          clock.mockRestore();
+        }
+      },
+    );
 
     it.skipIf(process.platform !== "darwin").each([
       ["running", "valid"],

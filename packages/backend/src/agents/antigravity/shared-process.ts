@@ -1,3 +1,4 @@
+import type { DelegatedAcpRestart } from "../../managed/effect-handoff";
 import { isRecord } from "./antigravity-frame-value";
 import {
   combineEffectSources,
@@ -679,13 +680,31 @@ export class AntigravitySharedProcess {
           if (onLateReceipt && !isRecord(receipt)) throw new AcpSharedOutcomeUnknown();
           releaseReference();
         }),
-      restart: (verify?: () => void) =>
+      restart: (verify: () => void, grant: DelegatedAcpRestart) =>
         change(async () => {
-          await this.#request(connection, () => connection.client.closeSession(id, verify));
+          const originalTarget = withEffectPreparation(
+            () => this.#assertAttachmentLease(connection),
+            () => {
+              if (
+                connection !== this.#current ||
+                connection.closing ||
+                connection.refs.get(id) !== reference ||
+                !changing
+              )
+                throw unavailable();
+            },
+          );
+          const restart = connection.client.bindSharedRestart(
+            grant,
+            id,
+            reference.workspace,
+            reference.mcpServers,
+            originalTarget,
+          );
+          await this.#request(connection, () => restart.close(verify));
           try {
-            // Resume has no history replay window. The ACP client keeps the new
-            // generation closed to updates until its first native prompt starts.
-            const resumed = await this.#resume(connection, id, reference, verify);
+            // Resume opens only after the acknowledged close of the original session.
+            const resumed = await this.#request(connection, () => restart.resume(verify));
             delete reference.turnUncertain;
             return resumed;
           } catch (error) {

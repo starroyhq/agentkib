@@ -9,11 +9,7 @@ const groups = [
         "call",
         "deliverEffect",
         null,
-        [
-          "source ? [source, authorize] : [authorize]",
-          "() => { writer.write(bytes, (error) => { clearTimeout(timer); if (error) reject(error); else { delivered(); resolve(); } }); entered?.(); }",
-          "[delivery]",
-        ],
+        ["source ? [source, authorize] : [authorize]", "() => write(frame)", "[delivery]"],
         null,
       ],
       [
@@ -25,7 +21,7 @@ const groups = [
           "bytes",
           "(error) => { clearTimeout(timer); if (error) reject(error); else { delivered(); resolve(); } }",
         ],
-        "deliverEffect",
+        "writeAcpFrame",
       ],
     ],
   ],
@@ -1368,7 +1364,7 @@ const groups = [
         "call",
         "enterWorkerProvider",
         null,
-        ["source", "() => claude.restartWorker(request, beforeDispatch, source)"],
+        ["source", "() => claude.restartWorker(request, verify, source)"],
         null,
       ],
       [
@@ -1378,7 +1374,7 @@ const groups = [
         null,
         [
           "source",
-          "() => owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch, source)",
+          "() => owner.sessionProviders.restartWorker(target.agent, request, verify, source, grant)",
         ],
         null,
       ],
@@ -1750,6 +1746,7 @@ const groups = [
           "request",
           '() => { source(); if (this.#closed) throw new Error(REMOTE_ERROR_CODES.workerNotControllable); this.#currentAssignment(lead, lane, true, false, true); if (!this.#inAssignedWorkspace(lane)) throw new Error("workspace-not-allowed"); if (reserved) return; const window = this.registry.reserveWorkerRestart( lead.sessionId, lane, lead.deviceId, request.requestId, source, ); if (window.repairPending) throw new Error("control-outcome-unconfirmed"); if (window.pending) { pendingRequestId = window.pending.requestId; throw new Error("worker-restart-outcome-unknown"); } if (window.retryAt !== null) { laterRetry = window.retryAt; throw new Error("worker-restart-rate-limit"); } reserved = true; }',
           "source",
+          "acpRestart",
         ],
         null,
       ],
@@ -2100,6 +2097,7 @@ const groups = [
         "write",
         "this",
         [
+          '"ordinary"',
           "frame",
           "beforeDispatch",
           "undefined",
@@ -2110,7 +2108,7 @@ const groups = [
         ],
         null,
       ],
-      ["cancel", "call", "write", "this", ["frame"], null],
+      ["cancel", "call", "write", "this", ['"ordinary"', "frame"], null],
     ],
   ],
   [
@@ -2300,6 +2298,46 @@ const groups = [
   ],
 ];
 
-export const workerEffectPorts = groups.flatMap(([file, ports]) =>
+export const originalWorkerEffectPorts = groups.flatMap(([file, ports]) =>
   ports.map((port) => [file, ...port]),
 );
+
+export const workerEffectPorts = [
+  ...originalWorkerEffectPorts,
+  [
+    "agents/acp/frame-write.ts",
+    "writeAcpFrame",
+    "call",
+    "consumeAcpRestartFrame",
+    null,
+    ["frame.transport", "frame.ticket", "authorize"],
+    null,
+  ],
+  [
+    "managed/effect-handoff.ts",
+    "consumeAcpRestartFrame",
+    "call",
+    "assertEffectSources",
+    null,
+    ["[target.action.source, target.originalTarget, authorize]"],
+    null,
+  ],
+  [
+    "agents/antigravity/antigravity-acp.ts",
+    "cancel",
+    "call",
+    "write",
+    "this",
+    [
+      "route",
+      "frame",
+      "beforeDispatch",
+      "undefined",
+      "undefined",
+      "undefined",
+      "undefined",
+      "restart.entered",
+    ],
+    null,
+  ],
+];

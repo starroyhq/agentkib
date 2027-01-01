@@ -1,4 +1,14 @@
-import { commitAcpDispatch, type AcpDispatchGuard } from "../acp/prompt-dispatch";
+import {
+  finishDelegatedAcpRestart,
+  matchesDelegatedAcpRestart,
+  type DelegatedAcpRestart,
+} from "../../managed/effect-handoff";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  AcpControlNotWritten,
+  commitAcpDispatch,
+  type AcpDispatchGuard,
+} from "../acp/prompt-dispatch";
 import { settleDevinControlFailure } from "./devin-control-receipts";
 import type { ProviderRolePurpose } from "../project-agent-role-adapters";
 import { withPersonStop } from "../../sessions/person-stop";
@@ -75,7 +85,13 @@ import {
   restoreDevinUsageLimit,
 } from "./devin-usage";
 import { DEVIN_DEFAULT_PERMISSION_MODE, DevinSessionSettings } from "./devin-session-settings";
-import { devinWorkerRestartEvidence, reconcileDevinWorkerRestart } from "./devin-worker-restart";
+import {
+  devinWorkerRestartEvidence,
+  devinWorkerRestartRefusal,
+  devinRestartWorkspaceCurrent,
+  projectDevinWorkerRestart,
+  reconcileDevinWorkerRestart,
+} from "./devin-worker-restart";
 import {
   DEVIN_EXECUTION_MODE,
   DEVIN_MAX_PROMPT_BYTES,
@@ -375,7 +391,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           beforeNativeDispatch,
         );
       const execute = () =>
-        this.#executeControl(request, fingerprint, beforeNativeDispatch, false, queued);
+        this.#executeControl(request, fingerprint, beforeNativeDispatch, "ordinary", queued);
       return request.operation === "send"
         ? this.management.sending(request, fingerprint, execute)
         : execute();
@@ -401,21 +417,18 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   async restartWorker(
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
+    _source?: EffectSourceCheck,
+    grant?: DelegatedAcpRestart,
   ): Promise<WorkerRestartResult> {
     const { workspaceId, turnId, ...control } = request;
     const { sessionId } = request;
-    const reject = (reason: string): WorkerRestartResult => ({
-      accepted: false,
-      controlOutcome: "not-dispatched",
-      reason,
-    });
-    try {
-      const result = await this.host.admitControl(
+    const reject = devinWorkerRestartRefusal;
+    if (!matchesDelegatedAcpRestart(grant, request, "devin")) return reject("not-dispatched");
+    return projectDevinWorkerRestart(() =>
+      this.host.admitControl(
         { ...control, operation: "stop", ...(turnId === null ? {} : { turnId }) },
         async (stop, fingerprint) => {
           const record = this.#runners.get(sessionId);
-          // A record can exist merely because a client read live state. Only a running
-          // process owned by this provider can be recycled.
           const nativeId = record?.runner.nativeId;
           if (!record || !nativeId) return reject("worker-restart-user-only");
           const snapshot = record.runner.snapshot();
@@ -425,25 +438,9 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
                 ? REMOTE_ERROR_CODES.workerNotRunning
                 : "worker-restart-user-only",
             );
-          const sameTarget = () => {
-            const target = this.host.serialQueueTarget(sessionId);
-            if (
-              target?.agent !== "devin" ||
-              target.workspaceId !== workspaceId ||
-              record.workspaceId !== workspaceId ||
-              this.#runners.get(sessionId) !== record ||
-              this.host.store.sessions.id("devin", nativeId) !== sessionId
-            )
-              return false;
-            try {
-              return (
-                lexicalPathIdentity(canonicalize(this.host.store.workspacePath(workspaceId))) ===
-                lexicalPathIdentity(record.runner.workspace)
-              );
-            } catch {
-              return false;
-            }
-          };
+          const sameTarget = () =>
+            this.#runners.get(sessionId) === record &&
+            devinRestartWorkspaceCurrent(this.host, request, record, nativeId);
           if (!sameTarget()) return reject("workspace-not-allowed");
           if (this.host.isShuttingDown()) return reject("control-unavailable");
           const verify = () => {
@@ -451,24 +448,10 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
             if (this.host.isShuttingDown()) throw new Error("control-unavailable");
             beforeDispatch();
           };
-          return this.#executeControl(stop, fingerprint, verify, true);
+          return this.#executeControl(stop, fingerprint, verify, { grant });
         },
-      );
-      if (isObject(result)) {
-        if (result.accepted === true) return { accepted: true, controlOutcome: "accepted" };
-        const reason = typeof result.reason === "string" ? result.reason : "worker-restart-failed";
-        if (result.controlOutcome === "unknown") {
-          return { accepted: false, controlOutcome: "unknown", reason };
-        }
-        return reject(reason);
-      }
-      return reject("worker-restart-failed");
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : "worker-restart-failed";
-      if (reason === "control-outcome-unconfirmed")
-        return { accepted: false, controlOutcome: "unknown", reason };
-      return reject(reason);
-    }
+      ),
+    );
   }
 
   reconcileWorkerRestart(lease: WorkerRestartLease) {
@@ -1021,10 +1004,12 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
   async #executeControl(
     request: z.infer<typeof managedControlSchema>,
     fingerprint: string,
-    beforeNativeDispatch?: AcpDispatchGuard,
-    workerRestart = false,
+    beforeNativeDispatch: AcpDispatchGuard | undefined,
+    execution: "ordinary" | { grant: DelegatedAcpRestart },
     queued?: QueuedAcpDispatch,
   ) {
+    const workerRestart = execution === "ordinary" ? undefined : execution.grant;
+    if (execution !== "ordinary" && !workerRestart) throw new Error("not-dispatched");
     const runtimeBootId = this.host.runtimeBootId;
     if (!request.experimentalEnabled || request.runtimeBootId !== runtimeBootId)
       throw new Error("stale-or-disabled-control");
@@ -1198,7 +1183,20 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         );
       } else {
         if (typeof request.turnId !== "string") throw new Error("missing-turn");
-        await record.runner.stop(request.turnId, request.expectedRevision, beforeDispatch, source);
+        if (execution !== "ordinary")
+          await record.runner.restartForWorker(
+            request.turnId,
+            request.expectedRevision,
+            beforeDispatch,
+            execution.grant,
+          );
+        else
+          await record.runner.stop(
+            request.turnId,
+            request.expectedRevision,
+            beforeDispatch,
+            source,
+          );
       }
       const result = {
         accepted: true,
@@ -1211,7 +1209,11 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       finishManagedCommand(this.host.dataDir, request.requestId, result);
       return result;
     } catch (error) {
-      return settleDevinControlFailure(this.host.dataDir, request, error, dispatched);
+      const known =
+        workerRestart && !finishDelegatedAcpRestart(workerRestart)
+          ? new AcpControlNotWritten(error)
+          : error;
+      return settleDevinControlFailure(this.host.dataDir, request, known, dispatched);
     }
   }
 

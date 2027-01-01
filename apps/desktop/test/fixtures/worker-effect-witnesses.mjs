@@ -19,6 +19,46 @@ const nativeWindow = "handoff";
 
 export const workerEffectWitnesses = [
   ...cases(
+    integration,
+    "LRestartDevinCancel",
+    "cancel-wire",
+    "checks a delegated Devin restart at its native cancellation (%s)",
+    [
+      ["35,000 ms after commit", "allow"],
+      ["35,001 ms after commit", "withhold"],
+      ["paused after commit", "withhold"],
+      ["pause and resume after commit", "withhold"],
+      ["expires after the native cancel", "settle"],
+      ["registry omits the restart grant", "withhold"],
+    ],
+    ["darwin", "linux"],
+  ),
+  ...cases(
+    "session-baseline/antigravity.test.ts",
+    "LRestartAgyClose",
+    "close-wire",
+    "checks shared AGY restart at each physical handoff (%s)",
+    [
+      ["at lease boundary", "allow"],
+      ["lease expires after commit", "withhold"],
+      ["pause after commit", "withhold"],
+      ["pause and resume after commit", "withhold"],
+      ["registry does not forward the permit", "withhold"],
+    ],
+    "darwin",
+  ),
+  ...cases(
+    "session-baseline/antigravity.test.ts",
+    "LRestartAgyResume",
+    "resume-wire",
+    "checks shared AGY restart at each physical handoff (%s)",
+    [
+      ["another Lead pauses", "allow"],
+      ["pause after native close", "withhold"],
+    ],
+    "darwin",
+  ),
+  ...cases(
     follower,
     "RWaitDrain",
     "attachment-and-business",
@@ -503,7 +543,7 @@ export const workerEffectPhases = {
       "restart",
       "enterWorkerProvider",
       null,
-      [1, "() => claude.restartWorker(request, beforeDispatch, source)"],
+      [1, "() => claude.restartWorker(request, verify, source)"],
     ],
     [
       "agents/claude/claude-managed-runner.ts",

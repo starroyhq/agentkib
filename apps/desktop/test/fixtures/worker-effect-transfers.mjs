@@ -17,6 +17,22 @@ import {
 const sharedCalls = [
   ["agents/acp/frame-write.ts", "writeAcpFrame", "deliverEffect", "wire", "ACP", "L/R/person"],
   [
+    "agents/acp/frame-write.ts",
+    "writeAcpFrame",
+    "consumeAcpRestartFrame",
+    "restart-wire",
+    "ACP restart",
+    "L",
+  ],
+  [
+    "managed/effect-handoff.ts",
+    "consumeAcpRestartFrame",
+    "assertEffectSources",
+    "restart-wire",
+    "ACP restart",
+    "L",
+  ],
+  [
     "agents/claude/claude-managed-stop.ts",
     "reserveClaudeRestartHandoff",
     "deliverEffect",
@@ -724,7 +740,291 @@ const originalWait = [
   call(codex, "codexControl", "connectCodexForControl", slot(9, "effectSource")),
 ];
 
+const acp = "agents/antigravity/antigravity-acp.ts";
+const sharedProcess = "agents/antigravity/shared-process.ts";
+const agyProvider = "agents/antigravity/session-provider.ts";
+const agyRestart = "agents/antigravity/worker-restart.ts";
+const agyRunner = "agents/antigravity/antigravity-managed-runner.ts";
+const devinProvider = "agents/devin/session-provider.ts";
+const devinRunner = "agents/devin/devin-managed-runner.ts";
+const frameWriter = "agents/acp/frame-write.ts";
+const handoff = "managed/effect-handoff.ts";
+
+const acpRestartIngress = [
+  closed(
+    call(
+      orch,
+      "restart",
+      "issueDelegatedAcpRestart",
+      slot(0, "request"),
+      slot(1, "acpHost"),
+      slot(2, "source"),
+    ),
+  ),
+  after(call(orch, "restart", "restart", slot("receiver", "this.lanes"), slot(3, "acpRestart"))),
+  call(
+    "index.ts",
+    "restart",
+    "restartWorker",
+    slot("receiver", "owner.sessionProviders"),
+    slot(4, "grant"),
+  ),
+  call("session-provider.ts", "restartWorker", "restartWorker", slot(3, "acpRestart")),
+];
+const agySharedRestart = [
+  call(
+    agyProvider,
+    "restartWorker",
+    "matchesDelegatedAcpRestart",
+    slot(0, "grant"),
+    slot(1, "request"),
+    slot(2, '"antigravity"'),
+  ),
+  after(
+    call(
+      agyProvider,
+      "restartWorker",
+      "restartSharedAntigravityWorker",
+      slot(1, "request"),
+      slot(2, "record"),
+      slot(4, "grant"),
+    ),
+  ),
+  call(agyRestart, "restartSharedAntigravityWorker", "restartShared", slot(1, "grant")),
+  call(
+    agyRunner,
+    "restartShared",
+    "restart",
+    slot("receiver", "this.#shared"),
+    slot(0, "verify"),
+    slot(1, "grant"),
+  ),
+  closed(
+    call(
+      sharedProcess,
+      "restart",
+      "bindSharedRestart",
+      slot("receiver", "connection.client"),
+      slot(0, "grant"),
+      slot(1, "id"),
+      slot(2, "reference.workspace"),
+      slot(3, "reference.mcpServers"),
+      slot(4, "originalTarget"),
+    ),
+  ),
+  call(
+    acp,
+    "bindSharedRestart",
+    "bindAcpRestart",
+    slot(0, "grant"),
+    slot(1, "this.#restartPort"),
+    slot(2, '"antigravity"'),
+    slot(3, "value"),
+  ),
+];
+const acpLicensedFrame = [
+  call(
+    acp,
+    "write",
+    "sealAcpRestartFrame",
+    slot(0, "restart.binding"),
+    slot(1, "this.#restartPort"),
+    slot(2, "restart.step"),
+    slot(3, "String(params.sessionId)"),
+    slot(4, "String(message.method)"),
+    slot(5, "subject"),
+  ),
+  after(
+    call(
+      acp,
+      "write",
+      "writeAcpFrame",
+      slot(0, "this.#writer"),
+      slot(1, "frame"),
+      slot(6, "authorize"),
+    ),
+  ),
+  closed(
+    call(
+      frameWriter,
+      "writeAcpFrame",
+      "consumeAcpRestartFrame",
+      slot(0, "frame.transport"),
+      slot(1, "frame.ticket"),
+      slot(2, "authorize"),
+    ),
+  ),
+  call(
+    handoff,
+    "consumeAcpRestartFrame",
+    "assertEffectSources",
+    slot(0, "[target.action.source, target.originalTarget, authorize]"),
+  ),
+];
+const acpRestartRequest = call(acp, "request", "write", slot(0, "route"));
+
 export const workerEffectTransferRoutes = {
+  LStopAcpWire: evidence(
+    "terminal or personal",
+    "L or person",
+    "stop",
+    "ACP ordinary",
+    "cancel-wire",
+    "original stop route or independently admitted personal stop",
+    [
+      call(
+        acp,
+        "cancel",
+        "write",
+        slot(0, '"ordinary"'),
+        slot(1, "frame"),
+        slot(6, "source"),
+        slot(7, "handoff.entered"),
+      ),
+      call(acp, "cancel", "write", slot(0, '"ordinary"'), slot(1, "frame"), slot(2, null)),
+    ],
+  ),
+  LRestartDevinCancel: evidence(
+    "MCP",
+    "L",
+    "restart",
+    "Devin active",
+    "cancel-wire",
+    "original process, session and turn",
+    [
+      ...acpRestartIngress,
+      call(
+        devinProvider,
+        "restartWorker",
+        "matchesDelegatedAcpRestart",
+        slot(0, "grant"),
+        slot(1, "request"),
+        slot(2, '"devin"'),
+      ),
+      after(call(devinProvider, "restartWorker", "executeControl", slot([3, "grant"], "grant"))),
+      closed(
+        call(
+          devinProvider,
+          "executeControl",
+          "restartForWorker",
+          slot("receiver", "record.runner"),
+          slot(2, "beforeDispatch"),
+          slot(3, "execution.grant"),
+        ),
+      ),
+      closed(
+        call(
+          devinRunner,
+          "restartForWorker",
+          "cancelForRestart",
+          slot("receiver", "acp"),
+          slot(0, "session"),
+          slot(1, "grant"),
+          slot(3, "originalTurn"),
+        ),
+      ),
+      call(
+        acp,
+        "cancelForRestart",
+        "bindAcpRestart",
+        slot(0, "grant"),
+        slot(1, "this.#restartPort"),
+        slot(2, '"devin"'),
+        slot(3, "value"),
+      ),
+      after(
+        call(
+          acp,
+          "cancelForRestart",
+          "cancel",
+          slot([0, "binding"], "binding"),
+          slot([0, "step"], '"devin-cancel"'),
+          slot(1, "value"),
+        ),
+      ),
+      call(acp, "cancel", "write", slot(0, "route"), slot(1, "frame"), slot(7, "restart.entered")),
+      ...acpLicensedFrame,
+    ],
+  ),
+  LRestartAgyClose: evidence(
+    "MCP",
+    "L",
+    "restart",
+    "AGY shared slot",
+    "close-wire",
+    "original reference and connection",
+    [
+      ...acpRestartIngress,
+      ...agySharedRestart,
+      call(sharedProcess, "restart", "close", slot("receiver", "restart"), slot(0, "verify")),
+      call(
+        acp,
+        "close",
+        "closeSession",
+        slot([0, "binding"], "binding"),
+        slot([0, "step"], '"agy-close"'),
+        slot(1, "value"),
+      ),
+      call(
+        acp,
+        "closeSession",
+        "request",
+        slot([0, "alternate"], "route"),
+        slot([0, "consequent", "entered"], "() => { close(); restart.entered?.(); }"),
+        slot(1, '"session/close"'),
+        slot(3, "value"),
+      ),
+      acpRestartRequest,
+      ...acpLicensedFrame,
+    ],
+  ),
+  LRestartAgyResume: evidence(
+    "MCP",
+    "L",
+    "restart",
+    "AGY shared slot",
+    "resume-wire",
+    "same binding after acknowledged close",
+    [
+      ...acpRestartIngress,
+      ...agySharedRestart,
+      closed(
+        call(
+          acp,
+          "event",
+          "acknowledgeAcpRestartClose",
+          slot(0, "pending.restartClose"),
+          slot(1, "this.#restartPort"),
+        ),
+      ),
+      call(sharedProcess, "restart", "close", slot("receiver", "restart"), slot(0, "verify")),
+      after(
+        call(sharedProcess, "restart", "resume", slot("receiver", "restart"), slot(0, "verify")),
+      ),
+      call(
+        acp,
+        "resume",
+        "attach",
+        slot([0, "binding"], "binding"),
+        slot([0, "step"], '"agy-resume"'),
+        slot(1, '"session/resume"'),
+        slot(2, "value"),
+        slot(3, "cwd"),
+        slot(4, "servers", "structuredClone(mcpServers)"),
+      ),
+      call(
+        acp,
+        "attach",
+        "request",
+        slot([0, "alternate"], "route"),
+        slot([0, "consequent", "entered"], '() => { this.#shared?.setPhase(value, "attaching"); }'),
+        slot(1, "method"),
+        slot(3, "value"),
+      ),
+      acpRestartRequest,
+      ...acpLicensedFrame,
+    ],
+  ),
   LRestartIngress: evidence("MCP", "L", "restart", "Worker", "ingress", "original callerWait", [
     ...ingress,
     call(
@@ -793,7 +1093,7 @@ export const workerEffectTransferRoutes = {
         slot(0, "source"),
         slot(
           1,
-          "() => owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch, source)",
+          "() => owner.sessionProviders.restartWorker(target.agent, request, verify, source, grant)",
         ),
       ),
       call(
@@ -819,7 +1119,7 @@ export const workerEffectTransferRoutes = {
         "restartWorker",
         slot("receiver", "claude"),
         slot(0, "request"),
-        slot(1, "beforeDispatch"),
+        slot(1, "verify"),
         slot(2, "source"),
       ),
       call(
@@ -827,7 +1127,7 @@ export const workerEffectTransferRoutes = {
         "restart",
         "enterWorkerProvider",
         slot(0, "source"),
-        slot(1, "() => claude.restartWorker(request, beforeDispatch, source)"),
+        slot(1, "() => claude.restartWorker(request, verify, source)"),
       ),
       call(
         claude,

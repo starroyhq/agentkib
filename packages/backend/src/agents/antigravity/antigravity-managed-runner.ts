@@ -1,3 +1,4 @@
+import { delegatedAcpRestartEntered, type DelegatedAcpRestart } from "../../managed/effect-handoff";
 import type { AntigravityPromptTerminal } from "./prompt-terminal";
 import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { antigravityQuotaNotice } from "./usage-limit-state";
@@ -461,17 +462,18 @@ export class AntigravityManagedRunner {
     };
   }
 
-  async restartShared(verify: () => void) {
+  async restartShared(verify: () => void, grant: DelegatedAcpRestart) {
     if (!this.#shared || this.#closed) throw new AcpUndispatchedError("session-unavailable");
-    this.clearObservedHistory();
     const previousTurn = this.#reportableTurn;
     const partialReply = this.#streamText || null;
     let configuration;
     try {
-      configuration = await this.#shared.restart(verify);
+      configuration = await this.#shared.restart(verify, grant);
     } catch (error) {
       if (!this.#shared.transportOpen) this.#fail(new Error("control-outcome-unconfirmed"));
       throw error;
+    } finally {
+      if (delegatedAcpRestartEntered(grant)) this.clearObservedHistory();
     }
     if (previousTurn && previousTurn === this.#reportableTurn) {
       this.#reportableTurn = undefined;

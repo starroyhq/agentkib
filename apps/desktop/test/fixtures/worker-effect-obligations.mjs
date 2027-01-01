@@ -14,6 +14,7 @@ import { workerEffectPorts } from "./worker-effect-ports.mjs";
 export const workerEffectPrimitives = new Set([
   "applyManagedEffect",
   "assertEffectSources",
+  "consumeAcpRestartFrame",
   "deliverEffect",
   "enterWorkerProvider",
   "stageEffectPermission",
@@ -23,7 +24,43 @@ export const workerEffectPrimitives = new Set([
 // and physical stage independently of the AST transfer selectors. The slots
 // are ordered parts of that path and must still exist if a selector is removed.
 const codexPipe = "requestCodexModelWrite(7) request(4 5) write(0 1) deliverEffect(0)";
+const acpRestartIngress =
+  "issueDelegatedAcpRestart(0 1 2) restart(receiver 3) restartWorker(receiver 4) restartWorker(3)";
+const acpRestartFrame =
+  "sealAcpRestartFrame(0 1 2 3 4 5) writeAcpFrame(0 1 6) consumeAcpRestartFrame(0 1 2) assertEffectSources(0)";
+const agyRestartTarget =
+  "matchesDelegatedAcpRestart(0 1 2) restartSharedAntigravityWorker(1 2 4) restartShared(1) " +
+  "restart(receiver 0 1) bindSharedRestart(receiver 0 1 2 3 4) bindAcpRestart(0 1 2 3)";
 export const workerEffectTransferObligations = {
+  LStopAcpWire: [
+    "terminal or personal / L or person / stop / ACP ordinary / cancel-wire",
+    "write(0 1 6 7) write(0 1 2)",
+  ],
+  LRestartDevinCancel: [
+    "MCP / L / restart / Devin active / cancel-wire",
+    acpRestartIngress +
+      " matchesDelegatedAcpRestart(0 1 2) executeControl(3,grant) restartForWorker(receiver 2 3) " +
+      "cancelForRestart(receiver 0 1 3) bindAcpRestart(0 1 2 3) cancel(0,binding 0,step 1) " +
+      "write(0 1 7) " +
+      acpRestartFrame,
+  ],
+  LRestartAgyClose: [
+    "MCP / L / restart / AGY shared slot / close-wire",
+    acpRestartIngress +
+      " " +
+      agyRestartTarget +
+      " close(receiver 0) closeSession(0,binding 0,step 1) request(0,alternate 0,consequent,entered 1 3) write(0) " +
+      acpRestartFrame,
+  ],
+  LRestartAgyResume: [
+    "MCP / L / restart / AGY shared slot / resume-wire",
+    acpRestartIngress +
+      " " +
+      agyRestartTarget +
+      " acknowledgeAcpRestartClose(0 1) close(receiver 0) resume(receiver 0) " +
+      "attach(0,binding 0,step 1 2 3 4) request(0,alternate 0,consequent,entered 1 3) write(0) " +
+      acpRestartFrame,
+  ],
   LRestartIngress: [
     "MCP / L / restart / Worker / ingress",
     "createLeadCallerWait(0) call(receiver 2) call(receiver 3,callerWait) call(callee,property 3) " +
@@ -453,7 +490,13 @@ export function findWorkerEffectPorts(file, source) {
       method: physical ? native.method : method,
       receiver: code(receiver),
       args: node.arguments.map(code),
-      handoff: physical && proof ? callName(proof) : null,
+      handoff: !physical
+        ? null
+        : proof
+          ? callName(proof)
+          : file === "agents/acp/frame-write.ts" && owner() === "writeAcpFrame"
+            ? "writeAcpFrame"
+            : null,
       branches:
         producer ||
         [

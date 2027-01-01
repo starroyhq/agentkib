@@ -1,3 +1,4 @@
+import type { DelegatedAcpRestart } from "../../managed/effect-handoff";
 import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { scheduledControlAuthority } from "../../sessions/control-claim-observation";
 import { execFile } from "node:child_process";
@@ -716,6 +717,42 @@ export class DevinManagedRunner {
           armStopDeadline();
           markStopping();
         },
+      });
+    } catch (error) {
+      if (entered) void acp.shutdown();
+      throw error;
+    }
+  }
+
+  async restartForWorker(
+    turnId: string,
+    revision: number,
+    beforeDispatch: () => void,
+    grant: DelegatedAcpRestart,
+  ) {
+    const acp = this.#acp;
+    const session = this.#acpSession;
+    if (!acp || !session) throw new Error("session-not-running");
+    const originalTurn = () => {
+      if (revision !== this.#revision) throw new Error("stale-or-disabled-control");
+      if (
+        this.#acp !== acp ||
+        this.#acpSession !== session ||
+        this.#status !== "running" ||
+        this.#turnId !== turnId
+      )
+        throw new Error("session-not-running");
+    };
+    originalTurn();
+    let entered = false;
+    try {
+      await acp.cancelForRestart(session, grant, beforeDispatch, originalTurn, () => {
+        entered = true;
+        setTimeout(() => this.#acp === acp && acp.shutdown(), STOP_KILL_MS).unref();
+        this.#status = "stopping";
+        this.#approvals.clear();
+        this.#revision++;
+        this.#publishState();
       });
     } catch (error) {
       if (entered) void acp.shutdown();

@@ -2787,7 +2787,7 @@ export class TypeScriptBackend {
           });
         return settled;
       },
-      restart: async (request, beforeDispatch, source) => {
+      restart: async (request, verify, source, grant) => {
         const target = session(request.sessionId);
         if (!target || target.workspaceId !== request.workspaceId)
           return {
@@ -2797,10 +2797,10 @@ export class TypeScriptBackend {
           };
         const claude = target.agent === "claude-code" ? this.#claudeSessionProvider : undefined;
         return claude
-          ? enterWorkerProvider(source, () => claude.restartWorker(request, beforeDispatch, source))
+          ? enterWorkerProvider(source, () => claude.restartWorker(request, verify, source))
           : this.#withWebRead((owner) =>
               enterWorkerProvider(source, () =>
-                owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch, source),
+                owner.sessionProviders.restartWorker(target.agent, request, verify, source, grant),
               ),
             );
       },

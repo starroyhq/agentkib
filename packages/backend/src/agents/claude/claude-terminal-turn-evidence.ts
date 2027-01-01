@@ -309,6 +309,34 @@ export async function readVerifiedClaudeTail<T>(
   }
 }
 
+/** Read the latest main-thread prompt without requiring a native completion marker. */
+export function readClaudeLatestPrompt(transcript: string, nativeId: string) {
+  return readVerifiedClaudeTail(transcript, async (log, version) => {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    for await (const line of completeClaudeTail(log, Number(version.size))) {
+      const text = decoder.decode(line).trim();
+      if (!text) continue;
+      const row: unknown = JSON.parse(text);
+      if (!object(row)) return;
+      if (
+        row.sessionId !== nativeId ||
+        row.type !== "user" ||
+        row.isMeta ||
+        row.isSynthetic ||
+        row.agentId != null ||
+        row.parent_tool_use_id != null ||
+        row.parentToolUseId != null ||
+        !object(row.message) ||
+        row.message.role !== "user" ||
+        turnStart(row, 0) === undefined
+      )
+        continue;
+      // An unidentifiable newer prompt cannot confirm an earlier plan.
+      return uuid(row.uuid);
+    }
+  });
+}
+
 /** The terminal's latest prompt and explicit completion, from a stable bounded native tail. */
 export async function readClaudeTerminalTurnEvidence(
   transcript: string,

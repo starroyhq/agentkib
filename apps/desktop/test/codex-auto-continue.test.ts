@@ -16121,6 +16121,85 @@ describe("Codex Desktop follow", () => {
     return { f, state, bridge, release, setSnapshot };
   }
 
+  it("retains only the followed terminal turn's plan in provider live reads", async () => {
+    const { f, state } = followerFixture({ turn: true });
+    expect(await f.live()).toMatchObject({ executionMode: "codex-follower" });
+
+    const turnId = "followed-turn";
+    type NativeTurn = { turnId: string; status: string; items: unknown[] };
+    const todo = (status: string) => ({
+      id: "todo-1",
+      type: "todo-list",
+      plan: [{ step: "Read the offline note", status }],
+    });
+    const observedLive = (revision: number, active: boolean, turns: NativeTurn[]) => {
+      state.notification({
+        type: "broadcast",
+        sourceClientId: "fixture-owner",
+        method: "thread-stream-state-changed",
+        version: 11,
+        params: {
+          conversationId: nativeId,
+          hostId: "local",
+          change: {
+            type: "snapshot",
+            revision,
+            conversationState: {
+              id: nativeId,
+              hostId: "local",
+              requests: [],
+              threadRuntimeStatus: { type: active ? "active" : "idle" },
+              turns,
+            },
+          },
+        },
+      });
+      return f.live();
+    };
+    expect(
+      await observedLive(2, true, [{ turnId, status: "inProgress", items: [todo("inProgress")] }]),
+    ).toMatchObject({
+      executionMode: "codex-follower",
+      status: "running",
+      turnId,
+      planProgress: { turnId, currentStepId: "step:1" },
+    });
+
+    const completed = { turnId, status: "completed", items: [todo("completed")] };
+    expect(await observedLive(3, false, [completed])).toMatchObject({
+      executionMode: "codex-follower",
+      status: "idle",
+      turnId: null,
+      planProgress: { turnId, currentStepId: null, steps: [{ status: "completed" }] },
+    });
+    expect(await observedLive(4, false, [completed, completed])).toMatchObject({
+      executionMode: "codex-follower",
+      status: "idle",
+      planProgress: null,
+    });
+
+    const next = { turnId: "next-followed-turn", status: "inProgress", items: [] };
+    expect(await observedLive(5, true, [completed, next])).toMatchObject({
+      executionMode: "codex-follower",
+      status: "running",
+      turnId: next.turnId,
+      planProgress: null,
+    });
+
+    expect(
+      await observedLive(6, false, [completed, { ...next, status: "completed" }]),
+    ).toMatchObject({
+      executionMode: "codex-follower",
+      status: "idle",
+      planProgress: null,
+    });
+    expect(await observedLive(7, false, [{ ...completed, status: "unknown" }])).toMatchObject({
+      executionMode: "codex-follower",
+      status: "unsupported",
+      planProgress: null,
+    });
+  });
+
   it.each(["turn", "approval", "question", "idle"] as const)(
     "uses the attached %s snapshot for account handoff without counting an extra runner",
     async (kind) => {

@@ -4,6 +4,8 @@ import type { ClaudeManagedReadOwner } from "./claude-managed-read";
 import type { ClaudeManagedRunnerProcess } from "./claude-managed-runner";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type { UnknownManagedCommands } from "../../managed-ledger";
+import type { SessionReaders } from "../../session-readers";
+import { readClaudeLatestPrompt } from "./claude-terminal-turn-evidence";
 import type { ClaudeHostWork } from "./claude-host-state";
 import { claudeCommandKind, claudeHasPendingOwnership } from "./claude-receipt-scope";
 
@@ -143,11 +145,38 @@ export function sameClaudeLiveOwner(
   );
 }
 
+/** A retired runner's saved plan is displayable only for the current native round. */
+export async function observeClaudeRetiredPlan(
+  { record, runner, starting }: ReturnType<typeof claudeLiveOwner>,
+  sessions: Pick<SessionReaders, "verifiedClaudeControlTarget">,
+): Promise<string | undefined> {
+  if (record.released || starting || runner?.hasWorker) return;
+  const { status, turnId, planProgress } = runner?.state ?? record.snapshot;
+  if (
+    status !== "idle" ||
+    typeof turnId !== "string" ||
+    !turnId ||
+    !planProgress ||
+    typeof planProgress !== "object" ||
+    !("turnId" in planProgress) ||
+    planProgress.turnId !== turnId
+  )
+    return;
+  try {
+    const file = sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace);
+    return (await readClaudeLatestPrompt(file, record.nativeId)) === turnId ? turnId : undefined;
+  } catch {
+    // An unavailable or changed transcript cannot confirm the plan.
+    return undefined;
+  }
+}
+
 export function claudeManagedLiveSnapshot(
   record: Pick<ClaudeRecord, "snapshot" | "released">,
   hasWorker: boolean,
   unconfirmed: boolean,
   cleanupUnconfirmed: boolean,
+  retiredPlanTurn: string | undefined,
 ): Record<string, unknown> {
   const { snapshot, released } = record;
   if (unconfirmed || cleanupUnconfirmed)
@@ -162,10 +191,16 @@ export function claudeManagedLiveSnapshot(
       // A pending command takes precedence over a process cleanup diagnostic.
       reason: unconfirmed ? "control-outcome-unconfirmed" : snapshot.reason,
     };
-  const live =
+  const live: Record<string, unknown> =
     !hasWorker && snapshot.status !== "idle"
       ? { ...settledClaudeSnapshot(snapshot, null), revision: snapshot.revision }
       : { ...snapshot };
+  if (
+    !hasWorker &&
+    live.planProgress &&
+    (snapshot.status !== "idle" || !retiredPlanTurn || live.turnId !== retiredPlanTurn)
+  )
+    live.planProgress = null;
   if (released && live.status !== "outcome-unknown")
     return { ...live, status: "idle", reason: null, sendEnabled: true };
   return live;

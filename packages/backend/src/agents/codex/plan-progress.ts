@@ -1,3 +1,4 @@
+import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
 import { projectSessionPlanProgress } from "../../session-plan-progress";
 
 export function codexPlanProgress(turnId: unknown, steps: unknown) {
@@ -14,4 +15,16 @@ export function codexPlanProgress(turnId: unknown, steps: unknown) {
       }
     })(),
   );
+}
+
+export function planForTurn(
+  plan: SessionPlanProgress | null,
+  status: string,
+  activeTurnId: string | null,
+  lastTurnId: string | null,
+  closedTurns: ReadonlySet<string>,
+): SessionPlanProgress | null {
+  if (status !== "idle") return plan?.turnId === activeTurnId ? plan : null;
+  // An empty native read can leave the last observed turn id without confirming its end.
+  return plan?.turnId === lastTurnId && closedTurns.has(lastTurnId) ? plan : null;
 }

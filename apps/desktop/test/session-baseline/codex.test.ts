@@ -577,6 +577,41 @@ describe("Codex session baseline through HTTP and backend RPC", () => {
         type: "snapshot",
         payload: { live: { turnId, planProgress: projected } },
       });
+
+      const settledPlan = {
+        ...projected,
+        currentStepId: null,
+        steps: [{ ...projected.steps[0], status: "completed" }],
+      };
+      runtime.emit("notification", {
+        method: "turn/plan/updated",
+        params: { threadId, turnId, plan: [{ ...plan[0], status: "completed" }] },
+      });
+      await expect.poll(() => live(sessionId)).toMatchObject({ planProgress: settledPlan });
+      runtime.emit("notification", {
+        method: "turn/completed",
+        params: { threadId, turn: { id: turnId, status: "completed", items: [] } },
+      });
+      const idle = { status: "idle", turnId: null, planProgress: settledPlan };
+      await expect.poll(() => live(sessionId)).toMatchObject(idle);
+      expect((await subscribe(fresh.cursor)).events).toContainEqual(
+        expect.objectContaining({ type: "state", payload: expect.objectContaining(idle) }),
+      );
+      expect((await subscribe()).events[0]).toMatchObject({
+        type: "snapshot",
+        payload: { live: idle },
+      });
+
+      runtime.emit("notification", {
+        method: "turn/started",
+        params: { threadId, turn: { id: "next-turn", status: "inProgress", items: [] } },
+      });
+      const next = { status: "running", turnId: "next-turn", planProgress: null };
+      await expect.poll(() => live(sessionId)).toMatchObject(next);
+      expect((await subscribe()).events[0]).toMatchObject({
+        type: "snapshot",
+        payload: { live: next },
+      });
     } finally {
       await Promise.all(
         subscriptions.map((subscriptionId) =>

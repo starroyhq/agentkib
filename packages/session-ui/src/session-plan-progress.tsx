@@ -6,6 +6,8 @@ import type { SessionTurnLive, sessionTurnStatus } from "./session-turn-status";
 const planCopy = {
   "zh-CN": {
     heading: "本轮计划",
+    lastHeading: "上一轮计划",
+    unfinished: "结束时未完成",
     completed: "已完成",
     in_progress: "进行中",
     pending: "待处理",
@@ -13,6 +15,8 @@ const planCopy = {
   },
   "zh-Hant": {
     heading: "本輪計畫",
+    lastHeading: "上一輪計畫",
+    unfinished: "結束時未完成",
     completed: "已完成",
     in_progress: "進行中",
     pending: "待處理",
@@ -20,6 +24,8 @@ const planCopy = {
   },
   "en-US": {
     heading: "Turn plan",
+    lastHeading: "Last turn plan",
+    unfinished: "Unfinished at turn end",
     completed: "Completed",
     in_progress: "In progress",
     pending: "Pending",
@@ -27,6 +33,8 @@ const planCopy = {
   },
   "ja-JP": {
     heading: "このターンの計画",
+    lastHeading: "前のターンの計画",
+    unfinished: "終了時に未完了",
     completed: "完了",
     in_progress: "進行中",
     pending: "未着手",
@@ -36,26 +44,39 @@ const planCopy = {
 
 const stepIcon = { completed: CircleCheck, in_progress: CircleDot, pending: CircleDashed };
 
+type PlanDisplay = {
+  plan: NonNullable<Live["planProgress"]>;
+  phase: "current" | "last";
+};
+
 export function sessionPlanProgress(
-  live: (SessionTurnLive & Pick<Live, "planProgress">) | undefined,
+  live:
+    | (SessionTurnLive & Pick<Live, "completedTurnId" | "executionMode" | "planProgress">)
+    | undefined,
   active: ReturnType<typeof sessionTurnStatus>,
-) {
+): PlanDisplay | undefined {
   const plan = live?.planProgress;
-  if (!live || !plan?.steps.length) return;
+  if (!live || !plan?.steps.length || ["outcome-unknown", "unsupported"].includes(live.status))
+    return;
   if (live.status === "idle") {
-    // ACP separates completion from the active turn. Claude keeps its last turn
-    // in turnId and clears that binding when an external writer takes over.
-    const completedTurn = "completedTurnId" in live ? live.completedTurnId : live.turnId;
-    return !active && completedTurn === plan.turnId ? plan : undefined;
+    if (active) return;
+    // Codex publishes an idle plan only for the verified terminal turn of the
+    // current provider snapshot. ACP publishes a separate completion id.
+    const codex = live.executionMode === "codex-managed" || live.executionMode === "codex-follower";
+    const lastTurn =
+      live.completedTurnId !== undefined ? live.completedTurnId : codex ? plan.turnId : live.turnId;
+    if (lastTurn === plan.turnId) return { plan, phase: "last" };
+    return;
   }
-  return active?.turnId === plan.turnId && live.turnId === plan.turnId ? plan : undefined;
+  if (active?.turnId === plan.turnId && live.turnId === plan.turnId)
+    return { plan, phase: "current" };
 }
 
 export function SessionPlanProgressPanel({
-  plan,
+  display: { plan, phase },
   locale,
 }: {
-  plan: NonNullable<Live["planProgress"]>;
+  display: PlanDisplay;
   locale: ComposerModelLocale;
 }) {
   const copy = planCopy[locale];
@@ -72,7 +93,7 @@ export function SessionPlanProgressPanel({
           className="size-3.5 text-muted-foreground group-open:rotate-90"
         />
         <ListTodo aria-hidden="true" className="size-3.5 text-muted-foreground" />
-        <span>{copy.heading}</span>
+        <span>{phase === "current" ? copy.heading : copy.lastHeading}</span>
         {!plan.truncated && (
           <span className="ml-auto text-muted-foreground tabular-nums">
             {completed}/{plan.steps.length}
@@ -85,7 +106,7 @@ export function SessionPlanProgressPanel({
           return (
             <li
               key={id}
-              aria-current={id === plan.currentStepId ? "step" : undefined}
+              aria-current={phase === "current" && id === plan.currentStepId ? "step" : undefined}
               className="flex items-start justify-between gap-3 rounded-md px-2 py-1.5 aria-[current=step]:bg-muted"
             >
               <span className="flex min-w-0 items-start gap-2 [overflow-wrap:anywhere]">
@@ -95,7 +116,9 @@ export function SessionPlanProgressPanel({
                 />
                 {text}
               </span>
-              <span className="shrink-0 text-muted-foreground">{copy[status]}</span>
+              <span className="shrink-0 text-muted-foreground">
+                {phase === "last" && status === "in_progress" ? copy.unfinished : copy[status]}
+              </span>
             </li>
           );
         })}

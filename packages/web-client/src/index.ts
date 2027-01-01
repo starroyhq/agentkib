@@ -572,8 +572,6 @@ export interface Live extends SessionStateLiveFields {
   /** A narrower transport ceiling for this session. */
   messageTextLimitBytes?: number;
   sessionId: string;
-  /** Last completed turn for providers that publish this separately from the active turn. */
-  completedTurnId?: string | null;
   /** Latest observed plan. A state patch replaces this field; null clears the preceding turn. */
   planProgress?: SessionPlanProgress | null;
   /** Execution evidence from the provider. It does not authorize controls. */

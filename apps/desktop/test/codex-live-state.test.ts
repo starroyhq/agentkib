@@ -160,37 +160,6 @@ describe("Codex turn plan progress", () => {
     expect(state.snapshot("boot", false).planProgress).toBeNull();
   });
 
-  it("requires terminal evidence before an idle managed snapshot can retain a plan", () => {
-    const state = managed();
-    start(state);
-    notify(state, "turn/plan/updated", { turnId: "turn-a", plan: steps });
-
-    state.hydrate({ id: threadId, turns: [] });
-    expect(state.snapshot("boot", false)).toMatchObject({
-      status: "idle",
-      turnId: null,
-      planProgress: null,
-    });
-
-    state.hydrate({
-      id: threadId,
-      turns: [{ id: "turn-a", status: "completed", items: [] }],
-    });
-    const settled = state.snapshot("boot", false);
-    expect(settled).toMatchObject({
-      status: "idle",
-      turnId: null,
-      planProgress: expectedPlan,
-    });
-    expect(managed({ snapshot: settled }).snapshot("next-boot", false).planProgress).toBeNull();
-
-    state.fail("control-outcome-unconfirmed");
-    expect(state.snapshot("boot", false)).toMatchObject({
-      status: "outcome-unknown",
-      planProgress: null,
-    });
-  });
-
   it("takes the latest todo list for the native follower's turn and drops ambiguous turn evidence", () => {
     const state = new CodexFollowerState(threadId, "owner");
     const items = [

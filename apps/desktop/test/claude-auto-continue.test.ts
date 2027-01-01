@@ -51,7 +51,6 @@ import { LeadRegistry } from "../../../packages/backend/src/orchestration-regist
 import { LEAD_DEFAULTS } from "../../../packages/backend/src/orchestration/lead-scope";
 import type { Commands } from "../../../packages/backend/src/commands";
 import * as sessionLog from "../../../packages/backend/src/session-log-reader";
-import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { QuitWork } from "../../../packages/backend/src/sessions/quit-work";
 import type { BackendStore } from "../../../packages/backend/src/store";
@@ -73,7 +72,6 @@ function fixture(
     isSessionObserved?: (id: string) => boolean;
     registerWorkers?: boolean;
     quitSettings?: boolean;
-    planProgress?: boolean;
     quitContinuationPending?: (sessionId: string) => boolean;
     onState?: (sessionId: string, live: Record<string, unknown>) => void;
     quitTranscript?: "long" | "invalid" | "steered";
@@ -109,20 +107,6 @@ function fixture(
     `#!${process.execPath}\n${String.raw`
 const fs = require("node:fs");
 if (process.env.AUTO_EXTERNAL === "1") {
-  const nativeId = process.env.AUTO_EXTERNAL_PLAN_TURN;
-  if (nativeId) {
-    const uuid = require("node:crypto").randomUUID;
-    const prompt = uuid(), reply = uuid();
-    const record = { sessionId: nativeId, cwd: process.cwd(), timestamp: new Date().toISOString() };
-    const rows = [
-      { ...record, uuid: prompt, type: "user", message: { role: "user", content: "External next prompt" } },
-      { ...record, uuid: reply, parentUuid: prompt, type: "assistant",
-        message: { role: "assistant", stop_reason: "end_turn", content: "External next reply" } },
-      { ...record, uuid: uuid(), parentUuid: reply, type: "system", subtype: "turn_duration", durationMs: 1 },
-    ];
-    const transcript = process.env.CLAUDE_CONFIG_DIR + "/" + nativeId + ".jsonl";
-    fs.appendFileSync(transcript, rows.map((row) => JSON.stringify(row) + "\n").join(""));
-  }
   fs.writeFileSync(process.env.AUTO_READY, String(process.pid));
   setTimeout(() => process.exit(124), 60_000);
 } else if (process.argv[2] === "agents") {
@@ -208,15 +192,6 @@ if (process.env.AUTO_EXTERNAL === "1") {
         send({ type: "assistant", uuid: row.uuid, parent_tool_use_id: null, message: row.message });
       }
       const finish = () => {
-        if (process.env.AUTO_PLAN_PROGRESS === "1") {
-          send({ type: "assistant", uuid: require("node:crypto").randomUUID(), parent_tool_use_id: null,
-            message: { id: "msg_plan", role: "assistant", model: "synthetic-model",
-              content: [{ type: "tool_use", id: "toolu_plan", name: "TodoWrite",
-                input: { todos: [{ content: "Review the managed plan", status: "in_progress" }] } }] } });
-          send({ type: "user", parent_tool_use_id: null,
-            message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_plan",
-              is_error: false, content: "TodoWrite result" }] } });
-        }
         send({ type: "assistant", parent_tool_use_id: null, message: {
           id: frame.uuid, model: "synthetic-model", usage: { input_tokens: 10 }, content: [],
         } });
@@ -263,7 +238,6 @@ child.on("exit", (code) => process.exit(code ?? 1));
     AUTO_AGENTS: agentsFile,
     AUTO_REGISTER_WORKERS: options.registerWorkers ? "1" : "0",
     AUTO_QUIT_SETTINGS: options.quitSettings ? "1" : "0",
-    AUTO_PLAN_PROGRESS: options.planProgress ? "1" : "0",
     AUTO_QUIT_TRANSCRIPT: options.quitTranscript ?? "",
     AUTO_QUIT_RESUME_MODEL: options.changedResumeModel ?? "",
     AUTO_QUIT_CHANGE_HISTORY: options.changeHistoryDuringResume ? "1" : "0",
@@ -447,19 +421,11 @@ child.on("exit", (code) => process.exit(code ?? 1));
     expect(result).toBeDefined();
     return result!;
   };
-  const startExternal = async (
-    nativeId: string,
-    registeredKind?: "interactive" | "background",
-    externalPlanTurn = false,
-  ) => {
+  const startExternal = async (nativeId: string, registeredKind?: "interactive" | "background") => {
     rmSync(ready, { force: true });
     const child = spawn(cli, registeredKind ? [] : [`--session-id=${nativeId}`], {
       cwd: workspace,
-      env: {
-        ...environment,
-        AUTO_EXTERNAL: "1",
-        ...(externalPlanTurn && { AUTO_EXTERNAL_PLAN_TURN: nativeId }),
-      },
+      env: { ...environment, AUTO_EXTERNAL: "1" },
       stdio: "ignore",
     });
     cleanups.push(() => stop(child));
@@ -1200,129 +1166,6 @@ async function stop(child: ChildProcess) {
   child.kill("SIGTERM");
   await exited;
 }
-
-describe.skipIf(!["darwin", "linux"].includes(process.platform))(
-  "Claude plan after retirement",
-  () => {
-    it.each([
-      { mode: "same turn", leave: true, reopen: true },
-      { mode: "idle owner only", leave: true, reopen: false },
-      { mode: "external turn", leave: true, reopen: false },
-      { mode: "external turn", leave: false, reopen: true },
-      { mode: "unverified transcript", leave: true, reopen: true },
-    ] as const)(
-      "uses the verified latest prompt after retirement ($mode, detach=$leave, reopen=$reopen)",
-      async ({ mode, leave, reopen }) => {
-        let watched = true;
-        const f = fixture({
-          isSessionObserved: () => watched,
-          maintenanceIntervalMs: 50,
-          idleTimeoutMs: leave ? 60_000 : 250,
-          planProgress: true,
-        });
-        const { id, nativeId } = f.create();
-        await f.dispatch(id);
-        const resident = await f.owner.live(id, true);
-        expect(resident).toMatchObject({
-          status: "idle",
-          planProgress: { turnId: resident.turnId, steps: [{ text: "Review the managed plan" }] },
-        });
-        const worker = f.runner(nativeId);
-        f.owner.observeSession(id);
-        watched = !leave;
-        await expect.poll(() => worker.hasWorker, { timeout: 5_000 }).toBe(false);
-        expect(await f.owner.live(id, true)).toMatchObject({ planProgress: resident.planProgress });
-        watched = false;
-
-        if (mode === "external turn" || mode === "idle owner only") {
-          const terminal = await f.startExternal(nativeId, undefined, mode === "external turn");
-          // In the replacement case a real CLI fixture writes the whole native round before
-          // any further live read or subscription. An occupied terminal alone adds no prompt.
-          if (mode === "external turn") await stop(terminal);
-        } else if (mode === "unverified transcript") {
-          appendFileSync(
-            path.join(f.root, "home", ".claude", `${nativeId}.jsonl`),
-            '{"type":"user"',
-          );
-        }
-        if (reopen) await f.reopen();
-
-        expect(f.owner.externalTurn(id)).toBeUndefined();
-        const reattached = await f.owner.live(id, true);
-        expect(reattached).toMatchObject({
-          status: "idle",
-          turnId: resident.turnId,
-          planProgress:
-            mode === "external turn" || mode === "unverified transcript"
-              ? null
-              : resident.planProgress,
-        });
-        if (mode === "idle owner only")
-          expect(reattached.ownershipReason).toBe("claude-owner-busy");
-        if (mode === "external turn") {
-          expect(await f.owner.live(id, true)).toMatchObject({ planProgress: null });
-          await f.dispatch(id);
-          const next = await f.owner.live(id, true);
-          expect(next.turnId).not.toBe(resident.turnId);
-          expect(next.planProgress).toMatchObject({ turnId: next.turnId });
-        }
-      },
-    );
-
-    it("updates a parked stream when a retired Claude plan loses its native turn", async () => {
-      let watched = true;
-      const f = fixture({
-        isSessionObserved: () => watched,
-        maintenanceIntervalMs: 50,
-        idleTimeoutMs: 60_000,
-        planProgress: true,
-      });
-      const { id, nativeId } = f.create();
-      await f.dispatch(id);
-      const worker = f.runner(nativeId);
-      f.owner.observeSession(id);
-      watched = false;
-      await expect.poll(() => worker.hasWorker, { timeout: 5_000 }).toBe(false);
-      const last = await f.owner.live(id, true);
-      expect(last.planProgress).toMatchObject({ turnId: last.turnId });
-      const notify = vi.fn();
-      const stream = new SessionStreamHub(
-        f.owner.bootId,
-        async (sessionId) => ({
-          live: await f.owner.live(sessionId, true),
-          items: [],
-          completeItems: true,
-        }),
-        notify,
-      );
-      cleanups.push(() => stream.close());
-      const subscription = await stream.subscribe(id);
-      expect(subscription.events[0]).toMatchObject({
-        type: "snapshot",
-        payload: { live: { revision: last.revision, planProgress: last.planProgress } },
-      });
-
-      await stop(await f.startExternal(nativeId, undefined, true));
-      await expect
-        .poll(() => notify.mock.calls.map(([event]) => event), { timeout: 6_000 })
-        .toContainEqual(
-          expect.objectContaining({
-            sessionId: id,
-            subscriptionId: subscription.subscriptionId,
-            type: "snapshot",
-            payload: expect.objectContaining({
-              live: expect.objectContaining({
-                status: "idle",
-                revision: last.revision,
-                turnId: last.turnId,
-                planProgress: null,
-              }),
-            }),
-          }),
-        );
-    });
-  },
-);
 
 async function rejectedControl(action: Promise<unknown>) {
   try {

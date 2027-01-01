@@ -60,7 +60,7 @@ export interface SessionDetailProps {
           Pick<
             Live,
             | "blockIdentityProjection"
-            | "completedTurnId"
+            | "executionLocation"
             | "executionMode"
             | "planProgress"
             | "streamText"
@@ -159,7 +159,7 @@ export function SessionDetail({
     history.online === false
       ? undefined
       : sessionTurnStatus(sessionId, turnLive, history.externalTurn);
-  const plan = sessionPlanProgress(desktop && history.online === true ? live : undefined, turn);
+  const plan = sessionPlanProgress(desktop && history.online === true ? live : undefined);
   const nativeStatus =
     turnLive?.sessionId === sessionId ? dshNativeStatusDisplay(turnLive, locale) : undefined;
   const activeLabel =
@@ -592,7 +592,7 @@ export function SessionDetail({
           // Size the plan against the space left after the composer and cards.
           <div className="relative flex min-h-0 max-h-[65%] shrink flex-col px-3 pt-1 md:px-6 [@container_session-plan-space_(max-height:5rem)]:max-h-[calc(100%-1.5rem)] [@container_session-plan-space_(max-height:5rem)]:pt-0">
             {jumpToBottom}
-            <SessionPlanProgressPanel key={sessionId} display={plan} locale={locale} />
+            <SessionPlanProgressPanel key={sessionId} plan={plan} locale={locale} />
           </div>
         )}
       </div>

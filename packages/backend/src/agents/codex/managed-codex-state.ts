@@ -16,7 +16,7 @@ import {
 import { codexTurnEndEvent, codexTurnMeta } from "./codex-turn-end";
 import type { UsageLimitView } from "../../usage-limit";
 import type { SessionPlanProgress } from "@agentkib/runtime-protocol";
-import { codexPlanProgress, planForTurn } from "./plan-progress";
+import { codexPlanProgress } from "./plan-progress";
 import { recordWorkerCommand } from "./codex-worker-command";
 
 export { ManagedCodexEventBridge } from "./managed-codex-event-bridge";
@@ -249,7 +249,6 @@ export class ManagedCodexState {
 
   snapshot(runtimeBootId: string, controls: boolean): JsonObject {
     const healthy = this.#reason === null;
-    const { status, turnId, lastTurnId } = this;
     return {
       sessionId: this.#record.id,
       workspaceId: this.#record.workspace_id,
@@ -257,15 +256,15 @@ export class ManagedCodexState {
       executionMode: "codex-managed",
       executionLocation: "agentkib",
       ownershipReason: null,
-      status,
+      status: this.#status,
       activity: this.activity,
       revision: this.#revision,
       ...(this.#workspaceResumeRestriction && {
         workspaceResumeRestriction: "temporary-directory",
       }),
-      turnId,
-      planProgress: planForTurn(this.#planProgress, status, turnId, lastTurnId, this.#closedTurns),
-      sendEnabled: controls && healthy && status === "idle" && this.activity === null,
+      turnId: this.#turn,
+      planProgress: this.#planProgress,
+      sendEnabled: controls && healthy && this.#status === "idle" && this.activity === null,
       stopEnabled: controls && this.#canStop(),
       approvals: [...this.#approvals.values()].map((approval) =>
         controls ? structuredClone(approval) : { ...approval, supported: false },

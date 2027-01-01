@@ -397,7 +397,6 @@ import {
   settledClaudeSnapshot,
   type ClaudeCatalogFacts,
   claudeManagedLiveSnapshot,
-  observeClaudeRetiredPlan,
   claudeLiveOwner,
   sameClaudeLiveOwner,
 } from "./claude-execution";
@@ -5210,14 +5209,14 @@ export class ClaudeManagedReadOwner {
             this.continuation.maintenanceIntervalMs ?? 3000,
             freshOwnership,
           );
-    const retiredPlanTurn = await observeClaudeRetiredPlan(previousOwner, this.sessions);
     const current = this.#load(id);
     if (!current) throw new Error("session-unavailable");
     const runner = this.#runners.get(id);
     if (
       !sameClaudeLiveOwner(previousOwner, claudeLiveOwner(current, runner, this.#starting.has(id)))
     ) {
-      // Replacements and completed startup require fresh owner and plan evidence.
+      // The observation excluded the previous worker. A replacement or completed
+      // startup needs a fresh check, never the old worker's cached idle result.
       this.#ownershipCache.forget(id);
       if (ownershipReadAttempt > 0) throw new Error("claude-owner-check-unavailable");
       return this.#live(id, controls, ownershipReadAttempt + 1, freshOwnership, captureSettings);
@@ -5232,9 +5231,11 @@ export class ClaudeManagedReadOwner {
       const snapshot = runner.snapshot();
       if (runner.hasWorker) observations = snapshot.subagents;
       const turnId = snapshot.turnId;
-      // Replay the runner's recorded fingerprint without rehashing or granting write authority.
-      if (completedClaudeRunnerTurn(snapshot) && !record.completedRequests.includes(turnId))
+      if (completedClaudeRunnerTurn(snapshot) && !record.completedRequests.includes(turnId)) {
+        // The runner records the content fingerprint on completion. Replaying its
+        // snapshot here must not hash the transcript again or grant write authority.
         record.completedRequests.push(turnId, ...(snapshot.terminalResult?.steeringIds ?? []));
+      }
       record.snapshot = snapshot as unknown as Record<string, unknown>;
       this.#save(record);
       this.#recoverCompletions(record);
@@ -5259,7 +5260,6 @@ export class ClaudeManagedReadOwner {
       runner?.hasWorker === true,
       unconfirmed,
       cleanupUnconfirmed,
-      retiredPlanTurn,
     );
     live.sessionId = record.id;
     // Runner observations carry native ids internally; only the parent-scoped projection is public.

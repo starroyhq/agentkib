@@ -62,7 +62,6 @@ async function mountDesktopConversation(
   sessionIds: readonly string[] = ["first", "second"],
   accessOverrides: Partial<Access> = {},
   agent: "claude-code" | "antigravity" | "codex" = "claude-code",
-  observeDirectory = false,
 ) {
   const streams = new Map<string, SessionStreamHandlers>();
   const closeStream = vi.fn<(id: string) => void>();
@@ -77,13 +76,6 @@ async function mountDesktopConversation(
       archived: false,
       sidechain: false,
     })),
-  };
-  let receiveCatalog: ((value: ConversationCatalog) => void) | undefined;
-  const observeCatalog = (receive: NonNullable<typeof receiveCatalog>) => {
-    receiveCatalog = receive;
-    return () => {
-      receiveCatalog = undefined;
-    };
   };
   const bridge: ConversationClientBridge = {
     async request<Result>(path: string) {
@@ -127,7 +119,6 @@ async function mountDesktopConversation(
     const controller = useSessionController({
       client,
       embedded: true,
-      observeCatalog: observeDirectory ? observeCatalog : undefined,
     });
     const [readerKey, remount] = useReducer((key: number) => key + 1, 0);
     useLayoutEffect(() => {
@@ -211,15 +202,6 @@ async function mountDesktopConversation(
     openFirstOnline,
     bannerText,
     remountReader: () => act(() => remountReader()),
-    publishExternalTurn: (externalTurn: ConversationCatalog["sessions"][number]["externalTurn"]) =>
-      act(() => {
-        receiveCatalog!({
-          ...catalog,
-          sessions: catalog.sessions.map((row) =>
-            row.id === "first" ? { ...row, externalTurn } : row,
-          ),
-        });
-      }),
   };
 }
 
@@ -269,10 +251,8 @@ it("renders the selected desktop session's ACP plan and replaces it on live upda
   expect(panel).not.toHaveAttribute("open");
   await user.click(screen.getByText("1/1"));
   expect(screen.getByText(completed.text)).toBeVisible();
-  host.emit(3, "state", { revision: 4, status: "idle", turnId: null, completedTurnId: turnId });
-  expect(screen.getByText(completed.text)).toBeVisible();
-  await user.click(screen.getByText("1/1"));
-  expect(panel).not.toHaveAttribute("open");
+  host.emit(3, "state", { revision: 4, status: "idle", turnId: null });
+  expect(screen.queryByText(completed.text)).toBeNull();
 
   host.emit(4, "state", { revision: 5, status: "running", turnId: "next-turn" });
   expect(screen.queryByText(completed.text)).toBeNull();
@@ -302,341 +282,111 @@ it("renders the selected desktop session's ACP plan and replaces it on live upda
   expect(screen.queryByText("Run targeted tests")).toBeNull();
 });
 
-it.each(["directory only", "live then directory", "reader remount"])(
-  "keeps the previous Claude plan withdrawn after an external turn ends (%s)",
-  async (completion) => {
-    const host = await mountDesktopConversation(["first"], {}, "claude-code", true);
-    await host.openFirstOnline();
-    const managedPlan: NonNullable<Live["planProgress"]> = {
-      turnId: "managed-turn",
-      currentStepId: "managed-step",
-      steps: [{ id: "managed-step", text: "Earlier managed task", status: "in_progress" }],
-    };
-    host.emit(1, "state", {
-      revision: 2,
-      status: "running",
-      turnId: managedPlan.turnId,
-      planProgress: managedPlan,
-    });
-    expect(screen.getByText("Earlier managed task")).toBeVisible();
-    host.emit(2, "state", { revision: 3, status: "idle" });
-    expect(screen.getByText("Earlier managed task")).toBeVisible();
-    host.emit(3, "state", {
-      revision: 4,
-      turnId: null,
-      executionLocation: "external",
-      ownershipReason: "owner-opened-elsewhere",
-    });
-    host.publishExternalTurn({ status: "running", startedAt: "2027-01-01T00:00:00.000Z" });
-
-    expect(screen.getByRole("status")).toHaveAttribute("data-session-turn-status", "running");
-    expect(host.controller().live?.planProgress).toEqual(managedPlan);
-    expect(screen.queryByText("Earlier managed task")).toBeNull();
-
-    let seq = 4;
-    if (completion === "live then directory") {
-      host.emit(seq++, "state", {
-        revision: 5,
-        status: "idle",
-        ownershipReason: "claude-owner-busy",
-      });
-    }
-    host.publishExternalTurn(null);
-    if (completion === "reader remount") host.remountReader();
-    expect(host.controller().online).toBe(true);
-    expect(host.controller().live?.planProgress).toEqual(managedPlan);
-    expect(document.querySelector('[data-session-turn-status="running"]')).toBeNull();
-    expect.soft(screen.queryByText("Earlier managed task")).toBeNull();
-
-    host.emit(seq, "state", {
-      revision: 6,
-      status: "running",
-      executionLocation: "agentkib",
-      ownershipReason: null,
-      turnId: "next-managed-turn",
-      planProgress: {
-        turnId: "next-managed-turn",
-        currentStepId: "next-step",
-        steps: [{ id: "next-step", text: "Verified new task", status: "in_progress" }],
-      },
-    });
-    expect(screen.getByText("Verified new task")).toBeVisible();
-    expect(screen.queryByText("Earlier managed task")).toBeNull();
-  },
-);
-
-it.each(["away", "reattach only", "already observed", "same turn"])(
-  "uses the authoritative idle turn when reattaching a Claude plan (%s)",
-  async (window) => {
-    const host = await mountDesktopConversation(["first", "second"], {}, "claude-code", true);
-    const oldTask = "Work from the earlier Claude turn";
-    const oldPlan: NonNullable<Live["planProgress"]> = {
-      turnId: "first-turn",
-      currentStepId: "first-step",
-      steps: [{ id: "first-step", text: oldTask, status: "in_progress" }],
-    };
-    const oldTerminal = { ...live("first", 2), turnId: oldPlan.turnId, planProgress: oldPlan };
-    const takenOver = {
-      ...oldTerminal,
-      revision: 3,
-      turnId: null,
-      executionLocation: "external",
-      ownershipReason: "owner-opened-elsewhere",
-    };
-    const publishRunning = () =>
-      host.publishExternalTurn({ status: "running", startedAt: "2027-01-01T00:00:00.000Z" });
-    await host.openFirstOnline();
-    host.emit(1, "state", oldTerminal);
-    expect(screen.getByText(oldTask)).toBeVisible();
-
-    if (window === "already observed") {
-      host.emit(2, "state", takenOver);
-      publishRunning();
-      expect(screen.queryByText(oldTask)).toBeNull();
-    }
-    await act(async () => host.controller().choose("second"));
-    const otherPlan: NonNullable<Live["planProgress"]> = {
-      turnId: "second-turn",
-      currentStepId: null,
-      steps: [{ id: "second-step", text: "Independent work in B", status: "pending" }],
-    };
-    host.emit(
-      0,
-      "snapshot",
-      { live: { ...live("second"), turnId: otherPlan.turnId, planProgress: otherPlan } },
-      "second",
-    );
-    host.ready(0, "second");
-    expect(screen.getByText("Independent work in B")).toBeVisible();
-    expect(screen.queryByText(oldTask)).toBeNull();
-    if (window === "away") publishRunning();
-    if (window === "away" || window === "already observed") host.publishExternalTurn(null);
-    expect(screen.getByText("Independent work in B")).toBeVisible();
-
-    await act(async () => host.controller().choose("first"));
-    host.emit(3, "snapshot", {
-      live:
-        window === "same turn"
-          ? oldTerminal
-          : { ...takenOver, revision: 4, ownershipReason: "claude-owner-busy" },
-    });
-    host.ready(3);
-    expect(host.controller().online).toBe(true);
-    expect(host.controller().live?.planProgress).toEqual(oldPlan);
-    expect(host.controller().live?.turnId).toBe(window === "same turn" ? oldPlan.turnId : null);
-    expect(screen.queryByText("Independent work in B")).toBeNull();
-    const assertPlan = () => {
-      if (window === "same turn") expect(screen.getByText(oldTask)).toBeVisible();
-      else expect(screen.queryByText(oldTask)).toBeNull();
-    };
-    assertPlan();
-    host.remountReader();
-    assertPlan();
-
-    host.emit(4, "state", {
-      ...live("first", 5),
-      status: "running",
-      turnId: "new-turn",
-      planProgress: {
-        turnId: "new-turn",
-        currentStepId: "new-step",
-        steps: [{ id: "new-step", text: "Plan for the new Claude turn", status: "in_progress" }],
-      },
-    });
-    expect(screen.queryByText(oldTask)).toBeNull();
-    expect(screen.getByText("Plan for the new Claude turn").closest("li")).toHaveAttribute(
-      "aria-current",
-      "step",
-    );
-  },
-);
-
-const matrixPlan: NonNullable<Live["planProgress"]> = {
-  turnId: "matrix-turn",
-  currentStepId: "matrix-step",
-  steps: [{ id: "matrix-step", text: "Inspect the matrix plan", status: "in_progress" }],
+const currentPlan: NonNullable<Live["planProgress"]> = {
+  turnId: "current-turn",
+  currentStepId: "current-step",
+  steps: [{ id: "current-step", text: "Review the current plan", status: "in_progress" }],
 };
+const activePlanLive = {
+  ...live("first", 2),
+  status: "running",
+  executionLocation: "agentkib",
+  turnId: currentPlan.turnId,
+  planProgress: currentPlan,
+} satisfies Live;
 
-const planMatrix = [
-  {
-    round: "running",
-    process: "resident",
-    status: "running",
-    turnId: matrixPlan.turnId,
-    expected: "current",
-  },
-  {
-    round: "running",
-    process: "retired",
-    status: "outcome-unknown",
-    turnId: matrixPlan.turnId,
-    expected: "hidden",
-  },
-  {
-    round: "completed",
-    process: "resident",
-    status: "idle",
-    turnId: matrixPlan.turnId,
-    expected: "last",
-  },
-  {
-    round: "completed",
-    process: "retired",
-    status: "idle",
-    turnId: matrixPlan.turnId,
-    expected: "last",
-  },
-  {
-    round: "external ended",
-    process: "resident",
-    status: "idle",
-    turnId: null,
-    expected: "hidden",
-  },
-  {
-    round: "external ended",
-    process: "retired",
-    status: "idle",
-    turnId: matrixPlan.turnId,
-    expected: "hidden",
-  },
-  { round: "unowned", process: "resident", status: "idle", turnId: null, expected: "hidden" },
-  { round: "unowned", process: "retired", status: "idle", turnId: null, expected: "hidden" },
-] as const;
+it.each([
+  { name: "approval", update: { status: "waiting-approval" }, visible: true },
+  { name: "stop in progress", update: { status: "stopping", cancelling: true }, visible: true },
+  { name: "turn ended", update: { status: "idle" }, visible: false },
+  { name: "process retired", update: { executionLocation: null }, visible: false },
+  { name: "owner changed", update: { ownershipReason: "claude-owner-busy" }, visible: false },
+  { name: "next turn", update: { turnId: "next-turn" }, visible: false },
+  { name: "missing turn", update: { turnId: null }, visible: false },
+  { name: "startup", update: { status: "starting" }, visible: false },
+  { name: "unknown outcome", update: { status: "outcome-unknown" }, visible: false },
+])("projects the plan from live state on $name", async ({ update, visible }) => {
+  const host = await mountDesktopConversation(["first"]);
+  await host.openFirstOnline();
+  host.emit(1, "state", activePlanLive);
+  expect(screen.getByText("Review the current plan")).toBeVisible();
+  host.emit(2, "state", { ...update, revision: 3 });
+  const step = screen.queryByText("Review the current plan");
+  if (visible) expect(step).toBeVisible();
+  else expect(step).toBeNull();
+});
 
-it.each(planMatrix)(
-  "applies the plan visibility contract for $round and $process in all three views",
-  async ({ round, process, status, turnId, expected }) => {
-    const state = {
-      ...live("first", 3),
-      status,
-      turnId,
-      activity: status === "outcome-unknown" ? "compacting" : null,
-      executionLocation: process === "resident" ? "agentkib" : null,
-      ownershipReason: round === "external ended" ? "claude-owner-busy" : null,
-      planProgress: round === "external ended" && process === "retired" ? null : matrixPlan,
-    };
-    const assertPlan = () => {
-      const step = screen.queryByText("Inspect the matrix plan");
-      if (expected === "hidden") {
-        expect(step).toBeNull();
-        return;
-      }
-      expect(step).toBeVisible();
-      expect(screen.getByText(expected === "current" ? "本轮计划" : "上一轮计划")).toBeVisible();
-      if (expected === "current")
-        expect(step?.closest("li")).toHaveAttribute("aria-current", "step");
-      else expect(step?.closest("li")).not.toHaveAttribute("aria-current");
-    };
+it.each(["still active", "ended while away", "retired while away"] as const)(
+  "uses the host snapshot when the selected plan's turn is %s",
+  async (round) => {
+    const mounted = await mountDesktopConversation();
+    await mounted.openFirstOnline();
+    mounted.emit(1, "state", activePlanLive);
+    expect(screen.getByText("Review the current plan")).toBeVisible();
 
-    const host = await mountDesktopConversation(["first", "second"]);
-    await host.openFirstOnline();
-    host.emit(1, "state", state);
-    assertPlan();
-
-    if (round === "external ended") {
-      // Before A's external turn, the ordinary idle plan is valid even if its process retired.
-      host.emit(2, "state", {
-        ...state,
-        ownershipReason: null,
-        turnId: matrixPlan.turnId,
-        planProgress: matrixPlan,
-      });
-      expect(screen.getByText("Inspect the matrix plan")).toBeVisible();
-    }
-    await act(async () => host.controller().choose("second"));
+    await act(async () => mounted.controller().choose("second"));
     const otherPlan = {
-      ...matrixPlan,
-      steps: [{ ...matrixPlan.steps[0]!, text: "Independent plan in B" }],
+      ...currentPlan,
+      steps: [{ ...currentPlan.steps[0]!, text: "Independent plan in B" }],
     };
-    host.emit(
+    mounted.emit(
       0,
       "snapshot",
-      {
-        live: {
-          ...live("second", 3),
-          status: "running",
-          turnId: otherPlan.turnId,
-          planProgress: otherPlan,
-        },
-      },
+      { live: { ...activePlanLive, sessionId: "second", planProgress: otherPlan } },
       "second",
     );
-    host.ready(0, "second");
+    mounted.ready(0, "second");
     expect(screen.getByText("Independent plan in B")).toBeVisible();
-    expect(screen.queryByText("Inspect the matrix plan")).toBeNull();
+    expect(screen.queryByText("Review the current plan")).toBeNull();
 
-    const parked = host.streams.get("first");
-    if (round === "external ended") host.emit(3, "snapshot", { live: state });
-    await act(async () => host.controller().choose("first"));
-    expect(host.streams.get("first")).toBe(parked);
-    expect(host.controller().online).toBe(true);
-    expect(screen.queryByText("Independent plan in B")).toBeNull();
-    assertPlan();
-
-    cleanup();
-    const reattached = await mountDesktopConversation(["first", "second"]);
-    await act(async () => reattached.controller().choose("first"));
-    reattached.emit(0, "snapshot", { live: state });
-    reattached.ready(0);
-    expect(reattached.controller().online).toBe(true);
-    expect(screen.queryByText("Independent plan in B")).toBeNull();
-    assertPlan();
-  },
-);
-
-it.each(["codex-managed", "codex-follower"] as const)(
-  "keeps the host-confirmed %s plan accessible after completion and a fresh view",
-  async (executionMode) => {
-    const active = {
-      ...live("first", 2),
-      executionMode,
-      executionLocation: executionMode === "codex-follower" ? "external" : "agentkib",
-      status: "running",
-      turnId: matrixPlan.turnId,
-      planProgress: matrixPlan,
-    };
-    const completed = {
-      ...active,
+    const state = {
+      ...activePlanLive,
       revision: 3,
-      status: "idle",
-      turnId: null,
-      planProgress: {
-        ...matrixPlan,
-        currentStepId: null,
-        steps: [{ ...matrixPlan.steps[0]!, status: "completed" }],
-      },
+      ...(round === "ended while away" && { status: "idle" }),
+      ...(round === "retired while away" && { executionLocation: null }),
     };
-    const first = await mountDesktopConversation(["first", "second"], {}, "codex");
-    await first.openFirstOnline();
-    first.emit(1, "state", active);
-    expect(screen.getByText("Inspect the matrix plan").closest("li")).toHaveAttribute(
-      "aria-current",
-      "step",
-    );
-    first.emit(2, "state", completed);
-    expect(screen.getByText("Inspect the matrix plan")).toBeVisible();
-    expect(screen.getByText("1/1")).toBeVisible();
-    await act(async () => first.controller().choose("second"));
-    expect(screen.queryByText("Inspect the matrix plan")).toBeNull();
+    const parked = mounted.streams.get("first");
+    mounted.emit(2, "state", state);
+    expect(screen.getByText("Independent plan in B")).toBeVisible();
+    await act(async () => mounted.controller().choose("first"));
+    expect(mounted.streams.get("first")).toBe(parked);
+    expect(mounted.controller().online).toBe(true);
+    const assertSelection = () => {
+      expect(screen.queryByText("Independent plan in B")).toBeNull();
+      if (round === "still active")
+        expect(screen.getByText("Review the current plan")).toBeVisible();
+      else expect(screen.queryByText("Review the current plan")).toBeNull();
+    };
+    assertSelection();
+    mounted.remountReader();
+    assertSelection();
 
     cleanup();
-    const fresh = await mountDesktopConversation(["first", "second"], {}, "codex");
+    const fresh = await mountDesktopConversation();
     await act(async () => fresh.controller().choose("first"));
-    fresh.emit(0, "snapshot", { live: completed });
+    expect(screen.queryByText("Review the current plan")).toBeNull();
+    fresh.emit(0, "snapshot", { live: state });
     fresh.ready(0);
-    expect(screen.getByText("Inspect the matrix plan")).toBeVisible();
-    expect(screen.getByText("上一轮计划")).toBeVisible();
-    expect(screen.getByText("Inspect the matrix plan").closest("li")).not.toHaveAttribute(
-      "aria-current",
-    );
-
-    fresh.emit(1, "state", { ...completed, revision: 4, status: "running", turnId: "new-turn" });
-    expect(screen.queryByText("Inspect the matrix plan")).toBeNull();
-    fresh.emit(2, "state", { revision: 5, status: "idle", turnId: null, planProgress: null });
-    expect(screen.queryByText("上一轮计划")).toBeNull();
+    expect(fresh.controller().online).toBe(true);
+    assertSelection();
   },
 );
+
+it("uses the followed active turn and hides its plan on completion", async () => {
+  const host = await mountDesktopConversation(["first"], {}, "codex");
+  await host.openFirstOnline();
+  host.emit(1, "state", {
+    ...activePlanLive,
+    executionMode: "codex-follower",
+    executionLocation: "external",
+  });
+  expect(screen.getByText("Review the current plan").closest("li")).toHaveAttribute(
+    "aria-current",
+    "step",
+  );
+  host.emit(2, "state", { revision: 3, status: "idle", turnId: null });
+  expect(screen.queryByText("Review the current plan")).toBeNull();
+});
 
 describe("session online sustained-evidence degradation (desktop)", () => {
   it("keeps online true with zero banner flash on a 9ms fast-fail followed by 500ms retry recovery", async () => {

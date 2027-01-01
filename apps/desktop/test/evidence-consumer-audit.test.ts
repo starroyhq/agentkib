@@ -114,8 +114,8 @@ it.each([
 it.each([
   [
     "bind the actual source and epoch",
-    "const dependency = { read, page, bytesCurrent, windows: new Set<RetainedWindow>(), holders: 1 };",
-    "const dependency = { read: anotherRead, page, bytesCurrent, windows: new Set<RetainedWindow>(), holders: 1 };",
+    "      read,\n      page,\n      bytesCurrent,",
+    "      read: anotherRead,\n      page,\n      bytesCurrent,",
   ],
   [
     "observer closure keeps the original dependency and byte invalidator",
@@ -129,7 +129,7 @@ it.each([
               window,
               physical,
               retainWindow,
-              cursor !== null || retain || !!imageScanBudget,
+              cursor !== null || retain,
               fd.invalidateBytes,
             )`,
     `this.#observePageWindow(
@@ -137,7 +137,7 @@ it.each([
               window,
               physical,
               retainWindow,
-              cursor !== null || retain || !!imageScanBudget,
+              cursor !== null || retain,
               fd.invalidateBytes,
             )`,
   ],
@@ -173,38 +173,38 @@ it.each([
   ],
   [
     "invalidate the original reader's epoch",
-    "if (!read.invalidatePages()) return;",
-    "if (!anotherRead.invalidatePages()) return;",
+    "if (dependency.read.invalidatePages()) invalidateBytes();",
+    "if (anotherRead.invalidatePages()) invalidateBytes();",
+  ],
+  [
+    "input ticket stays on its original page generation",
+    "if (input && input.dependency?.page !== dependency?.page)",
+    "if (input && input.dependency?.page === dependency?.page)",
+  ],
+  [
+    "failed comparison-window copy releases its reservation",
+    "this.#pageBytes -= bytes;",
+    "this.#cursorBytes -= bytes;",
   ],
   [
     "final check includes the original input ticket",
-    "(read && input && this.#activeCursor(cursor!) !== input) ||",
-    "",
+    "(input && this.#activeCursor(cursor) !== input)",
+    "false",
   ],
   [
     "drop only tickets of the rejected page",
-    "if (record.page === page) this.#forgetCursor(key);",
-    "if (record.page !== page) this.#forgetCursor(key);",
+    "if (record.dependency?.page === page) this.#forgetCursor(key);",
+    "if (record.dependency?.page !== page) this.#forgetCursor(key);",
   ],
   [
     "advance foreground LRU only for unpinned tickets",
-    `if (foreground && cursor !== "generic") {
-      for (const [key, record] of [...this.#states].sort((a, b) => a[1].lastUsed - b[1].lastUsed)) {
-        if (fits()) break;
-        if (!record.pins) this.#forgetCursor(key);
-      }
-    }`,
-    `if (foreground && cursor !== "generic") {
-      for (const [key, record] of [...this.#states].sort((a, b) => a[1].lastUsed - b[1].lastUsed)) {
-        if (fits()) break;
-        this.#forgetCursor(key);
-      }
-    }`,
+    "const candidates = [...this.#states].filter(([, record]) => !record.pins);",
+    "const candidates = [...this.#states];",
   ],
   [
     "unpin the original ticket after handoff",
-    "this.#unpinCursor(cursor!, pinned)",
-    "this.#unpinCursor(cursor!, latest)",
+    "if (input) this.#unpinCursor(cursor, input);\n      read?.release();",
+    "if (input) this.#unpinCursor(cursor, latest);\n      read?.release();",
   ],
   ["coalesced waiter awaits the original producer", "await active.pending", "await load()"],
   [
@@ -219,8 +219,8 @@ it.each([
   ],
   [
     "register original dependency as version consumer",
-    "page.readers.add(dependency)",
-    "page.readers.add(anotherDependency)",
+    "page.dependencies.add(dependency)",
+    "page.dependencies.add(anotherDependency)",
   ],
   [
     "source scope comes from the original reader",
@@ -254,8 +254,8 @@ it.each([
   ],
   [
     "stored fragment belongs to the current consumer",
-    "this.#holdWindow(dependency, saved)",
-    "this.#holdWindow(anotherDependency, saved)",
+    "this.#holdWindow(dependency, part)",
+    "this.#holdWindow(anotherDependency, part)",
   ],
   [
     "version rejection compares the exact original snapshot",
@@ -308,8 +308,8 @@ it.each([
     "binding",
   ],
   ["bind the actual source and epoch", "capturePageDependency", "binding"],
-  ["advance foreground LRU only for unpinned tickets", "reservePageBytes", "guard", "claude-lru"],
-  ["drop only tickets of the rejected page", "invalidatePageGeneration", "guard"],
+  ["advance foreground LRU only for unpinned tickets", "reservePageBytes", "binding"],
+  ["drop only tickets of the rejected page", "retirePageGeneration", "guard"],
   ["first page binds its original empty snapshot", "readPage", "call"],
   ["register original dependency as version consumer", "capturePageDependency", "call"],
   ["retained fragment is copied before lasting storage", "observePageWindow", "binding"],

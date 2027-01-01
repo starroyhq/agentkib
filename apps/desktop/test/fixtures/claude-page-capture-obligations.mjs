@@ -110,9 +110,10 @@ const requiredWitnessSlots = [
   ["physical overlap advances only the original epoch", "observePageWindow", "call"],
   ["full prefix conflict advances only the original epoch", "readTranscript", "call"],
   ["invalidate the original reader's epoch", "invalidatePageGeneration", "call", "condition"],
-  ["drop only tickets of the rejected page", "invalidatePageGeneration", "guard"],
-  ["drop only cache entries of the rejected page", "invalidatePageGeneration", "guard"],
-  ["final check includes the original input ticket", "pageHandoff", "guard"],
+  ["drop only tickets of the rejected page", "retirePageGeneration", "guard"],
+  ["drop only cache entries of the rejected page", "retirePageGeneration", "guard"],
+  ["input ticket stays on its original page generation", "readTranscript", "guard"],
+  ["final check includes the original input ticket", "assertCursorCurrent", "guard"],
   ["last check", "readTranscript", "call"],
   ["body and next-ticket handoff", "readTranscript", "call"],
   ["only path publishing cursor", "publishPage", "call"],
@@ -122,9 +123,9 @@ const requiredWitnessSlots = [
     "binding",
   ],
   ["coalesced waiter awaits the original producer", "readBackgroundPage", "await"],
-  ["advance foreground LRU only for unpinned tickets", "reservePageBytes", "guard", "claude-lru"],
-  ["generic FIFO preserves pinned tickets", "reservePageBytes", "guard", "generic-fifo"],
-  ["generic FIFO stops at the legacy ticket limit", "reservePageBytes", "fifo-guard"],
+  ["advance foreground LRU only for unpinned tickets", "reservePageBytes", "binding"],
+  ["use total available capacity for all reads", "reservePageBytes", "binding"],
+  ["watch invalidation of this captured page generation", "capturePageDependency", "call"],
   ["reserve evicts an idle cached page only", "reservePageBytes", "guard"],
   [
     "reserve observes foreground authority before evicting tickets",
@@ -152,15 +153,17 @@ const requiredWitnessSlots = [
     "capturePageDependency",
     "generation-guard",
   ],
-  [
-    "replacement generation keeps the original scope and epoch",
-    "capturePageDependency",
-    "epoch-binding",
-  ],
+  ["replacement generation keeps the original scope and epoch", "capturePageDependency", "binding"],
   ["first validation checks the original signature before scanning", "readPage", "call"],
   ["final validation checks the same snapshot after scanning", "readPage", "call"],
   ["comparison records the actual returned window", "observePageWindow", "call"],
   ["physical fragment checks the original page before preservation", "observePageWindow", "guard"],
+  ["ordinary reads compare without storing a comparison window", "observePageWindow", "guard"],
+  [
+    "failed comparison-window copy releases its reservation",
+    "observePageWindow",
+    "capacity-rollback",
+  ],
   [
     "cached mismatch denies this version without advancing the page epoch",
     "observePageWindow",
@@ -311,6 +314,27 @@ const projectionPorts = [
   ),
 ];
 
+const lineagePorts = [
+  site(
+    "retiring a source notifies its original page generations",
+    continuity,
+    "retire",
+    "notifyPageInvalidations(lineage)",
+  ),
+  site(
+    "advancing an epoch notifies its original page generations",
+    continuity,
+    "invalidatePages",
+    "notifyPageInvalidations(this.#lineage)",
+  ),
+  site(
+    "notification forwards to each original page consumer",
+    continuity,
+    "notifyPageInvalidations",
+    "listeners?.forEach((listener) => listener())",
+  ),
+];
+
 const upperCachePorts = [
   site("initial stream version sample", snapshot, "read", "readVersion()", "awaited"),
   site("last stream version sample", snapshot, "read", "readVersion()", "awaited"),
@@ -325,11 +349,13 @@ const upperCachePorts = [
 
 const pagingCalls = new Set([
   "activeCursor",
+  "assertCursorCurrent",
   "bindHistoryDelivery",
   "bytesCurrent",
   "canCache",
   "capturePageDependency",
   "compareCachedRead",
+  "evictableCursorBytes",
   "compareCache",
   "check",
   "close",
@@ -349,6 +375,7 @@ const pagingCalls = new Set([
   "observeRead",
   "observeWindow",
   "openSessionLog",
+  "onPageInvalidated",
   "pageDependencyCurrent",
   "pageHandoff",
   "pagesCurrent",
@@ -362,9 +389,11 @@ const pagingCalls = new Set([
   "readPage",
   "readTranscriptPage",
   "releasePageReader",
-  "releaseRetainedPage",
+  "releaseCursor",
   "reservePageBytes",
+  "retirePageGeneration",
   "retainCursor",
+  "stopWatching",
   "unpinCursor",
   "usable",
   "validate",
@@ -385,9 +414,9 @@ const pagingCollections = new Set([
   "this.#liveReads",
   "this.#pageGenerations",
   "page.windows",
-  "page.readers",
+  "page.dependencies",
   "dependency.windows",
-  "dependency.page.readers",
+  "this.#retiredCursors",
 ]);
 const mutations = new Set(["set", "delete", "clear", "add"]);
 const pageSite = (stage, method, expression, find, kind) =>
@@ -397,24 +426,31 @@ const pagingPorts = [
   [
     "sync parser for independent source types",
     "read",
-    "this.#readPage( file, cursor, limit, format, context, retain, imageScope, imageScanBudget, )",
+    "this.#readPage( file, cursor, limit, format, context, retain, imageScope, imageScanBudget, false, undefined, input, )",
   ],
   [
     "time-only conflict evicts same-version cache entries",
     "invalidateSnapshotVersion",
     "this.#evictCachedPage(key)",
   ],
-  ["unpin reschedules pending expiration", "unpinCursor", "this.#expireLater()"],
-  ["sync paging for independent source types", "read", "this.#publishPage(next.value)"],
+  ["sync paging for independent source types", "read", "this.#publishPage(candidate)"],
+  ["sync reading pins the original ticket", "read", "this.#pinCursor(cursor)"],
   [
-    "incoming ticket identifies the original record",
-    "readTranscript",
-    "this.#activeCursor(cursor)",
+    "sync reading checks the original ticket at handoff",
+    "read",
+    "this.#assertCursorCurrent(generation, cursor, input)",
   ],
+  [
+    "sync reading releases the original ticket",
+    "read",
+    "this.#unpinCursor(cursor, input)",
+    "finally",
+  ],
+  ["the pinned ticket comes from the active lookup", "pinCursor", "this.#activeCursor(key)"],
   [
     "keep the original input ticket pinned for the read",
     "readTranscript",
-    "this.#pinCursor(cursor!, pinned)",
+    "this.#pinCursor(cursor)",
   ],
   ["source observer reaches descriptor", "readTranscript", "openSessionLog(file, read)"],
   [
@@ -496,7 +532,7 @@ const pagingPorts = [
   [
     "unpin the original ticket after handoff",
     "readTranscript",
-    "this.#unpinCursor(cursor!, pinned)",
+    "this.#unpinCursor(cursor, input)",
     "finally",
   ],
   [
@@ -566,7 +602,7 @@ const pagingPorts = [
   [
     "cache eviction releases the saved generation",
     "evictCachedPage",
-    "this.#releaseRetainedPage(owner)",
+    "this.#releasePageEvidence(owner)",
   ],
   [
     "parser receives the pinned original ticket",
@@ -576,7 +612,7 @@ const pagingPorts = [
   [
     "native window forwards the original reader's bytes",
     "readTranscriptPage",
-    "this.#observePageWindow( dependency, window, physical, retainWindow, cursor !== null || retain || !!imageScanBudget, fd.invalidateBytes, )",
+    "this.#observePageWindow( dependency, window, physical, retainWindow, cursor !== null || retain, fd.invalidateBytes, )",
   ],
   [
     "native byte read keeps its context and observer",
@@ -599,14 +635,13 @@ const pagingPorts = [
   [
     "register original dependency as version consumer",
     "capturePageDependency",
-    "page.readers.add(dependency)",
+    "page.dependencies.add(dependency)",
   ],
   [
-    "release enters through the original window reader",
-    "releasePageReader",
-    "dependency.page.readers.delete(dependency)",
+    "last dependency releases its original generation entry",
+    "releasePageEvidence",
+    "page.dependencies.delete(dependency)",
   ],
-  ["paged input checks the original ticket", "readPage", "this.#activeCursor(cursor)"],
   [
     "capture rejects a superseded source epoch",
     "capturePageDependency",
@@ -614,14 +649,14 @@ const pagingPorts = [
     "condition",
   ],
   [
-    "capture drops a prior generation only when replacing it",
+    "capture retires a prior generation only when replacing it",
     "capturePageDependency",
-    "this.#dropPageGeneration(page)",
+    "this.#retirePageGeneration(page)",
   ],
   [
     "capture installs the generation of the original reader",
     "capturePageDependency",
-    "this.#pageGenerations.set(scope, page)",
+    "this.#pageGenerations.set(scope, current)",
   ],
   [
     "producer still holds its original epoch",
@@ -643,8 +678,8 @@ const pagingPorts = [
   ],
   [
     "input still matches its pinned record",
-    "pageHandoff",
-    "this.#activeCursor(cursor!)",
+    "assertCursorCurrent",
+    "this.#activeCursor(cursor)",
     "condition",
   ],
   ["original read still accepts the proof", "pageHandoff", "read.usable(proof)", "condition"],
@@ -671,11 +706,11 @@ const pagingPorts = [
     "observePageWindow",
     "this.#reservePageBytes(bytes, foreground)",
   ],
-  ["comparison records the actual returned window", "observePageWindow", "page.windows.add(saved)"],
+  ["comparison records the actual returned window", "observePageWindow", "page.windows.add(part)"],
   [
     "invalidate the original reader's epoch",
     "invalidatePageGeneration",
-    "read.invalidatePages()",
+    "dependency.read.invalidatePages()",
     "condition",
   ],
   [
@@ -691,7 +726,7 @@ const pagingPorts = [
   [
     "stored fragment belongs to the current consumer",
     "observePageWindow",
-    "this.#holdWindow(dependency, saved)",
+    "this.#holdWindow(dependency, part)",
   ],
   ["track one reference to the original window", "holdWindow", "dependency.windows.add(window)"],
   [
@@ -708,13 +743,9 @@ const pagingPorts = [
   ],
   ["ticket release includes source retention", "publishPage", "releaseSource?.()"],
   ["ticket release includes fragment retention", "publishPage", "releaseEvidence?.()"],
-  ["remove old-generation tickets", "invalidatePageGeneration", "this.#forgetCursor(key)"],
-  ["remove old-generation cache entries", "invalidatePageGeneration", "this.#evictCachedPage(key)"],
-  [
-    "drop only the disproved generation",
-    "invalidatePageGeneration",
-    "this.#dropPageGeneration(page)",
-  ],
+  ["remove old-generation tickets", "retirePageGeneration", "this.#forgetCursor(key)"],
+  ["remove old-generation cache entries", "retirePageGeneration", "this.#evictCachedPage(key)"],
+  ["drop only the disproved generation", "retirePageGeneration", "this.#dropPageGeneration(page)"],
   [
     "time-only conflict forgets its own ticket",
     "invalidateSnapshotVersion",
@@ -723,11 +754,6 @@ const pagingPorts = [
   [
     "last reader releases unused generation",
     "releasePageReader",
-    "this.#releasePageEvidence(dependency)",
-  ],
-  [
-    "cache retention releases the original dependency",
-    "releaseRetainedPage",
     "this.#releasePageEvidence(dependency)",
   ],
   [
@@ -741,11 +767,24 @@ const pagingPorts = [
     "this.#pageGenerations.delete(page.scope)",
   ],
 
-  ["unpin tests original ticket expiration", "unpinCursor", "this.#activeCursor(key)", "condition"],
-  ["release expired input once unpinned", "unpinCursor", "this.#forgetCursor(key)"],
-  ["pruning releases expired unpinned tickets", "pruneCursors", "this.#forgetCursor(key)"],
+  ["unpin tests original ticket expiration", "unpinCursor", "this.#activeCursor(key)"],
+  ["an expired lookup retires its original ticket", "activeCursor", "this.#forgetCursor(key)"],
+  ["pruning retires all expired tickets", "pruneCursors", "this.#forgetCursor(key)"],
   ["original ticket removal", "forgetCursor", "this.#states.delete(key)"],
-  ["original ticket releases its recorded generation", "forgetCursor", "record.release?.()"],
+  [
+    "in-use ticket remains charged after losing eligibility",
+    "forgetCursor",
+    "this.#retiredCursors.add(record)",
+  ],
+  ["idle ticket releases its charge", "forgetCursor", "this.#releaseCursor(record)"],
+  [
+    "last unpin releases only the same retired ticket",
+    "unpinCursor",
+    "this.#retiredCursors.delete(record)",
+    "condition",
+  ],
+  ["last unpin releases its charge", "unpinCursor", "this.#releaseCursor(record)"],
+  ["original ticket releases its recorded generation", "releaseCursor", "record.release?.()"],
   [
     "reservation prunes before reclaiming LRU",
     "reservePageBytes",
@@ -756,7 +795,6 @@ const pagingPorts = [
     "foreground reclamation releases an eligible old ticket",
     "reservePageBytes",
     "this.#forgetCursor(key)",
-    "claude-lru",
   ],
   ["cache reclaim exits when reservation fits", "reservePageBytes", "fits()", "condition"],
   ["ticket reclaim exits when reservation fits", "reservePageBytes", "fits()", "condition"],
@@ -769,12 +807,12 @@ const pagingPorts = [
   [
     "reserve capacity before ticket publication",
     "publishPage",
-    'this.#reservePageBytes(size, true, dependency ? "claude" : "generic")',
+    "this.#reservePageBytes(size, true, true)",
   ],
   [
     "only path publishing cursor",
     "publishPage",
-    "this.#states.set(next, { created: performance.now(), lastUsed: ++this.#cursorAccess, state, size, pins: 0, page: dependency?.page, release: dependency && (() => { releaseSource?.(); releaseEvidence?.(); }), })",
+    "this.#states.set(next, { created: performance.now(), lastUsed: ++this.#cursorAccess, state, size, pins: 0, dependency, release: dependency && (() => { releaseSource?.(); releaseEvidence?.(); }), })",
   ],
   [
     "retained ticket holds the original source reader",
@@ -790,7 +828,7 @@ const pagingPorts = [
   [
     "retention closure releases the exact producer",
     "retainPageEvidence",
-    "this.#releaseRetainedPage(dependency)",
+    "this.#releasePageEvidence(dependency)",
   ],
   [
     "active generation is looked up only in that source scope",
@@ -808,17 +846,37 @@ const pagingPorts = [
     "this.#validate(file, format, imageScope, state, rollout)",
   ],
   [
-    "generic FIFO checks original limit before reclaiming",
+    "verify reclaimable space before evicting tickets",
     "reservePageBytes",
-    "fitsCursor()",
+    "fits(this.#evictableCursorBytes(candidates.map(([, record]) => record)), candidates.length)",
     "condition",
   ],
-  ["combined capacity includes cursor-only limit", "reservePageBytes", "fitsCursor()"],
   [
-    "generic FIFO releases only eligible old tickets",
+    "only idle dependencies enter the reclaimable estimate",
     "reservePageBytes",
-    "this.#forgetCursor(key)",
-    "generic-fifo",
+    "this.#evictableCursorBytes(candidates.map(([, record]) => record))",
+  ],
+  ["foreground demand triggers shared LRU", "reservePageBytes", "fits()", "condition"],
+  [
+    "watch invalidation of this captured page generation",
+    "capturePageDependency",
+    "read.onPageInvalidated(() => this.#retirePageGeneration(current))",
+  ],
+  [
+    "retire the originally captured page generation",
+    "capturePageDependency",
+    "this.#retirePageGeneration(current)",
+  ],
+  [
+    "forget the original in-flight generation",
+    "retirePageGeneration",
+    "this.#liveReads.delete(key)",
+  ],
+  ["unbind the original page listener", "dropPageGeneration", "page.stopWatching?.()"],
+  [
+    "final check consumes the original input ticket",
+    "pageHandoff",
+    "this.#assertCursorCurrent(generation, cursor, input)",
   ],
   ["clear invalidates coalescing", "clear", "this.#liveReads.clear()"],
   [
@@ -885,11 +943,11 @@ const pagingPorts = [
 
 const pageBindings = new Map([
   ["readExactAsync", new Set(["observeRead", "compareCache"])],
-  ["readTranscript", new Set(["pinned"])],
+  ["readTranscript", new Set(["publishedVersion"])],
+  ["reservePageBytes", new Set(["fits", "candidates"])],
   ["readTranscriptPage", new Set(["observeWindow"])],
   ["readBackgroundPage", new Set(["version", "flight", "releaseShared"])],
-  ["capturePageDependency", new Set(["scope", "page", "dependency"])],
-  ["observePageWindow", new Set(["saved"])],
+  ["capturePageDependency", new Set(["scope", "page", "dependency", "current"])],
   ["invalidateSnapshotVersion", new Set(["matches"])],
 ]);
 const logPorts = [
@@ -1041,23 +1099,23 @@ const bindingGuards = [
   pageSite(
     "replacement generation keeps the original scope and epoch",
     "capturePageDependency",
-    "page = { scope, version: read.pageVersion, windows: new Set(), readers: new Set(), retained: 0, }",
+    "current: PageGeneration = { scope, version: read.pageVersion, windows: new Set(), dependencies: new Set(), }",
+    undefined,
+    "binding",
+  ),
+  pageSite(
+    "bind the selected generation to this read",
+    "capturePageDependency",
+    "page = current",
     undefined,
     "epoch-binding",
   ),
   pageSite(
-    "generic FIFO stops at the legacy ticket limit",
+    "use total available capacity for all reads",
     "reservePageBytes",
-    'if (cursor === "generic") { for (const [key, record] of this.#states) { if (fitsCursor()) break; if (!record.pins) this.#forgetCursor(key); } }',
+    "fits = (freedBytes = 0, freedStates = 0) => this.#cursorBytes + this.#pageBytes + bytes - freedBytes <= MAX_CACHE_BYTES && (!cursor || this.#states.size + this.#retiredCursors.size - freedStates < MAX_STATES)",
     undefined,
-    "fifo-guard",
-  ),
-  pageSite(
-    "generic FIFO preserves pinned tickets",
-    "reservePageBytes",
-    "if (!record.pins) this.#forgetCursor(key);",
-    "generic-fifo",
-    "guard",
+    "binding",
   ),
   pageSite(
     "pin advances only the original record clock",
@@ -1081,18 +1139,32 @@ const bindingGuards = [
     "binding-edge",
   ),
   pageSite(
-    "pin only the original Claude ticket",
+    "prior publication is checked before preparing the source",
     "readTranscript",
-    "pinned = read && input && cursor !== null ? input : undefined",
+    "publishedVersion = read?.hasPublishedVersion(fd.opened)",
     undefined,
     "binding",
   ),
   pageSite(
     "retained fragment is copied before lasting storage",
     "observePageWindow",
-    "saved = { position: part.position, bytes: Buffer.from(part.bytes), holders: 0 }",
+    "saved = uncovered.map((part) => ({ position: part.position, bytes: Buffer.from(part.bytes), holders: 0 }))",
     undefined,
     "binding",
+  ),
+  pageSite(
+    "ordinary reads compare without storing a comparison window",
+    "observePageWindow",
+    "if (!retainWindow) return;",
+    undefined,
+    "guard",
+  ),
+  pageSite(
+    "failed comparison-window copy releases its reservation",
+    "observePageWindow",
+    "this.#pageBytes -= bytes",
+    undefined,
+    "capacity-rollback",
   ),
   pageSite(
     "physical fragment checks the original page before preservation",
@@ -1125,7 +1197,7 @@ const bindingGuards = [
   pageSite(
     "version mismatch rejects only its own original ticket",
     "invalidateSnapshotVersion",
-    "if (owner === page && matches(state.snapshot)) this.#forgetCursor(key);",
+    "if (dependency?.page === page && matches(state.snapshot)) this.#forgetCursor(key);",
     undefined,
     "guard",
   ),
@@ -1223,7 +1295,7 @@ const slots = [
   pageSite(
     "bind the actual source and epoch",
     "capturePageDependency",
-    "dependency = { read, page, bytesCurrent, windows: new Set<RetainedWindow>(), holders: 1 }",
+    "dependency = { read, page, bytesCurrent, windows: new Set<RetainedWindow>(), holders: 1, reading: true, }",
     undefined,
     "binding",
   ),
@@ -1237,7 +1309,7 @@ const slots = [
   pageSite(
     "observer closure keeps the original dependency and byte invalidator",
     "readTranscriptPage",
-    "observeWindow = dependency && !context.rollout ? (window: FingerprintWindow, physical: boolean, retainWindow: boolean) => this.#observePageWindow(dependency, window, physical, retainWindow, cursor !== null || retain || !!imageScanBudget, fd.invalidateBytes,) : undefined",
+    "observeWindow = dependency && !context.rollout ? (window: FingerprintWindow, physical: boolean, retainWindow: boolean) => this.#observePageWindow(dependency, window, physical, retainWindow, cursor !== null || retain, fd.invalidateBytes,) : undefined",
     undefined,
     "binding",
   ),
@@ -1271,49 +1343,64 @@ const slots = [
   ),
   pageSite(
     "drop only tickets of the rejected page",
-    "invalidatePageGeneration",
-    "if (record.page === page) this.#forgetCursor(key);",
+    "retirePageGeneration",
+    "if (record.dependency?.page === page) this.#forgetCursor(key);",
     undefined,
     "guard",
   ),
   pageSite(
     "drop only cache entries of the rejected page",
-    "invalidatePageGeneration",
+    "retirePageGeneration",
     "if (cached.dependency?.page === page) this.#evictCachedPage(key);",
     undefined,
     "guard",
   ),
   pageSite(
+    "input ticket stays on its original page generation",
+    "readTranscript",
+    "if (input && input.dependency?.page !== dependency?.page) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);",
+    undefined,
+    "guard",
+  ),
+  pageSite(
     "final check includes the original input ticket",
-    "pageHandoff",
-    "if (generation !== this.#generation || !this.#pageDependencyCurrent(consumer) || !this.#pageDependencyCurrent(producer) || (read && input && this.#activeCursor(cursor!) !== input) || (read && (!proof || !read.usable(proof)))) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);",
+    "assertCursorCurrent",
+    "if (generation !== this.#generation || (input && this.#activeCursor(cursor) !== input)) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);",
     undefined,
     "guard",
   ),
   pageSite(
     "advance foreground LRU only for unpinned tickets",
     "reservePageBytes",
-    "if (!record.pins) this.#forgetCursor(key);",
-    "claude-lru",
+    "candidates = [...this.#states].filter(([, record]) => !record.pins)",
+    undefined,
+    "binding",
+  ),
+  pageSite(
+    "final check still binds the exact page dependencies and source proof",
+    "pageHandoff",
+    "if (!this.#pageDependencyCurrent(consumer) || !this.#pageDependencyCurrent(producer) || (read && (!proof || !read.usable(proof)))) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);",
+    undefined,
     "guard",
   ),
   pageSite(
     "reserve evicts an idle cached page only",
     "reservePageBytes",
-    "if (dependency && !dependency.page.readers.size) this.#evictCachedPage(key);",
+    "if (dependency && !dependency.reading) this.#evictCachedPage(key);",
     undefined,
     "guard",
   ),
   pageSite(
     "reserve observes foreground authority before evicting tickets",
     "reservePageBytes",
-    'if (foreground && cursor !== "generic") { for (const [key, record] of [...this.#states].sort((a, b) => a[1].lastUsed - b[1].lastUsed)) { if (fits()) break; if (!record.pins) this.#forgetCursor(key); } }',
+    "if (foreground && !fits()) { const candidates = [...this.#states].filter(([, record]) => !record.pins); if (!fits(this.#evictableCursorBytes(candidates.map(([, record]) => record)), candidates.length)) throw new TranscriptCacheLimitError(); candidates.sort((a, b) => a[1].lastUsed - b[1].lastUsed); for (const [key] of candidates) { if (fits()) break; this.#forgetCursor(key); } }",
     undefined,
     "foreground-guard",
   ),
 ];
 export const claudePageCaptureRegistrations = [
   ...projectionPorts,
+  ...lineagePorts,
   ...upperCachePorts,
   ...pagingPorts,
   ...logPorts,
@@ -1358,10 +1445,26 @@ const mustPrecede = [
     "compare the actual window against the original epoch",
     "physical overlap advances only the original epoch",
   ],
-  ["reserve before storing a comparison window", "comparison records the actual returned window"],
+  [
+    "compare the actual window against the original epoch",
+    "ordinary reads compare without storing a comparison window",
+  ],
+  [
+    "ordinary reads compare without storing a comparison window",
+    "reserve before storing a comparison window",
+  ],
+  [
+    "failed comparison-window copy releases its reservation",
+    "comparison records the actual returned window",
+  ],
   ["invalidate the original reader's epoch", "invalidate byte reuse after advancing the epoch"],
-  ["invalidate byte reuse after advancing the epoch", "remove old-generation tickets"],
-  ["invalidate byte reuse after advancing the epoch", "remove old-generation cache entries"],
+  [
+    "content disproof increments the shared page epoch",
+    "advancing an epoch notifies its original page generations",
+  ],
+  ["remove old-generation tickets", "remove old-generation cache entries"],
+  ["remove old-generation cache entries", "forget the original in-flight generation"],
+  ["forget the original in-flight generation", "drop only the disproved generation"],
   [
     "first page binds its original empty snapshot",
     "first page fingerprints the descriptor's length",
@@ -1519,10 +1622,6 @@ function collect(file, source) {
           "update"));
     const binding =
       node.type === "VariableDeclarator" && pageBindings.get(method)?.has(node.id.name);
-    const reservePath = ancestors
-      .filter(({ type }) => type === "IfStatement")
-      .map(({ test }) => compact(code(test)))
-      .find((test) => test === 'cursor==="generic"' || test === 'foreground&&cursor!=="generic"');
     const consequent = node.type === "IfStatement" && node.consequent;
     const guardedCall = consequent && property(unwrap(consequent.expression)?.callee);
     const assignment = node.type === "AssignmentExpression" && property(node.left);
@@ -1536,9 +1635,12 @@ function collect(file, source) {
               code(node.test).includes("this.cached")))));
     const pageGuard =
       consequent &&
-      ((method === "observePageWindow" &&
-        node.consequent.type === "ReturnStatement" &&
-        code(node.test).includes("window.bytes")) ||
+      ((method === "readTranscript" &&
+        consequent.type === "ThrowStatement" &&
+        code(node.test).startsWith("input &&")) ||
+        (method === "observePageWindow" &&
+          node.consequent.type === "ReturnStatement" &&
+          (code(node.test).includes("window.bytes") || code(node.test) === "!retainWindow")) ||
         (method === "readTranscriptPage" &&
           node.consequent.type === "ExpressionStatement" &&
           unwrap(node.consequent.expression)?.type === "AssignmentExpression" &&
@@ -1600,6 +1702,11 @@ function collect(file, source) {
             "generation-guard") ||
           (method === "pinCursor" && assignment === "lastUsed" && "clock-update") ||
           (method === "observePageWindow" &&
+            ((node.type === "AssignmentExpression" && node.left.name === "saved" && "binding") ||
+              (assignment === "pageBytes" &&
+                ancestors.some((parent) => parent.type === "CatchClause") &&
+                "capacity-rollback"))) ||
+          (method === "observePageWindow" &&
             assignment === "versionRejected" &&
             "version-rejection") ||
           (method === "fingerprint" &&
@@ -1613,14 +1720,11 @@ function collect(file, source) {
           (consequent &&
             (method === "reservePageBytes" && code(node.test).startsWith("foreground")
               ? "foreground-guard"
-              : method === "reservePageBytes" &&
-                  code(node.test).startsWith("cursor") &&
-                  node.consequent.type === "BlockStatement"
-                ? "fifo-guard"
-                : (((method === "invalidatePageGeneration" || method === "reservePageBytes") &&
-                    ["forgetCursor", "evictCachedPage"].includes(guardedCall)) ||
-                    (method === "pageHandoff" && consequent.type === "ThrowStatement")) &&
-                  "guard")) ||
+              : (((method === "retirePageGeneration" || method === "reservePageBytes") &&
+                  ["forgetCursor", "evictCachedPage"].includes(guardedCall)) ||
+                  (["pageHandoff", "assertCursorCurrent"].includes(method) &&
+                    consequent.type === "ThrowStatement")) &&
+                "guard")) ||
           (method === "readBackgroundPage" &&
             node.type === "AwaitExpression" &&
             code(node.argument) === "active.pending" &&
@@ -1631,7 +1735,6 @@ function collect(file, source) {
         method,
         kind: special,
         expression: compact(code(special === "generation-guard" ? node.test : node)),
-        reservePath,
         start: node.start,
       });
       return;
@@ -1669,13 +1772,20 @@ function collect(file, source) {
       !handoffs.has(name) &&
       !physicalPageRead &&
       !checksRetainedWitness &&
-      !(file === continuity && method === "observeContentConflict" && name === "invalidatePages") &&
+      !(
+        file === continuity &&
+        ((method === "observeContentConflict" && name === "invalidatePages") ||
+          (["retire", "invalidatePages"].includes(method) && name === "notifyPageInvalidations") ||
+          (method === "notifyPageInvalidations" &&
+            name === "forEach" &&
+            receiver === "lineage.pageInvalidations"))
+      ) &&
       !upperPort &&
       !bytePort &&
       !(
         file === paging &&
         (pagingCalls.has(name) ||
-          (method === "forgetCursor" && receiver === "record" && name === "release") ||
+          (method === "releaseCursor" && receiver === "record" && name === "release") ||
           (method === "capturePageDependency" &&
             receiver === "this.#pageGenerations" &&
             name === "get") ||
@@ -1716,7 +1826,6 @@ function collect(file, source) {
       awaited,
       finalizer,
       byteRefill,
-      reservePath,
       scope,
       start: node.start,
     });
@@ -1757,9 +1866,7 @@ export function auditClaudePageCapture({
         (find !== "original-window-condition" || site.originalWindowCondition) &&
         (find !== "awaited" || site.awaited) &&
         (find !== "finally" || site.finalizer) &&
-        (find !== "byte-refill" || site.byteRefill) &&
-        (find !== "generic-fifo" || site.reservePath === 'cursor==="generic"') &&
-        (find !== "claude-lru" || site.reservePath === 'foreground&&cursor!=="generic"'),
+        (find !== "byte-refill" || site.byteRefill),
     );
     if (position < 0) missing.push({ stage, file, method, expression });
     else matched.push({ stage, ...actual.splice(position, 1)[0] });

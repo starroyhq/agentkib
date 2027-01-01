@@ -159,7 +159,7 @@ export const dshEffectSlots = [
     "capture-drain",
     "sessions/serial-session-queue.ts",
     "schedule",
-    "captureDshQueuedEffect(this, scope, permit, () => dispatchedAt, verifyBeforeMark, this.queuedReports?.())",
+    "captureDshQueuedEffect(this, scope, permit, () => dispatchedAt, verifyBeforeMark, { authority: this.queuedReports?.(), refused: observeCustodyRefusal })",
   ),
   call(
     "forward-drain",

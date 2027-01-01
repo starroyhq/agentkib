@@ -21,6 +21,7 @@ const provider = claude + "session-provider.ts";
 const unix = claude + "claude-runner-spawn.ts";
 const supervisor = claude + "claude-runner-supervisor.ts";
 const supervisorEntry = claude + "claude-runner-supervisor-entry.ts";
+const authority = "orchestration/worker-effect.ts";
 const mac = "mac-owned-process-tree.ts";
 const native = "native-process.ts";
 
@@ -33,7 +34,7 @@ const slot = (name, file, callee, args, context = undefined) => ({
 });
 
 // Keep the count independent of the registry so deleting a row cannot remove its obligation.
-const expectedTransferCount = 60;
+const expectedTransferCount = 63;
 export const claudeEffectTransferSlots = Object.freeze([
   slot(
     "delegated request captures source",
@@ -338,6 +339,27 @@ export const claudeEffectTransferSlots = Object.freeze([
     "captureClaudeScheduledWork",
   ),
   slot(
+    "retained review captures its own assignment permission",
+    schedule,
+    "captureQueuedReviewEffect",
+    ["dataDir", "owner.leadId", "owner.laneId"],
+    "captureClaudeScheduledWork",
+  ),
+  slot(
+    "retained review binds the review authority generation",
+    authority,
+    "capture",
+    ["dataDir", "leadId", "laneId", '"review"'],
+    "captureQueuedReviewEffect",
+  ),
+  slot(
+    "review validity changes publish to the retained generation",
+    authority,
+    "changed.push",
+    ["epochs.review"],
+    "stageWorkerAuthorityChange",
+  ),
+  slot(
     "retained permit stores the captured source",
     managed,
     "=permit",
@@ -474,9 +496,10 @@ export function auditClaudePhysicalBoundary({
   for (const file of files) {
     const code = read(file);
     const claudePort = file.startsWith(claude) || file === mac || file === native;
+    const fileSlots = expected.filter((entry) => entry.file === file);
     if (
       !claudePort &&
-      file !== "index.ts" &&
+      !fileSlots.length &&
       !/issueProcessStop|bindProcessStop|createNativeProcessStopPort|bindClaudeStdin/u.test(code)
     )
       continue;
@@ -484,7 +507,6 @@ export function auditClaudePhysicalBoundary({
     if (errors.length) throw new Error(`${file}: ${errors[0].message}`);
     const imports = importedNames(program);
     const snippet = (node) => node && normalized(code.slice(node.start, node.end));
-    const fileSlots = expected.filter((entry) => entry.file === file);
     walk(program, (node, ancestors) => {
       const parent = ancestors.at(-1);
       if (node.type === "Identifier" && restrictedImports.has(imports.get(node.name))) {

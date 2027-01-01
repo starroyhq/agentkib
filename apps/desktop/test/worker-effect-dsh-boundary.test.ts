@@ -108,7 +108,8 @@ describe("DSH effect boundary", () => {
     },
     {
       file: "sessions/serial-session-queue.ts",
-      expression: "verifyBeforeMark,\n          this.queuedReports?.(),",
+      expression:
+        "verifyBeforeMark,\n          { authority: this.queuedReports?.(), refused: observeCustodyRefusal },",
       replacement: "verifyBeforeMark,",
       id: "capture-drain",
     },

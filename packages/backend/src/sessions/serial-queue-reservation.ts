@@ -1,6 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { withManagedLedgerReader } from "../managed-ledger";
-import { combineEffectSources, withEffectPreparation } from "../managed/effect-permission";
+import {
+  combineEffectSources,
+  mapEffectRejection,
+  withEffectPreparation,
+} from "../managed/effect-permission";
 import { captureQueuedWorkerEffect } from "../orchestration/worker-effect";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -75,14 +79,18 @@ export function serialQueueWorkerTask(
 }
 
 type CustodyRefusal = {
-  kind: "worker" | "report" | "report-hold";
+  kind: "worker" | "report" | "report-hold" | "lead-paused";
   returnedReport?: QueuedLeadReport;
 };
 const custodyRefusals = new WeakMap<Error, CustodyRefusal>();
 
 function custodyRefused(kind: CustodyRefusal["kind"], returnedReport?: QueuedLeadReport): Error {
   const error = new Error(
-    kind === "report-hold" ? codes.controlOutcomeUnconfirmed : codes.accessChanged,
+    kind === "report-hold"
+      ? codes.controlOutcomeUnconfirmed
+      : kind === "lead-paused"
+        ? codes.delegationPaused
+        : codes.accessChanged,
   );
   custodyRefusals.set(error, { kind, returnedReport });
   return error;
@@ -117,19 +125,19 @@ export function assertSerialQueueCustody(
   if (verdict.effect === "ordinary") return;
   if (verdict.effect === "send") return item.originRequestId;
   if (verdict.effect === "hold") throw custodyRefused("report-hold");
+  if (verdict.effect === "lead-paused") throw custodyRefused("lead-paused");
   throw custodyRefused("report", verdict.report);
 }
 
-export function serialQueueReportHeld(
+export function serialQueueReportBlocked(
   database: DatabaseSync,
   scope: SerialQueueScope,
   item: ClaudeHostWork,
   reports: QueuedLeadReportAuthority | undefined,
 ): boolean {
-  return (
-    scopeRequiresReportCustody(scope) &&
-    serialQueueReportCustody(database, scope, item, reports, false).effect === "hold"
-  );
+  if (!scopeRequiresReportCustody(scope)) return false;
+  const { effect } = serialQueueReportCustody(database, scope, item, reports, false);
+  return effect === "hold" || effect === "lead-paused";
 }
 
 export function scopeRequiresReportCustody(scope: SerialQueueScope): boolean {
@@ -142,15 +150,23 @@ export function assertSerialQueueReportReady(
   item: ClaudeHostWork,
   reports: QueuedLeadReportAuthority | undefined,
 ): void {
-  if (serialQueueReportHeld(database, scope, item, reports)) throw custodyRefused("report-hold");
+  if (!scopeRequiresReportCustody(scope)) return;
+  const { effect } = serialQueueReportCustody(database, scope, item, reports, false);
+  if (effect === "hold") throw custodyRefused("report-hold");
+  if (effect === "lead-paused") throw custodyRefused("lead-paused");
 }
+
+export type SerialQueueReportHandoff = {
+  authority: QueuedLeadReportAuthority | undefined;
+  refused(error: Error): void;
+};
 
 /** The mark reserves the attempt. This source still owns the final report handoff. */
 export function captureSerialQueueReportEffect(
   dataDir: string,
   scope: SerialQueueScope,
   item: ClaudeHostWork,
-  reports: QueuedLeadReportAuthority | undefined,
+  reports: SerialQueueReportHandoff,
   dispatchedAt: () => number | undefined,
 ) {
   if (!scopeRequiresReportCustody(scope)) return;
@@ -164,24 +180,37 @@ export function captureSerialQueueReportEffect(
   if (!captured) throw new Error(codes.receiptUnavailable);
   const { origin } = captured;
   if (origin === undefined) return;
-  if (!origin || !reports) throw custodyRefused("report-hold");
+  const authority = reports.authority;
+  if (!origin || !authority) throw custodyRefused("report-hold");
 
   const lanes = new Set(origin.routing.sourceLaneIds);
   if (origin.routing.quitLaneId) lanes.add(origin.routing.quitLaneId);
-  if (!lanes.size) lanes.add("");
   const continuity = combineEffectSources(
+    captureQueuedWorkerEffect(dataDir, scope.sessionId, ""),
     ...[...lanes].map((lane) => captureQueuedWorkerEffect(dataDir, scope.sessionId, lane)),
   );
-  return withEffectPreparation(() => {
-    if (dispatchedAt() === undefined) return;
-    const verdict = withManagedLedgerReader(
-      dataDir,
-      (database) => serialQueueReportCustody(database, scope, item, reports, false, origin).effect,
-      "no-wait",
-    );
-    if (verdict !== "send")
-      throw custodyRefused(verdict === "return" || verdict === "drop" ? "report" : "report-hold");
-  }, continuity);
+  return withEffectPreparation(
+    () => {
+      if (dispatchedAt() === undefined) return;
+      const verdict = withManagedLedgerReader(
+        dataDir,
+        (database) =>
+          serialQueueReportCustody(database, scope, item, authority, false, origin).effect,
+        "no-wait",
+      );
+      if (verdict === "send") return;
+      const error = custodyRefused(
+        verdict === "lead-paused"
+          ? verdict
+          : verdict === "return" || verdict === "drop"
+            ? "report"
+            : "report-hold",
+      );
+      reports.refused(error);
+      throw error;
+    },
+    mapEffectRejection(continuity, () => new Error("schedule-permit-unavailable")),
+  );
 }
 
 function serialQueueReportCustody(
@@ -191,7 +220,10 @@ function serialQueueReportCustody(
   reports: QueuedLeadReportAuthority | undefined,
   take: boolean,
   expectedOrigin?: NonNullable<ReturnType<typeof queuedLeadReportOrigin>>,
-): { effect: "ordinary" | "send" | "hold" | "drop" | "return"; report?: QueuedLeadReport } {
+): {
+  effect: "ordinary" | "send" | "hold" | "drop" | "return" | "lead-paused";
+  report?: QueuedLeadReport;
+} {
   if (sessionProviderDeclaration(scope.agent)?.connection?.kind === "plugin-bridge")
     return { effect: "ordinary" };
   const { originRequestId } = item;

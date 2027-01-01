@@ -61,6 +61,7 @@ import {
   OrchestrationService,
   type LaneHost,
 } from "../../../packages/backend/src/orchestration-service";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
 import { PROJECT_AGENT_LOCAL_OWNER } from "../../../packages/backend/src/orchestration-request";
 import { rememberWorkerTask } from "../../../packages/backend/src/orchestration-turn-sources";
 import { workerObserver } from "../../../packages/backend/src/orchestration-worker-observer";
@@ -368,13 +369,20 @@ async function fixture(
   let afterConfigure: Parameters<typeof acpPeer>[2];
   let holdTargetResponse: Parameters<typeof acpPeer>[8];
   let resumeFailure: Frame["error"];
+  let observeWrite: NonNullable<ConstructorParameters<typeof AntigravityAcp>[2]>["observeD4Write"];
   vi.spyOn(AntigravityAcp, "spawn").mockImplementation((_ticket, _args, _cwd, _env, options) => {
     const role = options?.deadline === undefined ? "target" : "directory";
     const reply = role === "target" ? holdTargetResponse : undefined;
     if (reply) holdTargetResponse = undefined;
     wire.push(`start:${role}`);
     const peer = acpPeer(
-      options,
+      {
+        ...options,
+        observeD4Write(event) {
+          options?.observeD4Write?.(event);
+          observeWrite?.(event);
+        },
+      },
       nativeConfig,
       afterConfigure,
       loadHistory,
@@ -419,7 +427,7 @@ async function fixture(
       receipt: leadReportReceiptReader(() => root),
       live,
       queue,
-      control,
+      control: (value, report) => web.managedControl(value, false, { report }) as Promise<View>,
     });
     const session: LaneHost["session"] = (id) => {
       const entry = store.sessions.get(id);
@@ -629,6 +637,9 @@ async function fixture(
     peers,
     wire,
     outsideWriter,
+    observeWrite(callback: typeof observeWrite) {
+      observeWrite = callback;
+    },
     peer: (native: string) => peers.findLast((item) => item.sessionId() === native)!,
   };
 }
@@ -5773,29 +5784,22 @@ describe("Antigravity A3 over isolated ACP", () => {
         Array.isArray(view.approvals) &&
         view.approvals.some((approval) => approval.requestId === "912"),
     );
-    let enter!: () => void;
-    const atNativeCheck = new Promise<void>((resolve) => {
-      enter = resolve;
+    const leads = new LeadRegistry(f.root, "approval");
+    let revoked = false;
+    f.observeWrite(({ phase, method }) => {
+      if (phase !== "permit-consumed" || method !== "unknown") return;
+      leads.update(f.leadId, (lead) => {
+        lead.scope.approvals = [];
+        revoked = true;
+      });
     });
-    let unblock!: () => void;
-    const resume = new Promise<void>((resolve) => {
-      unblock = resolve;
+    const refusal = await run.invoke("worker_approve", {
+      ...worker,
+      approval: "912",
+      decision: "accept",
     });
-    f.outsideWriter.mockImplementation(async (fresh) => {
-      if (fresh) {
-        enter();
-        await resume;
-      }
-      return null;
-    });
-    const late = run.invoke("worker_approve", { ...worker, approval: "912", decision: "accept" });
-    try {
-      await atNativeCheck;
-      await run.orchestration.update({ sessionId: f.leadId, deviceId, scope: { approvals: [] } });
-    } finally {
-      unblock();
-    }
-    const refusal = await late;
+    expect(revoked).toBe(true);
+    expect(leads.get(f.leadId)?.scope.approvals).toEqual([]);
     expect(
       { replies: lane.replies(912), outcome: refusal.controlOutcome, reason: refusal.reason },
       "withhold-native-approval-reply",

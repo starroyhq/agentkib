@@ -104,8 +104,8 @@ const refusalPlans = new Map([
       mutation: {
         file: "packages/backend/src/managed-ledger.ts",
         before:
-          "    verifyAuthority?.(database);\n    dispatchManagedCommandInTransaction(database, requestId);",
-        after: "    dispatchManagedCommandInTransaction(database, requestId);",
+          "    verifyAuthority?.(database);\n    dispatchManagedCommandInTransaction(database, requestId, source);",
+        after: "    dispatchManagedCommandInTransaction(database, requestId, source);",
       },
     },
   ],
@@ -121,10 +121,8 @@ const refusalPlans = new Map([
       assertion: "withhold-native-approval-reply",
       resultFields: { outcome: "controlOutcome", reason: "reason" },
       mutation: {
-        before:
-          '      beforeDispatch,\n      onWrite,\n      undefined,\n      () => traceAntigravityApprovalEnd(permission, "timed-out"),',
-        after:
-          '      undefined,\n      onWrite,\n      undefined,\n      () => traceAntigravityApprovalEnd(permission, "timed-out"),',
+        before: "        authorize,\n        trace,\n        authority,\n        entered,",
+        after: "        authorize,\n        trace,\n        undefined,\n        entered,",
       },
     },
   ],

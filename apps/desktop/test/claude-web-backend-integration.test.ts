@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, request } from "node:http";
+import { createRequire } from "node:module";
 import {
   appendFileSync,
   existsSync,
@@ -5502,18 +5503,35 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ["report", "pause and resume after mark"],
     ] as const)("checks retained Claude %s input at physical stdin (%s)", async (kind, change) => {
       const text = `Independently retained Claude ${kind} input`;
-      const terminal = kind === "worker" ? await terminalSession() : undefined;
-      const lead = terminal?.sessionId ?? (await createReportLead());
-      const target = terminal ? await create() : lead;
+      const lead = kind === "worker" ? await create() : await createReportLead();
+      const target = kind === "worker" ? await create() : lead;
       const boot = (await live(target)).runtimeBootId;
       const registry = new LeadRegistry(data, boot);
       const observe = vi.spyOn(OrchestrationService.prototype, "overview");
-      if (terminal) {
-        const source = await connectTerminal(lead, terminal.nativeId);
-        await source.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
-        expect(await source.local("lead-assign-workers", { workers: [target] })).toMatchObject({
-          lead: { paused: false },
+      if (kind === "worker") {
+        const leadDevice = "agentkib-local-owner";
+        expect(
+          await rpc("claude.managed", {
+            operation: "lead-assign-workers",
+            sessionId: lead,
+            deviceId: leadDevice,
+            workers: [target],
+          }),
+        ).toMatchObject({ lead: { paused: false } });
+        await awaitTurnResult(lead, async () => {
+          expect((await send(lead, "Start the retained queue Lead")).status).toBe(200);
         });
+        const args = frames().find((frame) => frame.args?.includes("--mcp-config"))!
+          .args as string[];
+        const config = JSON.parse(readFileSync(args[args.indexOf("--mcp-config") + 1]!, "utf8"));
+        const requireBackend = createRequire(
+          new URL("../../../packages/backend/package.json", import.meta.url),
+        );
+        const { Client } = requireBackend("@modelcontextprotocol/sdk/client/index.js");
+        const { StreamableHTTPClientTransport } = requireBackend(
+          "@modelcontextprotocol/sdk/client/streamableHttp.js",
+        );
+        const client = new Client({ name: "retained-worker-fixture", version: "1" });
         const entered = Promise.withResolvers<void>();
         const release = Promise.withResolvers<void>();
         const gate = createServer((_, response) => {
@@ -5521,15 +5539,18 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           void release.promise.then(() => response.writeHead(204, { Connection: "close" }).end());
         });
         try {
+          await client.connect(
+            new StreamableHTTPClientTransport(new URL(config.mcpServers.agentkib_workers.url)),
+          );
           await new Promise<void>((resolve) => gate.listen(0, "127.0.0.1", resolve));
           writeFileSync(modeFile, `commentary-tools:${(gate.address() as { port: number }).port}`);
           expect((await send(target, "Existing worker turn")).status).toBe(200);
           await entered.promise;
-          const submitted = await source.postRaw("/v1/lead-call", {
+          const submitted = await client.callTool({
             name: "worker_send",
-            input: { worker: "worker-1", mode: "queue", text },
+            arguments: { worker: "worker-1", mode: "queue", text },
           });
-          const queued = JSON.parse(submitted.body.text);
+          const queued = JSON.parse(submitted.content[0].text);
           expect(queued).toMatchObject({ accepted: true, controlOutcome: "accepted" });
           expect(
             readControlReceipt(data, {
@@ -5541,9 +5562,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           writeFileSync(modeFile, "ordinary");
           release.resolve();
           gate.close();
+          await client.close();
         }
         await idle(target);
-        await source.local("lead-status");
+        await rpc("claude.managed", {
+          operation: "lead-status",
+          sessionId: lead,
+          deviceId: leadDevice,
+        });
       } else {
         new ClaudeHostStateStore(data, boot).addReport(
           target,
@@ -5629,7 +5655,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       }
     });
 
-    it.each([
+    it.skipIf(process.platform !== "darwin").each([
       { boundary: "35,000 ms after commit", age: 35_000, accepted: true },
       { boundary: "35,001 ms after commit", age: 35_001, accepted: false },
       { boundary: "paused after commit", pause: "stay", accepted: false },

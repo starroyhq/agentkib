@@ -3,11 +3,13 @@ import type { ClaudeHostWork } from "../agents/claude/claude-host-state-record";
 import { withManagedLedgerReader } from "../managed-ledger";
 import { combineEffectSources, withEffectPreparation } from "../managed/effect-permission";
 import { readQueuedWorkerTaskOwner } from "../orchestration-turn-sources";
-import type { QueuedLeadReportAuthority } from "../orchestration/queued-lead-report";
 import { captureQueuedWorkerEffect } from "../orchestration/worker-effect";
 import { watchDshQueuePause } from "./dsh-queue-pause-epoch";
 import { sameQueuedDispatchAttempt } from "./serial-queue-dispatch";
-import { captureSerialQueueReportEffect } from "./serial-queue-reservation";
+import {
+  captureSerialQueueReportEffect,
+  type SerialQueueReportHandoff,
+} from "./serial-queue-reservation";
 import type { SerialQueueScope } from "./serial-queue-requests";
 import type { SerialSessionQueue } from "./serial-session-queue";
 
@@ -25,7 +27,7 @@ export function captureDshQueuedEffect(
   },
   dispatchAt: () => number | undefined,
   verifyBeforeMark: () => void,
-  reports: QueuedLeadReportAuthority | undefined,
+  reports: SerialQueueReportHandoff,
 ) {
   const { dataDir } = host.stateStore;
   const readOwner = (requestId: string) =>

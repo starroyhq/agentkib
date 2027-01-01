@@ -174,8 +174,14 @@ it.each([
   },
   {
     file: "sessions/serial-queue-reservation.ts",
-    original: "serialQueueReportCustody(database, scope, item, reports, false, origin).effect",
-    changed: "serialQueueReportCustody(database, scope, item, reports, false).effect",
+    original: "serialQueueReportCustody(database, scope, item, authority, false, origin).effect",
+    changed: "serialQueueReportCustody(database, scope, item, authority, false).effect",
+    routes: ["RAgyReportWire"],
+  },
+  {
+    file: "sessions/serial-session-queue.ts",
+    original: "refused: observeCustodyRefusal",
+    changed: "refused: () => undefined",
     routes: ["RAgyReportWire"],
   },
   {

@@ -125,7 +125,7 @@ import {
   assertSerialQueueWorkerTask,
   scopeRequiresReportCustody,
   serialQueueCustodyRefusal,
-  serialQueueReportHeld,
+  serialQueueReportBlocked,
   type SerialQueueReservation,
 } from "./serial-queue-reservation";
 import { recordProviderQueuePause, type QueuePauseDiagnostic } from "./queue-pause-diagnostics";
@@ -1005,7 +1005,6 @@ export class SerialSessionQueue {
       )
         this.#releasePermit(id, permit);
   }
-
   invalidate(deviceId: string, quitting = false): void {
     for (const scope of this.#scopes()) {
       this.#releasePermits(scope, deviceId);
@@ -1051,7 +1050,7 @@ export class SerialSessionQueue {
           next &&
           (!scopeRequiresReportCustody(scope) ||
             withManagedLedgerReader(this.#store.dataDir, (database) =>
-              serialQueueReportHeld(database, scope, next, this.queuedReports?.()),
+              serialQueueReportBlocked(database, scope, next, this.queuedReports?.()),
             ) === false)
             ? next
             : null;
@@ -1208,6 +1207,7 @@ export class SerialSessionQueue {
       workerTaskRefused ||= refusal.kind === "worker";
       reportRefused ||= refusal.kind === "report";
       reportHeld ||= refusal.kind === "report-hold";
+      heldByLead ||= refusal.kind === "lead-paused";
       reportToReturn ??= refusal.returnedReport;
     };
     const assertPermit = () => {
@@ -1318,7 +1318,7 @@ export class SerialSessionQueue {
           permit,
           () => dispatchedAt,
           verifyBeforeMark,
-          this.queuedReports?.(),
+          { authority: this.queuedReports?.(), refused: observeCustodyRefusal },
         );
       localUnwritten = false;
       const response = await observeControlClaim(

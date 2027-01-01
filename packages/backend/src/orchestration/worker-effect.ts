@@ -15,6 +15,7 @@ import { stableJson } from "../sessions/control-fingerprint";
 import { managedLedgerPath } from "../sessions/read-delivery-database";
 import type { CodexFollowerControlSelection } from "../sessions/follower-approval-selection";
 import type { LaneHost } from "./lane-host";
+import { reviewLeadPause } from "../worker-review/model";
 import type { LeadCallerWait } from "./caller-wait";
 import { LeadCallerAbandonedError } from "./lead-caller-abandoned";
 
@@ -23,12 +24,18 @@ const decisions = ["occupied", "answers", "command", "file-change"] as const;
 type Decision = Exclude<(typeof decisions)[number], "occupied">;
 type WorkerEpochs = {
   lead: EffectEpoch;
+  review: EffectEpoch;
   decisions: Map<(typeof decisions)[number], EffectEpoch>;
   lanes: Map<string, EffectEpoch>;
 };
 const hosts = new Map<string, Map<string, WorkerEpochs>>();
 
-function capture(dataDir: string, leadId: string, laneId: string) {
+function capture(
+  dataDir: string,
+  leadId: string,
+  laneId: string,
+  mode: "worker" | "review" = "worker",
+) {
   const file = pathIdentity(managedLedgerPath(dataDir));
   let leads = hosts.get(file);
   if (!leads) hosts.set(file, (leads = new Map()));
@@ -36,6 +43,7 @@ function capture(dataDir: string, leadId: string, laneId: string) {
   if (!epochs) {
     epochs = {
       lead: new EffectEpoch(),
+      review: new EffectEpoch(),
       decisions: new Map(decisions.map((key) => [key, new EffectEpoch()])),
       lanes: new Map(),
     };
@@ -45,7 +53,10 @@ function capture(dataDir: string, leadId: string, laneId: string) {
   if (!assignment) epochs.lanes.set(laneId, (assignment = new EffectEpoch()));
   return {
     worker: combineEffectSources(
-      dependency(epochs.lead, REMOTE_ERROR_CODES.delegationPaused),
+      dependency(
+        mode === "review" ? epochs.review : epochs.lead,
+        REMOTE_ERROR_CODES.delegationPaused,
+      ),
       dependency(assignment, REMOTE_ERROR_CODES.workerNotAssigned),
     ),
     decisions: epochs.decisions,
@@ -55,6 +66,11 @@ function capture(dataDir: string, leadId: string, laneId: string) {
 /** A retained queue input depends on its current assignment and pause, independently of the caller. */
 export function captureQueuedWorkerEffect(dataDir: string, leadId: string, laneId: string) {
   return capture(dataDir, leadId, laneId).worker;
+}
+
+/** A retained review uses the same authority through a pause which still permits reviews. */
+export function captureQueuedReviewEffect(dataDir: string, leadId: string, laneId: string) {
+  return capture(dataDir, leadId, laneId, "review").worker;
 }
 
 function dependency(
@@ -78,6 +94,12 @@ function registration(lead: LeadRecord | null) {
       lead.reason,
       lead.resumeOnMessage,
     ]
+  );
+}
+
+function reviewRegistration(lead: LeadRecord | null) {
+  return (
+    lead && [lead.sessionId, lead.createdAt, lead.bootId, lead.deviceId, reviewLeadPause(lead)]
   );
 }
 
@@ -125,6 +147,8 @@ export function stageWorkerAuthorityChange(
   const changed: EffectEpoch[] = [];
   if (stableJson(registration(previous)) !== stableJson(registration(next)))
     changed.push(epochs.lead);
+  if (stableJson(reviewRegistration(previous)) !== stableJson(reviewRegistration(next)))
+    changed.push(epochs.review);
   for (const [key, epoch] of epochs.decisions)
     if (decisionFact(previous, key) !== decisionFact(next, key)) changed.push(epoch);
   for (const [lane, epoch] of epochs.lanes)

@@ -624,8 +624,19 @@ export const workerEffectPortMigrations = [
   [
     "orchestration/worker-effect.ts",
     "Explicit delegated entries have an independent refusal when the original source is absent.",
-    [],
+    [[0, "capture", "call", "combineEffectSources"]],
     [
+      [
+        "capture",
+        "call",
+        "combineEffectSources",
+        null,
+        [
+          'dependency( mode === "review" ? epochs.review : epochs.lead, REMOTE_ERROR_CODES.delegationPaused, )',
+          "dependency(assignment, REMOTE_ERROR_CODES.workerNotAssigned)",
+        ],
+        null,
+      ],
       [
         "enterDelegatedWorker",
         "call",
@@ -736,6 +747,14 @@ export const workerEffectPortMigrations = [
         "call",
         "captureQueuedWorkerEffect",
         null,
+        ["dataDir", "scope.sessionId", '""'],
+        null,
+      ],
+      [
+        "captureSerialQueueReportEffect",
+        "call",
+        "captureQueuedWorkerEffect",
+        null,
         ["dataDir", "scope.sessionId", "lane"],
         null,
       ],
@@ -745,8 +764,8 @@ export const workerEffectPortMigrations = [
         "withEffectPreparation",
         null,
         [
-          '() => { if (dispatchedAt() === undefined) return; const verdict = withManagedLedgerReader( dataDir, (database) => serialQueueReportCustody(database, scope, item, reports, false, origin).effect, "no-wait", ); if (verdict !== "send") throw custodyRefused(verdict === "return" || verdict === "drop" ? "report" : "report-hold"); }',
-          "continuity",
+          '() => { if (dispatchedAt() === undefined) return; const verdict = withManagedLedgerReader( dataDir, (database) => serialQueueReportCustody(database, scope, item, authority, false, origin).effect, "no-wait", ); if (verdict === "send") return; const error = custodyRefused( verdict === "lead-paused" ? verdict : verdict === "return" || verdict === "drop" ? "report" : "report-hold", ); reports.refused(error); throw error; }',
+          'mapEffectRejection(continuity, () => new Error("schedule-permit-unavailable"))',
         ],
         null,
       ],
@@ -787,7 +806,7 @@ export const workerEffectPortMigrations = [
           "permit",
           "() => dispatchedAt",
           "verifyBeforeMark",
-          "this.queuedReports?.()",
+          "{ authority: this.queuedReports?.(), refused: observeCustodyRefusal }",
         ],
         null,
         ["if !codex"],

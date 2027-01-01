@@ -1078,8 +1078,6 @@ export class ClaudeManagedReadOwner {
   ): Promise<Record<string, unknown>> {
     const operation = value.operation as string;
     const requestId = value.requestId;
-    if (value.schedulePermitId && !scheduled)
-      throw new ClaudeUndispatchedError("schedule-permit-unavailable");
     if (!supportsClaudeManagedRunner()) throw new Error("platform-unsupported");
     if (
       !validClaudeDeviceId(value.deviceId) ||
@@ -1104,6 +1102,8 @@ export class ClaudeManagedReadOwner {
       claudeNativeControlFingerprint(value),
     );
     if (receipt.previous) return receipt.previous;
+    if (value.schedulePermitId && !scheduled)
+      throw new ClaudeUndispatchedError("schedule-permit-unavailable");
     if (value.runtimeBootId !== this.bootId)
       throw new ClaudeUndispatchedError(
         typeof value.sendAdmission === "string" ? "stale-runtime-boot" : "runtime-restarted",

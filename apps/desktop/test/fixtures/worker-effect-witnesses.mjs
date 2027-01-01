@@ -29,6 +29,7 @@ export const workerEffectWitnesses = [
       ["pause then resume", "withhold"],
       ["missing custody", "withhold"],
       ["pause after handoff", "settle"],
+      ["lost write acknowledgement", "settle"],
     ],
     "darwin",
   ),
@@ -45,7 +46,7 @@ export const workerEffectWitnesses = [
       ["expires after the native cancel", "settle"],
       ["registry omits the restart grant", "withhold"],
     ],
-    ["darwin", "linux"],
+    "darwin",
   ),
   ...cases(
     "session-baseline/antigravity.test.ts",

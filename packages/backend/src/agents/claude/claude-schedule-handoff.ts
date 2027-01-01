@@ -11,7 +11,10 @@ import {
   readQueuedWorkerTaskOwner,
   queuedWorkerTaskRequestId,
 } from "../../orchestration-turn-sources";
-import { captureQueuedWorkerEffect } from "../../orchestration/worker-effect";
+import {
+  captureQueuedReviewEffect,
+  captureQueuedWorkerEffect,
+} from "../../orchestration/worker-effect";
 import { hasQueueItems } from "../../orchestration/worker-dispatch-types";
 import { retainedLeadGeneration } from "../../orchestration/queued-lead-report";
 import { claudeWorkerDispatchInput } from "./claude-host-control-input";
@@ -128,7 +131,9 @@ function captureClaudeScheduledWork(
   const { owner } = ownerOf(database);
   const continuity =
     owner && !item.independentReport
-      ? captureQueuedWorkerEffect(dataDir, owner.leadId, owner.laneId)
+      ? item.workerReview
+        ? captureQueuedReviewEffect(dataDir, owner.leadId, owner.laneId)
+        : captureQueuedWorkerEffect(dataDir, owner.leadId, owner.laneId)
       : undefined;
   const guard = withEffectPreparation(() => {
     const state = current();

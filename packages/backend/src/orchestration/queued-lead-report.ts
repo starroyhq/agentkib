@@ -60,7 +60,7 @@ export interface QueuedLeadReportAuthority {
     report: QueuedLeadReport,
     scope: ReportQueueScope,
     take: boolean,
-  ): "send" | "return" | "drop" | "hold";
+  ): "send" | "return" | "drop" | "hold" | "lead-paused";
   return(report: QueuedLeadReport, database: DatabaseSync): (() => void) | void;
 }
 
@@ -196,13 +196,12 @@ export function queuedLeadReportAuthority(options: {
       if (!registry) return "return";
       if (!lead || lead.reason === "authorization-changed") return "drop";
       if (!scope || (take && !database.isTransaction)) return "hold";
-      const ready =
-        lead.deviceId === deviceId &&
-        leadReportPauseAllows(lead, routing, options.ready(sessionId, database)) &&
-        options.enabled(lead, { ...routing, text });
       const custody = provenCustody || queuedReportCustody(database, report, scope);
       if (!custody) return "hold";
-      if (!ready) return "return";
+      if (lead.deviceId !== deviceId) return "return";
+      const pauseAllows = leadReportPauseAllows(lead, routing, options.ready(sessionId, database));
+      if ((!pauseAllows && !agy) || !options.enabled(lead, { ...routing, text })) return "return";
+      if (!pauseAllows) return lead.paused ? "lead-paused" : "return";
       if (!take) return "send";
       const writes = ["report:take"];
       const facts = reportTransitionFacts({

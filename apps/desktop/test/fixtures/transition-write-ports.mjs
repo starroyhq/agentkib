@@ -3,10 +3,10 @@ const permit = (anchor, file) => ({ anchor, ...(file && { file }) });
 const groups = [
   [
     "agents/acp/frame-write.ts",
-    "writeAcpFrame",
+    "createAcpFrameWriter",
     "permit",
-    permit("deliverEffect( source ? [source, authorize] : [authorize],"),
-    ["writer.write(bytes,"],
+    permit("port.enter(ticket)"),
+    ["writer.write(input.bytes, input.acknowledge)"],
   ],
   [
     "agents/antigravity/binding-deletion.ts",
@@ -101,7 +101,7 @@ const groups = [
     "permit",
     permit('consumeTransitionPermit(decision.permit, "admit"', "sessions/queue-personal-send.ts"),
     [
-      'appendSessionQueueInput( host, database, { sessionId, runtimeBootId: String(value.runtimeBootId), currentRuntimeBootId: host.bootId, expectedRevision: Number(value.expectedRevision), }, { id: randomUUID(), originRequestId, ...(workerReview && { workerReview }), deviceId, input, requiresAttachments: Array.isArray(value.input), }, "queue-storage-limit", )',
+      'appendSessionQueueInput( host, database, { sessionId, runtimeBootId: String(value.runtimeBootId), currentRuntimeBootId: host.bootId, expectedRevision: Number(value.expectedRevision), }, { id: randomUUID(), originRequestId, ...(workerReview && { workerReview }), deviceId, input, requiresAttachments: Array.isArray(value.input), }, { storageLimitReason: "queue-storage-limit", source: claudeWorkerDispatchCheck(value) }, )',
     ],
   ],
   [
@@ -138,10 +138,10 @@ const groups = [
   [
     "agents/claude/claude-host-state.ts",
     "addReport",
-    "pure",
-    "Independent Claude report, persisted by the standalone Claude transaction.",
+    "permit",
+    permit("stageEffectPermission(database, source)", "sessions/queue-personal-send.ts"),
     [
-      "enqueueLeadReport( state, database, sessionId, deviceId, text, options?.reportIds ?? (reportId ? [reportId] : []), undefined, options?.independent, )",
+      "enqueueLeadReport( state, database, sessionId, deviceId, text, options?.reportIds ?? (reportId ? [reportId] : []), undefined, options?.independent, options?.standalone, source, )",
     ],
   ],
   [
@@ -272,7 +272,7 @@ const groups = [
     "permit",
     permit('consumeTransitionPermit(decision.permit, "settle"', "sessions/control-receipts.ts"),
     [
-      'finishControlReceiptInTransaction(db, { requestId: request.requestId, sessionId: request.sessionId, fingerprint, deviceId: request.deviceId ?? "", evidence, result, })',
+      "finishControlReceiptInTransaction(db, { requestId: request.requestId, sessionId: request.sessionId, fingerprint, deviceId, evidence, result, })",
     ],
   ],
   [
@@ -606,7 +606,7 @@ const groups = [
   ],
   [
     "orchestration-service.ts",
-    "resumeOnMessage",
+    "userSpoke",
     "pure",
     "Prepare the report or counter delta on the locked lead draft. Only saveLeadWithReportCommit submits the exact persisted version.",
     ["clearLeadAutoTurns(lead)"],
@@ -759,9 +759,7 @@ const groups = [
     "dispatchManagedCommandInTransaction",
     "permit",
     permit("authorizeQueueEvidenceWrite("),
-    [
-      "database .prepare( \"UPDATE managed_commands SET phase='dispatched' WHERE request_id=? AND phase='prepared'\", )",
-    ],
+    ["mark.run(requestId)"],
   ],
   [
     "sessions/queue-evidence-commit.ts",
@@ -785,7 +783,7 @@ const groups = [
     "permit",
     permit('consumeTransitionPermit(decision.permit, "admit"', "sessions/queue-personal-send.ts"),
     [
-      "appendSessionQueueInput( state, database, { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision }, // Keep the admitted input independent of the mutable queue draft. { ...item, input: structuredClone(item.input) }, policy.storageLimitReason, attemptId, )",
+      "appendSessionQueueInput( state, database, { sessionId, runtimeBootId, currentRuntimeBootId, expectedRevision }, // Keep the admitted input independent of the mutable queue draft. { ...item, input: structuredClone(item.input) }, { storageLimitReason: policy.storageLimitReason, attemptId }, )",
     ],
   ],
   [
@@ -802,10 +800,7 @@ const groups = [
     "enqueueLeadReport",
     "pure",
     "Change an isolated queue draft owned by the open host transaction. Only writeQueueStoreRecord submits the exact persisted version.",
-    [
-      "waiting.input = input",
-      'state.work.push({ id: sourceId ?? randomUUID(), requestId, deviceId, originDeviceId: deviceId, kind: "report", status: "pending", input: text, requiresAttachments: false, createdAt: new Date().toISOString(), report: null, usage: null, ...(reportIds.length ? { workerReportIds: [...reportIds] } : {}), ...(independent && { independentReport: independent }), })',
-    ],
+    ["waiting.input = input", "state.work.push(work)"],
   ],
   [
     "sessions/queue-personal-send.ts",

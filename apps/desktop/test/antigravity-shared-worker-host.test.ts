@@ -11608,8 +11608,9 @@ it.each([
   "pause then resume",
   "missing custody",
   "pause after handoff",
+  "lost write acknowledgement",
 ] as const)("rechecks an AGY queued report at its actual ACP handoff (%s)", async (change) => {
-  const { f, sessionId, text, id, origin, leads, lose, persisted } =
+  const { f, sessionId, text, id, origin, reportId, leads, lose, persisted } =
     await queuedReportForWithdrawal(true);
   const target = (await f.web.serialScheduleList()).find((entry) => entry.sessionId === sessionId)!;
   expect(target.next?.itemId).toBe(id);
@@ -11642,6 +11643,21 @@ it.each([
       if (frame.method === "session/prompt" && frame.params.sessionId === f.nativeId(sessionId))
         pause();
     });
+  const lost = change === "lost write acknowledgement";
+  const originalPush = f.writes.push;
+  const acknowledgement = lost
+    ? vi.spyOn(f.writes, "push").mockImplementation((...frames) => {
+        const count = originalPush.apply(f.writes, frames);
+        if (
+          frames.some(
+            ({ method, params }) =>
+              method === "session/prompt" && params.sessionId === f.nativeId(sessionId),
+          )
+        )
+          throw new Error("fixture writer acknowledgement lost");
+        return count;
+      })
+    : undefined;
   const exec = DatabaseSync.prototype.exec;
   let dispatch: DatabaseSync | undefined,
     seen = false;
@@ -11680,12 +11696,14 @@ it.each([
     });
   } finally {
     observation.mockRestore();
+    acknowledgement?.mockRestore();
   }
   expect(seen).toBe(true);
   const healthy = change === "unchanged" || change === "pause after handoff";
   const writes = f.writes.slice(calls).filter((frame) => frame.method === "session/prompt");
-  expect.soft(writes).toHaveLength(healthy ? 1 : 0);
-  if (healthy)
+  const entered = healthy || lost;
+  expect.soft(writes).toHaveLength(entered ? 1 : 0);
+  if (entered)
     expect(writes[0]?.params).toMatchObject({
       sessionId: f.nativeId(sessionId),
       prompt: [{ type: "text", text }],
@@ -11693,7 +11711,7 @@ it.each([
   if (change === "pause after handoff") expect(leads.get(sessionId)?.paused).toBe(true);
   expect(result).toMatchObject({ accepted: healthy });
   if (!healthy) {
-    expect(f.writes.slice(calls)).toEqual([]);
+    if (!entered) expect(f.writes.slice(calls)).toEqual([]);
     const retained = persisted();
     expect(retained.originRow).toMatchObject({
       request_id: origin,
@@ -11703,9 +11721,83 @@ it.each([
       result: originalReceipt?.result,
     });
     expect(retained.queue.work).toContainEqual(
-      expect.objectContaining({ id, originRequestId: origin, input: text }),
+      expect.objectContaining({
+        id,
+        originRequestId: origin,
+        input: text,
+        workerReportIds: [reportId],
+      }),
     );
   }
+  if (healthy) return;
+
+  const retained = persisted().queue;
+  const [item] = retained.work;
+  const readAttempt = () =>
+    managedLedger.withManagedLedgerReader(f.data, (database) =>
+      database
+        .prepare("SELECT * FROM managed_commands WHERE request_id=?")
+        .get(scheduled.requestId),
+    );
+  const attempt = readAttempt();
+  const retry = async () =>
+    (await f.web.serialScheduleList()).find((entry) => entry.sessionId === sessionId)?.next;
+  if (change === "missing custody" || lost) {
+    expect(result).toMatchObject({ controlOutcome: "unknown", schedulePaused: true });
+    expect(item).toMatchObject({ status: "unknown", requestId: scheduled.requestId });
+    expect(await retry()).toBeFalsy();
+    expect(await retry()).toBeFalsy();
+    expect(f.writes.slice(calls).filter(({ method }) => method === "session/prompt")).toHaveLength(
+      entered ? 1 : 0,
+    );
+    if (lost) expect(attempt).toMatchObject({ phase: "dispatched", result: null });
+    return;
+  }
+
+  expect.soft(result).toMatchObject({
+    controlOutcome: "not-dispatched",
+    schedulePaused: false,
+    ...(change === "pause" && { reason: "delegation-paused" }),
+  });
+  expect.soft(retained).toMatchObject({ paused: false, reason: null });
+  expect(attempt).toMatchObject({
+    ledger_row_state: "resolved",
+    preservation_state: "not-applicable",
+    settlement_state: "rejected",
+  });
+  expect(JSON.parse(String(attempt?.result))).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    requestId: scheduled.requestId,
+  });
+  expect(item).toMatchObject({ status: "pending", id, originRequestId: origin });
+  expect(item?.requestId).not.toBe(scheduled.requestId);
+  if (change === "pause") {
+    for (let poll = 0; poll < 2; poll++) expect.soft(await retry()).toBeFalsy();
+    expect(persisted().queue.work).toEqual(retained.work);
+    leads.update(sessionId, (lead) => {
+      lead.paused = false;
+      lead.reason = null;
+    });
+  }
+  const next = await retry();
+  expect(next).toMatchObject({ itemId: id, requestId: item?.requestId, originRequestId: origin });
+  const resume = {
+    ...scheduled,
+    requestId: next!.requestId,
+    expectedRevision: (await f.live(sessionId)).revision,
+  };
+  const fresh = await f.web.serialSchedule({ ...resume, operation: "schedule-prepare" });
+  expect(fresh).toMatchObject({ accepted: true });
+  const sent = await f.web.serialSchedule({
+    ...resume,
+    permitId: fresh.permitId,
+    operation: "schedule-dispatch",
+    restrictNativePolicy: false,
+  });
+  expect(sent).toMatchObject({ accepted: true, requestId: next!.requestId });
+  expect(f.writes.slice(calls).filter(({ method }) => method === "session/prompt")).toHaveLength(1);
+  expect(readAttempt()).toEqual(attempt);
 });
 
 it.each([

@@ -12,7 +12,7 @@ describe("Claude Worker physical delivery obligations", () => {
       duplicate: [],
       unexpected: [],
       invalidRegistry: [],
-      transfers: 60,
+      transfers: 63,
       physical: 17,
     });
   });
@@ -22,7 +22,7 @@ describe("Claude Worker physical delivery obligations", () => {
       ({ name }) => name !== "poll checks the source stored with that offer",
     );
     expect(auditClaudePhysicalBoundary({ transferSlots }).invalidRegistry).toContain(
-      "transfer slots: 59",
+      "transfer slots: 62",
     );
   });
 
@@ -92,6 +92,18 @@ describe("Claude Worker physical delivery obligations", () => {
       "combineEffectSources(retained.source, target)",
       "combineEffectSources(target)",
       "retained permit combines source and exact target",
+    ],
+    [
+      "orchestration/worker-effect.ts",
+      'capture(dataDir, leadId, laneId, "review")',
+      "capture(dataDir, leadId, laneId)",
+      "retained review binds the review authority generation",
+    ],
+    [
+      "orchestration/worker-effect.ts",
+      "changed.push(epochs.review)",
+      "changed.push(epochs.lead)",
+      "review validity changes publish to the retained generation",
     ],
   ])("detects a lost production argument in %s", (file, original, replacement, obligation) => {
     const read = (name: string) => {

@@ -10,6 +10,7 @@ import { readClaudeManagedCompletion } from "../../../packages/backend/src/agent
 import * as macSystem from "../../../packages/backend/src/mac-boot-identity";
 import * as macOwnedProcesses from "../../../packages/backend/src/mac-owned-process-tree";
 import { createHash, randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { withPersonStop } from "../../../packages/backend/src/sessions/person-stop";
 import {
   appendFileSync,
@@ -825,6 +826,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       "revoke",
       "auto-turn-limit",
       "auto-turn-runaway",
+      "pause and resume after scheduled mark",
     ] as const)("checks a review again before scheduled stdin: %s", async (outcome) => {
       const f = fixture("2.1.286", 0, "turn-control-gate");
       const { sessionId } = await create(f.owner);
@@ -869,7 +871,35 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         authority.registry.update(lead, (current) => {
           current.deviceId = "replacement-device";
         });
-      const sent = await dispatch(f.owner, permit);
+      let committed = 0;
+      const exec = DatabaseSync.prototype.exec;
+      let dispatchDatabase: DatabaseSync | undefined;
+      const observer =
+        outcome === "pause and resume after scheduled mark"
+          ? vi
+              .spyOn(DatabaseSync.prototype, "exec")
+              .mockImplementation(function (this: DatabaseSync, sql) {
+                if (
+                  sql === "BEGIN IMMEDIATE" &&
+                  !dispatchDatabase &&
+                  new Error().stack?.includes("dispatchManagedCommand")
+                )
+                  dispatchDatabase = this;
+                exec.call(this, sql);
+                if (this !== dispatchDatabase || sql !== "COMMIT") return;
+                committed++;
+                authority.registry.update(lead, (current) => {
+                  current.paused = true;
+                  current.reason = "user-paused";
+                });
+                authority.registry.update(lead, (current) => {
+                  current.paused = false;
+                  current.reason = null;
+                });
+              })
+          : undefined;
+      const sent = await dispatch(f.owner, permit).finally(() => observer?.mockRestore());
+      if (observer) expect(committed).toBe(1);
       const shouldDeliver = outcome === "deliver" || outcome === "auto-turn-limit";
       if (shouldDeliver) {
         expect(sent).toMatchObject({ accepted: true });
@@ -879,7 +909,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         await expect.poll(async () => (await review()).status).toBe("running");
         f.releaseResult(permit.requestId);
         await expect.poll(async () => (await f.owner.live(sessionId, true)).status).toBe("idle");
-      } else expect(sent).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+      } else {
+        expect.soft(sent).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        if (observer && (sent as { accepted?: boolean })?.accepted) {
+          await f.waitForResultGate(permit.requestId);
+          f.releaseResult(permit.requestId);
+        }
+      }
       expect(
         f
           .frames()
@@ -2805,6 +2841,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           if (live.status === "idle" && live.lastOutcome === "succeeded") finished.resolve();
         });
         const { id, owner } = f;
+        registerScheduleReportLead(owner, id, "lead-owner");
         const before = await owner.live(id, true);
         await expect(
           f.take({
@@ -4767,6 +4804,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             }),
           ).resolves.toMatchObject({ accepted: true });
         } else if (takeover === "pending report") {
+          registerScheduleReportLead(owner, id, leadOwner());
           await expect(owner.adoptExitedTerminal(id, bridge, leadOwner, () => true)).resolves.toBe(
             true,
           );

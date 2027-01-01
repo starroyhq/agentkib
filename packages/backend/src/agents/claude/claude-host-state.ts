@@ -341,6 +341,11 @@ export class ClaudeHostStateStore {
     return state;
   }
 
+  readableQueueForDrain(sessionId: string) {
+    const state = this.peek(sessionId, "no-wait");
+    if (state && !claudeScheduleBlocksWork(state, "queue")) return state;
+  }
+
   observeTaskStart(sessionId: string, requestId: string, notify?: TaskStartObserver): void {
     observeScheduledStart(this, sessionId, requestId, notify);
   }

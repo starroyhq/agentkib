@@ -6,9 +6,18 @@ import {
   type EffectSourceCheck,
 } from "../../managed/effect-permission";
 import { z } from "zod";
-import type { DshBridgeCommand, DshIdlePromptPermit } from "@agentkib/runtime-protocol";
+import type {
+  DshBridgeCommand,
+  DshIdlePromptPermit,
+  DshIdlePromptSource,
+} from "@agentkib/runtime-protocol";
 
 export type IdlePromptCommand = Extract<DshBridgeCommand, { type: "idle-prompt" }>;
+export type DshIdleDispatch = {
+  mark: () => void;
+  effect: EffectSourceCheck;
+  source?: DshIdlePromptSource;
+};
 
 export class DshIdleAdmission {
   #revoked = false;
@@ -19,7 +28,7 @@ export class DshIdleAdmission {
     readonly deviceId: string,
     private readonly command: IdlePromptCommand,
     private readonly admit: () => void,
-    private readonly source?: EffectSourceCheck,
+    private readonly dependencies: { target: EffectSourceCheck; drain: EffectSourceCheck },
   ) {}
 
   get issued(): boolean {
@@ -47,7 +56,8 @@ export class DshIdleAdmission {
         throw new Error("not-dispatched");
     };
     this.#authorizing = true;
-    const checks = [this.source, valid, waiter].filter((check) => check !== undefined);
+    const checks = [this.dependencies.target, this.dependencies.drain, valid];
+    if (waiter) checks.push(waiter);
     try {
       assertEffectSources(checks);
       this.admit();

@@ -43,6 +43,7 @@ import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/
 import { CodexFollowerConnection } from "../../../packages/backend/src/agents/codex/codex-follower-connection";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
+import { SessionApprovalAuditStore } from "../../../packages/backend/src/sessions/approval-audit";
 import { HistorySearch } from "../../../packages/backend/src/history-search";
 import { TypeScriptBackend } from "../../../packages/backend/src/index";
 import {
@@ -884,6 +885,238 @@ describe("Codex quit continuation through the backend runtime", () => {
   describe.skipIf(process.platform !== "darwin")(
     "terminal Lead dispatch against a Codex Worker",
     () => {
+      it.each([
+        ["command", "stable", true],
+        ["command", "before selection", true],
+        ["command", "new connection", false],
+        ["command", "new owner", false],
+        ["command", "new revision", false],
+        ["command", "changed content", false],
+        ["command", "after ledger dispatch", false],
+        ["command", "after handoff", true],
+        ["file-change", "stable", true],
+        ["file-change", "new connection", false],
+        ["file-change", "changed content", false],
+      ] as const)(
+        "keeps the original Codex follower %s approval across audit: %s",
+        async (kind, timing, shouldDeliver) => {
+          const f = await fixture({ affiliationOwner: true });
+          const host = await codexWorkerTerminalLead(f, { approvals: [kind], answers: false });
+          f.finish();
+          await host.restart();
+          f.takeOver();
+          f.follower.mockRestore();
+          vi.mocked(CodexDesktopApp.prototype.running).mockResolvedValue(true);
+
+          const nativeRequestId = 1_337;
+          const turnId = "followed-turn";
+          const file = kind === "file-change";
+          const card = file
+            ? "item/fileChange/requestApproval"
+            : "item/commandExecution/requestApproval";
+          const decisionFrame = file
+            ? "thread-follower-file-approval-decision"
+            : "thread-follower-command-approval-decision";
+          const first = new FixtureSocket();
+          let socket = first;
+          const peers = [first];
+          const received = (peer: FixtureSocket) =>
+            peer.sent.filter(({ method }) => method === decisionFrame);
+          const details = (content: string) =>
+            file
+              ? {
+                  changes: [
+                    {
+                      path: join(f.workspace, "fixture.txt"),
+                      kind: { type: "update" },
+                      diff: content,
+                    },
+                  ],
+                }
+              : { cwd: f.workspace, command: `printf ${content}` };
+          const readLive = () =>
+            host.runtime.session({
+              operation: "live",
+              sessionId: f.sessionId,
+              experimentalEnabled: true,
+            });
+
+          vi.spyOn(CodexFollowerConnection, "connectInstalled").mockImplementation(async () => {
+            const peer = socket;
+            const replacement = peer !== first;
+            const owner = replacement && timing === "new owner" ? "replacement-owner" : "owner";
+            const changed = replacement && timing === "changed content";
+            const revision = replacement && timing === "new revision" ? 5 : 4;
+            peer.onFrame = (frame) => {
+              if (frame.type === "request") {
+                peer.push({
+                  type: "response",
+                  requestId: frame.requestId,
+                  resultType: "success",
+                  handledByClientId: owner,
+                  method: frame.method,
+                  result: {},
+                });
+              } else if (
+                frame.method === "thread-stream-following-changed" &&
+                (frame.params as Body).following === true
+              ) {
+                const content = changed ? "updated" : "original";
+                peer.push({
+                  type: "broadcast",
+                  method: "thread-stream-state-changed",
+                  sourceClientId: owner,
+                  version: 11,
+                  params: {
+                    conversationId: threadId,
+                    hostId: "local",
+                    change: {
+                      type: "snapshot",
+                      revision,
+                      conversationState: {
+                        id: threadId,
+                        hostId: "local",
+                        threadRuntimeStatus: { type: "active" },
+                        turns: [{ turnId, status: "inProgress", items: [] }],
+                        requests: [
+                          {
+                            id: nativeRequestId,
+                            method: card,
+                            params: {
+                              threadId,
+                              turnId,
+                              ...details(content),
+                              availableDecisions: ["accept", "decline"],
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                });
+              }
+            };
+            return Reflect.construct(CodexFollowerConnection, [
+              peer,
+              "26.930.51102",
+              join(f.workspace, "codex-follower.sock"),
+            ]) as CodexFollowerConnection;
+          });
+
+          const initial = await readLive();
+          expect(initial).toMatchObject({
+            executionMode: "codex-follower",
+            connectionGeneration: expect.any(String),
+            approvals: [{ requestId: nativeRequestId, supported: true, ...details("original") }],
+          });
+          const replace = async () => {
+            socket.destroy();
+            socket = new FixtureSocket();
+            peers.push(socket);
+            const live = await readLive();
+            expect(live).toMatchObject({
+              executionMode: "codex-follower",
+              revision: timing === "new revision" ? 5 : 4,
+              approvals: [
+                {
+                  requestId: nativeRequestId,
+                  turnId,
+                  supported: true,
+                  ...details(timing === "changed content" ? "updated" : "original"),
+                },
+              ],
+            });
+            expect(live.connectionGeneration).not.toBe(initial.connectionGeneration);
+          };
+          if (timing === "before selection") await replace();
+
+          let auditRequestId: string | undefined;
+          const begin = SessionApprovalAuditStore.prototype.begin;
+          vi.spyOn(SessionApprovalAuditStore.prototype, "begin").mockImplementation(
+            async function (this: SessionApprovalAuditStore, value) {
+              const record = await begin.call(this, value);
+              if (value.source.kind === "project-agent" && value.sessionId === f.sessionId) {
+                auditRequestId = value.requestId;
+                if (
+                  ["new connection", "new owner", "new revision", "changed content"].includes(
+                    timing,
+                  )
+                )
+                  await replace();
+              }
+              return record;
+            },
+          );
+
+          let observedDispatch = false;
+          if (timing === "after ledger dispatch") {
+            const exec = DatabaseSync.prototype.exec;
+            vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                exec.call(this, sql);
+                const requestId = auditRequestId;
+                if (sql !== "COMMIT" || !requestId || socket.destroyed) return;
+                const dispatch = withManagedLedgerReader(f.data, (database) =>
+                  database
+                    .prepare("SELECT phase FROM managed_commands WHERE request_id=?")
+                    .get(requestId),
+                );
+                if (dispatch?.phase === "dispatched") {
+                  observedDispatch = true;
+                  socket.destroy();
+                }
+              },
+            );
+          }
+
+          const { text } = await host.terminal.post("/v1/lead-call", {
+            name: "worker_approve",
+            input: { worker: "worker-1", approval: String(nativeRequestId), decision: "accept" },
+          });
+          const result = JSON.parse(String(text));
+          expect(auditRequestId).toBe(result.requestId);
+          if (timing === "after ledger dispatch") expect(observedDispatch).toBe(true);
+          const approved = peers.flatMap(received);
+          if (timing === "before selection") expect(received(first)).toHaveLength(0);
+          expect(approved).toEqual(
+            shouldDeliver
+              ? [
+                  expect.objectContaining({
+                    targetClientId: "owner",
+                    params: {
+                      conversationId: threadId,
+                      requestId: nativeRequestId,
+                      decision: "accept",
+                    },
+                  }),
+                ]
+              : [],
+          );
+          expect(result).toMatchObject(
+            shouldDeliver
+              ? { accepted: true, controlOutcome: "accepted" }
+              : {
+                  accepted: false,
+                  controlOutcome: "not-dispatched",
+                  reason: "stale-or-disabled-control",
+                },
+          );
+          if (timing === "after handoff") {
+            await replace();
+            expect(received(socket)).toHaveLength(0);
+          }
+          expect(
+            readControlReceipt(f.data, {
+              deviceId: "agentkib-local-owner",
+              requestId: result.requestId,
+            }),
+          ).toMatchObject({
+            sessionId: f.sessionId,
+            status: shouldDeliver ? "accepted" : "not-dispatched",
+          });
+        },
+      );
+
       it.each([
         ["app-server", "send", 35_000],
         ["app-server", "send", 35_001],

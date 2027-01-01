@@ -1,6 +1,7 @@
 import type { EffectClock, EffectSourceCheck } from "../../managed/effect-permission";
 import {
   assertBridgeSnapshot,
+  captureClaudeBridgeCommand,
   observeToolsOnlyEvent,
   observeLeadSelfTurn,
   observeLeadQuota,
@@ -134,7 +135,6 @@ import { admitControlReceipt } from "../../sessions/control-receipts";
 import { projectSessionExecution } from "../../sessions/execution";
 import { LeadReportNotDispatched } from "../../message-lead-reports";
 import { validHistoryControl } from "../../history-control-schema";
-import { claudeWorkerDispatchCheck, isClaudeWorkerControl } from "./claude-host-control-input";
 import { sanitizeSessionText } from "../../session-handoff";
 import { terminalSubagentActivities } from "../../session-activities";
 import type { ClaudeTranscriptObservation } from "./claude-context-usage";
@@ -1792,6 +1792,7 @@ export class ClaudeBridge {
         expectedRevision: connection.snapshot.revision,
       };
     }
+    const pending = captureClaudeBridgeCommand(connection, command, value);
     const evidence = {
       operation: value.operation,
       commandId: command.commandId,
@@ -1815,10 +1816,7 @@ export class ClaudeBridge {
       row.inflight = { requestId, commandId: command.commandId, turnId: null };
       this.#save();
     }
-    return this.#queueCommand(row, connection, command, requestId, deviceId, receipt, {
-      workerTask: isClaudeWorkerControl(value),
-      beforeDispatch: claudeWorkerDispatchCheck(value),
-    });
+    return this.#queueCommand(row, connection, command, requestId, deviceId, receipt, pending);
   }
 
   #queueCommand(
@@ -2606,6 +2604,7 @@ export class ClaudeBridge {
         for (const entry of input.events) {
           if (entry.seq <= connection.seq) continue;
           if (entry.seq !== connection.seq + 1 && !["snapshot", "gap"].includes(entry.event.type)) {
+            connection.steerTurn?.invalidate();
             connection.gap = true;
             this.#publish(row.target.sessionId);
             throw new Error("bridge-event-gap");
@@ -2926,6 +2925,7 @@ export class ClaudeBridge {
           observeLeadSelfTurn(connection, id, this.options.lead, assertSource);
       });
     if (event.type === "gap") {
+      connection.steerTurn?.invalidate();
       connection.workerStarts.forgetObservation();
       connection.gap = true;
       connection.revision = ++this.#revision;
@@ -2943,6 +2943,7 @@ export class ClaudeBridge {
     let keepRevision = false;
     if (event.type === "snapshot") {
       const snapshot = event.snapshot;
+      if (previousTurnId !== snapshot.currentTurnId) connection.steerTurn?.invalidate();
       const started =
         snapshot.compactStartedAt ??
         (snapshot.compacting && !connection.snapshot?.compacting ? connection.lastSeen : undefined);
@@ -2973,6 +2974,7 @@ export class ClaudeBridge {
         throw new Error("stale-bridge-event");
       snapshot.revision = Math.max(snapshot.revision, event.revision);
       if (event.type === "turn-start") {
+        if (previousTurnId !== event.turnId) connection.steerTurn?.invalidate();
         snapshot.currentTurnId = event.turnId;
         snapshot.status = "running";
         snapshot.waiting = null;
@@ -2997,6 +2999,7 @@ export class ClaudeBridge {
       } else if (event.type === "text") {
         if (snapshot.currentTurnId !== event.turnId) throw new Error("bridge-turn-mismatch");
         if (Buffer.byteLength(snapshot.streamText + event.text) > 128 * 1024) {
+          connection.steerTurn?.invalidate();
           connection.gap = true;
         } else snapshot.streamText += event.text;
       } else if (event.type === "turn-complete") {
@@ -3131,6 +3134,7 @@ export class ClaudeBridge {
     connection: Connection,
     event: Extract<ClaudeBridgeEvent, { type: "turn-complete" }>,
   ): void {
+    if (connection.snapshot?.currentTurnId === event.turnId) connection.steerTurn?.invalidate();
     try {
       this.options.completed?.(row.target, event.turnId, event.aborted, {
         occurredAt: event.occurredAt,

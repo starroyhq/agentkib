@@ -33,7 +33,7 @@ import {
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os, { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -45,6 +45,7 @@ import {
   removeSupersededHistoryRows,
 } from "@agentkib/conversation-state";
 import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { enterWorkerProvider } from "../../../packages/backend/src/orchestration/worker-effect";
 import { captureCodexQueueCapabilities } from "../../../packages/backend/src/agents/codex/codex-cold-capabilities";
 import { codexQueueLocation } from "../../../packages/backend/src/agents/codex/codex-queue-read-binding";
 import { checkedCodexExecutionDirectory } from "../../../packages/backend/src/agents/codex/codex-execution-directory";
@@ -473,7 +474,7 @@ describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
 });
 
 describe("cold Codex Worker dispatch account preflight", () => {
-  async function leadWithColdWorker(review = false) {
+  async function leadWithColdWorker(review = false, beforeProviderRoute?: () => Promise<void>) {
     const f = fixture(false, undefined, {}, undefined, undefined, () => false);
     const provider = f.web.codexSessionProvider() as CodexSessionProvider;
     const leadId = "fixture-lead";
@@ -484,7 +485,12 @@ describe("cold Codex Worker dispatch account preflight", () => {
       "fixture-boot",
       {
         control: (value) => f.web.managedControl(value),
-        deferCodexSend: (...args) => provider.deferCodexSend(...args),
+        deferCodexSend: async (...args) => {
+          await beforeProviderRoute?.();
+          return enterWorkerProvider(args[3]?.beforeWorkerDispatch, () =>
+            provider.deferCodexSend(...args),
+          );
+        },
         live: (id, intent) => provider.workerLive(id, true, intent),
         events: async () => [],
         session: (id) =>
@@ -763,6 +769,9 @@ describe("cold Codex Worker dispatch account preflight", () => {
     });
     const resolved: string[] = [];
     cleanups.push(observeManagedCommandResolutions(f.root, (id) => resolved.push(id)));
+    const before = service.registry.observeLead(leadId)!;
+    const registration = vi.spyOn(service.registry, "rememberWorkerTask");
+    const providerEntry = vi.spyOn(provider, "deferCodexSend");
     const finished = Promise.withResolvers<Awaited<ReturnType<typeof service.call>>>();
     const call = service.call.bind(service);
     vi.spyOn(service, "call").mockImplementation(async (...args) => {
@@ -793,12 +802,74 @@ describe("cold Codex Worker dispatch account preflight", () => {
       ack: { reason: "lead-unavailable" },
     });
     expect(resolved.filter((id) => id === result.requestId)).toHaveLength(1);
+    expect(registration).not.toHaveBeenCalled();
+    expect(providerEntry).not.toHaveBeenCalled();
+    expect(service.registry.observeLead(leadId)?.revision).toBe(before.revision + 1);
     expect(await provider.ownerWaitScheduleList()).toEqual([]);
     expect(service.registry.pendingWorkerTaskRequestIds(leadId, lane.id)).toEqual([]);
     expect(service.status(leadId)?.records.at(-1)).toMatchObject({ outcome: "refused" });
     release();
     expect(f.methods).not.toContain("turn/start");
   });
+
+  it.each(["root commit", "provider route"] as const)(
+    "keeps a cancelled Worker send bound to its original receipt at the %s",
+    async (window) => {
+      let cancelled = false;
+      const wait = createLeadCallerWait(() => cancelled);
+      const { f, service, leadId, deviceId, lane } = await leadWithColdWorker(false, async () => {
+        if (window === "provider route") cancelled = true;
+      });
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const providerEntry = vi.spyOn(provider, "deferCodexSend");
+      const resolved: string[] = [];
+      cleanups.push(observeManagedCommandResolutions(f.root, (id) => resolved.push(id)));
+      const before = service.registry.observeLead(leadId)!;
+      const afterRegistration: string[][] = [];
+      const remember = service.registry.rememberWorkerTask.bind(service.registry);
+      vi.spyOn(service.registry, "rememberWorkerTask").mockImplementation((...args) => {
+        try {
+          return remember(...args);
+        } finally {
+          afterRegistration.push(service.registry.pendingWorkerTaskRequestIds(leadId, lane.id));
+        }
+      });
+      const run = StatementSync.prototype.run;
+      let staged = 0;
+      vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+        this: StatementSync,
+        ...args: Parameters<StatementSync["run"]>
+      ) {
+        const result = Reflect.apply(run, this, args) as ReturnType<StatementSync["run"]>;
+        if (this.sourceSQL.startsWith("INSERT OR IGNORE INTO orchestration_worker_tasks")) {
+          staged += Number(result.changes);
+          if (window === "root commit") cancelled = true;
+        }
+        return result;
+      });
+
+      const result = JSON.parse(
+        (await service.call(leadId, sendTask.name, sendTask.arguments, { callerWait: wait })).text,
+      );
+      expect(result).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "lead-unavailable",
+      });
+      expect(staged).toBe(1);
+      expect(afterRegistration).toEqual(window === "root commit" ? [[]] : [[result.requestId]]);
+      expect(providerEntry).not.toHaveBeenCalled();
+      expect(f.methods).not.toContain("turn/start");
+      expect(service.registry.pendingWorkerTaskRequestIds(leadId, lane.id)).toEqual([]);
+      if (window === "root commit")
+        expect(service.registry.observeLead(leadId)?.revision).toBe(before.revision + 1);
+      expect(readControlReceipt(f.root, { requestId: result.requestId, deviceId })).toMatchObject({
+        status: "not-dispatched",
+        ack: { reason: "lead-unavailable", requestId: result.requestId },
+      });
+      expect(resolved.filter((id) => id === result.requestId)).toHaveLength(1);
+    },
+  );
 
   it("reads a hot Worker's timed-out account once even when the caller is waiting", async () => {
     const f = fixture(false, undefined, {}, undefined, undefined, () => false);
@@ -892,6 +963,25 @@ describe("cold Codex Worker dispatch account preflight", () => {
     await service.catchUp();
     expect(reads).toBe(2);
     expect(f.methods.filter((method) => method === "turn/start")).toHaveLength(1);
+  });
+
+  it("withholds a new Worker review when its caller has stopped waiting", async () => {
+    const { f, service, leadId, lane } = await leadWithColdWorker(true);
+    const input = {
+      reviewer: lane.name,
+      author: "worker-2",
+      subject: "Review",
+      text: "Check the fixture",
+    };
+    const response = await service.call(leadId, "worker_review", input, {
+      callerWait: createLeadCallerWait(() => true),
+    });
+    expect(JSON.parse(response.text)).toMatchObject({
+      accepted: false,
+      reason: "lead-unavailable",
+    });
+    await service.catchUp();
+    expect(f.methods).not.toContain("turn/start");
   });
 
   it.each([

@@ -1,17 +1,25 @@
-import type { DshBridgeServices } from "@agentkib/runtime-protocol";
+import type { DshBridgeCommand, DshBridgeServices } from "@agentkib/runtime-protocol";
 import { EffectEpoch, sampleEffectClock, type EffectClock } from "../../managed/effect-permission";
+import type { DshWriterStatus } from "./dsh-writer";
 
 type Runtime = {
   managed: boolean;
   lastSeen: number;
   lastSeenMonotonic: number;
   services: DshBridgeServices;
-  states: ReadonlyMap<string, { live: boolean }>;
+  states: ReadonlyMap<string, { live: boolean; status: string; turn?: number | null }>;
   summaries: ReadonlyMap<string, { live: boolean }>;
 };
 
-type Controller<R> = { runtime: R; loaded: boolean; cwd: string };
-type Tracked<R> = { epoch: EffectEpoch; value: Controller<R> | undefined; users: number };
+type Controller<R> = { runtime: R; loaded: boolean; cwd: string; runningTurn: number | null };
+type Tracked<R> = {
+  epoch: EffectEpoch;
+  turn: EffectEpoch;
+  coldWriter: EffectEpoch;
+  value: Controller<R> | undefined;
+  users: number;
+};
+type Selection = { kind: "loaded" } | { kind: "delivery" } | { kind: "running-turn"; turn: number };
 
 function canResume<R extends Runtime>(online: readonly R[], uniqueManaged: boolean) {
   const eligible = online.filter((runtime) => runtime.services.sessionController);
@@ -67,8 +75,11 @@ export class DshControlContinuity<R extends Runtime> {
     );
     const runtime =
       loaded.length === 0 ? canResume(online, true) : loaded.length === 1 ? loaded[0] : undefined;
-    if (runtime?.services.sessionController)
-      return { runtime, loaded: loaded.length === 1, cwd: row.cwd };
+    if (runtime?.services.sessionController) {
+      const state = runtime.states.get(id);
+      const runningTurn = state?.live && state.status === "running" ? (state.turn ?? null) : null;
+      return { runtime, loaded: loaded.length === 1, cwd: row.cwd, runningTurn };
+    }
   }
 
   #connected(online: readonly R[], clock: EffectClock) {
@@ -96,25 +107,71 @@ export class DshControlContinuity<R extends Runtime> {
         (before?.loaded && !after?.loaded)
       )
         tracked.epoch.invalidate();
+      if (before?.runningTurn !== after?.runningTurn) tracked.turn.invalidate();
       tracked.value = after;
     }
   }
 
-  capture(id: string, runtime: R, online: readonly R[], requireLoaded = false) {
+  observeWriter(id: string, cwd: string, read: () => DshWriterStatus | undefined) {
+    const status = read();
+    if (status === "held") {
+      const tracked = this.#watched.get(id);
+      if (tracked?.value?.cwd === cwd) tracked.coldWriter.invalidate();
+    }
+    return status;
+  }
+
+  captureCommand(
+    id: string,
+    runtime: R,
+    online: () => readonly R[],
+    command: DshBridgeCommand,
+    turn: number | null,
+  ) {
+    const steers =
+      (command.type === "prompt" && command.mode === "steer") ||
+      (command.type === "queue" && command.action.kind === "steer");
+    if (steers)
+      return turn === null
+        ? null
+        : (this.capture(id, runtime, online(), { kind: "running-turn", turn }) ?? null);
+    if (command.type === "prompt" || command.type === "idle-prompt" || command.type === "answer")
+      return this.capture(id, runtime, online(), { kind: "delivery" }) ?? null;
+  }
+
+  capture(id: string, runtime: R, online: readonly R[], selection: Selection) {
     if (this.#changes) return;
     const clock = sampleEffectClock();
     this.observe(online, clock);
     const value = this.#read(id, this.#connected(online, clock));
-    if (value?.runtime !== runtime || (requireLoaded && !value.loaded)) return;
+    if (
+      value?.runtime !== runtime ||
+      (selection.kind === "loaded" && !value.loaded) ||
+      (selection.kind === "running-turn" && value.runningTurn !== selection.turn)
+    )
+      return;
     let tracked = this.#watched.get(id);
     if (!tracked) {
-      tracked = { epoch: new EffectEpoch(), value, users: 0 };
+      tracked = {
+        epoch: new EffectEpoch(),
+        turn: new EffectEpoch(),
+        coldWriter: new EffectEpoch(),
+        value,
+        users: 0,
+      };
       this.#watched.set(id, tracked);
     }
     const current = tracked.epoch.capture();
+    const turnCurrent = selection.kind === "running-turn" ? tracked.turn.capture() : undefined;
+    const writerCurrent =
+      selection.kind === "delivery" && !value.loaded ? tracked.coldWriter.capture() : undefined;
     tracked.users++;
     return {
-      current: () => this.#changes === 0 && current(),
+      current: () =>
+        this.#changes === 0 &&
+        current() &&
+        (turnCurrent?.() ?? true) &&
+        (writerCurrent?.() ?? true),
       release: () => {
         if (--tracked.users === 0) this.#watched.delete(id);
       },

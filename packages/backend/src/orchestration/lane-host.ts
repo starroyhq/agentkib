@@ -1,5 +1,6 @@
 import { captureWorkerIndexAuthority } from "../sessions/worker-index-authority";
 import type { EffectSourceCheck } from "../managed/effect-permission";
+import type { CodexFollowerApprovalSelection } from "../sessions/follower-approval-selection";
 import type { AntigravityUpgradeBlockerScope } from "../agents/antigravity/upgrade-blocker-evidence";
 import type { AntigravityRecoveryCheck } from "../sessions/antigravity-recovery-evidence";
 import type { ProjectAgentUrgentTodo } from "@agentkib/runtime-protocol";
@@ -192,6 +193,7 @@ export type LaneHost = {
     intent?: "desktop-owner-handoff" | "codex-worker-turn",
     interaction?: Record<string, unknown>,
     beforeDispatch?: () => void,
+    codexFollowerApproval?: CodexFollowerApprovalSelection,
   ): Promise<unknown>;
   restart?(request: WorkerRestartRequest, beforeDispatch: () => void): Promise<WorkerRestartResult>;
   reconcileWorkerRestart?(lease: WorkerRestartLease): Promise<boolean>;

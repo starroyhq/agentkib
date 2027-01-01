@@ -7,7 +7,10 @@ import type {
 } from "@agentkib/runtime-protocol";
 import type { PendingBridgeCommand as Pending } from "./claude-bridge-input-receipts";
 import type { BridgeLead, ClaudeLeadToolsRegistration } from "./claude-bridge-lead-tools";
-import type { EffectEpoch } from "../../managed/effect-permission";
+import { combineEffectSources, EffectEpoch } from "../../managed/effect-permission";
+import type { ClaudeBridgeCommand } from "@agentkib/runtime-protocol";
+import { claudeWorkerDispatchCheck, isClaudeWorkerControl } from "./claude-host-control-input";
+import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import type { ClaudeBridgeWorkerStarts } from "./claude-bridge-worker-starts";
 import type { QueuedReport } from "./claude-bridge-reports";
 import type { ClaudeBridgeTarget } from "./claude-bridge-files";
@@ -24,6 +27,7 @@ export type Connection = {
   seq: number;
   revision: number;
   snapshot: ClaudeBridgeSnapshot | null;
+  steerTurn?: EffectEpoch;
   terminalSubagentsObserved: boolean;
   gap: boolean;
   pending: Pending | null;
@@ -46,6 +50,23 @@ export type Connection = {
   returnedReports?: boolean;
   leadOnly?: VerifyClaudeTerminalLead;
 };
+
+export function captureClaudeBridgeCommand(
+  connection: Connection,
+  command: ClaudeBridgeCommand,
+  request: Record<string, unknown>,
+): Pick<Pending, "beforeDispatch" | "workerTask"> {
+  const source = claudeWorkerDispatchCheck(request);
+  let beforeDispatch = source;
+  if (command.kind === "steer") {
+    const active = (connection.steerTurn ??= new EffectEpoch()).capture();
+    beforeDispatch = combineEffectSources(source, () => {
+      if (!active() || connection.gap || connection.snapshot?.currentTurnId !== command.turnId)
+        throw new ClaudeUndispatchedError("stale-turn");
+    });
+  }
+  return { workerTask: isClaudeWorkerControl(request), beforeDispatch };
+}
 export function observeLeadQuota(
   lead: BridgeLead | undefined,
   sessionId: string,

@@ -262,25 +262,41 @@ export function pausedWorkerTaskQueueItemIds(
 }
 
 /** A queued send keeps its registration when another device takes over the Lead. */
+const queuedWorkerTaskOwnerQuery = `
+  SELECT task.lead_id, task.lane_id, json_extract(lead.record, '$.paused') AS paused
+  FROM orchestration_worker_tasks task
+  JOIN orchestration_leads lead ON lead.session_id=task.lead_id
+  JOIN json_each(lead.record, '$.lanes') lane ON lane.type='object'
+  WHERE task.request_id=? AND task.source='worker-send'
+    AND json_extract(lane.value, '$.id')=task.lane_id
+    AND json_extract(lane.value, '$.sessionId')=?
+`;
+
+export function readQueuedWorkerTaskOwner(
+  database: DatabaseSync,
+  sessionId: string,
+  requestId: string,
+): { leadId: string; laneId: string; paused: boolean } | undefined {
+  if (!hasWorkerTasksTable(database)) return;
+  const rows = database.prepare(queuedWorkerTaskOwnerQuery).all(requestId, sessionId);
+  const row = rows[0];
+  if (
+    rows.length !== 1 ||
+    typeof row?.lead_id !== "string" ||
+    typeof row.lane_id !== "string" ||
+    (row.paused !== 0 && row.paused !== 1)
+  )
+    return;
+  return { leadId: row.lead_id, laneId: row.lane_id, paused: row.paused === 1 };
+}
+
 export function registeredQueuedWorkerTask(
   database: DatabaseSync,
   sessionId: string,
   requestId: string,
 ): boolean {
   if (!hasWorkerTasksTable(database)) return false;
-  return (
-    database
-      .prepare(`
-        SELECT 1
-        FROM orchestration_worker_tasks task
-        JOIN orchestration_leads lead ON lead.session_id=task.lead_id
-        JOIN json_each(lead.record, '$.lanes') lane ON lane.type='object'
-        WHERE task.request_id=? AND task.source='worker-send'
-          AND json_extract(lane.value, '$.id')=task.lane_id
-          AND json_extract(lane.value, '$.sessionId')=?
-      `)
-      .get(requestId, sessionId) !== undefined
-  );
+  return database.prepare(queuedWorkerTaskOwnerQuery).get(requestId, sessionId) !== undefined;
 }
 
 export function discardUnstartedWorkerTask(

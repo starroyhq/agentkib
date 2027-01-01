@@ -2750,7 +2750,7 @@ export class TypeScriptBackend {
           (state !== null && claudeScheduleNeedsUser(state))
         );
       },
-      control: (value, intent, interaction, beforeDispatch) => {
+      control: (value, intent, interaction, beforeDispatch, codexFollowerApproval) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
         const sessionId = value.sessionId;
         const enter = <T>(invoke: () => T) => enterWorkerProvider(beforeDispatch, invoke);
@@ -2772,7 +2772,10 @@ export class TypeScriptBackend {
             const request = claudeWorkerControlInput(value);
             return enter(() => this.#claudeSessionProvider!.native(request, beforeDispatch));
           }
-          const options = delegatedWorkerControlOptions(beforeDispatch);
+          const options = {
+            ...delegatedWorkerControlOptions(beforeDispatch),
+            codexFollowerApproval,
+          };
           return this.#withWebRead((owner) => owner.managedControl(value, false, options));
         };
         const source = { kind: "project-agent" as const };

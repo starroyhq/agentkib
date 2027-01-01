@@ -846,6 +846,53 @@ describe.skipIf(process.platform === "win32")("native Claude borrowed-host broke
     );
   });
 
+  it.each(["same turn", "completed", "next turn", "same id after completion", "after handoff"])(
+    "binds a queued Claude terminal steer to its selected turn (%s)",
+    async (when) => {
+      const f = await fixture();
+      const turnId = randomUUID();
+      await f.events({ type: "turn-start", turnId, revision: 1 });
+      const input = f.control("steer", { text: "Check the fixture workspace" });
+      const sending = f.bridge.request(input);
+      const complete = () =>
+        f.events({ type: "turn-complete", turnId, revision: 2, text: "", aborted: false });
+
+      const allowed = when === "same turn" || when === "after handoff";
+      if (!allowed) await complete();
+      if (when === "next turn")
+        await f.events({ type: "turn-start", turnId: randomUUID(), revision: 3 });
+      if (when === "same id after completion")
+        await f.events({
+          type: "snapshot",
+          snapshot: { ...f.snapshot, revision: 3, status: "running", currentTurnId: turnId },
+        });
+
+      const commands = (await f.poll()).body.commands;
+      expect(commands).toHaveLength(allowed ? 1 : 0);
+      if (allowed) {
+        expect(commands[0]).toMatchObject({
+          kind: "steer",
+          requestId: input.requestId,
+          turnId,
+          text: input.text,
+        });
+        if (when === "after handoff") await complete();
+        await f.post("/v1/results", {
+          commandId: commands[0].commandId,
+          status: "accepted",
+          revision: 2,
+          turnId,
+        });
+      }
+      expect((await f.poll()).body.commands).toEqual([]);
+      await expect(sending).resolves.toMatchObject({
+        requestId: input.requestId,
+        accepted: allowed,
+        controlOutcome: allowed ? "accepted" : "not-dispatched",
+      });
+    },
+  );
+
   it("correlates an older queue without a request ID only from a native start and exact outbox item", async () => {
     const f = await fixture(1000, undefined, undefined, undefined, "0.5.18");
     const taskStarted = vi.fn();

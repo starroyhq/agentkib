@@ -15,11 +15,15 @@ import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
 import { codexWorkerSendOwner, deferredCodexSend, type LaneHost } from "./orchestration/lane-host";
 import {
+  captureCodexFollowerApproval,
+  type CodexFollowerApprovalSelection,
+} from "./sessions/follower-approval-selection";
+import {
   captureWorkerAuthority,
   prepareWorkerDecision,
-  workerDeliverySource,
   workerEffectSource,
 } from "./orchestration/worker-effect";
+import { recordCodexWorkerEntryRefusal } from "./orchestration/codex-worker-entry-refusal";
 import {
   readActiveWorkerSnapshot,
   type ActiveWorkerSnapshot,
@@ -160,7 +164,7 @@ import {
   type UsageRecovery,
 } from "./orchestration/lead-usage-cycles";
 import { WorkerQuotaReports } from "./orchestration/worker-quota-reports";
-import { superviseWorker } from "./orchestration/worker-supervision-state";
+import { superviseWorker, workerHealthView } from "./orchestration/worker-supervision-state";
 import {
   attributeTurnReport,
   MAX_REPLY,
@@ -263,17 +267,11 @@ import {
   workerSettingsPatch,
 } from "./orchestration-worker-settings";
 import {
-  awakeMs,
   codexExternalTurn,
   stringField,
   isObject,
-  progressSignal,
   reasonCode,
   ACCESS_REASONS,
-  offlineState,
-  observedTurn,
-  visibleWorkerLimit,
-  workerCommands,
   workerHostQueue,
   workerIsRunning,
   workerLimit,
@@ -2130,7 +2128,7 @@ export class OrchestrationService {
               lead,
               input,
               (worker) => this.#lane(lead, { worker }),
-              options.callerWait?.assertSource,
+              options.callerWait?.assertSource ?? options.callerWait?.assertWaiting,
             );
           if (!mutating) return this.#authorizedWorkerRead(lead, name, call);
           const result = await call();
@@ -2269,45 +2267,12 @@ export class OrchestrationService {
     return live;
   }
 
-  async #healthView(lane: Lane, live: Record<string, unknown> | null) {
-    if (!this.#inAssignedWorkspace(lane, live)) return {};
-    const watch = this.#workerWatch.get(lane.id);
-    const limit = visibleWorkerLimit(live, Date.now());
-    const offline =
-      offlineState(live) ?? (live?.executionMode === "claude-managed" ? watch?.offline : undefined);
-    const turnId = offline || limit ? null : observedTurn(live);
-    const observed =
-      turnId && watch?.progress?.turnId === turnId && !workerCommands(live)
-        ? await this.#state(lane.sessionId, "supervision")
-        : live;
-    const now = Date.now();
-    const progress = this.#workerWatch.get(lane.id)?.progress;
-    const queue = workerHostQueue(live);
-    return {
-      ...(limit ? { usageLimit: limit } : {}),
-      ...(queue && { queue }),
-      ...(offline
-        ? {
-            offline: {
-              durationMs: awakeMs(now, watch?.offline?.since ?? now),
-              reason: offline.reason,
-            },
-          }
-        : {}),
-      ...(turnId &&
-      progress?.turnId === turnId &&
-      observed &&
-      observedTurn(observed) === turnId &&
-      !visibleWorkerLimit(observed, now) &&
-      !offlineState(observed) &&
-      this.#inAssignedWorkspace(lane, observed) &&
-      workerCommands(observed)?.length === 0 &&
-      progress.signal === progressSignal(observed, turnId)
-        ? {
-            noProgressForMs: awakeMs(now, progress.since),
-          }
-        : {}),
-    };
+  #healthView(lane: Lane, live: Record<string, unknown> | null) {
+    return workerHealthView(live, {
+      readWatch: () => this.#workerWatch.get(lane.id),
+      observe: () => this.#state(lane.sessionId, "supervision"),
+      inAssignedWorkspace: (state) => this.#inAssignedWorkspace(lane, state),
+    });
   }
 
   async #list(lead: Lead, includeHost: boolean) {
@@ -2526,8 +2491,6 @@ export class OrchestrationService {
         ? "desktop-owner-handoff"
         : undefined;
     const beforeDispatch = workerEffectSource(authority, () => revalidate(true), callerWait);
-    const deliverySource = workerDeliverySource(beforeDispatch, callerWait);
-    beforeDispatch();
     const receiptRequest = sendReceiptScope(request, lead, assigned, live, !!review);
     const { raw, result: controlResult } = await workerControl(
       this.registry.dataDir,
@@ -2535,6 +2498,7 @@ export class OrchestrationService {
       async () => {
         let remember: ReturnType<WorkerDispatchLedger["registerTask"]>;
         try {
+          beforeDispatch();
           remember = this.#dispatches.registerTask(
             lead,
             assigned,
@@ -2550,12 +2514,20 @@ export class OrchestrationService {
           if (!resumeWait) remember();
           beforeDispatch();
         } catch (error) {
-          if (error instanceof LeadCallerAbandonedError)
+          if (error instanceof LeadCallerAbandonedError) {
+            if (defer && !review && callerWait?.abandoned())
+              return recordCodexWorkerEntryRefusal(
+                this.registry.dataDir,
+                request,
+                assigned.workspaceId,
+                error.reason,
+              );
             return { ...workerTaskRegistrationFailure, reason: error.reason };
+          }
           throw error;
         }
-        if (defer)
-          return defer.call(
+        if (defer) {
+          const result = await defer.call(
             this.lanes,
             request,
             codexWorkerSendOwner(lead, lane),
@@ -2566,7 +2538,22 @@ export class OrchestrationService {
               beforeWorkerDispatch: beforeDispatch,
             },
           );
-        const dispatch = () => this.lanes.control(request, intent, undefined, deliverySource);
+          if (
+            !review &&
+            callerWait?.abandoned() &&
+            isObject(result) &&
+            result.controlOutcome === "not-dispatched" &&
+            result.reason === REMOTE_ERROR_CODES.leadUnavailable
+          )
+            return recordCodexWorkerEntryRefusal(
+              this.registry.dataDir,
+              request,
+              assigned.workspaceId,
+              REMOTE_ERROR_CODES.leadUnavailable,
+            );
+          return result;
+        }
+        const dispatch = () => this.lanes.control(request, intent, undefined, beforeDispatch);
         return !intent && operation === "send" && queuesFollowupsOnly
           ? remember.dispatch(dispatch)
           : dispatch();
@@ -2815,6 +2802,7 @@ export class OrchestrationService {
       source(delegated.kind, () =>
         this.#decisionScope(lead, lane, true).approvals?.includes(delegated.kind),
       ),
+      captureCodexFollowerApproval(lane.sessionId, live, approval),
     );
   }
 
@@ -2870,6 +2858,7 @@ export class OrchestrationService {
     fields: Record<string, unknown>,
     interaction: Record<string, unknown>,
     beforeDispatch: () => void,
+    codexFollowerApproval?: CodexFollowerApprovalSelection,
   ): Promise<EndpointResult> {
     const request = {
       operation,
@@ -2880,7 +2869,7 @@ export class OrchestrationService {
       ...fields,
     };
     return workerDecisionResult(this.registry, lead.sessionId, lane.id, request, () =>
-      this.lanes.control(request, undefined, interaction, beforeDispatch),
+      this.lanes.control(request, undefined, interaction, beforeDispatch, codexFollowerApproval),
     );
   }
 

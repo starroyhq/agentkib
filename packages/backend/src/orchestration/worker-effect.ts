@@ -27,21 +27,21 @@ type WorkerEpochs = {
 };
 const hosts = new Map<string, Map<string, WorkerEpochs>>();
 
-function capture(dataDir: string, lead: Lead, lane: Lane) {
+function capture(dataDir: string, leadId: string, laneId: string) {
   const file = pathIdentity(managedLedgerPath(dataDir));
   let leads = hosts.get(file);
   if (!leads) hosts.set(file, (leads = new Map()));
-  let epochs = leads.get(lead.sessionId);
+  let epochs = leads.get(leadId);
   if (!epochs) {
     epochs = {
       lead: new EffectEpoch(),
       decisions: new Map(decisions.map((key) => [key, new EffectEpoch()])),
       lanes: new Map(),
     };
-    leads.set(lead.sessionId, epochs);
+    leads.set(leadId, epochs);
   }
-  let assignment = epochs.lanes.get(lane.id);
-  if (!assignment) epochs.lanes.set(lane.id, (assignment = new EffectEpoch()));
+  let assignment = epochs.lanes.get(laneId);
+  if (!assignment) epochs.lanes.set(laneId, (assignment = new EffectEpoch()));
   return {
     worker: combineEffectSources(
       dependency(epochs.lead, REMOTE_ERROR_CODES.delegationPaused),
@@ -49,6 +49,11 @@ function capture(dataDir: string, lead: Lead, lane: Lane) {
     ),
     decisions: epochs.decisions,
   };
+}
+
+/** A retained queue input depends on its current assignment and pause, independently of the caller. */
+export function captureQueuedWorkerEffect(dataDir: string, leadId: string, laneId: string) {
+  return capture(dataDir, leadId, laneId).worker;
 }
 
 function dependency(
@@ -128,7 +133,7 @@ export function stageWorkerAuthorityChange(
 }
 
 export function captureWorkerAuthority(dataDir: string, lead: Lead, lane: Lane, host: LaneHost) {
-  const authority = capture(dataDir, lead, lane);
+  const authority = capture(dataDir, lead.sessionId, lane.id);
   const indexed = host.workerAffiliation?.(lane);
   const provider = host.workerProvider?.(lane.agent);
   const worker = combineEffectSources(authority.worker, () => {
@@ -141,7 +146,7 @@ export function captureWorkerAuthority(dataDir: string, lead: Lead, lane: Lane, 
 }
 
 export function workerEffectSource(
-  authority: EffectSourceCheck | undefined,
+  authority: EffectSourceCheck,
   prepare: () => void,
   caller?: LeadCallerWait,
 ): EffectSourceCheck {
@@ -155,13 +160,7 @@ export function workerEffectSource(
         throw error;
       }
     },
-    combineEffectSources(authority, caller?.assertSource),
-  );
-}
-
-export function workerDeliverySource(source: EffectSourceCheck, caller?: LeadCallerWait) {
-  return (
-    combineEffectSources(source, caller?.assertSource ? undefined : caller?.assertWaiting) ?? source
+    combineEffectSources(authority, caller?.assertSource, caller?.assertWaiting),
   );
 }
 
@@ -189,7 +188,7 @@ export function prepareWorkerDecision(
             : REMOTE_ERROR_CODES.approvalNotDelegated,
         );
     };
-    return workerDeliverySource(workerEffectSource(source, verify, caller), caller);
+    return workerEffectSource(source, verify, caller);
   };
 }
 

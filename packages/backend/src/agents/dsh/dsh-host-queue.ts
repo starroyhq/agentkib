@@ -238,13 +238,18 @@ export class DshHostQueue {
     };
   }
 
-  dispatch(request: Record<string, unknown>, beforeDispatch: () => void, item: ClaudeHostWork) {
+  dispatch(
+    request: Record<string, unknown>,
+    beforeDispatch: () => void,
+    item: ClaudeHostWork,
+    assertCurrent: EffectSourceCheck,
+  ) {
     const source: DshIdlePromptSource = {
       requestId: item.dshQueueMigration?.requestId ?? item.originRequestId ?? item.requestId,
       messageId: item.id,
       ...(item.dshQueueMigration && { reclaimed: true }),
     };
-    return this.bridge.dispatchIdlePrompt(request, beforeDispatch, source);
+    return this.bridge.dispatchIdlePrompt(request, beforeDispatch, assertCurrent, source);
   }
 
   observe(sessionId: string) {

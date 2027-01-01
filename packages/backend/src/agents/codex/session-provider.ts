@@ -170,6 +170,8 @@ import {
   type CodexFollowerRecord,
   type WorkerLiveRead,
 } from "./desktop-follower";
+import type { CodexFollowerApprovalSelection } from "../../sessions/follower-approval-selection";
+import { codexFollowerApprovalSource } from "./follower-approval-selection";
 import {
   parseFollowerModelSettings,
   sameFollowerModelSettings,
@@ -909,6 +911,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     restrictNativePolicy = false,
     report?: LeadReportDispatch,
     beforeControlDispatch?: () => void,
+    codexFollowerApproval?: CodexFollowerApprovalSelection,
   ) {
     return this.host.runOperation(async () => {
       const enqueue = () =>
@@ -919,6 +922,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         this.#codexControl(request, fingerprint, {
           restrictNativePolicy,
           report,
+          codexFollowerApproval,
           ...(value.operation === "approve" || value.operation === "answer"
             ? { beforeDecisionDispatch: beforeControlDispatch }
             : { beforeWorkerDispatch: beforeControlDispatch }),
@@ -3973,6 +3977,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       report,
       beforeDecisionDispatch,
       beforeWorkerDispatch,
+      codexFollowerApproval,
     }: CodexWorkerSendOptions & {
       restrictNativePolicy?: boolean;
       desktopOwnerHandoff?: boolean;
@@ -3983,6 +3988,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       quitResume?: { runner: ManagedRunner; evidence: CodexQuitEvidence };
       report?: LeadReportDispatch;
       beforeDecisionDispatch?: () => void;
+      codexFollowerApproval?: CodexFollowerApprovalSelection;
     } = {},
   ) {
     if (report && desktopOwnerHandoff) throw new Error("incompatible-report-control-options");
@@ -4195,6 +4201,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         control: SettingsControl,
         follower: CodexFollowerRecord,
         claimed: boolean,
+        approvalSource?: EffectSourceCheck,
       ) => {
         if (checkAuth && control.operation === "send") {
           try {
@@ -4212,7 +4219,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inactive.workspace_id,
           claimed,
           waitAfterFollower,
-          effectSource,
+          combineEffectSources(effectSource, approvalSource),
         );
       };
       if (workerTurn) return rejectInactive("stale-or-disabled-control");
@@ -4264,6 +4271,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           : this.#desktopFollower.attached(inactive);
       const owner = observedFollower ? this.#codexWriterOwnership(inactive, true) : null;
       const follower = owner === "codex-owner-busy" ? observedFollower : undefined;
+      if (codexFollowerApproval && !follower)
+        return rejectInactive(REMOTE_ERROR_CODES.workerStaleOrDisabledControl);
       if (request.operation === "rename" && observedFollower)
         return this.#followerRename.run(request, fingerprint, inactive, observedFollower);
       if (observedFollower && owner && !follower) return rejectInactive(owner);
@@ -4274,7 +4283,19 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           return rejectInactive("follower-operation-unverified");
         if (request.operation === "send" && inactive.snapshot?.settingsStaged === true)
           return rejectInactive("codex-owner-busy");
-        return follow(request, follower, false);
+        const selectionRequired =
+          request.operation === "approve" && (beforeDecisionDispatch || codexFollowerApproval);
+        const approvalSource = selectionRequired
+          ? codexFollowerApprovalSource(
+              codexFollowerApproval,
+              request,
+              follower,
+              inactive.workspace_id,
+            )
+          : undefined;
+        if (selectionRequired && !approvalSource)
+          return rejectInactive(REMOTE_ERROR_CODES.workerStaleOrDisabledControl);
+        return follow(request, follower, false, approvalSource);
       }
       if (request.expectedSettingsScope !== undefined)
         return rejectInactive("stale-or-disabled-control");
@@ -4366,6 +4387,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       }
     }
     if (!record || !runner) throw new Error("session-unavailable");
+    if (codexFollowerApproval)
+      return reject(REMOTE_ERROR_CODES.workerStaleOrDisabledControl, record.workspace_id);
     if ((hasConsent && !prepared) || request.expectedSettingsScope !== undefined)
       return reject("stale-or-disabled-control", record.workspace_id);
     let cwd: string;

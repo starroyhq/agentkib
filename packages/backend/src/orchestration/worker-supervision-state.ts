@@ -5,10 +5,13 @@ import {
   dateField,
   elapsed,
   observeWorkerOutage,
+  offlineState,
   observedTurn,
   progressSignal,
   recordedWorkerOutage,
+  visibleWorkerLimit,
   workerCommands,
+  workerHostQueue,
   workerLimit,
   type WorkerProgress,
   type WorkerWatch,
@@ -141,4 +144,54 @@ export function superviseWorker(
       meta: workerReportPart(lane, now, { kind: "stalled", durationMs: duration }),
     };
   return { watch, reports };
+}
+
+export async function workerHealthView(
+  live: Record<string, unknown> | null,
+  {
+    readWatch,
+    observe,
+    inAssignedWorkspace,
+  }: {
+    readWatch(): WorkerWatch | undefined;
+    observe(): Promise<Record<string, unknown> | null>;
+    inAssignedWorkspace(state: Record<string, unknown> | null): boolean;
+  },
+) {
+  if (!inAssignedWorkspace(live)) return {};
+  const watch = readWatch();
+  const limit = visibleWorkerLimit(live, Date.now());
+  const offline =
+    offlineState(live) ?? (live?.executionMode === "claude-managed" ? watch?.offline : undefined);
+  const turnId = offline || limit ? null : observedTurn(live);
+  const observed =
+    turnId && watch?.progress?.turnId === turnId && !workerCommands(live) ? await observe() : live;
+  const now = Date.now();
+  const progress = readWatch()?.progress;
+  const queue = workerHostQueue(live);
+  return {
+    ...(limit ? { usageLimit: limit } : {}),
+    ...(queue && { queue }),
+    ...(offline
+      ? {
+          offline: {
+            durationMs: awakeMs(now, watch?.offline?.since ?? now),
+            reason: offline.reason,
+          },
+        }
+      : {}),
+    ...(turnId &&
+    progress?.turnId === turnId &&
+    observed &&
+    observedTurn(observed) === turnId &&
+    !visibleWorkerLimit(observed, now) &&
+    !offlineState(observed) &&
+    inAssignedWorkspace(observed) &&
+    workerCommands(observed)?.length === 0 &&
+    progress.signal === progressSignal(observed, turnId)
+      ? {
+          noProgressForMs: awakeMs(now, progress.since),
+        }
+      : {}),
+  };
 }

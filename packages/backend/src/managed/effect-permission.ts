@@ -61,6 +61,13 @@ export class EffectEpoch {
 }
 
 export function combineEffectSources(
+  first: EffectSourceCheck,
+  ...checks: (EffectSourceCheck | undefined)[]
+): EffectSourceCheck;
+export function combineEffectSources(
+  ...checks: (EffectSourceCheck | undefined)[]
+): EffectSourceCheck | undefined;
+export function combineEffectSources(
   ...checks: (EffectSourceCheck | undefined)[]
 ): EffectSourceCheck | undefined {
   const sources = checks.filter((check): check is EffectSourceCheck => check !== undefined);

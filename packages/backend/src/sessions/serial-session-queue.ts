@@ -129,6 +129,7 @@ import {
 } from "./serial-queue-reservation";
 import { recordProviderQueuePause, type QueuePauseDiagnostic } from "./queue-pause-diagnostics";
 import { applySerialQueuePause, applySerialQueueResume } from "./serial-queue-resume";
+import { captureDshQueuedEffect } from "./dsh-queued-effect";
 type State = Record<string, unknown>;
 type Permit = {
   reservation: SerialQueueReservation;
@@ -182,7 +183,7 @@ export class SerialSessionQueue {
       beforeNativeDispatch: () => void,
       restrictNativePolicy: boolean,
       item: ClaudeHostWork,
-      assertCurrent: () => void,
+      assertCurrent: EffectSourceCheck,
       queued?: QueuedAcpDispatch,
     ) => Promise<unknown>,
     private readonly changed?: (sessionId: string) => void,
@@ -1290,6 +1291,7 @@ export class SerialSessionQueue {
     let result: State;
     let adapterReturned = false;
     let sendRequest = queuedSendRequest(request, permit.item.input);
+    let dshEffect: ReturnType<typeof captureDshQueuedEffect> | undefined;
     try {
       if (!codex && permit.item.dispatchedAt !== undefined)
         throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
@@ -1306,6 +1308,8 @@ export class SerialSessionQueue {
           sendRequest,
         );
       }
+      if (mode === executionModes["deepseek-harness"])
+        dshEffect = captureDshQueuedEffect(this, scope, permit, () => dispatchedAt);
       localUnwritten = false;
       const response = await observeControlClaim(
         sendRequest.requestId,
@@ -1317,7 +1321,7 @@ export class SerialSessionQueue {
             request.restrictNativePolicy !== false ||
               queueEditIsCrossDevice(permit.item.editedByDeviceId, request.deviceId),
             permit.item,
-            assertCurrent,
+            dshEffect?.check ?? assertCurrent,
             attachment,
           ),
         codex ? undefined : beforeScheduledControlWrite(assertCurrent, recordLocalRefusal),
@@ -1348,6 +1352,7 @@ export class SerialSessionQueue {
               reason: scheduleRejectionReason(error instanceof Error ? error.message : error),
             };
     } finally {
+      dshEffect?.release();
       if (codex) {
         this.#codexDispatches.delete(permit.item.requestId);
         if (this.#codexStarts.delete(permit.item.requestId))
@@ -1432,10 +1437,8 @@ export class SerialSessionQueue {
       this.#quotaRetries.delete(scope.key);
     let schedulePaused = false;
     const reason = result.reason ?? result.error;
-    let rejection: ReturnType<typeof scheduleRejection> = scheduleRejection(
-      reason,
-      result.controlOutcome,
-    );
+    let rejection: ReturnType<typeof scheduleRejection>;
+    rejection = scheduleRejection(reason, result.controlOutcome);
     if (!codex) {
       const settlement = this.#store.settleSerialDispatch({
         original: permit.item,

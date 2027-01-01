@@ -1,4 +1,5 @@
 import type { EffectSourceCheck } from "../managed/effect-permission";
+import type { CodexFollowerApprovalSelection } from "./follower-approval-selection";
 import { enterWorkerProvider } from "../orchestration/worker-effect";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
@@ -133,6 +134,7 @@ export type ManagedControlOptions = {
   /** The LaneHost authorizes Provider entry separately from the provider's native write. */
   beforeProviderEntry?: EffectSourceCheck;
   beforeWorkerDispatch?: EffectSourceCheck;
+  codexFollowerApproval?: CodexFollowerApprovalSelection;
   beforePersonSend?: () => void;
   report?: LeadReportDispatch;
 };

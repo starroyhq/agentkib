@@ -40,7 +40,6 @@ import {
 import { CodexSessionProvider } from "./agents/codex/session-provider";
 import { DevinSessionProvider } from "./agents/devin/session-provider";
 import { DshHostQueue } from "./agents/dsh/dsh-host-queue";
-import type { ClaudeHostWork } from "./agents/claude/claude-host-state";
 import { DshSessionProvider } from "./agents/dsh/session-provider";
 import { assignmentReplyScope } from "./assignment-reply-scope";
 import { indexedSessionScopeEnabled as indexEnabled } from "./preferences";
@@ -64,7 +63,7 @@ import { SerialSessionQueue, isSerialQueueControl } from "./sessions/serial-sess
 import type { SessionIndex } from "./session-index";
 import { managedDeleteWithReceipt } from "./sessions/control-receipts";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
-import type { QueuedAcpDispatch } from "./acp-prompt-attachments";
+import { dispatchSerialProvider } from "./sessions/serial-provider-dispatch";
 import type { SessionReaders } from "./session-readers";
 import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
@@ -364,8 +363,15 @@ export class WebReadRequests {
       this.runtimeBootId,
       (id) => this.#serialQueueTarget(id),
       (id) => this.#serialQueueLive(id),
-      (value, beforeDispatch, restrictNativePolicy, item, _, queued) =>
-        this.#dispatchSerialQueue(value, beforeDispatch, restrictNativePolicy, item, queued),
+      (...args) =>
+        this.#runOperation(() =>
+          dispatchSerialProvider(args, (id) => this.#serialQueueTarget(id), {
+            antigravity: this.#antigravity,
+            devin: this.#devin,
+            dshAgent: dshProvider.agent,
+            dsh: this.#dshQueue,
+          }),
+        ),
       (id) =>
         this.publishConversationEvent?.(id, "invalidate", {
           domains: ["queue", "receipts", "capabilities"],
@@ -630,25 +636,6 @@ export class WebReadRequests {
     }
   }
 
-  #dispatchSerialQueue(
-    value: Record<string, unknown>,
-    beforeDispatch: () => void,
-    restrictNativePolicy: boolean,
-    item: ClaudeHostWork,
-    queued?: QueuedAcpDispatch,
-  ) {
-    return this.#runOperation(() => {
-      const target =
-        typeof value.sessionId === "string" ? this.#serialQueueTarget(value.sessionId) : null;
-      if (!target || value.operation !== "send") throw new Error("invalid-scheduled-operation");
-      if (target.agent === "antigravity")
-        return this.#antigravity.control(value, beforeDispatch, restrictNativePolicy, queued);
-      if (target.agent === this.dshProvider.agent && this.#dshQueue)
-        return this.#dshQueue.dispatch(value, beforeDispatch, item);
-      return this.#devin.control(value, beforeDispatch, restrictNativePolicy, queued);
-    });
-  }
-
   dshQueueRequest(...args: Parameters<DshHostQueue["request"]>) {
     return this.#runOperation(() => {
       if (!this.#dshQueue) throw new Error("session-unavailable");
@@ -891,7 +878,13 @@ export class WebReadRequests {
       if (provider === this.#codex)
         return withQueueStop(() =>
           enter(() =>
-            this.#codex.control(value, restrictNativePolicy, report, beforeWorkerDispatch),
+            this.#codex.control(
+              value,
+              restrictNativePolicy,
+              report,
+              beforeWorkerDispatch,
+              options.codexFollowerApproval,
+            ),
           ),
         );
       if (provider === this.#devin && authority)

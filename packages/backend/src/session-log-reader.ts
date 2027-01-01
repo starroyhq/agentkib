@@ -64,6 +64,7 @@ export interface SessionLogSnapshot {
     position: number,
     observeOpening?: (bytesRead: number) => void,
   ): Promise<{ bytesRead: number }>;
+  observeOpeningBytes?(position: number, prefix: Buffer): void;
   compareCachedRead(): ObserveLogRead;
   close(): Promise<void>;
 }
@@ -302,6 +303,8 @@ class SessionLog {
           }
           return result;
         },
+        observeOpeningBytes:
+          observer && ((position, prefix) => observer.observeOpeningBytes(position, prefix)),
         compareCachedRead: () => {
           const compared = this.#version;
           return (position, bytes) => {

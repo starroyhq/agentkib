@@ -674,8 +674,7 @@ export const claudeSourceCaptureRegistrations = new Map([
     [
       ...at(
         "completeClaudeTail",
-        "get(log)",
-        "readCurrent(block,filled,block.length-filled,start+filled,start===0?(count)=>observer?.observeOpeningBytes(0,block.subarray(0,filled+count)):undefined)",
+        "readCurrent(block,filled,block.length-filled,start+filled,start===0?(count)=>log.observeOpeningBytes?.(0,block.subarray(0,filled+count)):undefined)",
         "observeOpeningBytes(0,block.subarray(0,filled+count))",
       ),
       ...at(
@@ -683,7 +682,6 @@ export const claudeSourceCaptureRegistrations = new Map([
         "observeClaudeTranscriptLog(transcript)",
         "openSessionLog(transcript,observer) >bound observer",
         "openSessionLog(transcript) >no bound observer",
-        "set(log,observer)",
         "stat({bigint:true})",
         "read(log,before)",
         "stat({bigint:true})",
@@ -800,6 +798,7 @@ export const claudeSourceCaptureRegistrations = new Map([
         'sample("descriptor",take)',
         "logStat(file,observer)",
       ),
+      ...at("acquire", "observeOpeningBytes(position,prefix)"),
       ...at("acquire.readCurrent", "read(buffer,offset,length,position)"),
       ...at(
         "select",
@@ -1184,8 +1183,7 @@ const shapes = [
     E,
     "completeClaudeTail",
     [
-      "constobserver=tailObservers.get(log);",
-      "const{bytesRead}=awaitlog.readCurrent(block,filled,block.length-filled,start+filled,start===0?(count)=>observer?.observeOpeningBytes(0,block.subarray(0,filled+count)):undefined);",
+      "const{bytesRead}=awaitlog.readCurrent(block,filled,block.length-filled,start+filled,start===0?(count)=>log.observeOpeningBytes?.(0,block.subarray(0,filled+count)):undefined);",
       "if(!bytesRead){",
       "filled+=bytesRead;",
     ],
@@ -1196,7 +1194,6 @@ const shapes = [
     [
       "constobserver=observeClaudeTranscriptLog(transcript);",
       "constlog=await(observer?openSessionLog(transcript,observer):openSessionLog(transcript));",
-      "if(observer)tailObservers.set(log,observer);",
       "constbefore=awaitlog.stat({bigint:true});",
       "constresult=awaitread(log,before);",
       "if(result===undefined)returnundefined;",

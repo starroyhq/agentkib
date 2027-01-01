@@ -8,7 +8,6 @@ import {
   SESSION_LOG_BLOCK_BYTES,
   sessionLogIdentity,
   type SessionLogSnapshot,
-  type SessionLogObserver,
 } from "../../session-log-reader";
 import { observeClaudeTranscriptLog } from "../../sessions/claude-source-observation";
 import { claudeNativeFailure } from "./claude-native-failure";
@@ -40,7 +39,6 @@ type Node = Link & {
   model?: string;
 };
 type NativeTurn = Omit<ClaudeTerminalTurnEvidence, "transcriptIdentity">;
-const tailObservers = new WeakMap<SessionLogSnapshot, SessionLogObserver>();
 const evidenceCache = new Map<string, { version: BigIntStats; turn: NativeTurn }>();
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -61,7 +59,6 @@ export async function* completeClaudeTail(
   }: { maxBytes?: number; maxLineBytes?: number; checkBudget?: () => void } = {},
 ): AsyncGenerator<Buffer> {
   const floor = Math.max(0, size - maxBytes);
-  const observer = tailObservers.get(log);
   let fragments: Buffer[] = [];
   let fragmentBytes = 0;
   const checkLine = (bytes: number) => {
@@ -84,7 +81,7 @@ export async function* completeClaudeTail(
         block.length - filled,
         start + filled,
         start === 0
-          ? (count) => observer?.observeOpeningBytes(0, block.subarray(0, filled + count))
+          ? (count) => log.observeOpeningBytes?.(0, block.subarray(0, filled + count))
           : undefined,
       );
       if (!bytesRead) {
@@ -282,7 +279,6 @@ export async function readVerifiedClaudeTail<T>(
     const log = await (observer
       ? openSessionLog(transcript, observer)
       : openSessionLog(transcript));
-    if (observer) tailObservers.set(log, observer);
     try {
       checkBudget?.();
       const before = await log.stat({ bigint: true });

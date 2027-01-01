@@ -42,10 +42,12 @@ export async function readClaudeInputBytes(
   budget.remainingBytes -= count;
   let bytesRead = 0;
   try {
-    return await log.readCurrent(buffer, offset, count, position, (count) => {
+    const result = await log.readCurrent(buffer, offset, count, position, (count) => {
       bytesRead = count;
       observeOpening?.(count);
     });
+    bytesRead = result.bytesRead;
+    return result;
   } finally {
     budget.remainingBytes += count - bytesRead;
   }

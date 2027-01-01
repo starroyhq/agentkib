@@ -1688,6 +1688,115 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     return { native, session, requestId: request.requestId };
   }
 
+  it.skipIf(process.platform === "win32").each(["present", "missing"] as const)(
+    "reads the original strict-private continuation after a backend restart with its terminal witness %s",
+    async (witness) => {
+      await openPrivateBackend();
+      const { native, session } = await createPrivateSession();
+      const ready = await live(session);
+      const deviceId = host.deviceId;
+      const requestId = randomUUID();
+      const text = "Continue the original private session";
+      const sent = await host.http("/send", {
+        sessionId: session,
+        bootId: host.bootId,
+        requestId,
+        expectedRevision: ready.body.revision,
+        text,
+      });
+      expect(sent).toMatchObject({
+        status: 200,
+        body: { sessionId: session, requestId, accepted: true, completed: false },
+      });
+      expect(promptFrames()).toHaveLength(2);
+      const prompt = promptFrames()[1]!;
+      expect(prompt.params).toEqual({ sessionId: native, prompt: [{ type: "text", text }] });
+      await finishPrivateCreate(session, prompt);
+
+      const settled = privateClaimRow(requestId);
+      expect(settled).toMatchObject({
+        phase: "resolved",
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "completed",
+      });
+      expect(JSON.parse(String(settled?.submitted_intent_snapshot))).toMatchObject({
+        requestId,
+        operation: "send",
+        targetIdentity: { sessionId: session, nativeId: native, deviceId },
+      });
+      const completed = {
+        requestId,
+        sessionId: session,
+        runtimeBootId: ready.body.runtimeBootId,
+        accepted: true,
+        completed: true,
+        completionObserved: true,
+        controlOutcome: "accepted",
+      };
+      expect(JSON.parse(String(settled?.result))).toMatchObject(completed);
+      if (witness === "missing") {
+        const db = privateLedger(false);
+        try {
+          expect(
+            db
+              .prepare(
+                "UPDATE managed_commands SET evidence=json_remove(evidence,'$.agyPromptTerminal') WHERE request_id=?",
+              )
+              .run(requestId).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+      }
+      const before = privateClaimRow(requestId);
+
+      // Keep the HTTP client and its paired device, while reopening the same ledger
+      // through a fresh backend with no resident runner for the continuation.
+      await openPrivateBackend(true, undefined, true);
+      const receipt = await host.http(`/requests/${requestId}`);
+      expect(host.calls).toContainEqual({
+        method: "control.receipt",
+        params: { requestId, deviceId },
+      });
+      expect(promptFrames()).toHaveLength(2);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+      expect(privateClaimRow(requestId)).toEqual(before);
+      if (witness === "missing") {
+        expect(receipt).toMatchObject({
+          status: 200,
+          body: {
+            found: true,
+            requestId,
+            status: "unknown",
+            completionObserved: false,
+            ack: { controlOutcome: "unknown", reason: "submitted-intent-unproven" },
+          },
+        });
+        return;
+      }
+      expect(receipt).toMatchObject({
+        status: 200,
+        body: {
+          found: true,
+          requestId,
+          sessionId: session,
+          operation: "send",
+          status: "accepted",
+          completionObserved: true,
+          ack: completed,
+        },
+      });
+      expect(JSON.parse(String(settled?.evidence))).toMatchObject({
+        agyPromptTerminal: {
+          rpcId: String(prompt.id),
+          at: expect.any(Number),
+          outcome: "completed",
+        },
+      });
+    },
+  );
+
   it
     .skipIf(process.platform === "win32")
     .each([

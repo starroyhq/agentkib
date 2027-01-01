@@ -818,6 +818,21 @@
         }
       }
     },
+    "accountRestricted": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "account-restricted"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "account-restricted"
+        }
+      }
+    },
     "accountUnavailable": {
       "ipc": {
         "error": "account_unavailable"
@@ -4269,6 +4284,21 @@
         "id": "example",
         "result": {
           "reason": "model-images-unsupported"
+        }
+      }
+    },
+    "modelUnverified": {
+      "http": {
+        "status": 409,
+        "body": {
+          "error": "model-unverified"
+        }
+      },
+      "ipc": {
+        "jsonrpc": "2.0",
+        "id": "example",
+        "result": {
+          "reason": "model-unverified"
         }
       }
     },

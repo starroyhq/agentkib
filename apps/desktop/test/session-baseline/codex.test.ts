@@ -65,6 +65,8 @@ class OfflineAppServer extends EventEmitter {
     switch (method) {
       case "model/list":
         return { data: [model("offline-default", true), model("offline-alternate", false)] };
+      case "account/read":
+        return { account: { type: "apiKey" }, requiresOpenaiAuth: true };
       case "collaborationMode/list":
         return { data: [], nextCursor: null };
       case "thread/queue/list":
@@ -362,22 +364,24 @@ describe("Codex session baseline through HTTP and backend RPC", () => {
       prompt: "Do not send at creation",
     };
     const original = OfflineAppServer.prototype.request;
-    const replies = vi.spyOn(OfflineAppServer.prototype, "request").mockImplementation(async function (
-      this: OfflineAppServer,
-      method,
-      params,
-      dispatch,
-    ) {
-      const response = await original.call(this, method, params, dispatch);
-      if (method === "thread/start") return { ...(response as object), approvalsReviewer: "user" };
-      return response;
-    });
-    expect(await host.http("/managed/create", { ...chosen, requestId: randomUUID() })).toMatchObject({
+    const replies = vi
+      .spyOn(OfflineAppServer.prototype, "request")
+      .mockImplementation(async function (this: OfflineAppServer, method, params, dispatch) {
+        const response = await original.call(this, method, params, dispatch);
+        if (method === "thread/start")
+          return { ...(response as object), approvalsReviewer: "user" };
+        return response;
+      });
+    expect(
+      await host.http("/managed/create", { ...chosen, requestId: randomUUID() }),
+    ).toMatchObject({
       status: 502,
       body: { error: "outcome_unknown" },
     });
     replies.mockRestore();
-    expect(await host.http("/managed/create", { ...chosen, requestId: randomUUID() })).toMatchObject({
+    expect(
+      await host.http("/managed/create", { ...chosen, requestId: randomUUID() }),
+    ).toMatchObject({
       status: 200,
       body: { accepted: true, completed: true },
     });

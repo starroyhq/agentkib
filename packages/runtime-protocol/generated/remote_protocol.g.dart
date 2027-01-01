@@ -4529,6 +4529,8 @@ abstract final class AgentKibRemoteContract {
     "accountLoginRequired": "account_login_required",
     "accountLoginUnavailable": "account_login_unavailable",
     "accountUnavailable": "account_unavailable",
+    "accountRestricted": "account-restricted",
+    "modelUnverified": "model-unverified",
     "agentkibUnavailable": "agentkib-unavailable",
     "alreadyPaired": "already_paired",
     "antigravityAcpList": "antigravity-acp-list",
@@ -5289,6 +5291,30 @@ abstract final class AgentKibRemoteContract {
       "retry": "unclassified",
       "ipc": {
         "kind": "transport",
+      },
+    },
+    "accountRestricted": {
+      "code": "account-restricted",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "account-restricted",
+      },
+    },
+    "modelUnverified": {
+      "code": "model-unverified",
+      "retry": "after-user-action",
+      "http": {
+        "status": 409,
+      },
+      "ipc": {
+        "kind": "result",
+        "field": "reason",
+        "reason": "model-unverified",
       },
     },
     "agentkibUnavailable": {

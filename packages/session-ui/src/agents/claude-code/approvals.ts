@@ -1,4 +1,4 @@
-import type { Live } from "@agentkib/web-client";
+import type { Approval, Live } from "@agentkib/web-client";
 import type {
   ApprovalChoice,
   InteractionApproval,
@@ -44,3 +44,19 @@ export const terminalApprovalRuntime: ApprovalRuntime = {
     return kind ? claudeConnectionCopyForSurface(locale, surface)[kind] : undefined;
   },
 };
+
+export function matchesManagedClaudeApproval(previous: Live, next: Live, approval: Approval) {
+  return (
+    next.sessionId === previous.sessionId &&
+    next.executionMode === "claude-managed" &&
+    next.executionLocation === "agentkib" &&
+    next.runtimeBootId === previous.runtimeBootId &&
+    next.turnId === approval.turnId &&
+    (next.status === "waiting-approval" || next.status === "waiting-input") &&
+    (next.execution == null || next.execution.owner === "agentkib") &&
+    !next.ownershipReason &&
+    !next.reconciliation &&
+    !next.cancelling &&
+    next.approvals?.some((item) => JSON.stringify(item) === JSON.stringify(approval))
+  );
+}

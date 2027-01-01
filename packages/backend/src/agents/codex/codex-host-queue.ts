@@ -7,6 +7,7 @@ import { readManagedRecord } from "../../managed-ledger";
 import { SCHEDULE_DISPATCH_REFUSED } from "../../schedule-rejection";
 import { managedRecordSchema } from "./managed-session-catalog";
 import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
+import { isCodexAccountModelRejection, requestCodexModelWrite } from "./codex-account-model-access";
 import type { ManagedRecord } from "./managed-records";
 import { persistIdleCodexRetirement } from "./idle-retirement";
 import { managedTurnSettings } from "./managed-policy";
@@ -15,17 +16,42 @@ import {
   codexHostQueueSettingsMatch,
   ensureCodexHostQueueSettings,
 } from "./codex-host-queue-settings";
+import type { CodexNativeModelSettings } from "./codex-model-settings";
 import { SerialSessionQueue } from "../../sessions/serial-session-queue";
 import type { SerialQueueTarget } from "../../sessions/serial-session-queue";
 import type { CodexUsageLimits } from "./usage-limits";
-import type { ManagedCodexState } from "./managed-codex-state";
+import type { CodexModelTurns } from "./codex-model-turn-observation";
+import type { ManagedCodexEventBridge } from "./managed-codex-event-bridge";
 import { codexTurnMeta } from "./codex-turn-end";
+import type { CodexOccupancyPage } from "./codex-turn-occupancy";
 import type { HostedCodexQueueRead } from "./codex-native-queue-control";
 
-type DispatchState = Pick<
-  ManagedCodexState,
-  "lastTurnId" | "noteTurnDispatch" | "settleTurnDispatch"
->;
+type HostedRunner = {
+  session: CodexAppServerSession;
+  bridge: ManagedCodexEventBridge;
+  state: ManagedCodexEventBridge["state"];
+  persist: (state: ManagedCodexEventBridge["state"]) => void;
+  modelTurns: CodexModelTurns;
+  retiring?: boolean;
+  leaseReleased?: boolean;
+};
+
+function beginHostedTurnHistory(runner: HostedRunner, current: () => boolean) {
+  const watermark = runner.modelTurns.beginHistory();
+  return (page: CodexOccupancyPage) => {
+    if (!current()) return;
+    const { currentTurn } = runner.modelTurns.observeHistoryTurns(page, watermark);
+    if (!currentTurn) return;
+    // This is occupancy evidence. It cannot establish a model binding or advance
+    // directory activity as if we had just received a native start acknowledgement.
+    runner.bridge.applyReadFacts(() => {
+      const state = runner.state;
+      if (state.status !== "idle" || state.activity !== null) return;
+      state.acceptStartedTurn(currentTurn, state.revision);
+      runner.persist(state);
+    });
+  };
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -340,14 +366,7 @@ export class CodexHostQueue {
     this.#waiting.delete(id);
   }
   async recover(
-    currentRunner: () =>
-      | {
-          session: CodexAppServerSession;
-          state: DispatchState & { nativeId: string | null };
-          retiring?: boolean;
-          leaseReleased?: boolean;
-        }
-      | undefined,
+    currentRunner: () => HostedRunner | undefined,
     nativeId: string,
     requestId: string,
   ) {
@@ -367,21 +386,27 @@ export class CodexHostQueue {
       nativeId,
       requestId,
       () => !!ownsThread() && this.#nativeAddAttempts.get(runner.session) !== requestId,
+      () => beginHostedTurnHistory(runner, () => !!ownsThread()),
     );
+    if (!ownsThread()) {
+      return proof.outcome === "accepted" && codexTurnMeta(proof.turn)
+        ? proof
+        : { outcome: "unknown" as const };
+    }
     if (
-      ownsThread() &&
-      (proof.outcome === "not-dispatched" ||
-        proof.outcome === "retired-unconfirmed" ||
-        (proof.outcome === "accepted" &&
-          (codexTurnMeta(proof.turn) || runner.state.lastTurnId === proof.turnId)))
+      proof.outcome === "not-dispatched" ||
+      proof.outcome === "retired-unconfirmed" ||
+      (proof.outcome === "accepted" &&
+        (proof.turn.status === "inProgress" ||
+          codexTurnMeta(proof.turn) ||
+          runner.state.lastTurnId === proof.turnId))
     )
       runner.state.settleTurnDispatch(requestId);
     return proof;
   }
 
   async dispatch({
-    session,
-    state,
+    runner,
     nativeId,
     id,
     record,
@@ -390,14 +415,21 @@ export class CodexHostQueue {
     input,
     hasNativeQueue,
     guard,
+    consumeModelPermission,
+    recheckModel,
     attempt,
     flush,
-    currentRecord,
+    nativeSettings,
+    observeNativeSettings,
+    beforeTurnStart,
+    observeTurnReply,
+    confirmTurn,
+    discardTurn,
+    onModelRejection,
     onTurn,
     idle,
   }: {
-    session: CodexAppServerSession;
-    state: DispatchState;
+    runner: HostedRunner;
     nativeId: string;
     id: string;
     record: ManagedRecord;
@@ -406,13 +438,26 @@ export class CodexHostQueue {
     input: unknown;
     hasNativeQueue: boolean;
     guard: () => void;
+    consumeModelPermission: (step: string) => void;
+    recheckModel: () => Promise<void>;
     attempt: ReturnType<CodexUsageLimits["hostQueueAttempt"]>;
     flush: () => Promise<void>;
-    currentRecord: () => ManagedRecord;
+    nativeSettings: ReturnType<CodexNativeModelSettings["current"]>;
+    observeNativeSettings: CodexNativeModelSettings["current"];
+    beforeTurnStart?: () => void;
+    observeTurnReply: (value: unknown) => void;
+    confirmTurn: (turn: Record<string, unknown>) => boolean;
+    discardTurn: () => void;
+    onModelRejection?: (step: string) => void;
     onTurn: (turn: { id: string; status: unknown }) => void;
     idle: () => boolean;
   }) {
+    const { session, state } = runner;
+    const ownsThread = () =>
+      session.connected && !runner.retiring && !runner.leaseReleased && state.nativeId === nativeId;
     let dispatched = false;
+    let turnDispatched = false;
+    const checkNativeSettings = () => nativeSettings.recheck();
     const begin = () => {
       attempt.beforeWrite();
       // A queued draft becomes account activity once this dispatch owns a native write.
@@ -420,15 +465,43 @@ export class CodexHostQueue {
       dispatched = true;
     };
     const started = (id: string, turn: Record<string, unknown>) => {
+      // When add lost its reply, only an exact history proof can reach accepted without
+      // a native start frame. It settles delivery without granting an execution binding.
+      if (turnDispatched ? !confirmTurn(turn) : !ownsThread() && !codexTurnMeta(turn))
+        return {
+          accepted: false,
+          controlOutcome: "unknown",
+          reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+        };
       attempt.started(id);
-      onTurn({ id, status: turn.status });
-      if (state.lastTurnId === id || codexTurnMeta(turn)) state.settleTurnDispatch(requestId);
+      if (turnDispatched) onTurn({ id, status: turn.status });
+      if (turn.status === "inProgress" || state.lastTurnId === id || codexTurnMeta(turn))
+        state.settleTurnDispatch(requestId);
       return { accepted: true, controlOutcome: "accepted" };
+    };
+    const requestTurn = async (...args: Parameters<CodexAppServerSession["request"]>) => {
+      const [method, params, beforeWrite, timeout] = args;
+      const opensTurn = method === "turn/start" || method === "thread/queue/start";
+      return requestCodexModelWrite(
+        session,
+        method,
+        params,
+        () => {
+          beforeWrite?.();
+          if (opensTurn) {
+            beforeTurnStart?.();
+            turnDispatched = true;
+          }
+        },
+        onModelRejection,
+        timeout,
+        opensTurn ? observeTurnReply : undefined,
+      );
     };
     if (!hasNativeQueue) {
       let response: unknown;
       try {
-        response = await session.request(
+        response = await requestTurn(
           "turn/start",
           {
             threadId: nativeId,
@@ -439,45 +512,83 @@ export class CodexHostQueue {
           () => {
             guard();
             if (!idle()) throw new Error("session-busy");
+            checkNativeSettings();
+            consumeModelPermission("turn/start");
             begin();
           },
         );
       } catch (error) {
+        if (turnDispatched) discardTurn();
         if (
           dispatched &&
+          !isCodexAccountModelRejection(error) &&
           error instanceof CodexAppServerError &&
           [-32600, -32601, -32602].includes(error.code ?? 0)
         )
           state.settleTurnDispatch(requestId);
         throw error;
       }
-      if (!isObject(response) || !isObject(response.turn) || typeof response.turn.id !== "string")
+      if (!isObject(response) || !isObject(response.turn) || typeof response.turn.id !== "string") {
+        discardTurn();
         throw new Error("control-outcome-unconfirmed");
+      }
       return started(response.turn.id, response.turn);
     }
-    await ensureCodexHostQueueSettings(session, nativeId, record, cwd, guard);
+    await ensureCodexHostQueueSettings(
+      session,
+      nativeId,
+      record,
+      cwd,
+      () => {
+        guard();
+        checkNativeSettings();
+        consumeModelPermission("thread/settings/update");
+      },
+      onModelRejection,
+      {
+        current: nativeSettings.nativeSettings,
+        confirm: () => {
+          const confirmed = observeNativeSettings();
+          if (!codexHostQueueSettingsMatch(record, cwd, confirmed.nativeSettings))
+            throw new Error(REMOTE_ERROR_CODES.nativePolicyUnconfirmed);
+          nativeSettings = confirmed;
+        },
+      },
+    );
     await flush();
+    await recheckModel();
     const checkSettings = () => {
-      guard();
-      if (!codexHostQueueSettingsMatch(currentRecord(), cwd))
-        throw new Error("native-policy-unconfirmed");
+      checkNativeSettings();
+      if (!codexHostQueueSettingsMatch(record, cwd, observeNativeSettings().nativeSettings))
+        throw new Error(REMOTE_ERROR_CODES.nativePolicyUnconfirmed);
     };
     const generation = this.generation(id);
     const guardedSession = {
       request: async (...args: Parameters<CodexAppServerSession["request"]>) => {
         if (args[0] === "thread/queue/start") await flush();
+        if (args[0] === "thread/queue/add" || args[0] === "thread/queue/start")
+          return requestTurn(...args);
         return session.request(...args);
       },
     };
     const result = await dispatchCodexHostQueue(guardedSession, nativeId, requestId, input, {
+      beginHistory: () => beginHostedTurnHistory(runner, ownsThread),
       beforeAdd: () => {
+        guard();
         checkSettings();
+        consumeModelPermission("thread/queue/add");
         begin();
         this.#nativeAddAttempts.set(session, requestId);
       },
-      beforeStart: checkSettings,
+      recheckBeforeStart: recheckModel,
+      beforeStart: () => {
+        guard();
+        checkSettings();
+        consumeModelPermission("thread/queue/start");
+      },
     });
     if (result.outcome === "accepted") return started(result.turnId, result.turn);
+    if (turnDispatched) discardTurn();
     if (result.outcome === "not-dispatched") {
       if (dispatched) state.settleTurnDispatch(requestId);
       attempt.refused();

@@ -26,6 +26,11 @@ import {
   type NoteQuitWorkReason,
   type QuitWorkReportOutcome,
 } from "./quit-work-result";
+import {
+  quitWorkSourceWitness,
+  supportsQuitWorkSourceWitness,
+  type QuitWorkSourceWitness,
+} from "./quit-work-source-witness";
 import { recordQuitWorkOutcome, recordQuitWorkTrace } from "./quit-work-trace";
 
 const MAX_ENTRIES = 50;
@@ -66,6 +71,8 @@ const checkpointSchema = sessionSchema.extend({
   upgrade: z.literal(true).optional(),
   reason: z.unknown().transform(quitWorkReason).optional(),
   nativeQueueCount: z.number().int().positive().optional(),
+  // Unknown versions are ordinary manual work even when other entries can resume.
+  sourceWitness: quitWorkSourceWitness.optional().catch(undefined),
 });
 const journalSchema = z.object({
   version: z.literal(1),
@@ -75,22 +82,48 @@ const journalSchema = z.object({
 type Session = z.infer<typeof sessionSchema>;
 type Assignment = z.infer<typeof assignmentSchema>;
 type Checkpoint = z.infer<typeof checkpointSchema>;
+function automaticSource(entry: Checkpoint): QuitWorkSourceWitness | undefined {
+  if (
+    supportsQuitWorkSourceWitness(entry.agent) &&
+    entry.phase === "manual" &&
+    entry.evidence.manualOnly === true &&
+    entry.nativeQueueCount === undefined &&
+    entry.reason === codes.modelUnverified &&
+    !entry.reported
+  )
+    return entry.sourceWitness;
+}
+
 type QuitWorkCandidate = { turnId: string; manualOnly?: boolean };
 type Candidate = Session & { id: string; reason?: RemoteErrorCode } & Partial<QuitWorkCandidate>;
 type FinishedOutcome = Exclude<QuitWorkOutcome, "manual-required">;
 export type QuitWorkNativeQueue = readonly (Session & { count: number; signature: string })[];
 
-interface QuitWorkDependencies {
+export interface QuitWorkDependencies {
   sessions: () => Promise<Session[]>;
   nativeQueue?: () => Promise<QuitWorkNativeQueue | null>;
   manualCandidates?: () => (Session & { turnId: string })[];
   resumeByDefault: () => boolean;
   candidate: (session: Session, note: NoteQuitWorkReason) => Promise<QuitWorkCandidate | undefined>;
   assignment: (sessionId: string) => Assignment | undefined;
-  interrupt: (session: Candidate, turnId: string) => Promise<Record<string, unknown> | undefined>;
+  interrupt: (
+    session: Candidate,
+    turnId: string,
+    retainSource: boolean,
+    upgrade: boolean,
+  ) => Promise<Record<string, unknown> | undefined>;
   check: (entry: Checkpoint, note: NoteQuitWorkReason) => Promise<boolean | "open-session">;
-  dispatch: (entry: Checkpoint, text: string, note: NoteQuitWorkReason) => Promise<QuitWorkOutcome>;
+  beforeDispatch?: (
+    entry: Checkpoint,
+    note: NoteQuitWorkReason,
+  ) => Promise<"skipped" | "manual-required" | "owner-unverified" | "model-pending" | undefined>;
+  dispatch: (
+    entry: Checkpoint,
+    text: string,
+    note: NoteQuitWorkReason,
+  ) => Promise<QuitWorkOutcome | "model-pending">;
   receipt: (entry: Checkpoint, note: NoteQuitWorkReason) => QuitWorkOutcome;
+  priorReceipt?: (entry: Checkpoint) => "continued" | "unknown" | undefined;
   report: (entry: Checkpoint, assignment: Assignment, outcome: QuitWorkReportOutcome) => void;
   observeReceipts?: (listener: (requestId: string) => void) => () => void;
   resultsChanged?: () => void;
@@ -108,7 +141,9 @@ export class QuitWork {
       verified?: QuitWorkNativeQueue | null;
     }
   >();
-  readonly #verifiedManual = new Map<string, "continue" | "open-session">();
+  readonly #verifiedManual = new Map<string, "continue" | "open-session" | "verify-owner">();
+  readonly #pendingModelChecks = new Map<string, RemoteErrorCode>();
+  readonly #manualChecks = new WeakMap<Checkpoint, Promise<QuitWorkResult>>();
   readonly #inFlight = new Set<Promise<unknown>>();
   readonly #dispatching = new Set<string>();
   readonly #lateReceipts = new Set<string>();
@@ -400,8 +435,14 @@ export class QuitWork {
         if (upgrade) this.#upgradingTurns.set(candidate.sessionId, turnId);
         try {
           const assignment = this.dependencies.assignment(candidate.sessionId);
-          const evidence = await this.dependencies.interrupt(candidate, turnId);
-          if (!evidence) {
+          const wantsResume = decision?.resume === true && candidate.manualOnly !== true;
+          const interrupted = await this.dependencies.interrupt(
+            candidate,
+            turnId,
+            wantsResume,
+            upgrade,
+          );
+          if (!interrupted) {
             if (upgrade)
               this.#write([
                 ...this.#entries.slice(-(MAX_ENTRIES - 1)),
@@ -421,8 +462,17 @@ export class QuitWork {
               ]);
             return;
           }
+          const { sourceWitness: witness, ...evidence } = interrupted;
           const manualOnly = candidate.manualOnly === true || evidence.manualOnly === true;
-          const reason = quitWorkReason(evidence.reason) ?? candidate.reason;
+          const guardedSource = supportsQuitWorkSourceWitness(candidate.agent);
+          const existingReason = quitWorkReason(evidence.reason) ?? candidate.reason;
+          const sourceWitness =
+            guardedSource && wantsResume && !manualOnly && !existingReason
+              ? quitWorkSourceWitness.safeParse(witness).data
+              : undefined;
+          const reason =
+            existingReason ??
+            (guardedSource && wantsResume && !manualOnly ? codes.modelUnverified : undefined);
           this.#write([
             ...this.#entries.slice(-(MAX_ENTRIES - 1)),
             {
@@ -432,8 +482,10 @@ export class QuitWork {
               agent: candidate.agent,
               turnId,
               assignment,
-              evidence: manualOnly ? { ...evidence, manualOnly: true } : evidence,
-              phase: decision?.resume && !manualOnly ? "pending" : "manual",
+              // Pre-witness readers must only offer to open the original session.
+              evidence: manualOnly || guardedSource ? { ...evidence, manualOnly: true } : evidence,
+              phase: wantsResume && !manualOnly && !guardedSource ? "pending" : "manual",
+              ...(sourceWitness && { sourceWitness }),
               ...(reason && { reason }),
               reported: false,
               ...(upgrade && { upgrade: true as const }),
@@ -453,10 +505,12 @@ export class QuitWork {
     return (
       this.#stopping ||
       this.#entries.some(
-        ({ id, sessionId: session, evidence, phase }) =>
-          sessionId === session &&
-          (this.#dispatching.has(id) ||
-            (!this.#automaticResumeScanned && phase === "pending" && evidence.manualOnly !== true)),
+        (entry) =>
+          entry.sessionId === sessionId &&
+          (this.#dispatching.has(entry.id) ||
+            (!this.#automaticResumeScanned &&
+              ((entry.phase === "pending" && entry.evidence.manualOnly !== true) ||
+                automaticSource(entry) !== undefined))),
       )
     );
   }
@@ -482,7 +536,12 @@ export class QuitWork {
   async #verifyManual(): Promise<void> {
     for (const entry of this.#entries) {
       if (this.#stopping) return;
-      if (entry.phase !== "manual") continue;
+      if (
+        entry.phase !== "manual" ||
+        automaticSource(entry) ||
+        (entry.reason === codes.modelUnverified && this.#verifiedManual.has(entry.id))
+      )
+        continue;
       try {
         await this.#checkManual(entry);
       } catch {
@@ -491,7 +550,19 @@ export class QuitWork {
     }
   }
 
-  async #checkManual(entry: Checkpoint): Promise<QuitWorkResult> {
+  #checkManual(entry: Checkpoint): Promise<QuitWorkResult> {
+    // Deduplicate reads of this checkpoint version. A manual transition keeps the ID
+    // but must be able to verify the newly saved version before this read finishes.
+    const pending = this.#manualChecks.get(entry);
+    if (pending) return pending;
+    const check = this.#readManual(entry).finally(() => this.#manualChecks.delete(entry));
+    this.#manualChecks.set(entry, check);
+    return check;
+  }
+
+  async #readManual(entry: Checkpoint): Promise<QuitWorkResult> {
+    const prior = this.dependencies.priorReceipt?.(entry);
+    if (prior) return this.#finish(entry, prior, this.#resultReason(prior));
     if (entry.nativeQueueCount !== undefined) {
       this.#verifiedManual.set(entry.id, "open-session");
       return { outcome: "manual-required", reason: codes.quitWorkQueueUnconfirmed };
@@ -510,10 +581,22 @@ export class QuitWork {
         outcome: "failed",
         reason,
       });
+      if (entry.reason === codes.modelUnverified) {
+        this.#verifiedManual.set(entry.id, "open-session");
+        reason = entry.reason;
+      }
       return { outcome: "manual-required", reason };
     }
     if (!check) {
       const refused = reason ?? codes.quitWorkEvidenceChanged;
+      if (refused === codes.codexOwnerCheckUnavailable) return this.#waitForOwner(entry);
+      if (
+        entry.reason === codes.modelUnverified &&
+        (refused === codes.quitWorkCandidateUnavailable || refused === codes.codexOwnerBusy)
+      ) {
+        this.#verifiedManual.set(entry.id, "open-session");
+        return { outcome: "manual-required", reason: entry.reason };
+      }
       recordQuitWorkTrace(RUNTIME_METHODS.quitWorkResume, started, {
         stage: "quit-work-check",
         outcome: "refused",
@@ -521,6 +604,8 @@ export class QuitWork {
       });
       return this.#finish(entry, "skipped", refused);
     }
+    if (check === "open-session" && reason === codes.modelUnverified && entry.reason !== reason)
+      return this.#requireManual(entry, reason);
     this.#report(entry, "not-continued");
     this.#verifiedManual.set(
       entry.id,
@@ -533,7 +618,7 @@ export class QuitWork {
     for (const entry of this.#entries) {
       if (this.#stopping) return;
       try {
-        if (entry.phase === "pending") {
+        if (entry.phase === "pending" || automaticSource(entry)) {
           await this.#dispatch(entry);
         } else if (entry.phase === "claimed" || entry.phase === "unknown") {
           await this.#reconcile(entry);
@@ -566,7 +651,7 @@ export class QuitWork {
         : { outcome, ...(reason && { reason }) };
     let current: Checkpoint;
     try {
-      current = this.#update(entry, { phase: outcome, reason });
+      current = this.#update(entry, { phase: outcome, reason, sourceWitness: undefined });
     } catch {
       return this.#bookkeepingFailed(entry, result, started);
     }
@@ -577,13 +662,30 @@ export class QuitWork {
 
   async #dispatch(entry: Checkpoint): Promise<QuitWorkResult> {
     if (this.#stopping) return { outcome: "skipped", reason: codes.quitWorkPlanUnavailable };
-    if (entry.evidence.manualOnly === true) return this.#requireManual(entry);
+    const prior = this.dependencies.priorReceipt?.(entry);
+    if (prior) return this.#finish(entry, prior, this.#resultReason(prior));
+    const source = automaticSource(entry);
+    if (entry.evidence.manualOnly === true && !source) return this.#requireManual(entry);
     const started = performance.now();
+    if (source && !this.dependencies.beforeDispatch)
+      return this.#requireManual(entry, codes.modelUnverified);
+    if (this.dependencies.beforeDispatch) {
+      let reason: RemoteErrorCode | undefined;
+      const preflight = await this.dependencies.beforeDispatch(entry, (code) => {
+        reason = code;
+      });
+      if (this.#stopping || this.#entries.find(({ id }) => id === entry.id) !== entry)
+        return { outcome: "skipped", reason: codes.quitWorkPlanUnavailable };
+      if (preflight === "model-pending") return this.#waitForModel(entry, reason);
+      if (preflight === "owner-unverified") return this.#waitForOwner(entry);
+      if (preflight === "manual-required") return this.#requireManual(entry, reason);
+      if (preflight === "skipped") return this.#finish(entry, preflight, reason);
+    }
     // The claim must hit disk before dispatch. Across a crash, only a receipt can
     // establish whether this request was accepted; never submit the request again.
     let claimed: Checkpoint;
     try {
-      claimed = this.#update(entry, { phase: "claimed" });
+      claimed = this.#update(entry, { phase: "claimed", sourceWitness: undefined });
     } catch {
       return recordQuitWorkOutcome("quit-work-dispatch", started, {
         outcome: "skipped",
@@ -591,13 +693,14 @@ export class QuitWork {
       });
     }
     this.#verifiedManual.delete(entry.id);
+    this.#pendingModelChecks.delete(entry.id);
     this.#dispatching.add(entry.id);
     try {
-      let outcome: QuitWorkOutcome;
+      let outcome: QuitWorkOutcome | "model-pending";
       let reason: RemoteErrorCode | undefined;
       try {
         outcome = await this.dependencies.dispatch(
-          claimed,
+          { ...claimed, sourceWitness: source },
           entry.upgrade ? UPGRADE_CONTINUATION : CONTINUATION,
           (code) => {
             reason = code;
@@ -607,9 +710,18 @@ export class QuitWork {
         recordQuitWorkOutcome("quit-work-dispatch", started, { outcome: "unknown" });
         return await this.#readReceipt(claimed);
       }
+      if (outcome === "model-pending") {
+        try {
+          // The provider verified that no native write was delivered for this claim.
+          this.#update(claimed, { phase: entry.phase, sourceWitness: source });
+          return this.#waitForModel(entry, reason);
+        } catch {
+          return this.#bookkeepingFailed(claimed, { outcome: "unknown" }, started);
+        }
+      }
       const result =
         outcome === "manual-required"
-          ? await this.#requireManual(claimed, reason)
+          ? await this.#manualOutcome(claimed, reason)
           : this.#finish(claimed, outcome, this.#resultReason(outcome, reason));
       return recordQuitWorkOutcome("quit-work-dispatch", started, result);
     } finally {
@@ -645,7 +757,7 @@ export class QuitWork {
     const unwritten = this.#unwritten.get(entry.id);
     if (unwritten && unwritten.outcome !== "unknown") {
       const { outcome } = unwritten;
-      if (outcome === "manual-required") return this.#requireManual(entry, unwritten.reason);
+      if (outcome === "manual-required") return this.#manualOutcome(entry, unwritten.reason);
       return this.#finish(
         entry,
         outcome,
@@ -670,12 +782,42 @@ export class QuitWork {
     }
     const result =
       outcome === "manual-required"
-        ? await this.#requireManual(entry, reason)
+        ? await this.#manualOutcome(entry, reason)
         : this.#finish(entry, outcome, this.#resultReason(outcome, reason));
     return recordQuitWorkOutcome("quit-work-reconcile", started, result);
   }
 
-  async #requireManual(entry: Checkpoint, reason?: RemoteErrorCode): Promise<QuitWorkResult> {
+  #waitForModel(
+    entry: Checkpoint,
+    reason: RemoteErrorCode = codes.modelUnverified,
+  ): QuitWorkResult {
+    this.#pendingModelChecks.set(entry.id, reason);
+    return { outcome: "skipped", reason };
+  }
+
+  #manualOutcome(entry: Checkpoint, reason?: RemoteErrorCode) {
+    return reason === codes.codexOwnerCheckUnavailable
+      ? this.#waitForOwner(entry)
+      : this.#requireManual(entry, reason);
+  }
+
+  #waitForOwner(entry: Checkpoint): Promise<QuitWorkResult> {
+    if (entry.phase !== "manual" || entry.evidence.manualOnly !== true || entry.sourceWitness)
+      return this.#requireManual(entry, entry.reason, true);
+    return Promise.resolve(this.#showWaitingForOwner(entry));
+  }
+
+  #showWaitingForOwner(entry: Checkpoint): QuitWorkResult {
+    this.#verifiedManual.set(entry.id, "verify-owner");
+    this.#report(entry, "not-continued");
+    return { outcome: "manual-required", reason: codes.codexOwnerCheckUnavailable };
+  }
+
+  async #requireManual(
+    entry: Checkpoint,
+    reason?: RemoteErrorCode,
+    verifyOwner = false,
+  ): Promise<QuitWorkResult> {
     const started = performance.now();
     const manualReason = reason ?? entry.reason ?? codes.quitWorkManualRequired;
     let manual: Checkpoint;
@@ -683,6 +825,7 @@ export class QuitWork {
       manual = this.#update(entry, {
         phase: "manual",
         reason: manualReason,
+        sourceWitness: undefined,
         evidence: { ...entry.evidence, manualOnly: true },
       });
     } catch {
@@ -693,7 +836,7 @@ export class QuitWork {
       );
     }
     this.#unwritten.delete(entry.id);
-    return this.#checkManual(manual);
+    return verifyOwner ? this.#showWaitingForOwner(manual) : this.#checkManual(manual);
   }
 
   #listEntry(entry: Checkpoint, includeTerminalResults: boolean): InterruptedQuitWork | undefined {
@@ -728,14 +871,18 @@ export class QuitWork {
         resumable: false,
         reason: codes.controlOutcomeUnconfirmed,
       };
+    const pendingModel = this.#pendingModelChecks.get(id);
+    if (pendingModel)
+      return { ...fields, status: "interrupted", resumable: false, reason: pendingModel };
     const action = outcome === "manual" ? this.#verifiedManual.get(id) : undefined;
+    const manualReason = action === "verify-owner" ? codes.codexOwnerCheckUnavailable : reason;
     if (action)
       return {
         ...fields,
         status: "interrupted",
         resumable: action === "continue",
-        ...(reason && { reason }),
-        ...(action === "open-session" && { openSession: true }),
+        ...(manualReason && { reason: manualReason }),
+        ...(action !== "continue" && { openSession: true }),
       };
     if (
       outcome === "manual-required" &&
@@ -763,6 +910,12 @@ export class QuitWork {
     for (const { id } of this.#entries) {
       const entry = this.#entries.find((candidate) => candidate.id === id);
       if (entry && this.#canReconcile(entry)) await this.#reconcile(entry);
+      else if (
+        !this.#stopping &&
+        entry?.phase === "manual" &&
+        this.#verifiedManual.get(id) === "verify-owner"
+      )
+        await this.#run(this.#checkManual(entry));
     }
     return this.#results(includeTerminalResults);
   }
@@ -773,8 +926,12 @@ export class QuitWork {
     if (entry && this.#canReconcile(entry)) return this.#reconcile(entry);
     if (entry?.phase === "skipped" && entry.reason)
       return { outcome: "skipped", reason: entry.reason };
+    const pendingModel = this.#pendingModelChecks.get(id);
+    if (pendingModel) return { outcome: "skipped", reason: pendingModel };
     const action = this.#verifiedManual.get(id);
     if (entry?.phase !== "manual" || !action) return { outcome: "skipped" };
+    if (action === "verify-owner")
+      return { outcome: "manual-required", reason: codes.codexOwnerCheckUnavailable };
     if (action === "open-session")
       return { outcome: "manual-required", ...(entry.reason && { reason: entry.reason }) };
     return this.#run(this.#dispatch(entry));

@@ -1,4 +1,5 @@
 import type { EffectSourceCheck } from "./managed/effect-permission";
+import { stageEffectPermission } from "./managed/managed-write-epoch";
 import {
   authorizeQueueEvidenceWrite,
   dispatchManagedCommandInTransaction,
@@ -697,10 +698,15 @@ export function acknowledgeDispatchedManagedCommand(
   dataDir: string,
   requestId: string,
   evidence: Record<string, unknown>,
+  source?: EffectSourceCheck,
 ): void {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
+    if (source) {
+      beginManagedLedgerWrite(database);
+      stageEffectPermission(database, source);
+    }
     const changed = updateCommandEvidencePreservingQueue(
       database,
       requestId,
@@ -708,6 +714,7 @@ export function acknowledgeDispatchedManagedCommand(
       "dispatched",
     );
     if (changed !== 1) throw new Error("control-ledger-not-dispatched");
+    if (source) database.exec("COMMIT");
   } finally {
     database.close();
   }
@@ -851,20 +858,30 @@ export function managedSessionHasPendingCommands(dataDir: string, sessionId: str
   return managedSessionHasCommand(dataDir, sessionId, true);
 }
 
+/** The passive Codex queue does not depend on a request that has only attempted to attach. */
+export function managedSessionHasUnknownQueueReadCommands(dataDir: string, sessionId: string) {
+  return managedSessionHasCommand(dataDir, sessionId, false, "no-wait", true);
+}
+
 function managedSessionHasCommand(
   dataDir: string,
   sessionId: string,
   includePrepared: boolean,
   mode?: "no-wait",
+  excludeAttachmentOnly = false,
 ) {
   const database = openManagedLedgerForRead(dataDir, mode);
   if (!database) return false;
   try {
     if (!hasLedgerTable(database, "managed_commands")) return false;
     const phase = includePrepared ? "phase IN ('prepared','dispatched')" : "phase='dispatched'";
+    const business =
+      excludeAttachmentOnly && commandColumns(database).has("evidence")
+        ? " AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.executionMode') IS NOT 'codex-managed' OR json_type(evidence,'$.attachmentOnly') IS NOT 'true' ELSE 1 END"
+        : "";
     const row = database
       .prepare(
-        `SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND ${phase}) AS found`,
+        `SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND ${phase}${business}) AS found`,
       )
       .get(sessionId) as { found: number };
     return row.found === 1;

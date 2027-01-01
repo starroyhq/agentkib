@@ -13,7 +13,12 @@ import {
 import { PROJECT_AGENT_HOST_PLATFORM } from "./project-agent-platform";
 import type { ProjectAgentLeadTransferInput } from "@agentkib/runtime-protocol";
 import type { LeadTransferHandoff } from "./orchestration/lead-transfer-handoff";
-import { codexWorkerSendOwner, deferredCodexSend, type LaneHost } from "./orchestration/lane-host";
+import {
+  CODEX_OWNER_WAIT_REASON,
+  codexWorkerSendOwner,
+  deferredCodexSend,
+  type LaneHost,
+} from "./orchestration/lane-host";
 import {
   captureCodexFollowerApproval,
   type CodexFollowerApprovalSelection,
@@ -34,6 +39,7 @@ import {
   captureWorkerRead,
   hasWorkerReadSnapshot,
   projectWorkerList,
+  readWorkerListLane,
   readWorkerReplies,
   usesScopedWorkerRead,
 } from "./orchestration/worker-reads";
@@ -311,7 +317,6 @@ const SERVER_NAME = "agentkib_workers";
 export const LEAD_ALLOWED_TOOLS = Object.freeze([`mcp__${SERVER_NAME}`]);
 /** One notice per worker and minute that the person worked on it directly. */
 const INTERVENTION_QUIET_MS = 60_000;
-const CODEX_OWNER_WAIT_REASON = "codex-waiting-for-owner";
 /** The default 10-minute silence threshold gives commands one hour before a note. */
 const LONG_COMMAND_FACTOR = 6;
 /** Pauses that end when the person sends the lead a message (`userSpoke`). */
@@ -1224,6 +1229,20 @@ export class OrchestrationService {
             },
           ]);
       },
+    );
+  }
+
+  canContinueQuitWorker(sessionId: string, assignment?: { leadId: string; laneId: string }) {
+    const owner = this.registry.leadOfLane(sessionId);
+    if (!assignment) return !owner;
+    return (
+      !this.#closed &&
+      !!owner &&
+      owner.lead.sessionId === assignment.leadId &&
+      owner.lane.id === assignment.laneId &&
+      !owner.lead.paused &&
+      this.#enabledLead(assignment.leadId) &&
+      this.#inAssignedWorkspace(owner.lane)
     );
   }
 
@@ -2281,29 +2300,12 @@ export class OrchestrationService {
       lead.lanes.map(async (lane) => {
         if (hasWorkerReadSnapshot(this.lanes, lane))
           return { id: lane.id, snapshot: captureWorkerRead(this, lead, lane, 0) };
-        const enabled = this.#enabledProvider(lane.agent);
-        const { live, reason: stateReason } = enabled
-          ? await this.#readState(lane.sessionId)
-          : { live: null, reason: undefined };
-        const wait = deferredCodexSend(lane, live);
-        const reason = !enabled
-          ? "worker-agent-unsupported"
-          : wait
-            ? CODEX_OWNER_WAIT_REASON
-            : (stateReason ?? workerToolReason(workerReason(live)));
-        return {
-          id: lane.id,
-          view: {
-            worker: lane.name,
-            agent: lane.agent ?? "codex",
-            session: lane.sessionId,
-            status: wait?.status ?? workerStatus(live, "tool"),
-            ...(reason ? { reason } : {}),
-            ...(await this.#healthView(lane, live)),
-            settings: await this.#settingsSummary(lane, live, lead.paused, "worker"),
-            lastReport: lane.lastReport,
-          },
-        };
+        return readWorkerListLane(lane, {
+          enabled: this.#enabledProvider(lane.agent),
+          readState: () => this.#readState(lane.sessionId),
+          health: (live) => this.#healthView(lane, live),
+          settings: (live) => this.#settingsSummary(lane, live, lead.paused, "worker"),
+        });
       }),
     );
     const host = includeHost ? await this.lanes.hostResources?.() : undefined;

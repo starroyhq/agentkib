@@ -119,10 +119,23 @@ describe("Codex managed Worker completion verification", () => {
       { method: "turn/completed", params: { threadId, turn: completed } },
       expect.objectContaining({ changed: true, turnReply: "Finished fixture" }),
       worker.bridge.state,
+      true,
     );
     worker.notify("turn/completed", completed);
     await worker.bridge.flush();
     expect(worker.onApplied).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not mark a streamed completion as recovered from verified history", async () => {
+    const worker = await workerFixture();
+    worker.notify("turn/completed", completed);
+    await worker.bridge.flush();
+    expect(worker.onApplied).toHaveBeenCalledExactlyOnceWith(
+      { method: "turn/completed", params: { threadId, turn: completed } },
+      expect.objectContaining({ changed: true }),
+      worker.bridge.state,
+      undefined,
+    );
   });
 
   it("leaves a stuck, active or unverified turn alone and spaces its read attempts", async () => {

@@ -17,14 +17,23 @@ export function newSessionModelSettings(
 ): SessionSettings | undefined {
   if (!options?.available || !options.models?.length) return undefined;
   const reported = options.defaults?.model;
-  const defaultModel = reported
+  const candidate = reported
     ? (options.models.find((item) => item.id === reported) ??
       options.models.find((item) => item.resolvedModel === reported))
     : options.models.find((item) => item.isDefault);
+  const evidence = options.defaults?.modelAvailability ?? candidate?.availability;
+  const requirePrechecked = provider?.models.modelDefault === false;
+  const permitsDefault =
+    evidence === undefined
+      ? !requirePrechecked
+      : evidence.available &&
+        evidence.verification === "prechecked" &&
+        (!requirePrechecked || !!candidate) &&
+        candidate?.availability?.available !== false;
   const defaults = {
-    modelId: defaultModel?.id ?? reported ?? undefined,
-    effort: options.defaults?.effort ?? undefined,
-    serviceTierId: options.defaults?.serviceTierId ?? undefined,
+    modelId: permitsDefault ? (candidate?.id ?? reported ?? undefined) : undefined,
+    effort: permitsDefault ? (options.defaults?.effort ?? undefined) : undefined,
+    serviceTierId: permitsDefault ? (options.defaults?.serviceTierId ?? undefined) : undefined,
   };
   const serviceTiers = provider?.create.serviceTiers ? (options.serviceTiers ?? []) : [];
   return {
@@ -52,6 +61,8 @@ export function newSessionModelSettings(
         defaultEffort: item.defaultEffort,
         serviceTierIds: provider?.create.serviceTiers ? (item.serviceTierIds ?? []) : [],
         variants: item.variants,
+        availability: item.availability,
+        blockedSelections: item.blockedSelections,
         maxContextTokens: item.maxContextTokens,
       })),
       policies: [],
@@ -94,19 +105,13 @@ export function useNewSessionModel({
   const saved = draft?.scope === scope ? draft : undefined;
   const models = settings?.options.models ?? [];
   const selectedModel = models.find((item) => item.id === saved?.model);
-  const current = selectedModel ?? models.find((item) => item.id === settings?.defaults.modelId);
-  const modelId = current?.id ?? settings?.defaults.modelId;
-  const chosenTier =
-    saved?.serviceTierId !== undefined &&
-    provider?.create.serviceTiers &&
-    modelSupportsTier(current, saved.serviceTierId, saved.effort || undefined)
-      ? saved.serviceTierId
-      : undefined;
-  const shownTier = chosenTier ?? (!selectedModel ? settings?.defaults.serviceTierId : undefined);
-  const effort =
-    saved?.effort && modelEffortsForTier(current, shownTier).includes(saved.effort)
-      ? saved.effort
-      : "";
+  const current = saved?.model
+    ? selectedModel
+    : models.find((item) => item.id === settings?.defaults.modelId);
+  const modelId = saved?.model || current?.id || settings?.defaults.modelId;
+  const chosenTier = provider?.create.serviceTiers ? saved?.serviceTierId : undefined;
+  const shownTier = chosenTier ?? (!saved?.model ? settings?.defaults.serviceTierId : undefined);
+  const effort = saved?.effort ?? "";
   const shownEffort =
     effort ||
     (selectedModel
@@ -121,7 +126,14 @@ export function useNewSessionModel({
   const model =
     chosenTier === "" && current?.variants?.some((item) => item.id === saved?.exactModel)
       ? (saved?.exactModel ?? "")
-      : (selectedModel?.id ?? "");
+      : (saved?.model ?? "");
+  const selectionUnavailable =
+    !!saved?.model &&
+    (!selectedModel ||
+      selectedModel.availability?.available === false ||
+      (chosenTier !== undefined &&
+        !modelSupportsTier(selectedModel, chosenTier, effort || undefined)) ||
+      (!!effort && !modelEffortsForTier(selectedModel, shownTier).includes(effort)));
 
   function reset() {
     setDraft(undefined);
@@ -134,7 +146,7 @@ export function useNewSessionModel({
     }
 
     const nextModel = update.model ? models.find((item) => item.id === update.model) : current;
-    if (!nextModel) return false;
+    if (!nextModel || nextModel.availability?.available === false) return false;
     if (provider?.models.selection === "variants" && update.model !== undefined) {
       setDraft({ scope, model: nextModel.id, effort: "" });
       return true;
@@ -176,6 +188,7 @@ export function useNewSessionModel({
     settings,
     modelId,
     model,
+    selectionUnavailable,
     effort,
     chosenTier,
     shownTier,

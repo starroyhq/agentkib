@@ -17,6 +17,8 @@ const continuationReasons: readonly RemoteErrorCode[] = [
   REMOTE_ERROR_CODES.codexOwnerCheckUnavailable,
   REMOTE_ERROR_CODES.unsupportedCodexCliVersion,
   REMOTE_ERROR_CODES.unsupportedModelDetail,
+  REMOTE_ERROR_CODES.accountRestricted,
+  REMOTE_ERROR_CODES.modelUnverified,
   REMOTE_ERROR_CODES.unsupportedEffortDetail,
   REMOTE_ERROR_CODES.nativeModelUnconfirmed,
   REMOTE_ERROR_CODES.nativeEffortUnconfirmed,

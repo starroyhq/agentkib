@@ -69,9 +69,30 @@ const trackedCalls = new Map([
   ["sessions/serial-session-queue.ts", ["captureDshQueuedEffect", "observeControlClaim"]],
   ["sessions/serial-provider-dispatch.ts", ["dispatch", "control"]],
   ["agents/claude/claude-host-transaction.ts", ["observeDshQueuePauseWrite"]],
+  ["agents/codex/codex-app-server.ts", ["write", "onResult"]],
+  ["agents/codex/codex-account-model-access.ts", ["request"]],
+  [
+    "agents/codex/codex-native-attachment.ts",
+    [
+      "claimManagedCommand",
+      "updateCommandEvidencePreservingQueue",
+      "acknowledgeDispatchedManagedCommand",
+      "dispatchManagedCommand",
+      "dispatched",
+    ],
+  ],
   [
     "agents/codex/session-provider.ts",
-    ["codexFollowerApprovalSource", "dismissInterrupted", "cancel"],
+    [
+      "codexFollowerApprovalSource",
+      "dismissInterrupted",
+      "cancel",
+      "requestCodexModelWrite",
+      "businessDispatch",
+      "connectCodexForControl",
+      "attachManagedRunner",
+      "dispatched",
+    ],
   ],
   ["agents/codex/owner-wait.ts", ["settle"]],
   ["agents/antigravity/antigravity-managed-runner.ts", ["cancel"]],
@@ -103,7 +124,10 @@ const trackedBindings = new Map([
   ["agents/dsh/dsh-command-delivery.ts", ["check"]],
   ["agents/dsh/dsh-idle-admission.ts", ["checks"]],
   ["agents/dsh/dsh-bridge.ts", ["selectedTurn", "target", "source"]],
-  ["agents/codex/session-provider.ts", ["selectionRequired", "approvalSource"]],
+  [
+    "agents/codex/session-provider.ts",
+    ["selectionRequired", "approvalSource", "effectSource", "writeSource"],
+  ],
 ]);
 const trackedReturns = new Map([
   ["orchestration/worker-effect.ts", ["delegatedWorkerControlOptions"]],
@@ -111,10 +135,21 @@ const trackedReturns = new Map([
   ["sessions/follower-approval-selection.ts", ["captureCodexFollowerApproval"]],
 ]);
 const nativeWriters = new Set(["stdin", "writer", "socket", "#socket"]);
-const stopOwners = new Map([
+const scopedCallOwners = new Map([
   ["agents/claude/claude-managed-read.ts#stop", ["controlImpl"]],
   ["agents/claude/claude-managed-runner.ts#terminate", ["terminate", "terminateWorker"]],
   ["agents/claude/claude-runner-supervisor.ts#send", ["terminate"]],
+  ["agents/codex/codex-app-server.ts#write", ["request", "respond", "respondError"]],
+  ["agents/codex/codex-app-server.ts#onResult", ["request"]],
+  ["agents/codex/codex-account-model-access.ts#request", ["requestCodexModelWrite"]],
+  [
+    "agents/codex/session-provider.ts#requestCodexModelWrite",
+    ["codexControl", "attachManagedRunner"],
+  ],
+  ["agents/codex/session-provider.ts#businessDispatch", ["codexControl", "codexFollowerControl"]],
+  ["agents/codex/session-provider.ts#connectCodexForControl", ["codexControl"]],
+  ["agents/codex/session-provider.ts#attachManagedRunner", ["connectCodexForControl"]],
+  ["agents/codex/session-provider.ts#dispatched", ["connectCodexForControl"]],
   ["agents/codex/session-provider.ts#cancel", ["cancelDeferredCodexSend"]],
   ["agents/codex/session-provider.ts#dismissInterrupted", ["cancelDeferredCodexSend"]],
   ["agents/codex/owner-wait.ts#settle", ["cancel", "dismissInterrupted"]],
@@ -290,7 +325,7 @@ export function findWorkerEffectPorts(file, source) {
           code(node.arguments[0]) === "method") ||
           (owner() === "codexFollowerControl" && method === "mutate"))) ||
       (method === "call" && file === "orchestration-service.ts" && names.has("defer"));
-    const owners = stopOwners.get(`${file}#${method}`);
+    const owners = scopedCallOwners.get(`${file}#${method}`);
     if (
       !physical &&
       !producer &&
@@ -325,6 +360,7 @@ export function findWorkerEffectPorts(file, source) {
           "captureDshQueuedEffect",
           "verifyBeforeMark",
           "dispatchAcpDecision",
+          "onResult",
         ].includes(method)
           ? branches(ancestors)
           : [],

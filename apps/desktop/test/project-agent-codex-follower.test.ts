@@ -31,10 +31,12 @@ import { CodexSessions } from "../../../packages/backend/src/agents/codex/codex-
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { withCodexWorkspaceResume } from "../../../packages/backend/src/agents/codex/workspace-resume";
 import { confirmCodexWorkspaceRoles } from "../../../packages/backend/src/agents/codex/workspace-role-resume";
+import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { readManagedRecord, saveManagedRecord } from "../../../packages/backend/src/managed-ledger";
 import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { chatgptAccount, listedCodexModel } from "./fixtures/codex-account-protocol";
 import { startBackend } from "./session-baseline/harness";
 
 const leadId = "synthetic-lead";
@@ -78,14 +80,14 @@ class ReleasedWorkerServer extends EventEmitter {
     this.calls.push({ method, params });
     switch (method) {
       case "model/list":
-        return { data: [{ model: this.catalogModel, isDefault: true }] };
+        return { data: [listedCodexModel(this.catalogModel)], nextCursor: null };
       case "collaborationMode/list":
       case "thread/queue/list":
         return { data: [], nextCursor: null };
       case "thread/goal/get":
         return { goal: null };
       case "account/read":
-        return { account: { type: "chatgpt" } };
+        return chatgptAccount("worker-fixture");
       case "thread/resume":
         return {
           thread: {
@@ -328,7 +330,7 @@ async function fixture(
   const fakeDesktop = owner === "no-desktop-owner" || owner === "old-desktop";
   const nativeRead = CodexAppServerReader.prototype.request;
   vi.spyOn(CodexAppServerReader.prototype, "request").mockImplementation(function (...args) {
-    if (args[3] === "account/read") return Promise.resolve({ account: { type: "chatgpt" } });
+    if (args[3] === "account/read") return Promise.resolve(chatgptAccount("worker-fixture"));
     return nativeRead.call(this, ...args);
   });
   vi.spyOn(CodexDesktopApp.prototype, "running").mockResolvedValue(fakeDesktop);
@@ -886,9 +888,25 @@ it.each(["unchanged", "rollout", "writer", "draft", "native-policy"] as const)(
         expect(await read()).not.toHaveProperty("workspaceResumeRestriction");
         f.commandFailure("touch: /tmp/m383-fixture: Operation not permitted");
         expect(await read()).toMatchObject({ workspaceResumeRestriction: "temporary-directory" });
+      } else if (change === "native-policy") {
+        const outcome = {
+          accepted: false,
+          requestId,
+          controlOutcome: "unknown",
+          reason: "control-outcome-unconfirmed",
+        };
+        const receipt = () => readControlReceipt(f.data, { requestId, deviceId: request.deviceId });
+        expect(result).toMatchObject(outcome);
+        expect(receipt()).toMatchObject({ found: true, requestId, status: "unknown" });
+        expect(await f.request(request, undefined, undefined, consent)).toMatchObject(outcome);
+        expect(receipt()).toMatchObject({ found: true, requestId, status: "unknown" });
+        expect(
+          f.nativeCalls.filter(({ method }) => /^thread\/resume$|^turn\/start$/.test(method)),
+        ).toMatchObject([{ method: "thread/resume", params: { threadId: f.nativeId } }]);
+        expect(readManagedRecord(f.data, f.workerId)).toBeNull();
       } else {
         expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
-        if (change !== "native-policy") expect(f.writer).not.toHaveBeenCalled();
+        expect(f.writer).not.toHaveBeenCalled();
         expect(f.nativeCalls.some(({ method }) => method === "turn/start")).toBe(false);
         expect(readManagedRecord(f.data, f.workerId)).toBeNull();
       }
@@ -1216,27 +1234,23 @@ it.each([
   expect(f.follow).not.toHaveBeenCalled();
 });
 
-it("uses the released Worker's native model even when it is absent from the local catalog", async () => {
+it("preserves a released Worker's model and does not send when the account catalog omits it", async () => {
   const f = await fixture("released", false, { catalogModel: "catalog-only-model" });
 
   const outcome = await f.call("worker_send", { ...worker, text: "Continue on the native model" });
 
   expect(outcome).toMatchObject({
-    accepted: true,
+    accepted: false,
+    controlOutcome: "unknown",
+    reason: "control-outcome-unconfirmed",
     operation: "send",
     requestId: expect.any(String),
   });
   expect(f.nativeCalls.map(({ method }) => method)).toContain("model/list");
-  expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toEqual([
-    {
-      method: "turn/start",
-      params: expect.objectContaining({
-        threadId: f.nativeId,
-        clientUserMessageId: outcome.requestId,
-        model: "fixture-model",
-      }),
-    },
+  expect(f.nativeCalls.filter(({ method }) => method === "thread/resume")).toEqual([
+    expect.objectContaining({ params: expect.objectContaining({ threadId: f.nativeId }) }),
   ]);
+  expect(f.nativeCalls.filter(({ method }) => method === "turn/start")).toEqual([]);
   expect(f.follow).not.toHaveBeenCalled();
 });
 

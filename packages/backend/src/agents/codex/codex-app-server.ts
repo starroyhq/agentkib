@@ -168,6 +168,7 @@ export class CodexAppServerSession extends EventEmitter {
     onDispatch?: () => void,
     timeoutMs = REQUEST_TIMEOUT_MS,
     beforeWrite?: EffectSourceCheck,
+    onResult?: (result: unknown) => void,
   ): Promise<unknown> {
     if (!this.connected)
       throw this.#closed ?? new CodexAppServerDisconnected("Codex app-server is unavailable");
@@ -185,6 +186,16 @@ export class CodexAppServerSession extends EventEmitter {
       }, timeoutMs);
       this.#pending.set(id, (value) => {
         clearTimeout(timer);
+        // Observe the reply before a later line in this stdout chunk can reach
+        // the notification listeners. The caller still awaits delivery.
+        if (value.error === undefined && "result" in value && onResult) {
+          try {
+            onResult(value.result);
+          } catch (error) {
+            reject(error);
+            return;
+          }
+        }
         resolve(value);
       });
     });
@@ -445,8 +456,35 @@ export class CodexAppServerReader {
     validateResult?: (index: number, result: unknown) => void,
     onCloseConfirmed?: () => void,
   ): Promise<unknown[]> {
-    if (this.#closed) throw new Error("Codex app-server reader is closed");
     if (calls.length === 0 || calls.length > 16) throw new Error("invalid-app-server-call-count");
+    return this.withSession(
+      executable,
+      workspace,
+      home,
+      async (opened) => {
+        const results: unknown[] = [];
+        for (const [index, [method, params, onDispatch]] of calls.entries()) {
+          const result = onDispatch
+            ? await opened.request(method, params, () => onDispatch(opened))
+            : await opened.request(method, params);
+          validateResult?.(index, result);
+          results.push(result);
+        }
+        return results;
+      },
+      onCloseConfirmed,
+    );
+  }
+
+  /** Use one bounded, short-lived metadata connection for a conditional sequence of reads. */
+  async withSession<T>(
+    executable: string,
+    workspace: string,
+    home: string,
+    read: (session: CodexAppServerSession) => Promise<T>,
+    onCloseConfirmed?: () => void,
+  ): Promise<T> {
+    if (this.#closed) throw new Error("Codex app-server reader is closed");
     const scope = JSON.stringify([lexicalPathIdentity(home), lexicalPathIdentity(workspace)]);
     if (
       this.#active >= MAX_METADATA_READERS ||
@@ -476,15 +514,7 @@ export class CodexAppServerReader {
         },
       );
       if (this.#closed) throw new Error("Codex app-server reader is closed");
-      const results: unknown[] = [];
-      for (const [index, [method, params, onDispatch]] of calls.entries()) {
-        const result = onDispatch
-          ? await opened.request(method, params, () => onDispatch(opened))
-          : await opened.request(method, params);
-        validateResult?.(index, result);
-        results.push(result);
-      }
-      return results;
+      return await read(opened);
     } finally {
       // A timed-out termination still occupies a slot until the child and its stdio close.
       await session?.close();

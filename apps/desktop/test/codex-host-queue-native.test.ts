@@ -47,13 +47,19 @@ function session(steps: Array<[string, unknown]>) {
   });
   const beforeAdd = vi.fn();
   const beforeStart = vi.fn();
+  const recheckBeforeStart = vi.fn(async () => {});
   return {
     request,
     frames,
     beforeAdd,
     beforeStart,
+    recheckBeforeStart,
     dispatch: () =>
-      dispatchCodexHostQueue({ request }, threadId, requestId, input, { beforeAdd, beforeStart }),
+      dispatchCodexHostQueue({ request }, threadId, requestId, input, {
+        beforeAdd,
+        beforeStart,
+        recheckBeforeStart,
+      }),
     recover: () => reconcileCodexHostQueue({ request }, threadId, requestId),
     recoverRetired: () => reconcileCodexHostQueue({ request }, threadId, requestId, () => true),
   };
@@ -117,6 +123,23 @@ describe("managed Codex host queue native handoff", () => {
       reason: "authorization-changed",
     });
     expect(f.frames.map(([name]) => name)).toEqual(["thread/queue/add", "thread/queue/delete"]);
+  });
+
+  it("withdraws only its own item when fresh model evidence fails after add", async () => {
+    const f = session([
+      ["thread/queue/add", { queuedSubmission: ownRow }],
+      ["thread/queue/delete", { deleted: true }],
+    ]);
+    f.recheckBeforeStart.mockRejectedValueOnce(new Error("model-unverified"));
+    await expect(f.dispatch()).resolves.toEqual({
+      outcome: "not-dispatched",
+      reason: "model-unverified",
+    });
+    expect(f.beforeStart).not.toHaveBeenCalled();
+    expect(f.frames).toEqual([
+      ["thread/queue/add", { threadId, input, clientUserMessageId: requestId }],
+      ["thread/queue/delete", args],
+    ]);
   });
 
   it("withdraws when Codex rejects invalid start parameters without opening a turn", async () => {

@@ -177,6 +177,8 @@ describe("explicit desktop quit work", () => {
     expect(deps.interrupt).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ sessionId: session.sessionId }),
       "interrupted-turn",
+      true,
+      false,
     );
     const after = boot();
     after.start();
@@ -399,6 +401,8 @@ describe("explicit desktop quit work", () => {
     expect(deps.interrupt).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ sessionId: session.sessionId, manualOnly: true }),
       turnId,
+      false,
+      false,
     );
     expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({
       version: 1,
@@ -441,6 +445,8 @@ describe("explicit desktop quit work", () => {
     expect(deps.interrupt).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ sessionId: session.sessionId, manualOnly: true }),
       turnId,
+      false,
+      false,
     );
 
     deps.check.mockResolvedValue("open-session");
@@ -665,6 +671,34 @@ describe("explicit desktop quit work", () => {
     expect(traceText).not.toContain("private queue error");
     expect(traceText).not.toContain(id);
   });
+
+  it.each([
+    [codes.codexOwnerCheckUnavailable, codes.codexOwnerCheckUnavailable],
+    [codes.nativeCollaborationModesUnavailable, codes.modelUnverified],
+  ] as const)(
+    "reconciles a known Codex %s refusal without changing an unknown receipt",
+    (reason, manualReason) => {
+      const { file } = fixture();
+      const directory = path.dirname(file);
+      for (const status of ["not-dispatched", "unknown"] as const) {
+        const id = randomUUID();
+        const codex = { id, agent: "codex", sessionId: "codex-session" };
+        claimManagedCommand(directory, id, codex.sessionId, "fixture", "desktop-local", {
+          operation: "send",
+          executionMode: "codex-managed",
+          runtimeBootId: "fixture-boot",
+        });
+        if (status === "unknown") dispatchManagedCommand(directory, id);
+        else finishManagedCommand(directory, id, { accepted: false, reason });
+        const note = vi.fn();
+        expect(resolveQuitWorkReceipt(directory, codex, note, vi.fn())).toBe(
+          status === "unknown" ? "unknown" : "manual-required",
+        );
+        if (status === "unknown") expect(note).not.toHaveBeenCalled();
+        else expect(note).toHaveBeenCalledExactlyOnceWith(manualReason);
+      }
+    },
+  );
 
   it("retains an accepted outcome when the continuation journal cannot be updated", async () => {
     const { boot, deps, file } = fixture();

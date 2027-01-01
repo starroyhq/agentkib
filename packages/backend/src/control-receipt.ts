@@ -110,6 +110,7 @@ export function acceptNativeControlReceipt(
     const target =
       "request_id=? AND session_id=? AND device_id=? AND " +
       "json_type(evidence,'$.runtimeBootId')='text' AND json_extract(evidence,'$.runtimeBootId')=? AND " +
+      "(json_extract(evidence,'$.executionMode') IS NOT 'codex-managed' OR json_type(evidence,'$.attachmentOnly') IS NOT 'true') AND " +
       "((phase='dispatched' AND result IS NULL) OR " +
       "(phase='resolved' AND json_extract(result,'$.controlOutcome')=? AND json_extract(result,'$.accepted') IS NOT 1 " +
       "AND COALESCE(json_extract(result,'$.recovery'),'')<>'orphaned-claude-command'))";

@@ -112,6 +112,29 @@ it.each([
     missing: true,
   },
   {
+    file: "agents/codex/codex-account-model-access.ts",
+    label: "swaps the actual stop source and early model reply callback",
+    original: "session.request(method, params, write, timeout, source, onResult)",
+    changed: "session.request(method, params, write, timeout, onResult, source)",
+    port: "request",
+  },
+  {
+    file: "agents/codex/codex-app-server.ts",
+    label: "drops early arrival of a native model reply",
+    original: "onResult(value.result)",
+    changed: "void value.result",
+    port: "onResult",
+    missing: true,
+  },
+  {
+    file: "agents/codex/codex-native-attachment.ts",
+    label: "drops authorization at the original attachment ledger stage",
+    original: "if (source) stageEffectPermission(database, source)",
+    changed: "void source",
+    port: "stageEffectPermission",
+    missing: true,
+  },
+  {
     file: "orchestration-service.ts",
     label: "loses the original selection before the audit",
     original: "captureCodexFollowerApproval(lane.sessionId, live, approval)",
@@ -205,7 +228,10 @@ it("declares the required call sites for each apply phase independently of the r
             scope === owner &&
             name === method &&
             (receiver === undefined || object === receiver) &&
-            (argument === undefined || args.includes(argument)),
+            (argument === undefined ||
+              (Array.isArray(argument)
+                ? args[Number(argument[0])] === argument[1]
+                : args.includes(argument))),
         ),
         `${obligation}: ${file}#${owner}.${method}`,
       ).toHaveLength(1);

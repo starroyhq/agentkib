@@ -44,6 +44,7 @@ import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-s
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 import { BackendStore } from "../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
+import { chatgptAccount } from "./fixtures/codex-account-protocol";
 
 const threadId = "0aaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -113,6 +114,7 @@ function fixture() {
     connected = true;
     async request(method: string, _params: unknown, onDispatch?: () => void): Promise<unknown> {
       onDispatch?.();
+      if (method === "account/read") return chatgptAccount("unwritten-thread-fixture");
       if (method === "model/list")
         return { data: [{ model: "model-a", isDefault: true, supportedReasoningEfforts: [] }] };
       if (method === "thread/goal/get") return { goal: null };

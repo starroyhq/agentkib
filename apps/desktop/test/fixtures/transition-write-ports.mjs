@@ -258,6 +258,15 @@ const groups = [
     ],
   ],
   [
+    "agents/codex/codex-native-attachment.ts",
+    "dispatched",
+    "permit",
+    permit('authorizeQueueEvidenceWrite("retain"', "sessions/queue-private-evidence.ts"),
+    [
+      'updateCommandEvidencePreservingQueue( database, this.requestId, { ...evidence, attachmentOnly: true }, "prepared", )',
+    ],
+  ],
+  [
     "agents/codex/owner-wait.ts",
     "accept",
     "permit",

@@ -72,7 +72,11 @@ const options: Record<ManagedAgent, ManagedOptions> = {
   codex: {
     available: true,
     models: [{ id: "gpt-6.1-sol", efforts: ["low", "medium", "high"], defaultEffort: "medium" }],
-    defaults: { model: "gpt-6.1-sol", effort: "medium" },
+    defaults: {
+      model: "gpt-6.1-sol",
+      effort: "medium",
+      modelAvailability: { available: true, verification: "prechecked" },
+    },
     policies: [
       { id: "workspace-write-on-request", name: "On request" },
       { id: "workspace-write-auto-review", name: "Auto review" },

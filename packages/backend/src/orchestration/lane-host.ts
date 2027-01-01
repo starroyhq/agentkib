@@ -51,6 +51,8 @@ export function codexWorkerSendOwner(
   };
 }
 
+export const CODEX_OWNER_WAIT_REASON = "codex-waiting-for-owner";
+
 export function deferredCodexSend(
   lane: Lane,
   live: Record<string, unknown> | null,

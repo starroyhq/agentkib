@@ -17,25 +17,36 @@ export function claudePromptRecorded(file: string, nativeId: string, requestId: 
   });
 }
 
-export function codexPromptRecorded(
+/** The retained rollout can show a positive match or a concrete conflict, not prove absence. */
+export function codexPromptEvidence(
   file: string,
   nativeId: string,
   requestId: string,
   expectedTurn?: string,
-): boolean {
-  return matchingRow(file, requestId, (row) => {
-    const event = record(row.payload);
+) {
+  let matched: string | undefined;
+  for (const line of verifiedNativeJsonlTail(file)) {
+    const row = matchingJsonlRecord(line, requestId);
+    const event = record(row?.payload);
     const item = record(event?.item);
-    return (
-      row.type === "event_msg" &&
-      event?.type === "item_completed" &&
-      event.thread_id === nativeId &&
-      typeof event.turn_id === "string" &&
-      (expectedTurn === undefined || event.turn_id === expectedTurn) &&
-      item?.type === "UserMessage" &&
-      item.client_id === requestId
-    );
-  });
+    if (
+      row?.type !== "event_msg" ||
+      event?.type !== "item_completed" ||
+      event.thread_id !== nativeId ||
+      item?.type !== "UserMessage" ||
+      item.client_id !== requestId
+    )
+      continue;
+    if (
+      typeof event.turn_id !== "string" ||
+      !event.turn_id ||
+      (expectedTurn !== undefined && event.turn_id !== expectedTurn) ||
+      (matched !== undefined && matched !== event.turn_id)
+    )
+      return "conflict";
+    matched = event.turn_id;
+  }
+  return matched === undefined ? "missing" : "matched";
 }
 
 export function codexStopRecorded(file: string, turnId: string): boolean {
@@ -56,15 +67,18 @@ function matchingRow(
   matches: (row: Record<string, unknown>) => boolean,
 ): boolean {
   return verifiedNativeJsonlTail(file).some((line) => {
-    if (!line.includes(id)) return false;
-    try {
-      const row = record(JSON.parse(line));
-      return row !== undefined && matches(row);
-    } catch {
-      // A malformed row provides no evidence.
-      return false;
-    }
+    const row = matchingJsonlRecord(line, id);
+    return row !== undefined && matches(row);
   });
+}
+
+function matchingJsonlRecord(line: string, id: string) {
+  if (!line.includes(id)) return;
+  try {
+    return record(JSON.parse(line));
+  } catch {
+    // A malformed row provides no evidence.
+  }
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {

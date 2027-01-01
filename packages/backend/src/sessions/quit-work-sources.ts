@@ -1,7 +1,12 @@
 import { REMOTE_ERROR_CODES as codes, type QuitWorkOutcome } from "@agentkib/runtime-protocol";
 import { z } from "zod";
-import { readControlReceipt } from "../control-receipt";
-import { quitWorkReason, type NoteQuitWorkReason } from "./quit-work-result";
+import { observeControlReceipt, readControlReceipt } from "../control-receipt";
+import { withManagedLedgerReader } from "../managed/managed-ledger-reader";
+import {
+  codexQuitConfirmationReason,
+  quitWorkReason,
+  type NoteQuitWorkReason,
+} from "./quit-work-result";
 import { recordQuitQueueRestoreFailure } from "./quit-work-trace";
 
 export function quitWorkSessions(catalog: unknown) {
@@ -50,6 +55,29 @@ const quitExecutionModes: ReadonlyMap<string, string> = new Map([
   ["claude-code", "claude-managed"],
 ]);
 
+export function observePriorCodexQuitWork(
+  dataDir: string,
+  { id, sessionId, agent }: { id: string; sessionId: string; agent: string },
+): "continued" | "unknown" | undefined {
+  if (quitExecutionModes.get(agent) !== "codex-managed") return;
+  return (
+    withManagedLedgerReader(dataDir, (database) => {
+      const { receipt, hasClaim } = observeControlReceipt(database, id, "desktop-local");
+      if (!hasClaim) return;
+      if (
+        !receipt.found ||
+        !("sessionId" in receipt) ||
+        receipt.sessionId !== sessionId ||
+        receipt.operation !== "send" ||
+        receipt.executionMode !== "codex-managed"
+      )
+        return "unknown";
+      if (receipt.status === "accepted") return "continued";
+      if (receipt.status !== "not-dispatched") return "unknown";
+    }) ?? undefined
+  );
+}
+
 export function resolveQuitWorkReceipt(
   dataDir: string,
   { id, sessionId, agent }: { id: string; sessionId: string; agent: string },
@@ -86,9 +114,18 @@ export function resolveQuitWorkReceipt(
       ? ("reason" in ack && ack.reason) || ("error" in ack && ack.error)
       : undefined,
   );
-  if (reason)
-    note(reason === codes.quitWorkManualRequired ? codes.quitWorkQueueUnconfirmed : reason);
-  return reason === codes.quitWorkManualRequired || reason === codes.accountUnavailable
-    ? "manual-required"
-    : "skipped";
+  const manualReason =
+    reason === codes.quitWorkManualRequired
+      ? codes.quitWorkQueueUnconfirmed
+      : mode === "codex-managed"
+        ? codexQuitConfirmationReason(reason)
+        : reason === codes.accountUnavailable
+          ? reason
+          : undefined;
+  if (manualReason) {
+    note(manualReason);
+    return "manual-required";
+  }
+  if (reason) note(reason);
+  return "skipped";
 }

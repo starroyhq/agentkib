@@ -80,9 +80,14 @@ import {
   isScopedSessionRead,
   isWebSessionViewRead,
 } from "./sessions/routing";
+import { quitWorkProviderWiring } from "./sessions/quit-work-provider-wiring";
 import { QuitWork, quitWorkDecisionSchema } from "./sessions/quit-work";
 import { handleQuitWorkRoute, isQuitWorkRoute } from "./sessions/quit-work-routes";
-import { quitWorkSessions, resolveQuitWorkReceipt } from "./sessions/quit-work-sources";
+import {
+  observePriorCodexQuitWork,
+  quitWorkSessions,
+  resolveQuitWorkReceipt,
+} from "./sessions/quit-work-sources";
 import { SessionApprovalAuditStore } from "./sessions/approval-audit";
 import {
   approvalAuditDecision,
@@ -1303,16 +1308,10 @@ export class TypeScriptBackend {
             const owner = orchestration.registry.leadOfLane(sessionId);
             return owner ? { leadId: owner.lead.sessionId, laneId: owner.lane.id } : undefined;
           },
-          interrupt: ({ sessionId, agent }, turnId) =>
-            withQuitProvider(agent, (provider) => provider.interruptForQuit(sessionId, turnId)),
-          check: async ({ sessionId, agent, evidence }, note) =>
-            (await withQuitProvider(agent, (provider) =>
-              provider.checkAfterQuit(sessionId, evidence, note),
-            )) ?? false,
-          dispatch: async ({ sessionId, agent, evidence, id, upgrade }, text, note) =>
-            (await withQuitProvider(agent, (provider) =>
-              provider.resumeAfterQuit(sessionId, evidence, id, text, upgrade, note),
-            )) ?? "skipped",
+          ...quitWorkProviderWiring(withQuitProvider, (id, assignment) =>
+            orchestration.canContinueQuitWorker(id, assignment),
+          ),
+          priorReceipt: (entry) => observePriorCodexQuitWork(dataDir, entry),
           receipt: (entry, note) =>
             resolveQuitWorkReceipt(dataDir, entry, note, () => {
               claudeProvider.restoreQuitQueue(entry.sessionId, entry.evidence, note);

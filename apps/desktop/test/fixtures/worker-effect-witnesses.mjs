@@ -77,6 +77,28 @@ export const workerEffectWitnesses = [
     ],
   ),
   ...cases(
+    cancelled,
+    "LAttachCold",
+    "root-commit",
+    "applies the original Worker permission at cold Codex attachment (%s)",
+    [
+      ["before attachment commit", "withhold"],
+      ["before business commit", "withhold"],
+      ["valid", "allow"],
+    ],
+  ),
+  ...cases(
+    cancelled,
+    "LAttachCold",
+    nativeWindow,
+    "applies the original Worker permission at cold Codex attachment (%s)",
+    [
+      ["after attachment commit", "withhold"],
+      ["after business commit", "withhold"],
+      ["after attachment write", "settle"],
+    ],
+  ),
+  ...cases(
     follower,
     "LStopCodexFollower",
     nativeWindow,
@@ -338,6 +360,16 @@ const dshDelivery = "agents/dsh/dsh-command-delivery.ts";
 const dshIdle = "agents/dsh/dsh-idle-admission.ts";
 const claudeBridge = "agents/claude/claude-bridge.ts";
 const claudeReceipt = "agents/claude/claude-bridge-input-receipts.ts";
+const codexProvider = "agents/codex/session-provider.ts";
+const codexModelWrite = "agents/codex/codex-account-model-access.ts";
+const codexAppServer = "agents/codex/codex-app-server.ts";
+const codexAttachment = "agents/codex/codex-native-attachment.ts";
+
+const codexStdin = [
+  [codexModelWrite, "requestCodexModelWrite", "request", "session", [4, "source"]],
+  [codexAppServer, "request", "write", "this", [1, "beforeWrite"]],
+  [codexAppServer, "write", "write", "stdin"],
+];
 
 const followerDecision = [
   ["orchestration-service.ts", "approve", "captureCodexFollowerApproval"],
@@ -392,8 +424,68 @@ export const workerEffectPhases = {
   ],
   LStopCodexStdin: [
     ["orchestration-service.ts", "stopLane", "control", "this.lanes", "source"],
-    ["agents/codex/session-provider.ts", "codexControl", "request", "runner.session"],
-    ["agents/codex/codex-app-server.ts", "write", "write", "stdin"],
+    [codexProvider, "codexControl", "businessDispatch", "attachment", [1, "writeSource"]],
+    [codexProvider, "codexControl", "requestCodexModelWrite", null, [7, "writeSource"]],
+    ...codexStdin,
+  ],
+  LAttachFirst: [
+    [codexProvider, "codexControl", "effectSource"],
+    [codexProvider, "codexControl", "connectCodexForControl", "this", [9, "effectSource"]],
+    [codexProvider, "connectCodexForControl", "dispatched", "attachment", [1, "effectSource"]],
+    [codexAttachment, "dispatched", "stageEffectPermission", null, [1, "source"]],
+    [
+      codexAttachment,
+      "dispatched",
+      "updateCommandEvidencePreservingQueue",
+      null,
+      [3, '"prepared"'],
+    ],
+  ],
+  LAttachCommit: [
+    [codexAttachment, "dispatched", "dispatchManagedCommand", null, [2, "source"]],
+    [
+      "managed-ledger.ts",
+      "dispatchManagedCommand",
+      "dispatchManagedCommandInTransaction",
+      null,
+      [2, "source"],
+    ],
+    [managedWrite, "tracked", "assertEffectSources"],
+  ],
+  LAttachWire: [
+    [codexProvider, "connectCodexForControl", "attachManagedRunner", "this"],
+    [codexProvider, "attachManagedRunner", "requestCodexModelWrite", null, [7, "effectSource"]],
+    ...codexStdin,
+  ],
+  LAttachBusinessCommit: [
+    [codexProvider, "codexControl", "businessDispatch", "attachment", [1, "writeSource"]],
+    [
+      codexAttachment,
+      "businessDispatch",
+      "acknowledgeDispatchedManagedCommand",
+      null,
+      [3, "source"],
+    ],
+    [
+      "managed-ledger.ts",
+      "acknowledgeDispatchedManagedCommand",
+      "stageEffectPermission",
+      null,
+      [1, "source"],
+    ],
+    [managedWrite, "tracked", "assertEffectSources"],
+    ...codexStdin,
+  ],
+  CodexNativeReply: [
+    [
+      codexProvider,
+      "codexControl",
+      "requestCodexModelWrite",
+      null,
+      [6, "opensTurn ? codexOpeningReply(dispatchRunner.modelTurns, modelDispatch) : undefined"],
+    ],
+    [codexModelWrite, "requestCodexModelWrite", "request", "session", [5, "onResult"]],
+    [codexAppServer, "request", "onResult", null, [0, "value.result"]],
   ],
   LStopCodexFollower: [
     ["agents/codex/session-provider.ts", "codexFollowerControl", "mutate", "follower.bridge"],

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { lstatSync, type BigIntStats } from "node:fs";
+import { constants, lstatSync, openSync, statSync, type BigIntStats } from "node:fs";
+import { isFile } from "../files";
 import { lexicalPathIdentity } from "../paths";
 
 export type ClaudeSourceObservation = {
@@ -43,19 +44,48 @@ export function withClaudeSourceObservation<T>(
   });
 }
 
-export function sampleClaudeTranscriptPath(file: string, read: () => BigIntStats): BigIntStats {
-  const entry = lookup.getStore()?.get(lexicalPathIdentity(file));
-  if (!entry) return read();
+function publishPathFailure(entry: BoundPath, error: unknown): void {
+  entry.sampled = true;
+  for (const source of entry.sources) source.pathFailed(error);
+}
+
+function sampleBoundPath(entry: BoundPath, read: () => BigIntStats): BigIntStats {
   entry.sampled = true;
   let stat: BigIntStats;
   try {
     stat = read();
   } catch (error) {
-    for (const source of entry.sources) source.pathFailed(error);
+    publishPathFailure(entry, error);
     throw error;
   }
   for (const source of entry.sources) source.stat("path", stat);
   return stat;
+}
+
+export function sampleClaudeTranscriptPath(file: string, read: () => BigIntStats): BigIntStats {
+  const entry = lookup.getStore()?.get(lexicalPathIdentity(file));
+  return entry ? sampleBoundPath(entry, read) : read();
+}
+
+export function isObservedClaudeTranscriptFile(file: string): boolean {
+  const entry = lookup.getStore()?.get(lexicalPathIdentity(file));
+  if (!entry) return isFile(file);
+  try {
+    return sampleBoundPath(entry, () => statSync(file, { bigint: true })).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function openObservedClaudeTranscript(file: string): number {
+  try {
+    return openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    const entry = lookup.getStore()?.get(lexicalPathIdentity(file));
+    // The pathname may disappear after the last stat but before the descriptor opens.
+    if (entry) publishPathFailure(entry, error);
+    throw error;
+  }
 }
 
 export function observeClaudeTranscriptDescriptor(file: string, stat: BigIntStats): void {

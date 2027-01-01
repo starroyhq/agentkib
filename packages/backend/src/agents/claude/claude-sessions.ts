@@ -1,9 +1,7 @@
 import {
   closeSync,
-  constants,
   fstatSync,
   lstatSync,
-  openSync,
   readdirSync,
   readSync,
   statSync,
@@ -26,8 +24,10 @@ import { isProbeWorkspace, pathIdentity } from "../../paths";
 import { jsonLines } from "../../jsonl";
 import { SESSION_LOG_BLOCK_BYTES } from "../../session-log-reader";
 import {
+  isObservedClaudeTranscriptFile,
   observeClaudeTranscriptDescriptor,
   observeClaudeTranscriptOpening,
+  openObservedClaudeTranscript,
   sampleClaudeTranscriptPath,
 } from "../../sessions/claude-source-observation";
 import { sessionTitle, type NativeSessionSource } from "../codex/codex-sessions";
@@ -63,7 +63,7 @@ function readable(file: string): boolean {
   try {
     const stat = sampleClaudeTranscriptPath(file, () => lstatSync(file, { bigint: true }));
     if (!stat.isFile()) return false;
-    fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    fd = openObservedClaudeTranscript(file);
     const opened = fstatSync(fd, { bigint: true });
     observeClaudeTranscriptDescriptor(file, opened);
     return opened.isFile();
@@ -227,7 +227,7 @@ function tailLines(
   onOpen: (stat: BigIntStats) => void,
   onShortRead: () => void,
 ): string[] {
-  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const fd = openObservedClaudeTranscript(file);
   try {
     const metadata = fstatSync(fd, { bigint: true });
     observeClaudeTranscriptDescriptor(file, metadata);
@@ -791,7 +791,10 @@ export class ClaudeSessions {
         .sort(([a], [b]) => compareUtf8(a, b))
         .map(([, value]) => value)
         .filter(
-          (value) => isFile(value.transcript) && !probeWorkspace(value.cwd) && belongs(value.cwd),
+          (value) =>
+            isObservedClaudeTranscriptFile(value.transcript) &&
+            !probeWorkspace(value.cwd) &&
+            belongs(value.cwd),
         ),
       incomplete: errors.length > 0,
       ...(expectedFile ? { hasTranscriptCandidate } : {}),

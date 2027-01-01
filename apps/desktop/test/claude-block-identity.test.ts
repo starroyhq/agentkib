@@ -63,6 +63,13 @@ const io = vi.hoisted(() => ({
       }
     | undefined,
   retirement: undefined as { file: string; complete: () => void } | undefined,
+  ownershipBoundary: undefined as
+    | {
+        file: string;
+        filterStat?: (sample: () => Stats | BigIntStats) => Stats | BigIntStats;
+        headerOpen?: (open: () => number) => number;
+      }
+    | undefined,
   ownership: undefined as
     | {
         file: string;
@@ -77,15 +84,40 @@ vi.mock("node:fs", async (importOriginal) => {
   const files = new Map<number, unknown>();
   return {
     ...fs,
+    statSync: ((...args: unknown[]) => {
+      const sample = () =>
+        withMatchingMetadata(args[0], Reflect.apply(fs.statSync, fs, args) as Stats | BigIntStats);
+      const probe = io.ownershipBoundary;
+      if (probe?.file === args[0] && probe.filterStat) {
+        const stack = new Error().stack;
+        if (stack?.includes("Array.filter") && stack.includes("ClaudeSessions.list")) {
+          io.ownershipBoundary = undefined;
+          return probe.filterStat(sample);
+        }
+      }
+      return sample();
+    }) as typeof fs.statSync,
     lstatSync: ((...args: unknown[]) => {
       const stat = Reflect.apply(fs.lstatSync, fs, args) as Stats | BigIntStats | undefined;
       return withMatchingMetadata(args[0], stat);
     }) as typeof fs.lstatSync,
     openSync: ((...args: Parameters<typeof fs.openSync>) => {
-      const fd = fs.openSync(...args);
-      if (args[0] === io.ownership?.file || args[0] === io.matchingMetadata?.file)
-        files.set(fd, args[0]);
-      return fd;
+      const open = () => {
+        const fd = fs.openSync(...args);
+        if (args[0] === io.ownership?.file || args[0] === io.matchingMetadata?.file)
+          files.set(fd, args[0]);
+        return fd;
+      };
+      const probe = io.ownershipBoundary;
+      if (
+        probe?.file === args[0] &&
+        probe.headerOpen &&
+        new Error().stack?.includes("verifyHeader")
+      ) {
+        io.ownershipBoundary = undefined;
+        return probe.headerOpen(open);
+      }
+      return open();
     }) as typeof fs.openSync,
     closeSync: (fd: number) => {
       files.delete(fd);
@@ -941,6 +973,12 @@ it
           "ownership sees a short header",
           "ownership descriptor alone sees shortening",
           "ownership sees another transcript shorten",
+          "ownership filter sees a shorter file",
+          "ownership filter sees the path missing",
+          "ownership filter sees the same file",
+          "ownership header open sees the path missing",
+          "ownership header open returns EIO",
+          "ownership header open succeeds",
           "old EOF sees a changed first row",
           "old EOF sees a changed second row",
           "old EOF sees only an append",
@@ -1009,9 +1047,22 @@ it
     const eofFirst = change === "old EOF sees a changed first row";
     const eofSecond = change === "old EOF sees a changed second row";
     const eofAppend = change === "old EOF sees only an append";
-    const invalidatesIdentity = ownershipShort || ownershipEmpty || ownershipMissing || eofFirst;
+    const filterBoundary = change.startsWith("ownership filter");
+    const openBoundary = change.startsWith("ownership header open");
+    const boundary = filterBoundary || openBoundary;
+    const boundaryShort = change === "ownership filter sees a shorter file";
+    const boundaryMissing = boundary && change.endsWith("path missing");
+    const boundaryEio = change === "ownership header open returns EIO";
+    const invalidatesIdentity =
+      ownershipShort ||
+      ownershipEmpty ||
+      ownershipMissing ||
+      boundaryShort ||
+      boundaryMissing ||
+      eofFirst;
     const extraSourceProof = invalidatesIdentity || unrelatedShort || eofSecond || eofAppend;
-    const checkConfirmations = shortOpeningRead || change === "append before" || extraSourceProof;
+    const checkConfirmations =
+      boundary || shortOpeningRead || change === "append before" || extraSourceProof;
     const confirmedTextId = uuid(71);
     const needsRetry = overflow || equalLengthChange;
     const failedAttempt = needsRetry || shortOpeningRead;
@@ -1101,6 +1152,69 @@ it
         appendFileSync(file, tail);
         expectedFile += tail;
       };
+      if (boundary) {
+        const openingLength = Buffer.byteLength(encode(first));
+        const originalIno = lstatSync(file, { bigint: true }).ino;
+        const outside = join(f.root, "detached-transcript.jsonl");
+        let sampledSize: number | undefined;
+        let sampledError: unknown;
+        let hits = 0;
+        const observe = <T>(sample: () => T) => {
+          hits++;
+          if (boundaryShort) truncateSync(file, openingLength);
+          if (boundaryMissing) renameSync(file, outside);
+          try {
+            if (boundaryEio) throw Object.assign(new Error("observed open EIO"), { code: "EIO" });
+            return sample();
+          } catch (error) {
+            sampledError = error;
+            throw error;
+          } finally {
+            if (boundaryShort) appendFileSync(file, encode(latest));
+          }
+        };
+        io.ownershipBoundary = filterBoundary
+          ? {
+              file,
+              filterStat: (sample) =>
+                observe(() => {
+                  const stat = sample();
+                  sampledSize = Number(stat.size);
+                  return stat;
+                }),
+            }
+          : { file, headerOpen: observe };
+        try {
+          if (boundaryMissing) {
+            const reading = read();
+            if (filterBoundary) await expect(reading).rejects.toThrow("session-workspace-mismatch");
+            else {
+              await expect(reading).rejects.toMatchObject({ code: "ENOENT" });
+              await expect(reading).rejects.toBe(sampledError);
+            }
+            expect(sampledError).toMatchObject({ code: "ENOENT" });
+            expect(lstatSync(outside, { bigint: true }).ino).toBe(originalIno);
+          } else if (boundaryEio) {
+            const reading = read();
+            await expect(reading).rejects.toMatchObject({ code: "EIO" });
+            await expect(reading).rejects.toBe(sampledError);
+          } else {
+            const observed = await read();
+            expect
+              .soft(observed.block_source_scope === initial.block_source_scope)
+              .toBe(!boundaryShort);
+            if (boundaryShort) expect(sampledSize).toBe(openingLength);
+            else if (filterBoundary) expect(sampledSize).toBe(originalSize);
+          }
+        } finally {
+          io.ownershipBoundary = undefined;
+          if (boundaryMissing && hits) renameSync(outside, file);
+        }
+        expect(hits).toBe(1);
+        expect(lstatSync(file, { bigint: true }).ino).toBe(originalIno);
+        expect(readFileSync(file, "utf8")).toBe(original);
+        append();
+      }
       if (ownershipEmpty) {
         truncateSync(file, 0);
         await expect(read()).rejects.toThrow("session-workspace-mismatch");

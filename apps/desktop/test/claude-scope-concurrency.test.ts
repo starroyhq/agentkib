@@ -37,13 +37,13 @@ type StatCall = {
   location: "path" | "descriptor";
   ordinal: number;
 };
-type ReadCall = {
+type ReadRange = {
   file: string;
   request: string | undefined;
   size: number;
   position: number;
-  openingRecord: boolean;
 };
+type ReadCall = ReadRange & { openingRecord: boolean; bytes: Buffer };
 
 const request = new AsyncLocalStorage<{
   name: string;
@@ -55,6 +55,7 @@ const io = vi.hoisted(() => ({
   afterStat: undefined as
     | ((call: StatCall, sample: Stats | BigIntStats) => void | Promise<void>)
     | undefined,
+  beforeRead: undefined as ((call: ReadRange) => void | Promise<void>) | undefined,
   afterRead: undefined as ((call: ReadCall) => void | Promise<void>) | undefined,
   afterClose: undefined as ((file: string) => void | Promise<void>) | undefined,
   opens: [] as string[],
@@ -100,6 +101,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         const requestName = request.getStore()?.name;
         const openingRecord =
           !!io.afterRead && new Error().stack?.includes("nativeSource") === true;
+        if (io.beforeRead)
+          await io.beforeRead({ file, request: requestName, size: length, position });
         const result = await read(buffer, offset, length, position);
         await io.afterRead?.({
           file,
@@ -107,6 +110,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
           size: result.bytesRead,
           position,
           openingRecord,
+          bytes: buffer.subarray(offset, offset + result.bytesRead),
         });
         return result;
       }) as FileHandle["read"];
@@ -127,7 +131,7 @@ const nativeId = "00000000-4000-4000-8000-000000000005";
 const stale = REMOTE_ERROR_CODES.transcriptCursorStale;
 
 afterEach(() => {
-  io.beforeStat = io.afterStat = io.afterRead = io.afterClose = undefined;
+  io.beforeStat = io.afterStat = io.beforeRead = io.afterRead = io.afterClose = undefined;
   io.opens.length = 0;
   for (const paging of pagers.splice(0)) paging.clear();
   for (const close of cleanupReaders.splice(0).reverse()) close();
@@ -1188,3 +1192,108 @@ it("requires the original ticket to remain live even for the last verified page"
     await delivery();
   }
 });
+
+it.each([
+  { edit: "overlap", tail: "pending" },
+  { edit: "overlap", tail: "EIO" },
+  { edit: "overlap", tail: "complete" },
+  { edit: "outside", tail: "pending" },
+  { edit: "outside", tail: "EIO" },
+])(
+  "preserves an old EOF head-window observation with edits $edit the short page and the tail $tail",
+  async ({ edit, tail }) => {
+    const { file, entry, page, evict } = nativeFixture();
+    const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
+    const short = Buffer.from(
+      entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Shared tail"),
+    );
+    writeFileSync(file, short);
+    const { next_cursor: shortCursor, block_source_scope: scope } = await page("short ticket");
+    const { next_cursor: alias } = await page("same short snapshot alias");
+    expect(shortCursor).toEqual(expect.any(String));
+    expect(alias).toEqual(expect.any(String));
+    expect(alias).not.toBe(shortCursor);
+    expect(scope).toEqual(expect.any(String));
+
+    const extension = Buffer.from(entry(4, "Long-only row"));
+    appendFileSync(file, extension);
+    const { next_cursor: longCursor } = await page("long ticket");
+    expect(longCursor).toEqual(expect.any(String));
+    const tailPosition = lstatSync(file).size - 4096;
+    appendFileSync(file, entry(5, "Extend past the old EOF"));
+    const overlap = short.indexOf("Shared head");
+    const outside = short.length + extension.indexOf("Long-only row");
+    expect(overlap).toBeGreaterThan(0);
+    expect(overlap + "Shared head".length).toBeLessThan(tailPosition);
+    expect(outside).toBeGreaterThan(short.length);
+    expect(outside + "Long-only row".length).toBeLessThan(tailPosition + 4096);
+
+    const deliver = await holdAfterNativeClose(file, "verified short page", evict, () =>
+      page("verified short page", shortCursor),
+    );
+    const overlaps = edit === "overlap";
+    const position = overlaps ? overlap : outside;
+    const original = overlaps ? "Shared head" : "Long-only row";
+    const replacement = overlaps ? "Edited part" : "Long-only cut";
+    overwriteNativeText(file, position, replacement);
+    appendFileSync(file, entry(6, "Record the new version"));
+
+    const waitForTail = latch();
+    const windows: number[] = [];
+    const unexpectedReads: ReadRange[] = [];
+    const actor = "revalidate longer page";
+    let tailAttempts = 0;
+    io.beforeRead = async (call) => {
+      if (call.file !== file) return;
+      if (call.request === "verified short page") unexpectedReads.push(call);
+      if (call.request !== actor || call.position !== tailPosition || call.size !== 4096) return;
+      tailAttempts++;
+      if (tail === "EIO")
+        throw Object.assign(new Error("Tail window unavailable"), { code: "EIO" });
+      if (tail === "pending") await waitForTail.hold();
+    };
+    io.afterRead = (call) => {
+      if (call.file !== file || call.request !== actor || call.size !== 4096) return;
+      windows.push(call.position);
+      if (call.position === 0)
+        expect(call.bytes.subarray(overlap, overlap + "Shared head".length).toString()).toBe(
+          overlaps ? replacement : "Shared head",
+        );
+    };
+    const inspect = outcome(page(actor, longCursor));
+    const shortPage = { value: { events: [{ content: "Shared head" }] } };
+    try {
+      if (tail === "pending") await waitForIo(waitForTail.waiting, inspect);
+      else await inspect;
+      expect(tailAttempts).toBe(1);
+      expect(windows).toEqual(tail === "complete" ? [0, tailPosition] : [0]);
+      expect
+        .soft(await deliver())
+        .toMatchObject(overlaps ? { error: new Error(stale) } : shortPage);
+      expect(unexpectedReads).toEqual([]);
+      waitForTail.release();
+      expect(await inspect).toMatchObject({
+        error:
+          tail === "EIO" ? { code: "EIO", message: "Tail window unavailable" } : new Error(stale),
+      });
+      expect(windows).toEqual(tail === "EIO" ? [0] : [0, tailPosition]);
+      overwriteNativeText(file, position, original);
+      appendFileSync(file, entry(7, "Grow again after restoring the original text"));
+      expect(readFileSync(file).subarray(0, short.length)).toEqual(short);
+      for (const [name, cursor] of [
+        ["original", shortCursor],
+        ["alias", alias],
+      ] as const) {
+        expect
+          .soft(await outcome(page(`retry ${name} after restoration`, cursor)))
+          .toMatchObject(overlaps ? { error: new Error(stale) } : shortPage);
+      }
+      expect(scopeOf(await page("refreshed newest page"))).toBe(scope);
+    } finally {
+      io.beforeRead = io.afterRead = undefined;
+      waitForTail.release();
+      await inspect;
+      await deliver();
+    }
+  },
+);

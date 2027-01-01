@@ -10,6 +10,7 @@ import {
 import {
   observeClaudeTranscriptDescriptor,
   observeClaudeTranscriptOpening,
+  openObservedClaudeTranscript,
   sampleClaudeTranscriptPath,
 } from "./sessions/claude-source-observation";
 
@@ -31,7 +32,9 @@ export function* jsonLines(
     ? sampleClaudeTranscriptPath(file, () => lstatSync(file, { bigint: true }))
     : lstatSync(file);
   if (!path.isFile()) throw new Error("Transcript must be a regular file");
-  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const fd = options.observeTranscript
+    ? openObservedClaudeTranscript(file)
+    : openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
     const observed =
       options.observeTranscript || options.onOpen ? fstatSync(fd, { bigint: true }) : undefined;

@@ -71,6 +71,7 @@ import {
 import {
   observeClaudeTranscriptDescriptor,
   observeClaudeTranscriptOpening,
+  openObservedClaudeTranscript,
   sampleClaudeTranscriptPath,
   withClaudeSourceObservation,
 } from "./sessions/claude-source-observation";
@@ -835,7 +836,7 @@ export class SessionReaders {
       );
       if (!pathInfo.isFile() || pathInfo.isSymbolicLink())
         throw new Error("Claude transcript symlink unsupported");
-      const fd = openSync(transcript, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      const fd = openObservedClaudeTranscript(transcript);
       try {
         const info = fstatSync(fd, { bigint: true });
         observeClaudeTranscriptDescriptor(transcript, info);

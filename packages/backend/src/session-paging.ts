@@ -94,12 +94,13 @@ class TranscriptSnapshotConflict extends Error {
 
 function comparePageWitness(
   candidate: PageWitness,
-  conflict: TranscriptSnapshotConflict,
+  observedSnapshot: Snapshot,
+  windows: readonly FingerprintWindow[] | undefined,
 ): "compatible" | "insufficient" | "disproved" {
   const eof = candidate.snapshot.length;
-  if (!conflict.windows) return "insufficient";
-  let complete = conflict.snapshot.length > eof;
-  for (const observed of conflict.windows) {
+  if (!windows) return "insufficient";
+  let complete = observedSnapshot.length > eof;
+  for (const observed of windows) {
     // For a longer snapshot, both of its sampled windows inside the shorter EOF
     // are covered by the shorter snapshot's existing head and tail windows.
     const end = Math.min(eof, observed.position + observed.bytes.length);
@@ -151,8 +152,9 @@ function readExact(fd: number, length: number, offset: number): Buffer {
 }
 async function readExactAsync(
   fd: SessionLogSnapshot,
-  { count, position, fresh }: BlockRead,
+  { count, position, fresh, witnessFor }: BlockRead,
   read?: ClaudeLogRead,
+  observeWindow?: (snapshot: Snapshot, window: FingerprintWindow) => void,
 ): Promise<Buffer> {
   const buffer = Buffer.allocUnsafe(count);
   let filled = 0;
@@ -165,7 +167,11 @@ async function readExactAsync(
     );
     if (!bytesRead) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     filled += bytesRead;
-    if (fresh && position === 0) read?.observeOpeningBytes(position, buffer.subarray(0, filled));
+    if (fresh && (position === 0 || witnessFor)) {
+      const bytes = buffer.subarray(0, filled);
+      if (position === 0) read?.observeOpeningBytes(position, bytes);
+      if (witnessFor) observeWindow?.(witnessFor, { position, bytes });
+    }
   }
   return buffer;
 }
@@ -183,7 +189,7 @@ function* fingerprint(
   length: number,
   fresh = false,
   rollout?: SessionLogRollout,
-  windows?: FingerprintWindow[],
+  pageWitness?: PageWitness,
 ): ReadSteps<string> {
   if (rollout) {
     const witness = fingerprintSessionLog(length, fresh);
@@ -198,8 +204,8 @@ function* fingerprint(
   ];
   const hash = createHash("sha256");
   for (const range of ranges) {
-    const bytes = (yield { ...range, fresh }) as Buffer;
-    windows?.push({ position: range.position, bytes });
+    const bytes = (yield { ...range, fresh, witnessFor: pageWitness?.snapshot }) as Buffer;
+    pageWitness?.windows.push({ position: range.position, bytes });
     hash.update(bytes);
   }
   return hash.digest("hex");
@@ -212,7 +218,7 @@ function identity(metadata: BigIntStats): string {
 type RecordRead =
   | { type: "line"; offset: number; bytes: Buffer }
   | { type: "oversized" | "budget" | "end" };
-type BlockRead = { count: number; position: number; fresh?: boolean };
+type BlockRead = { count: number; position: number; fresh?: boolean; witnessFor?: Snapshot };
 type StatRead = { stat: true };
 type ReadSteps<R> = Generator<BlockRead | StatRead | null, R, Buffer | BigIntStats>;
 
@@ -486,7 +492,7 @@ export class SessionPaging {
             if (read && error instanceof TranscriptSnapshotConflict) {
               this.#discardConflictingCursors(error.snapshot, read.scope, error.kind);
               if (error.kind === "prefix" && read.current()) {
-                this.#recordPrefixConflict(error, read.scope);
+                this.#recordPrefixEvidence(error.snapshot, read.scope, error.windows, "conflict");
                 // New physical evidence can disprove bytes cached after an earlier conflict.
                 if (read.invalidatePages()) fd.invalidateBytes(error.windows !== undefined);
               }
@@ -660,6 +666,13 @@ export class SessionPaging {
       blockSource,
     );
     let next = page.next();
+    const observeWindow = read
+      ? (snapshot: Snapshot, window: FingerprintWindow) => {
+          // An actual overlap can disprove another page before we have our own full fingerprint.
+          if (this.#generation === generation && read.current())
+            this.#recordPrefixEvidence(snapshot, read.scope, [window], "observed-window");
+        }
+      : undefined;
     // The first stat must describe the exact descriptor version that supplied the block identities.
     if (blockSource && !next.done) next = page.next(fd.opened);
     while (!next.done) {
@@ -667,7 +680,7 @@ export class SessionPaging {
       const bytes = block
         ? "stat" in block
           ? await fd.stat({ bigint: true })
-          : await readExactAsync(fd, block, read)
+          : await readExactAsync(fd, block, read, observeWindow)
         : await setImmediate(EMPTY_BLOCK);
       if (this.#generation !== generation)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
@@ -944,21 +957,26 @@ export class SessionPaging {
     witness.status = "insufficient";
   }
 
-  #recordPrefixConflict(conflict: TranscriptSnapshotConflict, blockScope: string): void {
+  #recordPrefixEvidence(
+    observedSnapshot: Snapshot,
+    blockScope: string,
+    windows: readonly FingerprintWindow[] | undefined,
+    evidence: "observed-window" | "conflict",
+  ): void {
     for (const witness of this.#pendingWitnesses) {
       if (witness.blockScope !== blockScope || witness.status === "disproved") continue;
       const { snapshot } = witness;
       if (
-        snapshot.path !== conflict.snapshot.path ||
-        snapshot.scope !== conflict.snapshot.scope ||
-        snapshot.identity !== conflict.snapshot.identity
+        snapshot.path !== observedSnapshot.path ||
+        snapshot.scope !== observedSnapshot.scope ||
+        snapshot.identity !== observedSnapshot.identity
       )
         continue;
-      const result = comparePageWitness(witness, conflict);
+      const result = comparePageWitness(witness, observedSnapshot, windows);
       if (result === "disproved") {
         witness.status = result;
         this.#discardConflictingCursors(snapshot, blockScope, "prefix");
-      } else if (witness.status !== "insufficient") {
+      } else if (evidence === "conflict" && witness.status !== "insufficient") {
         witness.status = result;
       }
     }
@@ -1030,9 +1048,10 @@ export class SessionPaging {
     )
       throw new TranscriptSnapshotConflict(snapshot, "version");
     const fresh = storageChanged || metadata.size !== length;
-    const windows: FingerprintWindow[] | undefined = collectWitness && fresh ? [] : undefined;
-    if ((yield* fingerprint(snapshot.length, fresh, rollout, windows)) !== snapshot.fingerprint)
-      throw new TranscriptSnapshotConflict(snapshot, "prefix", windows);
+    const witness: PageWitness | undefined =
+      collectWitness && fresh ? { snapshot, windows: [] } : undefined;
+    if ((yield* fingerprint(snapshot.length, fresh, rollout, witness)) !== snapshot.fingerprint)
+      throw new TranscriptSnapshotConflict(snapshot, "prefix", witness?.windows);
     if (storageChanged) {
       state.snapshot = {
         ...snapshot,
@@ -1043,6 +1062,6 @@ export class SessionPaging {
         rollout,
       };
     }
-    if (windows) return { snapshot, windows };
+    return witness;
   }
 }

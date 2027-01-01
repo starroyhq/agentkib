@@ -639,7 +639,8 @@ it.each([
     };
 
     await expect.soft(page("old cursor", original.next_cursor)).rejects.toThrow(stale);
-    expect(cursorReads).toEqual([0, oldBytes.length - 4096]);
+    // The bound lookup can retire the ticket before any pagination read.
+    expect(cursorReads).toEqual([]);
     expect(live?.isCurrent()).toBe(true);
     if (restoreAfterRefresh) {
       await expect.soft(page("first front refresh", null, 3)).resolves.toMatchObject({
@@ -902,12 +903,18 @@ it.each([
     };
     if (edit === "before short verification") editLongPrefix();
     const beforeVerification = lstatSync(file, { bigint: true });
-    const delivery = await holdAfterNativeClose(file, "verified short ticket", evict, () =>
-      page("verified short ticket", independent.next_cursor),
-    );
+    const shortRead = () => page("verified short ticket", independent.next_cursor);
+    // If the edit already exists, the opening read can see it before the close.
+    const shortResult =
+      edit === "before short verification" ? await outcome(shortRead()) : undefined;
+    const delivery = shortResult
+      ? async () => shortResult
+      : await holdAfterNativeClose(file, "verified short ticket", evict, shortRead);
     try {
       if (edit === "after short verification") editLongPrefix();
-      await expect(page("disproved longer ticket", affected.next_cursor)).rejects.toThrow(stale);
+      if (timestamps === "new timestamps")
+        await expect(page("displaced time version", affected.next_cursor)).rejects.toThrow(stale);
+      await expect(page("disproved longer ticket", alias.next_cursor)).rejects.toThrow(stale);
       expect.soft(await delivery()).toMatchObject({ error: new Error(stale) });
       if (edit === "before short verification") {
         const afterDelivery = lstatSync(file, { bigint: true });
@@ -1295,17 +1302,21 @@ it.each([
     const position = overlaps ? overlap : outside;
     const original = overlaps ? "Shared head" : "Long-only row";
     const replacement = overlaps ? "Edited part" : "Long-only cut";
-    overwriteNativeText(file, position, replacement);
-    appendFileSync(file, entry(6, "Record the new version"));
 
     const waitForTail = latch();
     const windows: number[] = [];
     const unexpectedReads: ReadRange[] = [];
     const actor = "revalidate longer page";
     let tailAttempts = 0;
+    let amended = false;
     io.beforeRead = async (call) => {
       if (call.file !== file) return;
       if (call.request === "verified short page") unexpectedReads.push(call);
+      if (call.request === actor && !amended && call.position === 0 && call.size === 4096) {
+        amended = true;
+        overwriteNativeText(file, position, replacement);
+        appendFileSync(file, entry(6, "Record the new version"));
+      }
       if (call.request !== actor || call.position !== tailPosition || call.size !== 4096) return;
       tailAttempts++;
       if (tail === "EIO")
@@ -1414,18 +1425,22 @@ it.each([
   const position = overlaps ? overlap : outside;
   const original = overlaps ? "Shared head" : "Long-only row";
   const replacement = overlaps ? "Edited part" : "Long-only cut";
-  overwriteNativeText(file, position, replacement);
-  appendFileSync(file, entry(6, "Record the new version"));
 
   const waitForTail = latch();
   const windows: number[] = [];
   const unexpectedReads: ReadRange[] = [];
   const actor = "revalidate longer page";
   let tailAttempts = 0;
+  let amended = false;
   io.beforeRead = async (call) => {
     if (call.file !== file) return;
     if (call.request === "verified short page" || call.request === "late")
       unexpectedReads.push(call);
+    if (call.request === actor && !amended && call.position === 0 && call.size === 4096) {
+      amended = true;
+      overwriteNativeText(file, position, replacement);
+      appendFileSync(file, entry(6, "Record the new version"));
+    }
     if (call.request !== actor || call.position !== tailPosition || call.size !== 4096) return;
     tailAttempts++;
     if (tail === "EIO") throw Object.assign(new Error("Tail window unavailable"), { code: "EIO" });
@@ -1520,12 +1535,6 @@ it("R7 peer invalidates byte reuse before reread and fills the next cache from c
     expect(warm.events.some(({ content }) => content === "Shared head")).toBe(true);
     const stamp = lstatSync(file, { bigint: true });
     const position = prefix.indexOf("Shared head");
-    overwriteNativeText(file, position, "Edited part");
-    expect(
-      readFileSync(file)
-        .subarray(position, position + "Edited part".length)
-        .toString(),
-    ).toBe("Edited part");
     // Model the cache-key collision independently of real inode, length and bytes.
     io.afterStat = (call, sample) => {
       if (call.file === file && typeof sample.size === "bigint" && sample.size === stamp.size) {
@@ -1546,6 +1555,13 @@ it("R7 peer invalidates byte reuse before reread and fills the next cache from c
         witnessed.push(call.bytes.subarray(position, position + "Edited part".length).toString());
     };
     io.beforeRead = (call) => {
+      if (
+        call.file === file &&
+        call.request === "prove from longer head" &&
+        call.position === 0 &&
+        call.size === 4096
+      )
+        overwriteNativeText(file, position, "Edited part");
       if (
         call.file === file &&
         call.request === "prove from longer head" &&
@@ -1654,7 +1670,6 @@ it("R7 peer revokes the last coalesced background waiter after its producer has 
     );
     releaseShort = deliver;
     const edited = initial.indexOf("Shared head");
-    overwriteNativeText(file, edited, "Edited part");
     appendFileSync(file, entry(6, "Show the later version"));
     let sampled = false;
     io.afterRead = (call) => {
@@ -1672,6 +1687,13 @@ it("R7 peer revokes the last coalesced background waiter after its producer has 
       if (call.file === file && call.request === "background waiter") waiterReads++;
     };
     io.beforeRead = (call) => {
+      if (
+        call.file === file &&
+        call.request === "prove amended head" &&
+        call.position === 0 &&
+        call.size === 4096
+      )
+        overwriteNativeText(file, edited, "Edited part");
       if (
         call.file === file &&
         call.request === "prove amended head" &&
@@ -2515,7 +2537,7 @@ it("R11 retains the physical part of an opening window while waiting for the res
 });
 
 it("R11 rejects the original page epoch as soon as the append probe reads different bytes", async () => {
-  const { file, entry, page, evict } = nativeFixture();
+  const { file, entry, page, evict, worker } = nativeFixture();
   const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
   const short = Buffer.from(
     entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Shared tail"),
@@ -2555,7 +2577,7 @@ it("R11 rejects the original page epoch as soon as the append probe reads differ
     await waitForIo(waiting.waiting, inFlight);
     overwriteNativeText(file, changedAt, "Edited part");
     appendFileSync(file, entry(4, "Appended row"));
-    await expect(page(observer, null, 2)).rejects.toThrow(stale);
+    await expect(worker(observer)).rejects.toThrow(stale);
     expect(observedHeads).toEqual([{ length: 1024, text: "Edited part" }]);
     overwriteNativeText(file, changedAt, "Shared head");
     appendFileSync(file, entry(5, "Restored and appended"));
@@ -2700,3 +2722,255 @@ it.each([
     ]);
   },
 );
+
+it.each(["stable", "temporary"] as const)("R13 native opening sample %s", async (mode) => {
+  const { file, entry, page, evict } = nativeFixture();
+  const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
+  const short = Buffer.from(
+    entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Shared tail"),
+  );
+  const pos = short.indexOf("Shared head");
+  writeFileSync(file, short);
+  const ticket = await page("ticket");
+  const alias = await page("alias");
+  expect(ticket.next_cursor).toEqual(expect.any(String));
+  expect(alias.next_cursor).toEqual(expect.any(String));
+  await evict();
+  let armed = false,
+    body = false;
+  const samples: string[] = [];
+  io.beforeRead = (c) => {
+    if (
+      c.request !== "A" ||
+      c.file !== file ||
+      armed ||
+      c.position !== 0 ||
+      c.size !== short.length
+    )
+      return;
+    armed = true;
+    if (mode === "temporary") overwriteNativeText(file, pos, "Edited part");
+  };
+  io.afterRead = (c) => {
+    if (c.request !== "A" || c.file !== file) return;
+    const text =
+      c.position <= pos && pos + 11 <= c.position + c.size
+        ? c.bytes.subarray(pos - c.position, pos - c.position + 11).toString()
+        : "-";
+    samples.push([c.position, c.size, c.openingRecord ? "opening" : "data", text].join("/"));
+    if (!armed || body || c.position !== 0 || c.size !== short.length) return;
+    expect(c.openingRecord).toBe(true);
+    body = true;
+    if (mode === "temporary") overwriteNativeText(file, pos, "Shared head");
+    appendFileSync(file, entry(4, "Later row"));
+  };
+  let issued = 0;
+  const originalSet = Map.prototype.set;
+  Map.prototype.set = function <K, V>(this: Map<K, V>, key: K, value: V) {
+    const res = originalSet.call(this, key, value);
+    if (
+      request.getStore()?.name === "A" &&
+      typeof key === "string" &&
+      key.startsWith("history-v1-") &&
+      value &&
+      typeof value === "object" &&
+      "state" in value &&
+      "created" in value
+    )
+      issued++;
+    return res;
+  } as typeof Map.prototype.set;
+  const a = await outcome(page("A", null, 2, true)).finally(() => {
+    Map.prototype.set = originalSet;
+  });
+  io.beforeRead = undefined;
+  io.afterRead = undefined;
+  const old = await outcome(page("old", ticket.next_cursor!));
+  const twin = await outcome(page("twin", alias.next_cursor!));
+  const next =
+    "value" in a && a.value.next_cursor
+      ? await outcome(page("next", a.value.next_cursor))
+      : undefined;
+  const fresh = await outcome(page("recover", null, 6));
+  function result(x: typeof a | undefined) {
+    return x === undefined
+      ? "none"
+      : "error" in x
+        ? String(x.error)
+        : {
+            events: x.value.events.map((e) => e.content),
+            ticket: !!x.value.next_cursor,
+            sameScope: x.value.block_source_scope === scopeOf(ticket),
+          };
+  }
+  expect(body).toBe(true);
+  if (mode === "stable") expect(samples).toContain("0/4096/data/Shared head");
+  expect(samples).toContain(
+    "0/" + short.length + "/opening/" + (mode === "temporary" ? "Edited part" : "Shared head"),
+  );
+  expect(readFileSync(file).subarray(0, short.length)).toEqual(short);
+  expect(ticket.next_cursor).not.toEqual(alias.next_cursor);
+  expect(result(fresh)).toMatchObject({
+    sameScope: true,
+    events: ["Opening row", "Shared head", "Shared tail", "Later row"],
+  });
+  if (mode === "temporary") {
+    expect.soft(issued).toBe(0);
+    for (const item of [a, old, twin])
+      expect.soft(item).toMatchObject({ error: { message: stale } });
+    expect.soft(next).toBeUndefined();
+  } else {
+    expect(result(a)).toMatchObject({
+      sameScope: true,
+      events: ["Shared head", "Shared tail"],
+      ticket: true,
+    });
+    for (const item of [old, twin]) expect(result(item)).toMatchObject({ events: ["Shared head"] });
+  }
+});
+
+it.each(["stable", "touched", "rewritten", "touched-then-presented"] as const)(
+  "R13 seen equal-length time drift %s",
+  async (mode) => {
+    const { file, entry, page } = nativeFixture();
+    writeFileSync(file, entry(1, "Opening row") + entry(2, "Second row") + entry(3, "Newest row"));
+    const ticket = await page("first"),
+      alias = await page("alias");
+    const prior = lstatSync(file, { bigint: true });
+    if (mode === "rewritten") overwriteNativeText(file, 0, "{");
+    else if (mode !== "stable") utimesSync(file, new Date(), new Date(Date.now() + 80000));
+    const now = lstatSync(file, { bigint: true });
+    expect(now.ino).toBe(prior.ino);
+    expect(now.birthtimeNs).toBe(prior.birthtimeNs);
+    expect(now.size).toBe(prior.size);
+    expect(now.mtimeNs !== prior.mtimeNs || now.ctimeNs !== prior.ctimeNs).toBe(mode !== "stable");
+    const fresh = await page("t1");
+    expect(scopeOf(fresh)).toBe(scopeOf(ticket));
+    const resume = (label: string, source: ConversationEventPage) =>
+      page(label, source.next_cursor!).then(
+        (p) => ({ events: p.events.map((e) => e.content), ticket: !!p.next_cursor }),
+        (e: Error) => e.message,
+      );
+    const during = mode === "touched-then-presented" ? await resume("older", ticket) : null;
+    appendFileSync(file, entry(4, "Later row"));
+    const old = await resume("old", ticket),
+      twin = await resume("twin", alias),
+      current = await resume("current", fresh);
+    const valid = { events: ["Second row"], ticket: true };
+    expect(current).toEqual(valid);
+    if (mode === "touched-then-presented") expect(during).toBe(stale);
+    for (const val of [old, twin]) expect.soft(val).toEqual(mode === "stable" ? valid : stale);
+  },
+);
+
+it.each(["no-conflict", "conflict"] as const)(
+  "R13 version-rejected reader samples %s",
+  async (mode) => {
+    const { file, entry, page, evict } = nativeFixture();
+    const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
+    const initial = Buffer.from(
+      entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Third row"),
+    );
+    const pos = initial.indexOf("Shared head");
+    writeFileSync(file, initial);
+    const t0 = await page("t0");
+    const t0alias = await page("t0alias");
+    appendFileSync(file, entry(4, "Fourth row"));
+    const larger = readFileSync(file);
+    const t1 = await page("t1");
+    expect(scopeOf(t1)).toBe(scopeOf(t0));
+    await evict();
+    const pause = latch();
+    let seen = false,
+      paused = false,
+      actual = "";
+    io.beforeRead = (c) => {
+      if (
+        c.request === "B" &&
+        c.file === file &&
+        c.position === 0 &&
+        c.size === larger.length &&
+        seen &&
+        !paused
+      ) {
+        paused = true;
+        return pause.hold();
+      }
+    };
+    io.afterRead = (c) => {
+      if (c.request !== "B" || c.file !== file || c.position !== 0) return;
+      if (!c.openingRecord && c.size === 4096) seen = true;
+      if (!paused || c.openingRecord || c.size !== larger.length) return;
+      actual = c.bytes.subarray(pos, pos + 11).toString();
+      if (mode === "conflict") overwriteNativeText(file, pos, "Shared head");
+      appendFileSync(file, entry(5, "Fifth row"));
+    };
+    const b = outcome(page("B", null, 2, true));
+    try {
+      await waitForIo(pause.waiting, b);
+      const before = lstatSync(file, { bigint: true });
+      overwriteNativeText(file, 0, "{");
+      const after = lstatSync(file, { bigint: true });
+      expect(after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs).toBe(true);
+      expect(after.birthtimeNs).toBe(before.birthtimeNs);
+      const use = (name: string, which: ConversationEventPage) =>
+        page(name, which.next_cursor!).then(
+          (p) => p.events.map((e) => e.content),
+          (e: Error) => e.message,
+        );
+      const c = await use("C", t1);
+      expect(c).toBe(stale);
+      if (mode === "conflict") overwriteNativeText(file, pos, "Edited part");
+      pause.release();
+      const result = await b;
+      expect(result).toMatchObject({ error: { message: stale } });
+      io.beforeRead = io.afterRead = undefined;
+      const old = await use("old", t0),
+        twin = await use("alias", t0alias);
+      const fresh = await page("fresh", null, 5);
+      const sameScope = scopeOf(fresh) === scopeOf(t0);
+      expect(sameScope).toBe(true);
+      expect(actual).toBe(mode === "conflict" ? "Edited part" : "Shared head");
+      for (const v of [old, twin])
+        expect.soft(v).toEqual(mode === "conflict" ? stale : ["Shared head"]);
+    } finally {
+      pause.release();
+      await b;
+      io.beforeRead = io.afterRead = undefined;
+    }
+  },
+);
+
+it("R13 refuses an opened version displaced before the page snapshot binds", async () => {
+  const { file, entry, page, evict } = nativeFixture();
+  writeFileSync(file, entry(1, "Opening row") + entry(2, "Second row") + entry(3, "Newest row"));
+  const original = await page("original");
+  await evict();
+
+  const opening = latch();
+  let opened = false;
+  io.afterRead = (read) => {
+    if (read.request !== "A" || read.file !== file || !read.openingRecord || opened) return;
+    opened = true;
+    return opening.hold();
+  };
+  const pending = outcome(page("A", null, 2, true));
+  try {
+    await waitForIo(opening.waiting, pending);
+    const before = lstatSync(file, { bigint: true });
+    utimesSync(file, before.atime, new Date(Number(before.mtimeMs) + 2_000));
+    const current = await page("verified new version");
+    expect(scopeOf(current)).toBe(scopeOf(original));
+
+    appendFileSync(file, entry(4, "Appended row"));
+    opening.release();
+    expect(await pending).toMatchObject({ error: { message: stale } });
+    await expect(page("old ticket", original.next_cursor)).rejects.toThrow(stale);
+    await expect(page("current ticket", current.next_cursor)).resolves.toMatchObject({
+      events: [{ content: "Second row" }],
+    });
+  } finally {
+    opening.release();
+    await pending;
+  }
+});

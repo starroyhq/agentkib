@@ -57,29 +57,27 @@ const requiredWitnessSlots = [
   ["capture the original consumer dependency after source preparation", "readTranscript", "call"],
   ["keep the original input ticket pinned for the read", "readTranscript", "call"],
   ["load passes the original reader and dependency to the parser", "readTranscript", "call"],
-  [
-    "observer closure keeps the original dependency and byte invalidator",
-    "readTranscriptPage",
-    "binding",
-  ],
-  ["physical listener captures actual bytes independently of fresh", "readExactAsync", "binding"],
-  ["fresh reads publish each completed physical segment", "readExactAsync", "call"],
+  ["retention keeps the original dependency", "readTranscriptPage", "binding"],
+  ["fresh reads retain each completed fingerprint segment", "readExactAsync", "call"],
   ["ordinary reads carry the bound physical callback", "readExactAsync", "call", "awaited"],
   ["whole-window evidence does not claim a physical read", "readExactAsync", "call"],
   ["fingerprint marks each yielded range for observation", "fingerprint", "yield"],
   ["first page fingerprints the descriptor's length", "readPage", "call"],
   ["validation fingerprints the original EOF", "validate", "call"],
   ["bind the actual source and epoch", "capturePageDependency", "binding"],
+  ["send physical bytes to their original page and reader", "capturePageDependency", "call"],
+  ["version event targets the previous file version", "capturePageDependency", "call"],
+  ["discard only matching in-flight version", "invalidateSnapshotVersion", "guard"],
   [
     "page dependency requires its original source, epoch, and bytes",
     "pageDependencyCurrent",
     "return-shape",
   ],
-  ["original comparison page comes from the dependency", "observePageWindow", "binding"],
-  ["compare all retained windows of the original page", "observePageWindow", "loop-source"],
+  ["retention page comes from the dependency", "observePageWindow", "binding"],
+  ["compare all retained windows of the original page", "observePageBytes", "loop-source"],
   [
     "compare the actual window against the original epoch",
-    "observePageWindow",
+    "observePageBytes",
     "call",
     "original-window-condition",
   ],
@@ -107,7 +105,7 @@ const requiredWitnessSlots = [
     undefined,
     continuity,
   ],
-  ["physical overlap advances only the original epoch", "observePageWindow", "call"],
+  ["physical overlap advances only the original epoch", "observePageBytes", "call"],
   ["full prefix conflict advances only the original epoch", "readTranscript", "call"],
   ["invalidate the original reader's epoch", "invalidatePageGeneration", "call", "condition"],
   ["drop only tickets of the rejected page", "retirePageGeneration", "guard"],
@@ -158,7 +156,7 @@ const requiredWitnessSlots = [
   ["final validation checks the same snapshot after scanning", "readPage", "call"],
   ["comparison records the actual returned window", "observePageWindow", "call"],
   ["physical fragment checks the original page before preservation", "observePageWindow", "guard"],
-  ["ordinary reads compare without storing a comparison window", "observePageWindow", "guard"],
+  ["only fingerprints can request window retention", "readExactAsync", "binding"],
   [
     "failed comparison-window copy releases its reservation",
     "observePageWindow",
@@ -180,6 +178,11 @@ const requiredWitnessSlots = [
   ["handoff releases the original producer reference", "readTranscript", "call", "finally"],
   ["release reader state after handoff", "readTranscript", "call", "finally"],
   ["unpin the original ticket after handoff", "readTranscript", "call", "finally"],
+  ["bind the descriptor's original physical observer", "acquire", "call", undefined, log],
+  ["opening evidence arrives before direct page comparison", "acquire", "call", undefined, log],
+  ["compare exactly the bytes read from the direct descriptor", "acquire", "call", undefined, log],
+  ["ordinary physical bytes go to the bound page observer", "acquire", "call", undefined, log],
+  ["append probes go to the bound page observer", "select", "call", undefined, log],
 ];
 
 const rawText = (text) => text.replace(/\s+/gu, " ").trim();
@@ -331,7 +334,7 @@ const lineagePorts = [
     "notification forwards to each original page consumer",
     continuity,
     "notifyPageInvalidations",
-    "listeners?.forEach((listener) => listener())",
+    "listeners?.forEach((listener) => listener(previous))",
   ),
 ];
 
@@ -372,6 +375,9 @@ const pagingCalls = new Set([
   "invalidateSnapshotVersion",
   "observeOpeningBytes",
   "observePageWindow",
+  "observePageBytes",
+  "watchPageBytes",
+  "stopObservingBytes",
   "observeRead",
   "observeWindow",
   "openSessionLog",
@@ -456,12 +462,12 @@ const pagingPorts = [
   [
     "capture the original consumer dependency after source preparation",
     "readTranscript",
-    "this.#capturePageDependency(read, fd.bytesCurrent)",
+    "this.#capturePageDependency( read, fd.bytesCurrent, cursor === null ? fd.opened : undefined, )",
   ],
   [
     "load passes the original reader and dependency to the parser",
     "readTranscript",
-    "this.#readTranscriptPage( fd, file, cursor, limit, format, context, retain, imageScope, imageScanBudget, prepared?.source, read, dependency, input, )",
+    "this.#readTranscriptPage( fd, file, cursor, limit, format, pagingContext, retain, imageScope, imageScanBudget, prepared?.source, read, dependency, input, )",
   ],
   [
     "full prefix conflict advances only the original epoch",
@@ -612,7 +618,7 @@ const pagingPorts = [
   [
     "native window forwards the original reader's bytes",
     "readTranscriptPage",
-    "this.#observePageWindow( dependency, window, physical, retainWindow, cursor !== null || retain, fd.invalidateBytes, )",
+    "this.#observePageWindow(dependency, window, physical, cursor !== null || retain)",
   ],
   [
     "native byte read keeps its context and observer",
@@ -691,14 +697,41 @@ const pagingPorts = [
   ],
   [
     "compare the actual window against the original epoch",
-    "observePageWindow",
+    "observePageBytes",
     "windowsConflict(previous, window)",
     "original-window-condition",
   ],
   [
     "physical overlap advances only the original epoch",
+    "observePageBytes",
+    "read.invalidatePages()",
+  ],
+  [
+    "aggregate windows only deny the candidate version",
     "observePageWindow",
-    "this.#invalidatePageGeneration(dependency, invalidateBytes)",
+    "windowsConflict(previous, window)",
+    "original-window-condition",
+  ],
+  [
+    "register the physical listener on the captured source epoch",
+    "capturePageDependency",
+    "read.watchPageBytes((position, bytes) => { this.#observePageBytes(current, read, { position, bytes }); })",
+  ],
+  [
+    "send physical bytes to their original page and reader",
+    "capturePageDependency",
+    "this.#observePageBytes(current, read, { position, bytes })",
+  ],
+  [
+    "version event targets the previous file version",
+    "capturePageDependency",
+    "this.#invalidateSnapshotVersion(current, { identity: identity(previous), length: Number(previous.size), modified: previous.mtimeNs, changed: previous.ctimeNs, })",
+  ],
+  ["remove matching in-flight version", "invalidateSnapshotVersion", "this.#liveReads.delete(key)"],
+  [
+    "remove this generation's physical listener",
+    "dropPageGeneration",
+    "page.stopObservingBytes?.()",
   ],
   ["deduplicate retained comparison windows", "observePageWindow", "outsideWindow(part, previous)"],
   [
@@ -860,7 +893,7 @@ const pagingPorts = [
   [
     "watch invalidation of this captured page generation",
     "capturePageDependency",
-    "read.onPageInvalidated(() => this.#retirePageGeneration(current))",
+    "read.onPageInvalidated((previous) => { if (!previous) this.#retirePageGeneration(current); else this.#invalidateSnapshotVersion(current, { identity: identity(previous), length: Number(previous.size), modified: previous.mtimeNs, changed: previous.ctimeNs, }); })",
   ],
   [
     "retire the originally captured page generation",
@@ -910,7 +943,7 @@ const pagingPorts = [
   [
     "original direct byte range",
     "readExactAsync",
-    "fd.readCurrent(buffer, filled, count - filled, position + filled)",
+    "fd.readCurrent( buffer, filled, count - filled, position + filled, position === 0 ? (bytesRead) => read?.observeOpeningBytes(position, buffer.subarray(0, filled + bytesRead)) : undefined, )",
     "awaited",
   ],
   [
@@ -922,22 +955,22 @@ const pagingPorts = [
   [
     "physical observer receives original position and bytes",
     "readExactAsync",
-    "observeWindow({ position, bytes }, true, fingerprint === true)",
+    "observeWindow({ position, bytes }, true)",
   ],
   [
     "fresh reads preserve first-row physical observation",
     "readExactAsync",
-    "read?.observeOpeningBytes(position, buffer.subarray(0, filled))",
+    "read?.observeOpeningBytes(position, buffer.subarray(0, filled + bytesRead))",
   ],
   [
-    "fresh reads publish each completed physical segment",
+    "fresh reads retain each completed fingerprint segment",
     "readExactAsync",
     "observeRead?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled))",
   ],
   [
     "whole-window evidence does not claim a physical read",
     "readExactAsync",
-    "observeWindow?.({ position, bytes: buffer }, false, true)",
+    "observeWindow?.({ position, bytes: buffer }, false)",
   ],
 ].map(([stage, method, expression, find, kind]) => pageSite(stage, method, expression, find, kind));
 
@@ -973,7 +1006,7 @@ const logPorts = [
     "append comparison binds the matching old block and bytes",
     log,
     "select",
-    "compareProbe = (expected: Block): ObserveLogRead => (position, bytes) => { const offset = position - expected.position; if (!bytes.equals(expected.bytes.subarray(offset, offset + bytes.length))) observer?.observeContentConflict?.(); }",
+    "compareProbe = (expected: Block): ObserveLogRead => (position, bytes)  => { observePageBytes?.(position, bytes); const offset = position - expected.position; if (!bytes.equals(expected.bytes.subarray(offset, offset + bytes.length))) observer?.observeContentConflict?.(); }",
     undefined,
     "binding",
   ),
@@ -1037,10 +1070,46 @@ const logPorts = [
   site("byte lease captures original epoch", log, "acquire", "captureByteUse(this.#epochs)"),
   site("byte reuse binds the original version", log, "acquire", "byteUse.reuse(version.reuse)"),
   site(
+    "bind the descriptor's original physical observer",
+    log,
+    "acquire",
+    "observer?.capturePageByteObserver?.()",
+  ),
+  site(
+    "ordinary physical bytes go to the bound page observer",
+    log,
+    "acquire",
+    "observePageBytes(position, bytes)",
+  ),
+  site(
+    "fingerprint retention sees the same physical bytes",
+    log,
+    "acquire",
+    "observeRead(position, bytes)",
+  ),
+  site(
+    "opening evidence arrives before direct page comparison",
+    log,
+    "acquire",
+    "observeOpening?.(result.bytesRead)",
+  ),
+  site(
+    "compare exactly the bytes read from the direct descriptor",
+    log,
+    "acquire",
+    "observePageBytes?.(position, buffer.subarray(offset, offset + result.bytesRead))",
+  ),
+  site(
+    "append probes go to the bound page observer",
+    log,
+    "select",
+    "observePageBytes?.(position, bytes)",
+  ),
+  site(
     "descriptor block receives its physical observer",
     log,
     "acquire",
-    "this.#block( fd, version, at, count, observer, () => byteUse.reuse(version.reuse), observeRead, )",
+    "this.#block( fd, version, at, count, observer, () => byteUse.reuse(version.reuse), observePhysical, )",
     "awaited",
   ),
   site(
@@ -1152,13 +1221,7 @@ const bindingGuards = [
     undefined,
     "binding",
   ),
-  pageSite(
-    "ordinary reads compare without storing a comparison window",
-    "observePageWindow",
-    "if (!retainWindow) return;",
-    undefined,
-    "guard",
-  ),
+
   pageSite(
     "failed comparison-window copy releases its reservation",
     "observePageWindow",
@@ -1183,7 +1246,7 @@ const bindingGuards = [
   pageSite(
     "version rejection compares the exact original snapshot",
     "invalidateSnapshotVersion",
-    "matches = (candidate?: Snapshot) => candidate?.identity === snapshot.identity && candidate.length === snapshot.length && candidate.modified === snapshot.modified && candidate.changed === snapshot.changed",
+    "matches = (candidate?: SnapshotVersion) => candidate?.identity === snapshot.identity && candidate.length === snapshot.length && candidate.modified === snapshot.modified && candidate.changed === snapshot.changed",
     undefined,
     "binding",
   ),
@@ -1191,6 +1254,13 @@ const bindingGuards = [
     "version mismatch rejects matching active consumers",
     "invalidateSnapshotVersion",
     "if (matches(dependency.snapshot)) dependency.versionRejected = true;",
+    undefined,
+    "guard",
+  ),
+  pageSite(
+    "discard only matching in-flight version",
+    "invalidateSnapshotVersion",
+    "if (dependency?.page === page && matches(dependency.snapshot)) this.#liveReads.delete(key);",
     undefined,
     "guard",
   ),
@@ -1226,7 +1296,7 @@ const bindingGuards = [
 const slots = [
   ...bindingGuards,
   pageSite(
-    "original comparison page comes from the dependency",
+    "retention page comes from the dependency",
     "observePageWindow",
     "const { page } = dependency;",
     undefined,
@@ -1234,7 +1304,7 @@ const slots = [
   ),
   pageSite(
     "compare all retained windows of the original page",
-    "observePageWindow",
+    "observePageBytes",
     "for (const previous of page.windows)",
     undefined,
     "loop-source",
@@ -1295,28 +1365,28 @@ const slots = [
   pageSite(
     "bind the actual source and epoch",
     "capturePageDependency",
-    "dependency = { read, page, bytesCurrent, windows: new Set<RetainedWindow>(), holders: 1, reading: true, }",
+    "dependency = { read, page, bytesCurrent, windows: new Set<RetainedWindow>(), holders: 1, reading: true, opened, }",
     undefined,
     "binding",
   ),
   pageSite(
     "page dependency requires its original source, epoch, and bytes",
     "pageDependencyCurrent",
-    "return (!dependency || (!dependency.versionRejected && dependency.read.pagesCurrent() && dependency.bytesCurrent()));",
+    "return (!dependency || (!dependency.versionRejected && (!dependency.opened || !dependency.read.versionRejected(dependency.opened)) && dependency.read.pagesCurrent() && dependency.bytesCurrent()));",
     undefined,
     "return-shape",
   ),
   pageSite(
-    "observer closure keeps the original dependency and byte invalidator",
+    "retention keeps the original dependency",
     "readTranscriptPage",
-    "observeWindow = dependency && !context.rollout ? (window: FingerprintWindow, physical: boolean, retainWindow: boolean) => this.#observePageWindow(dependency, window, physical, retainWindow, cursor !== null || retain, fd.invalidateBytes,) : undefined",
+    "observeWindow = dependency && !context.rollout ? (window: FingerprintWindow, physical: boolean) => this.#observePageWindow(dependency, window, physical, cursor !== null || retain) : undefined",
     undefined,
     "binding",
   ),
   pageSite(
-    "physical listener captures actual bytes independently of fresh",
+    "only fingerprints can request window retention",
     "readExactAsync",
-    "observeRead = observeWindow && ((position: number, bytes: Buffer) => observeWindow({ position, bytes }, true, fingerprint === true))",
+    "observeRead = fingerprint && observeWindow ? (position: number, bytes: Buffer) => observeWindow({ position, bytes }, true) : undefined",
     undefined,
     "binding",
   ),
@@ -1417,25 +1487,18 @@ const mustPrecede = [
     "capture the original consumer dependency after source preparation",
     "load passes the original reader and dependency to the parser",
   ],
+  ["retention keeps the original dependency", "native byte read keeps its context and observer"],
   [
-    "observer closure keeps the original dependency and byte invalidator",
-    "native byte read keeps its context and observer",
-  ],
-  [
-    "physical listener captures actual bytes independently of fresh",
+    "only fingerprints can request window retention",
     "ordinary reads carry the bound physical callback",
   ],
   [
-    "fresh reads publish each completed physical segment",
+    "fresh reads retain each completed fingerprint segment",
     "whole-window evidence does not claim a physical read",
   ],
   [
     "native descriptor provides observed physical bytes",
     "only actual bytes reach the physical observer",
-  ],
-  [
-    "original comparison page comes from the dependency",
-    "compare all retained windows of the original page",
   ],
   [
     "compare all retained windows of the original page",
@@ -1444,14 +1507,6 @@ const mustPrecede = [
   [
     "compare the actual window against the original epoch",
     "physical overlap advances only the original epoch",
-  ],
-  [
-    "compare the actual window against the original epoch",
-    "ordinary reads compare without storing a comparison window",
-  ],
-  [
-    "ordinary reads compare without storing a comparison window",
-    "reserve before storing a comparison window",
   ],
   [
     "failed comparison-window copy releases its reservation",
@@ -1543,6 +1598,18 @@ const mustPrecede = [
   ["body and next-ticket handoff", "upper owner receives original check"],
   ["last stream version sample", "version re-read to delivery"],
   ["version re-read to delivery", "upper cache refill follows original proof"],
+  [
+    "opening evidence arrives before direct page comparison",
+    "compare exactly the bytes read from the direct descriptor",
+  ],
+  [
+    "ordinary physical bytes go to the bound page observer",
+    "fingerprint retention sees the same physical bytes",
+  ],
+  [
+    "append probes go to the bound page observer",
+    "changed append bytes notify the original source observer",
+  ],
 ];
 
 const synchronousHandoffs = [
@@ -1648,8 +1715,8 @@ function collect(file, source) {
         (method === "invalidateSnapshotVersion" &&
           !ancestors.some((ancestor) => ancestor.type === "IfStatement") &&
           (guardedCall === "forgetCursor" || code(node.test).includes("matches("))));
-    if (file === paging && method === "observePageWindow") {
-      if (windowComparisonLoop(node)) {
+    if (file === paging && ["observePageWindow", "observePageBytes"].includes(method)) {
+      if (method === "observePageBytes" && windowComparisonLoop(node)) {
         result.push({
           file,
           method,
@@ -1760,6 +1827,9 @@ function collect(file, source) {
       (name === "captureByteUse" ||
         name === "reuse" ||
         name === "observeRead" ||
+        name === "observePageBytes" ||
+        name === "capturePageByteObserver" ||
+        name === "observeOpening" ||
         name === "observeContentConflict" ||
         (method === "select" && name === "readBytes") ||
         (receiver === "this" && name === "block") ||
@@ -1776,6 +1846,9 @@ function collect(file, source) {
         file === continuity &&
         ((method === "observeContentConflict" && name === "invalidatePages") ||
           (["retire", "invalidatePages"].includes(method) && name === "notifyPageInvalidations") ||
+          (method === "recordStat" &&
+            name === "forEach" &&
+            receiver === "lineage.pageInvalidations") ||
           (method === "notifyPageInvalidations" &&
             name === "forEach" &&
             receiver === "lineage.pageInvalidations"))

@@ -1558,8 +1558,7 @@ it
         await expect
           .soft(read(initial.next_cursor))
           .rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
-      if (replacedLater)
-        await expect(read()).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+      // The independent read starts after the runner has already sampled the change.
       const refreshed = await read();
       expect
         .soft(liveIdentity, JSON.stringify({ reads, samples }))

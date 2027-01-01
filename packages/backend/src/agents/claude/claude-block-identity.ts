@@ -30,9 +30,6 @@ const CLAUDE_SCOPE_READ_BUDGET = (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * CLAUDE_
 const CLAUDE_APPEND_PROBE_BUDGET =
   (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * SESSION_LOG_APPEND_PROBE_BUDGET;
 export const CLAUDE_TRANSCRIPT_READ_BUDGET = CLAUDE_SCOPE_READ_BUDGET + CLAUDE_APPEND_PROBE_BUDGET;
-// Rebinding reserves another opening witness and one pair of append probes.
-export const CLAUDE_SOURCE_REOPEN_READ_BUDGET =
-  CLAUDE_SOURCE_HEAD_BYTES + SESSION_LOG_APPEND_PROBE_BUDGET;
 
 function sign(...parts: string[]): string {
   return createHmac("sha256", secret)

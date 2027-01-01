@@ -675,8 +675,8 @@ export const claudeSourceCaptureRegistrations = new Map([
       ...at(
         "completeClaudeTail",
         "get(log)",
-        "readCurrent(block,filled,block.length-filled,start+filled)",
-        "observeOpeningBytes(0,block.subarray(0,filled))",
+        "readCurrent(block,filled,block.length-filled,start+filled,start===0?(count)=>observer?.observeOpeningBytes(0,block.subarray(0,filled+count)):undefined)",
+        "observeOpeningBytes(0,block.subarray(0,filled+count))",
       ),
       ...at(
         "readVerifiedClaudeTail",
@@ -748,9 +748,12 @@ export const claudeSourceCaptureRegistrations = new Map([
   [
     B,
     [
-      ...at("nativeSource", "readCurrent(buffer,filled,size-filled,filled)"),
+      ...at(
+        "nativeSource",
+        "readCurrent(buffer,filled,size-filled,filled,(count)=>{constend=filled+count;opening??=completeClaudeOpening(buffer.subarray(0,end));if(!opening)return;if(end<size)read.observePartialOpening(opening);elseread.observeOpening(opening,preparingPage);})",
+      ),
       ...at("observeBound", "observeBound(matches)"),
-      ...at("preparePageSource", "nativeSource(read,log,generation.stat)"),
+      ...at("preparePageSource", "nativeSource(read,log,generation.stat,true)"),
       ...at("verify", "nativeSource(read,log,generation.stat)"),
       ...at(
         "prove",
@@ -1182,10 +1185,9 @@ const shapes = [
     "completeClaudeTail",
     [
       "constobserver=tailObservers.get(log);",
-      "const{bytesRead}=awaitlog.readCurrent(block,filled,block.length-filled,start+filled);",
+      "const{bytesRead}=awaitlog.readCurrent(block,filled,block.length-filled,start+filled,start===0?(count)=>observer?.observeOpeningBytes(0,block.subarray(0,filled+count)):undefined);",
       "if(!bytesRead){",
       "filled+=bytesRead;",
-      "if(start===0)observer?.observeOpeningBytes(0,block.subarray(0,filled));",
     ],
   ],
   [
@@ -1398,11 +1400,26 @@ const shapes = [
   ],
   [
     C,
+    "capturePageByteObserver",
+    [
+      "constlineage=this.#lineage;",
+      "constversion=this.#pageVersion;",
+      "if(this.attached()&&this.slot.lineage===lineage&&lineage.pageVersion===version)",
+      "lineage.observePageBytes?.(position,bytes);",
+    ],
+  ],
+  [
+    C,
     "recordStat",
     [
       "constprevious=lineage.observed;",
-      "lineage.versionConflictThrough=sequence;",
+      "constpreviousVersion=lineage.observedVersion;",
       "lineage.observed=stat;",
+      "if(previous===undefined||sameSessionLogVersion(previous,stat))return;",
+      "if(previous.size!==stat.size)return;",
+      "previousVersion.rejected=true;",
+      "lineage.versionConflictThrough=sequence;",
+      "notifyPageInvalidations(lineage,previous);",
     ],
   ],
   [
@@ -1435,11 +1452,9 @@ const shapes = [
     B,
     "nativeSource",
     [
-      "awaitlog.readCurrent(buffer,filled,size-filled,filled);",
+      "awaitlog.readCurrent(buffer,filled,size-filled,filled,(count)=>{constend=filled+count;opening??=completeClaudeOpening(buffer.subarray(0,end));if(!opening)return;if(end<size)read.observePartialOpening(opening);elseread.observeOpening(opening,preparingPage);});",
       "if(!bytesRead)return;",
       "filled+=bytesRead;",
-      "completeClaudeOpening(buffer.subarray(0,filled));",
-      "read.observePartialOpening(opening);",
     ],
   ],
   [
@@ -1460,14 +1475,15 @@ const shapes = [
       "fd=awaitopen();",
       "prepared=awaitpreparePageSource(fd);",
       "if(prepared?.source.scope!==preparedScope||!fd.bytesCurrent())",
-      "if(read)dependency=this.#capturePageDependency(read,fd.bytesCurrent);",
+      "claudeSourceReadBytes:(context.claudeSourceReadBytes??0)+CLAUDE_SOURCE_REOPEN_READ_BUDGET",
+      "dependency=this.#capturePageDependency(read,fd.bytesCurrent,cursor===null?fd.opened:undefined);",
     ],
   ],
   [
     B,
     "preparePageSource",
     [
-      "awaitnativeSource(read,log,generation.stat);",
+      "awaitnativeSource(read,log,generation.stat,true);",
       "if(!opening){awaitlog.pathStat();throwstaleClaudeLog();}",
       "read.observeOpening(opening,true);",
       "read.bindNativeRef(nativeId);",

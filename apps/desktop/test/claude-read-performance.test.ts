@@ -539,6 +539,11 @@ function historyCapacityFixture(extraTailBytes = 0, compact = false) {
   );
   const read = (cursor: string | null = null, retain = true, limit = 5) =>
     sessions.eventsForNative("claude-code", nativeId, workspace, cursor, limit, undefined, retain);
+  const readWorker = () =>
+    sessions.workerEvidenceEvents(
+      { provider: "claude-code", nativeId, workspace, transcript: file },
+      1,
+    );
   const otherId = "00000000-4000-4000-8000-000000000006";
   const otherFile = path.join(project, `${otherId}.jsonl`);
   const readOtherPage = (retain: boolean) =>
@@ -557,7 +562,18 @@ function historyCapacityFixture(extraTailBytes = 0, compact = false) {
     appendFileSync(otherFile, progress(4096) + nativeEntry(otherId, index, text));
     return readOtherPage(false);
   };
-  return { file, read, entry, readOther, readOtherPage, appendOther, root, workspace, sessions };
+  return {
+    file,
+    read,
+    readWorker,
+    entry,
+    readOther,
+    readOtherPage,
+    appendOther,
+    root,
+    workspace,
+    sessions,
+  };
 }
 
 function registerCodexHistory(
@@ -710,7 +726,7 @@ it("R11 capacity refuses background reservation without evicting a frontend tick
 it.each(["append evidence", "source replacement"] as const)(
   "R12 capacity first unrelated background read succeeds after %s",
   async (cause) => {
-    const { file, entry, read, readOther } = historyCapacityFixture(512);
+    const { file, entry, read, readWorker, readOther } = historyCapacityFixture(512);
     const tickets = await retainFirstPages(read, 19);
     if (cause === "append evidence") {
       const offset = readFileSync(file).indexOf("Newest row");
@@ -722,7 +738,7 @@ it.each(["append evidence", "source replacement"] as const)(
         closeSync(fd);
       }
       appendFileSync(file, entry(3, "Added row"));
-      await expect(read(null, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+      await expect(readWorker()).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
     } else {
       renameSync(file, `${file}.moved`);
       writeFileSync(file, entry(1, "Replacement opening") + entry(2, "Replacement newest"));
@@ -967,7 +983,7 @@ it("R11 capacity protects input tickets in flight and recovers after the oldest 
 it.each(["page invalidation", "reader clear"] as const)(
   "R12 capacity retains retired tickets until the last input reader releases (%s)",
   async (cause) => {
-    const { file, read, entry, tickets, readOther, readOtherPage, sessions } =
+    const { file, read, readWorker, entry, tickets, readOther, readOtherPage, sessions } =
       await fullCursorSlots();
     appendFileSync(file, entry(3, "Appended row"));
 
@@ -989,7 +1005,7 @@ it.each(["page invalidation", "reader clear"] as const)(
           closeSync(fd);
         }
         appendFileSync(file, entry(4, "Additional row"));
-        await expect(read(null, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+        await expect(readWorker()).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
       }
       await expect(read(tickets[0]!, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
       await expect(readOther(true)).rejects.toThrow("TRANSCRIPT_SCAN_STATE_LIMIT");
@@ -1597,3 +1613,150 @@ describe("Claude read observation cost and identity boundaries", () => {
     );
   });
 });
+
+it.each(["worker", "events", "events-stable", "worker-stable"] as const)(
+  "R13 source replacement and first-page budget %s",
+  async (mode) => {
+    const f = await fixture();
+    const kib = 1024;
+    const metadata =
+      JSON.stringify({
+        type: "file-history-snapshot",
+        messageId: randomUUID(),
+        snapshot: {
+          trackedFileBackups: { "synthetic.txt": { backupFileName: "x".repeat(64 * kib) } },
+        },
+        isSnapshotUpdate: false,
+      }) + "\n";
+    const earlier = f.message("Synthetic earlier input");
+    const later = f.message("Synthetic latest input");
+    const reply = f.message("Synthetic latest reply", "assistant");
+    writeFileSync(
+      f.file,
+      f.head + metadata.repeat(52) + earlier + metadata.repeat(76) + later + reply,
+    );
+
+    const appendMetadata = () =>
+      appendFileSync(
+        f.file,
+        JSON.stringify({ type: "mode", mode: "normal", sessionId: f.nativeId }) + "\n",
+      );
+
+    const worker = mode.startsWith("worker"),
+      growing = !mode.endsWith("stable");
+    const target = {
+      provider: "claude-code" as const,
+      nativeId: f.nativeId,
+      workspace: f.workspace,
+      transcript: f.file,
+    };
+    const readFront = () =>
+      f.sessions.eventsForNative("claude-code", f.nativeId, f.workspace, null, 20);
+    const prior = await readFront();
+    expect(prior.next_cursor).toEqual(expect.any(String));
+    const original = lstatSync(f.file, { bigint: true });
+    const syncBefore = io.bytes.get(f.file) ?? 0;
+    const replace = () => {
+      const fd = openSync(f.file, "r+");
+      try {
+        const changed = Buffer.from(f.head.replace("first prompt", "other prompt"));
+        expect(changed.byteLength).toBe(Buffer.byteLength(f.head));
+        expect(writeSync(fd, changed, 0, changed.byteLength, 0)).toBe(changed.byteLength);
+      } finally {
+        closeSync(fd);
+      }
+      const after = lstatSync(f.file, { bigint: true });
+      expect(after.birthtimeNs).toBe(original.birthtimeNs);
+      expect(after.ino).toBe(original.ino);
+      expect(after.size).toBe(original.size);
+      expect(after.ctimeNs !== original.ctimeNs || after.mtimeNs !== original.mtimeNs).toBe(true);
+    };
+    let pagingBytes = 0,
+      openingReads = 0,
+      appends = 0;
+    io.pageProbe = {
+      file: f.file,
+      afterRead(position, bytes) {
+        pagingBytes += bytes;
+        if (position !== 0 || bytes !== 16 * kib) return;
+        openingReads++;
+        if (growing && openingReads >= 2 && appends < 3) {
+          appendMetadata();
+          appends++;
+        }
+      },
+    };
+    if (worker) replace();
+    const pending = worker
+      ? f.sessions.workerEvidenceEvents(target, 20).then((events) => ({ events }))
+      : readFront();
+    if (!worker) replace();
+    const result = await pending.finally(() => {
+      io.pageProbe = undefined;
+    });
+    const syncBytes = (io.bytes.get(f.file) ?? 0) - syncBefore;
+    const text = result.events.map((e) => e.content);
+    const total = pagingBytes + syncBytes;
+    expect(openingReads).toBe(growing ? 5 : 2);
+    expect(appends).toBe(growing ? 3 : 0);
+    const changed =
+      "block_source_scope" in result && result.block_source_scope !== prior.block_source_scope;
+    let olderOk = false;
+    if ("next_cursor" in result && result.next_cursor) {
+      const older = await f.sessions.eventsForNative(
+        "claude-code",
+        f.nativeId,
+        f.workspace,
+        result.next_cursor,
+        20,
+      );
+      olderOk =
+        older.events.some((e) => e.content === "Synthetic earlier input") &&
+        older.block_source_scope === result.block_source_scope;
+    }
+    expect(text).toContain("Synthetic latest reply");
+    if (!worker) {
+      expect(changed).toBe(true);
+      expect(olderOk).toBe(true);
+    }
+    expect(total).toBeLessThanOrEqual(4 * 1024 ** 2);
+  },
+);
+
+it.each(["stable", "touch", "rewritten"] as const)(
+  "R13 unused old tickets after %s",
+  async (mode) => {
+    const { file, read, readOther, readOtherPage } = historyCapacityFixture(512);
+    const tickets = await retainFirstPages(read, 19);
+    const before = lstatSync(file, { bigint: true });
+    if (mode === "rewritten") {
+      const fd = openSync(file, "r+");
+      try {
+        writeSync(fd, Buffer.from("{"), 0, 1, 0);
+      } finally {
+        closeSync(fd);
+      }
+    } else if (mode === "touch") utimesSync(file, new Date(), new Date(Date.now() + 80000));
+    const now = lstatSync(file, { bigint: true });
+    expect(
+      now.birthtimeNs === before.birthtimeNs && now.ino === before.ino && now.size === before.size,
+    ).toBe(true);
+    expect(now.mtimeNs !== before.mtimeNs || now.ctimeNs !== before.ctimeNs).toBe(
+      mode !== "stable",
+    );
+    const result = (job: ReturnType<typeof read>) =>
+      job.then(
+        (p) => p.events.map((e) => e.content),
+        (e: Error) => e.message,
+      );
+    const recheck = await result(read(null, false)),
+      other = await result(readOther(false));
+    const first = await result(read(tickets[0]!, false)),
+      retry = await result(readOtherPage(false));
+    expect(recheck).toEqual(["Newest row"]);
+    expect(first).toEqual(mode === "stable" ? ["Opening row"] : "TRANSCRIPT_CURSOR_STALE");
+    const expected = mode !== "stable" ? ["Other newest"] : "TRANSCRIPT_SCAN_STATE_LIMIT";
+    expect(retry).toEqual(expected);
+    expect(other).toEqual(expected);
+  },
+);

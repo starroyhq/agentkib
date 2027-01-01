@@ -49,13 +49,14 @@ import { bindHistoryDelivery } from "./sessions/history-delivery";
 import { TurnSummaryProjection } from "./session-turn-summary";
 import { MAX_IMAGE_RECORD_BYTES, SessionImages } from "./session-images";
 import {
-  CLAUDE_SOURCE_REOPEN_READ_BUDGET,
   CLAUDE_TRANSCRIPT_READ_BUDGET,
   ClaudeBlockSources,
   type ClaudeBlockSource,
   type ClaudeLogProof,
   type ClaudeLogRead,
 } from "./agents/claude/claude-block-identity";
+
+import { CLAUDE_SOURCE_REOPEN_READ_BUDGET } from "./sessions/claude-read-scope";
 
 type TranscriptReadContext = HistoryScanContext & {
   toolOutput?: TranscriptToolOutput;
@@ -115,11 +116,7 @@ type CursorRecord = {
   dependency?: PageDependency;
   release?: () => void;
 };
-type ObservePageWindow = (
-  window: FingerprintWindow,
-  physical: boolean,
-  retainWindow: boolean,
-) => void;
+type ObservePageWindow = (window: FingerprintWindow, physical: boolean) => void;
 
 function windowsConflict(left: FingerprintWindow, right: FingerprintWindow): boolean {
   const start = Math.max(left.position, right.position);
@@ -197,10 +194,9 @@ async function readExactAsync(
   const buffer = Buffer.allocUnsafe(count);
   let filled = 0;
   const observeRead =
-    fingerprint &&
-    observeWindow &&
-    ((position: number, bytes: Buffer) =>
-      observeWindow({ position, bytes }, true, fingerprint === true));
+    fingerprint && observeWindow
+      ? (position: number, bytes: Buffer) => observeWindow({ position, bytes }, true)
+      : undefined;
   while (filled < count) {
     const compareCache = fresh && observeRead ? fd.compareCachedRead() : undefined;
     const { bytesRead } = fresh
@@ -214,7 +210,7 @@ async function readExactAsync(
                 read?.observeOpeningBytes(position, buffer.subarray(0, filled + bytesRead))
             : undefined,
         )
-      : await fd.read(buffer, filled, count - filled, position + filled, observeRead || undefined);
+      : await fd.read(buffer, filled, count - filled, position + filled, observeRead);
     if (!bytesRead) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     filled += bytesRead;
     if (fresh) {
@@ -222,7 +218,7 @@ async function readExactAsync(
       observeRead?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled));
     }
   }
-  if (fingerprint) observeWindow?.({ position, bytes: buffer }, false, true);
+  if (fingerprint) observeWindow?.({ position, bytes: buffer }, false);
   return buffer;
 }
 function openHistory(file: string): number {
@@ -794,14 +790,8 @@ export class SessionPaging {
     let next = page.next();
     const observeWindow =
       dependency && !context.rollout
-        ? (window: FingerprintWindow, physical: boolean, retainWindow: boolean) =>
-            this.#observePageWindow(
-              dependency,
-              window,
-              physical,
-              retainWindow,
-              cursor !== null || retain,
-            )
+        ? (window: FingerprintWindow, physical: boolean) =>
+            this.#observePageWindow(dependency, window, physical, cursor !== null || retain)
         : undefined;
     // The first stat must describe the exact descriptor version that supplied the block identities.
     if (blockSource && !next.done) next = page.next(fd.opened);
@@ -1142,7 +1132,6 @@ export class SessionPaging {
     dependency: PageDependency,
     window: FingerprintWindow,
     physical: boolean,
-    retainWindow: boolean,
     foreground: boolean,
   ): void {
     if (!this.#pageDependencyCurrent(dependency) || !window.bytes.length) return;
@@ -1159,12 +1148,9 @@ export class SessionPaging {
         dependency.versionRejected = true;
         return;
       }
-      if (retainWindow) {
-        this.#holdWindow(dependency, previous);
-        uncovered = uncovered.flatMap((part) => outsideWindow(part, previous));
-      }
+      this.#holdWindow(dependency, previous);
+      uncovered = uncovered.flatMap((part) => outsideWindow(part, previous));
     }
-    if (!retainWindow) return;
     const bytes = uncovered.reduce((total, part) => total + part.bytes.length, 0);
     if (!bytes) return;
     this.#reservePageBytes(bytes, foreground);

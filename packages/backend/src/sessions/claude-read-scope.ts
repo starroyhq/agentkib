@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lexicalPathIdentity } from "../paths";
+import { SESSION_LOG_APPEND_PROBE_BUDGET } from "../session-log-reader";
+import { CLAUDE_SOURCE_HEAD_BYTES } from "./claude-source-observation";
 import type { SessionReaders } from "../session-readers";
 import type { NativeSession } from "../session-store";
 
@@ -65,6 +67,9 @@ const transcriptReads = new AsyncLocalStorage<{
 
 export const CLAUDE_FIRST_PAGE_BODY_BYTES = 4000 * 1024;
 export const CLAUDE_OWNER_HEADER_BYTES = 256 * 1024;
+// Rebinding reserves another opening witness and one pair of append probes.
+export const CLAUDE_SOURCE_REOPEN_READ_BUDGET =
+  CLAUDE_SOURCE_HEAD_BYTES + SESSION_LOG_APPEND_PROBE_BUDGET;
 
 /** Track directory scans per request and charge synchronous reads to the first page. */
 export function withClaudeTranscriptReadCost<T>(cursor: string | null, read: () => T): T {

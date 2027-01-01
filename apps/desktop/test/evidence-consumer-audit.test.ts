@@ -61,14 +61,14 @@ it("accounts for Claude snapshot capture and every page, cursor, and cache hando
 it.each([
   [
     "the observed window",
-    "observeWindow({ position, bytes }, true, fingerprint === true)",
-    "observeWindow({ position, bytes: Buffer.alloc(0) }, true, fingerprint === true)",
+    "observeWindow({ position, bytes }, true)",
+    "observeWindow({ position, bytes: Buffer.alloc(0) }, true)",
     "missing",
   ],
   [
     "the fingerprint-only retention decision",
-    "observeWindow({ position, bytes }, true, fingerprint === true)",
-    "observeWindow({ position, bytes }, true, true)",
+    "fingerprint && observeWindow",
+    "observeWindow",
     "missing",
   ],
   [
@@ -118,33 +118,19 @@ it.each([
     "      read: anotherRead,\n      page,\n      bytesCurrent,",
   ],
   [
-    "observer closure keeps the original dependency and byte invalidator",
+    "retention keeps the original dependency",
     "dependency && !context.rollout",
     "dependency && cursor === null && !context.rollout",
   ],
   [
     "native window forwards the original reader's bytes",
-    `this.#observePageWindow(
-              dependency,
-              window,
-              physical,
-              retainWindow,
-              cursor !== null || retain,
-              fd.invalidateBytes,
-            )`,
-    `this.#observePageWindow(
-              anotherDependency,
-              window,
-              physical,
-              retainWindow,
-              cursor !== null || retain,
-              fd.invalidateBytes,
-            )`,
+    "this.#observePageWindow(dependency, window, physical, cursor !== null || retain)",
+    "this.#observePageWindow(anotherDependency, window, physical, cursor !== null || retain)",
   ],
   [
-    "physical listener captures actual bytes independently of fresh",
-    "observeWindow &&\n    ((position: number, bytes: Buffer)",
-    "fresh && observeWindow &&\n    ((position: number, bytes: Buffer)",
+    "only fingerprints can request window retention",
+    "fingerprint && observeWindow",
+    "observeWindow",
   ],
   [
     "first page fingerprints the descriptor's length",
@@ -162,14 +148,14 @@ it.each([
     "yield { ...range, fresh }",
   ],
   [
-    "fresh reads publish each completed physical segment",
+    "fresh reads retain each completed fingerprint segment",
     "observeRead?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled));",
     "",
   ],
   [
     "whole-window evidence does not claim a physical read",
-    "observeWindow?.({ position, bytes: buffer }, false, true)",
-    "observeWindow?.({ position, bytes: buffer }, true, true)",
+    "observeWindow?.({ position, bytes: buffer }, false)",
+    "observeWindow?.({ position, bytes: buffer }, true)",
   ],
   [
     "invalidate the original reader's epoch",
@@ -243,14 +229,14 @@ it.each([
     "Buffer.from(window.bytes)",
   ],
   [
-    "original comparison page comes from the dependency",
+    "retention page comes from the dependency",
     "const { page } = dependency;\n    let uncovered = [window];",
     "const { page } = anotherDependency;\n    let uncovered = [window];",
   ],
   [
     "compare all retained windows of the original page",
-    "for (const previous of page.windows)",
-    "for (const previous of dependency.windows)",
+    "for (const previous of page.windows) {\n      if (!windowsConflict(previous, window)) continue;",
+    "for (const previous of dependency.windows) {\n      if (!windowsConflict(previous, window)) continue;",
   ],
   [
     "stored fragment belongs to the current consumer",
@@ -302,18 +288,14 @@ it.each([
 it.each([
   ["fingerprint marks each yielded range for observation", "fingerprint", "yield"],
   ["native window forwards the original reader's bytes", "readTranscriptPage", "call"],
-  [
-    "observer closure keeps the original dependency and byte invalidator",
-    "readTranscriptPage",
-    "binding",
-  ],
+  ["retention keeps the original dependency", "readTranscriptPage", "binding"],
   ["bind the actual source and epoch", "capturePageDependency", "binding"],
   ["advance foreground LRU only for unpinned tickets", "reservePageBytes", "binding"],
   ["drop only tickets of the rejected page", "retirePageGeneration", "guard"],
   ["first page binds its original empty snapshot", "readPage", "call"],
   ["register original dependency as version consumer", "capturePageDependency", "call"],
   ["retained fragment is copied before lasting storage", "observePageWindow", "binding"],
-  ["compare all retained windows of the original page", "observePageWindow", "loop-source"],
+  ["compare all retained windows of the original page", "observePageBytes", "loop-source"],
   ["version mismatch rejects matching active consumers", "invalidateSnapshotVersion", "guard"],
 ] as const)("rejects deletion of the %s registration", (stage, method, kind, ...placement) => {
   const expected = claudePageCaptureRegistrations.filter((slot) => slot.stage !== stage);

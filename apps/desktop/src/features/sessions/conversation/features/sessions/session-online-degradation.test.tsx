@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { useLayoutEffect } from "react";
+import { useLayoutEffect, useReducer } from "react";
 import { act, cleanup, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -121,6 +121,7 @@ async function mountDesktopConversation(
 
   const client = new WebClient(undefined, { type: "same-origin" }, bridge);
   const currentRef: { current: SessionController | undefined } = { current: undefined };
+  let remountReader: () => void;
 
   function Harness() {
     const controller = useSessionController({
@@ -128,11 +129,14 @@ async function mountDesktopConversation(
       embedded: true,
       observeCatalog: observeDirectory ? observeCatalog : undefined,
     });
+    const [readerKey, remount] = useReducer((key: number) => key + 1, 0);
     useLayoutEffect(() => {
       currentRef.current = controller;
-    });
+      remountReader = remount;
+    }, [controller, remount]);
     return (
       <SessionReader
+        key={readerKey}
         session={controller}
         agent="Claude Code"
         addContextLabel="Add context"
@@ -206,6 +210,7 @@ async function mountDesktopConversation(
     disconnect,
     openFirstOnline,
     bannerText,
+    remountReader: () => act(() => remountReader()),
     publishExternalTurn: (externalTurn: ConversationCatalog["sessions"][number]["externalTurn"]) =>
       act(() => {
         receiveCatalog!({
@@ -297,47 +302,68 @@ it("renders the selected desktop session's ACP plan and replaces it on live upda
   expect(screen.queryByText("Run targeted tests")).toBeNull();
 });
 
-it("withdraws the previous Claude plan when an external turn takes over", async () => {
-  const host = await mountDesktopConversation(["first"], {}, "claude-code", true);
-  await host.openFirstOnline();
-  const managedPlan: NonNullable<Live["planProgress"]> = {
-    turnId: "managed-turn",
-    currentStepId: null,
-    steps: [{ id: "managed-step", text: "Earlier managed task", status: "completed" }],
-  };
-  host.emit(1, "state", {
-    revision: 2,
-    status: "running",
-    turnId: managedPlan.turnId,
-    planProgress: managedPlan,
-  });
-  expect(screen.getByText("Earlier managed task")).toBeVisible();
-  host.emit(2, "state", { revision: 3, status: "idle", turnId: null });
-  expect(screen.getByText("Earlier managed task")).toBeVisible();
-  host.emit(3, "state", {
-    revision: 4,
-    executionLocation: "external",
-    ownershipReason: "owner-opened-elsewhere",
-  });
-  host.publishExternalTurn({ status: "running", startedAt: "2027-01-01T00:00:00.000Z" });
+it.each(["directory only", "live then directory", "reader remount"])(
+  "keeps the previous Claude plan withdrawn after an external turn ends (%s)",
+  async (completion) => {
+    const host = await mountDesktopConversation(["first"], {}, "claude-code", true);
+    await host.openFirstOnline();
+    const managedPlan: NonNullable<Live["planProgress"]> = {
+      turnId: "managed-turn",
+      currentStepId: "managed-step",
+      steps: [{ id: "managed-step", text: "Earlier managed task", status: "in_progress" }],
+    };
+    host.emit(1, "state", {
+      revision: 2,
+      status: "running",
+      turnId: managedPlan.turnId,
+      planProgress: managedPlan,
+    });
+    expect(screen.getByText("Earlier managed task")).toBeVisible();
+    host.emit(2, "state", { revision: 3, status: "idle" });
+    expect(screen.getByText("Earlier managed task")).toBeVisible();
+    host.emit(3, "state", {
+      revision: 4,
+      turnId: null,
+      executionLocation: "external",
+      ownershipReason: "owner-opened-elsewhere",
+    });
+    host.publishExternalTurn({ status: "running", startedAt: "2027-01-01T00:00:00.000Z" });
 
-  expect(screen.getByRole("status")).toHaveAttribute("data-session-turn-status", "running");
-  expect(host.controller().live?.planProgress).toEqual(managedPlan);
-  expect(screen.queryByText("Earlier managed task")).toBeNull();
+    expect(screen.getByRole("status")).toHaveAttribute("data-session-turn-status", "running");
+    expect(host.controller().live?.planProgress).toEqual(managedPlan);
+    expect(screen.queryByText("Earlier managed task")).toBeNull();
 
-  host.emit(4, "state", {
-    revision: 5,
-    status: "running",
-    turnId: "external-turn",
-    planProgress: {
-      turnId: "external-turn",
-      currentStepId: "external-step",
-      steps: [{ id: "external-step", text: "Verified new task", status: "in_progress" }],
-    },
-  });
-  expect(screen.getByText("Verified new task")).toBeVisible();
-  expect(screen.queryByText("Earlier managed task")).toBeNull();
-});
+    let seq = 4;
+    if (completion === "live then directory") {
+      host.emit(seq++, "state", {
+        revision: 5,
+        status: "idle",
+        ownershipReason: "claude-owner-busy",
+      });
+    }
+    host.publishExternalTurn(null);
+    if (completion === "reader remount") host.remountReader();
+    expect(host.controller().online).toBe(true);
+    expect(host.controller().live?.planProgress).toEqual(managedPlan);
+    expect(document.querySelector('[data-session-turn-status="running"]')).toBeNull();
+    expect.soft(screen.queryByText("Earlier managed task")).toBeNull();
+
+    host.emit(seq, "state", {
+      revision: 6,
+      status: "running",
+      executionLocation: "agentkib",
+      ownershipReason: null,
+      turnId: "next-managed-turn",
+      planProgress: {
+        turnId: "next-managed-turn",
+        currentStepId: "next-step",
+        steps: [{ id: "next-step", text: "Verified new task", status: "in_progress" }],
+      },
+    });
+    expect(screen.getByText("Verified new task")).toBeVisible();
+    expect(screen.queryByText("Earlier managed task")).toBeNull();
+  },
+);
 
 describe("session online sustained-evidence degradation (desktop)", () => {
   it("keeps online true with zero banner flash on a 9ms fast-fail followed by 500ms retry recovery", async () => {

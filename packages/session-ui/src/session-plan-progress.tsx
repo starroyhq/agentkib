@@ -1,7 +1,13 @@
 import { ChevronRight, CircleCheck, CircleDashed, CircleDot, ListTodo } from "lucide-react";
-import type { Live } from "@agentkib/web-client";
+import { useLayoutEffect } from "react";
+import type { Live, WebClient } from "@agentkib/web-client";
 import type { ComposerModelLocale } from "./composer-model-copy";
-import type { sessionTurnStatus } from "./session-turn-status";
+import {
+  isExternalSessionOwnershipReason,
+  type SessionExternalTurn,
+  type SessionTurnLive,
+  type sessionTurnStatus,
+} from "./session-turn-status";
 
 const planCopy = {
   "zh-CN": {
@@ -35,15 +41,36 @@ const planCopy = {
 };
 
 const stepIcon = { completed: CircleCheck, in_progress: CircleDot, pending: CircleDashed };
+const withdrawnPlans = new WeakMap<WebClient, Map<string, string>>();
 
-export function planForSessionTurn(
-  live: Pick<Live, "planProgress" | "status" | "turnId"> | undefined,
+export function useSessionPlanProgress(
+  client: WebClient | undefined,
+  live: (SessionTurnLive & Pick<Live, "planProgress">) | undefined,
   active: ReturnType<typeof sessionTurnStatus>,
+  external: SessionExternalTurn | null | undefined,
 ) {
   const plan = live?.planProgress;
+  const sessionId = live?.sessionId;
+  const externalTakeover =
+    active?.kind === "running" &&
+    external?.status === "running" &&
+    (live?.status === "idle" || live?.status === "unsupported") &&
+    isExternalSessionOwnershipReason(live.ownershipReason ?? live.reason);
+  const supersededTurn =
+    plan && (active?.turnId ? active.turnId !== plan.turnId : externalTakeover)
+      ? plan.turnId
+      : undefined;
+  useLayoutEffect(() => {
+    if (!client || !sessionId || !supersededTurn) return;
+    let sessions = withdrawnPlans.get(client);
+    if (!sessions) withdrawnPlans.set(client, (sessions = new Map()));
+    sessions.set(sessionId, supersededTurn);
+  }, [client, sessionId, supersededTurn]);
+
   if (!live || !plan?.steps.length) return;
-  // A retained idle plan belongs to the last local turn. External activity
-  // can be known to the transcript before the provider publishes a new plan.
+  // Keep recorded replacements across reader remounts for the same client.
+  if (supersededTurn || (client && withdrawnPlans.get(client)?.get(live.sessionId) === plan.turnId))
+    return;
   if (live.status === "idle") {
     if (active || (live.turnId && live.turnId !== plan.turnId)) return;
   } else if (active?.turnId !== plan.turnId || live.turnId !== plan.turnId) return;

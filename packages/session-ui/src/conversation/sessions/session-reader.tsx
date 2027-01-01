@@ -1133,6 +1133,7 @@ function SessionReaderContent({
           labels={t}
           jumpLabel={webLayoutCopy[locale].jumpToLatest}
           viewportRef={scroll}
+          planClient={client}
           jumpPauseRef={pauseFollowForJumpRef}
           readingPosition={session.readingPosition}
           sourceJumpEnabled

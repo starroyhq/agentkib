@@ -9,7 +9,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import type { ConversationEventPage, Live } from "@agentkib/web-client";
+import type { ConversationEventPage, Live, WebClient } from "@agentkib/web-client";
 import { readResultAnchor, readStateCopy, type useVisibleReadState } from "./read-state";
 import { measureActivityInset } from "./session-activity-dock";
 import { LoadingSkeleton } from "./loading-feedback";
@@ -25,7 +25,7 @@ import {
   type SessionTurnLive,
 } from "./session-turn-status";
 import { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
-import { SessionPlanProgressPanel, planForSessionTurn } from "./session-plan-progress";
+import { SessionPlanProgressPanel, useSessionPlanProgress } from "./session-plan-progress";
 import { planQuoteDraftEdit } from "./transcript-quote";
 import { useTranscriptFollow, type TranscriptReadingPositionStore } from "./use-transcript-follow";
 import { SessionIndexRail } from "./session-index-rail";
@@ -51,6 +51,7 @@ export interface SessionDetailProps {
   jumpLabel: string;
   sourceJumpEnabled?: boolean;
   viewportRef: RefObject<HTMLElement | null>;
+  planClient?: WebClient;
   jumpPauseRef?: RefObject<(() => void) | null>;
   readingPosition?: TranscriptReadingPositionStore;
   history: {
@@ -138,6 +139,7 @@ export function SessionDetail({
   jumpLabel,
   sourceJumpEnabled,
   viewportRef,
+  planClient,
   jumpPauseRef,
   readingPosition,
   history,
@@ -158,7 +160,12 @@ export function SessionDetail({
     history.online === false
       ? undefined
       : sessionTurnStatus(sessionId, turnLive, history.externalTurn);
-  const plan = desktop && history.online === true ? planForSessionTurn(live, turn) : undefined;
+  const plan = useSessionPlanProgress(
+    planClient,
+    desktop && history.online === true ? live : undefined,
+    turn,
+    history.externalTurn,
+  );
   const nativeStatus =
     turnLive?.sessionId === sessionId ? dshNativeStatusDisplay(turnLive, locale) : undefined;
   const activeLabel =

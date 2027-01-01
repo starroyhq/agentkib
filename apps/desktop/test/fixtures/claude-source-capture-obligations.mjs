@@ -45,6 +45,9 @@ const requiredBridgeSlots = [
   [D, "read", "readClaudeTerminalTurnEvidence"],
   [E, "readClaudeTerminalTurnEvidence", "readVerifiedClaudeTail"],
   [E, "readVerifiedClaudeTail", "observeClaudeTranscriptLog"],
+  [P, "readTranscript", "open", 2],
+  [P, "readTranscript", "preparePageSource", 3],
+  [B, "preparePageSource", "nativeSource"],
 ];
 
 const fsSamples = new Set([
@@ -241,7 +244,8 @@ function inventory(file, input) {
         ((name === "verifiedClaudeControlTarget" && owner === "historyVersion") ||
           (["claudeEventsForSession", "eventsForNative"].includes(name) && owner === "events"))) ||
       (file === P &&
-        ((["begin", "prepare"].includes(name) && object === "this.claudeBlocks") ||
+        ((["begin", "preparePageSource"].includes(name) && object === "this.claudeBlocks") ||
+          (owner === "readTranscript" && !object && ["open", "preparePageSource"].includes(name)) ||
           name === "openSessionLog")) ||
       (file === R &&
         owner === "#verifyClaudeBridgeWorktree" &&
@@ -719,7 +723,7 @@ export const claudeSourceCaptureRegistrations = new Map([
     [
       ...at("nativeSource", "readCurrent(buffer,filled,size-filled,filled)"),
       ...at("observeBound", "observeBound(matches)"),
-      ...at("prepare", "nativeSource(read,log,generation.stat)"),
+      ...at("preparePageSource", "nativeSource(read,log,generation.stat)"),
       ...at("verify", "nativeSource(read,log,generation.stat)"),
       ...at(
         "prove",
@@ -789,7 +793,11 @@ export const claudeSourceCaptureRegistrations = new Map([
         "readTranscript",
         "begin(imageScope,file,cursor===null)",
         "openSessionLog(file,read)",
-        "prepare(read,claudeNativeId,fd)",
+        "preparePageSource(read,claudeNativeId,handle)",
+        "open()",
+        "preparePageSource(fd)",
+        "open()",
+        "preparePageSource(fd)",
       ),
     ],
   ],
@@ -1405,13 +1413,24 @@ const shapes = [
     "readTranscript",
     [
       "constread=claudeNativeId?this.claudeBlocks.begin(imageScope,file,cursor===null):undefined;",
-      "constfd=awaitopenSessionLog(file,read)",
-      "awaitthis.claudeBlocks.prepare(read,claudeNativeId,fd)",
+      "constopen=()=>openSessionLog(file,read)",
+      "constpreparePageSource=(handle:SessionLogSnapshot)=>read&&claudeNativeId?this.claudeBlocks.preparePageSource(read,claudeNativeId,handle):undefined;",
+      "letfd=awaitopen();",
+      "constoriginalScope=read?.scope;",
+      "constinitialSource=preparePageSource(fd);",
+      "if(prepared&&prepared.source.scope!==originalScope){",
+      "if(cursor!==null)thrownewError(REMOTE_ERROR_CODES.transcriptCursorStale);",
+      "constpreparedScope=prepared.source.scope;",
+      "awaitfd.close();",
+      "fd=awaitopen();",
+      "prepared=awaitpreparePageSource(fd);",
+      "if(prepared?.source.scope!==preparedScope||!fd.bytesCurrent())",
+      "if(read)dependency=this.#capturePageDependency(read,fd.bytesCurrent);",
     ],
   ],
   [
     B,
-    "prepare",
+    "preparePageSource",
     [
       "awaitnativeSource(read,log,generation.stat);",
       "if(!opening){awaitlog.pathStat();throwstaleClaudeLog();}",

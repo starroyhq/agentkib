@@ -75,11 +75,13 @@ const requiredWitnessSlots = [
     "pageDependencyCurrent",
     "return-shape",
   ],
+  ["original comparison page comes from the dependency", "observePageWindow", "binding"],
+  ["compare all retained windows of the original page", "observePageWindow", "loop-source"],
   [
     "compare the actual window against the original epoch",
     "observePageWindow",
     "call",
-    "condition",
+    "original-window-condition",
   ],
   ["native window forwards the original reader's bytes", "readTranscriptPage", "call"],
   [
@@ -190,6 +192,27 @@ const functionScope = (ancestors) =>
   ancestors.findLast(({ type }) =>
     ["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"].includes(type),
   )?.start;
+
+const windowComparisonLoop = (node) =>
+  node.type === "ForOfStatement" &&
+  !node.await &&
+  node.left.type === "VariableDeclaration" &&
+  node.left.kind === "const" &&
+  node.left.declarations.length === 1 &&
+  node.left.declarations[0].id.type === "Identifier" &&
+  node.left.declarations[0].id.name === "previous";
+
+const originalWindowCollection = (loop) => {
+  if (!windowComparisonLoop(loop)) return false;
+  const right = unwrap(loop.right);
+  return (
+    right.type === "MemberExpression" &&
+    !right.computed &&
+    right.object.type === "Identifier" &&
+    right.object.name === "page" &&
+    right.property.name === "windows"
+  );
+};
 
 const handoffs = new Set([
   "bindHistoryDelivery",
@@ -422,6 +445,18 @@ const pagingPorts = [
     "awaited",
   ],
   ["first reader verifies through its captured reader", "readTranscript", "verify()", "awaited"],
+  [
+    "release outdated descriptor before preparing a new source",
+    "readTranscript",
+    "fd.close()",
+    "awaited",
+  ],
+  [
+    "reopened descriptor still belongs to the new source",
+    "readTranscript",
+    "fd.bytesCurrent()",
+    "condition",
+  ],
   ["actual descriptor release", "readTranscript", "fd.close()", "awaited"],
   [
     "bind selected producers and input to last check",
@@ -541,7 +576,7 @@ const pagingPorts = [
   [
     "native window forwards the original reader's bytes",
     "readTranscriptPage",
-    "this.#observePageWindow( dependency, window, physical, cursor !== null || retain || !!imageScanBudget, fd.invalidateBytes, )",
+    "this.#observePageWindow( dependency, window, physical, retainWindow, cursor !== null || retain || !!imageScanBudget, fd.invalidateBytes, )",
   ],
   [
     "native byte read keeps its context and observer",
@@ -623,7 +658,7 @@ const pagingPorts = [
     "compare the actual window against the original epoch",
     "observePageWindow",
     "windowsConflict(previous, window)",
-    "condition",
+    "original-window-condition",
   ],
   [
     "physical overlap advances only the original epoch",
@@ -829,7 +864,7 @@ const pagingPorts = [
   [
     "physical observer receives original position and bytes",
     "readExactAsync",
-    "observeWindow({ position, bytes }, true)",
+    "observeWindow({ position, bytes }, true, fingerprint === true)",
   ],
   [
     "fresh reads preserve first-row physical observation",
@@ -844,7 +879,7 @@ const pagingPorts = [
   [
     "whole-window evidence does not claim a physical read",
     "readExactAsync",
-    "observeWindow?.({ position, bytes: buffer }, false)",
+    "observeWindow?.({ position, bytes: buffer }, false, true)",
   ],
 ].map(([stage, method, expression, find, kind]) => pageSite(stage, method, expression, find, kind));
 
@@ -1119,6 +1154,20 @@ const bindingGuards = [
 const slots = [
   ...bindingGuards,
   pageSite(
+    "original comparison page comes from the dependency",
+    "observePageWindow",
+    "const { page } = dependency;",
+    undefined,
+    "binding",
+  ),
+  pageSite(
+    "compare all retained windows of the original page",
+    "observePageWindow",
+    "for (const previous of page.windows)",
+    undefined,
+    "loop-source",
+  ),
+  pageSite(
     "fresh cache comparison is bound before the original read",
     "readExactAsync",
     "compareCache = fresh && observeRead ? fd.compareCachedRead() : undefined",
@@ -1188,14 +1237,14 @@ const slots = [
   pageSite(
     "observer closure keeps the original dependency and byte invalidator",
     "readTranscriptPage",
-    "observeWindow = dependency && !context.rollout ? (window: FingerprintWindow, physical: boolean) => this.#observePageWindow(dependency, window, physical, cursor !== null || retain || !!imageScanBudget, fd.invalidateBytes,) : undefined",
+    "observeWindow = dependency && !context.rollout ? (window: FingerprintWindow, physical: boolean, retainWindow: boolean) => this.#observePageWindow(dependency, window, physical, retainWindow, cursor !== null || retain || !!imageScanBudget, fd.invalidateBytes,) : undefined",
     undefined,
     "binding",
   ),
   pageSite(
     "physical listener captures actual bytes independently of fresh",
     "readExactAsync",
-    "observeRead = fingerprint && observeWindow ? (position: number, bytes: Buffer) => observeWindow({ position, bytes }, true) : undefined",
+    "observeRead = observeWindow && ((position: number, bytes: Buffer) => observeWindow({ position, bytes }, true, fingerprint === true))",
     undefined,
     "binding",
   ),
@@ -1298,6 +1347,14 @@ const mustPrecede = [
     "only actual bytes reach the physical observer",
   ],
   [
+    "original comparison page comes from the dependency",
+    "compare all retained windows of the original page",
+  ],
+  [
+    "compare all retained windows of the original page",
+    "compare the actual window against the original epoch",
+  ],
+  [
     "compare the actual window against the original epoch",
     "physical overlap advances only the original epoch",
   ],
@@ -1370,6 +1427,10 @@ const mustPrecede = [
   ["reserve capacity before ticket publication", "only path publishing cursor"],
   ["reservation prunes before reclaiming LRU", "cache reclamation follows LRU"],
   ["cache reclamation follows LRU", "foreground reclamation releases an eligible old ticket"],
+  [
+    "release outdated descriptor before preparing a new source",
+    "capture the original consumer dependency after source preparation",
+  ],
   ["actual descriptor release", "bind selected producers and input to last check"],
   ["bind selected producers and input to last check", "last check"],
   ["last check", "body and next-ticket handoff"],
@@ -1485,6 +1546,34 @@ function collect(file, source) {
         (method === "invalidateSnapshotVersion" &&
           !ancestors.some((ancestor) => ancestor.type === "IfStatement") &&
           (guardedCall === "forgetCursor" || code(node.test).includes("matches("))));
+    if (file === paging && method === "observePageWindow") {
+      if (windowComparisonLoop(node)) {
+        result.push({
+          file,
+          method,
+          kind: "loop-source",
+          expression: compact(`for (${code(node.left)} of ${code(node.right)})`),
+          start: node.start,
+        });
+        return;
+      }
+      if (
+        node.type === "VariableDeclaration" &&
+        node.declarations.some(
+          ({ id }) =>
+            id.type === "ObjectPattern" && id.properties.some((key) => key.key?.name === "page"),
+        )
+      ) {
+        result.push({
+          file,
+          method,
+          kind: "binding",
+          expression: compact(code(node)),
+          start: node.start,
+        });
+        return;
+      }
+    }
     const special =
       epochSlot ||
       (logGuard && "guard") ||
@@ -1601,6 +1690,8 @@ function collect(file, source) {
         parent.test.start <= node.start &&
         node.end <= parent.test.end,
     );
+    const originalWindowCondition =
+      condition && name === "windowsConflict" && ancestors.some(originalWindowCollection);
     const awaited = ancestors.at(-1)?.type === "AwaitExpression";
     const finalizer = ancestors.some(
       (parent) =>
@@ -1621,6 +1712,7 @@ function collect(file, source) {
       kind: "call",
       expression: code(node),
       condition,
+      originalWindowCondition,
       awaited,
       finalizer,
       byteRefill,
@@ -1662,6 +1754,7 @@ export function auditClaudePageCapture({
           ? site.expression.startsWith(expression)
           : site.expression === expression) &&
         (find !== "condition" || site.condition) &&
+        (find !== "original-window-condition" || site.originalWindowCondition) &&
         (find !== "awaited" || site.awaited) &&
         (find !== "finally" || site.finalizer) &&
         (find !== "byte-refill" || site.byteRefill) &&

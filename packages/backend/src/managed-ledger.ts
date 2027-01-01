@@ -193,14 +193,8 @@ export function openManagedLedger(
         "settlement_state",
       ].every((name) => columns.has(name))
     ) {
-      const origins = database
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_session_origins'",
-        )
-        .get();
       managedLedgerSchema.reconcileManagedLedgerSchema(
         database,
-        Boolean(origins),
         beginManagedLedgerWrite,
         normalizeManagedStates,
       );
@@ -209,6 +203,12 @@ export function openManagedLedger(
       return database;
     }
     beginManagedLedgerWrite(database);
+    // Do not recreate lost provenance while repairing the ordinary command schema.
+    if (
+      managedLedgerSchema.readManagedLedgerSchemaVersion(database) !== 0 &&
+      !hasLedgerTable(database, "managed_session_origins")
+    )
+      throw new Error("control-outcome-unconfirmed");
     database.exec(
       "CREATE TABLE IF NOT EXISTS managed_sessions(id TEXT PRIMARY KEY, record TEXT NOT NULL);" +
         "CREATE TABLE IF NOT EXISTS managed_session_origins(session_id TEXT PRIMARY KEY, create_request_id TEXT NOT NULL UNIQUE, native_id TEXT NOT NULL, device_id TEXT NOT NULL, workspace_id TEXT NOT NULL, runtime_boot_id TEXT NOT NULL, cli_database_identity TEXT NOT NULL, request_fingerprint TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, origin_state TEXT NOT NULL CHECK(origin_state='accepted-completed'));" +
@@ -635,11 +635,16 @@ function nativeIdFromStoredRecord(value: unknown): string | undefined {
   }
 }
 
-export function dispatchManagedCommand(dataDir: string, requestId: string): void {
+export function dispatchManagedCommand(
+  dataDir: string,
+  requestId: string,
+  verifyAuthority?: (database: DatabaseSync) => void,
+): void {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
+    verifyAuthority?.(database);
     dispatchManagedCommandInTransaction(database, requestId);
     const session = database
       .prepare("SELECT session_id FROM managed_commands WHERE request_id=?")

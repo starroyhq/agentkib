@@ -125,16 +125,19 @@ function schemaReady(database: DatabaseSync) {
   );
 }
 
-export function hasOriginRequestId(database: DatabaseSync) {
+function hasOriginRequestId(database: DatabaseSync) {
   return !!database
     .prepare("SELECT 1 FROM pragma_table_info('managed_bindings') WHERE name='origin_request_id'")
     .get();
 }
 
-function readColumns(database: DatabaseSync) {
+export function managedBindingOriginColumn(database: DatabaseSync) {
   // Compatibility: Existing binding tables stay readable without migrating on a read.
-  const origin = hasOriginRequestId(database) ? "origin_request_id" : "NULL";
-  return `${columns}, ${origin} AS originRequestId`;
+  return hasOriginRequestId(database) ? "origin_request_id" : "NULL";
+}
+
+function readColumns(database: DatabaseSync) {
+  return `${columns}, ${managedBindingOriginColumn(database)} AS originRequestId`;
 }
 
 /** Verify that the caller can still register a binding after its schema preparation. */

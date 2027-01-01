@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import type { ManagedBinding } from "../../sessions/managed-bindings";
 import {
   traceAntigravityAdmission,
@@ -24,6 +25,7 @@ export class AntigravityDispatchStore {
     private readonly verifyOrigin: (
       binding: ManagedBinding,
       version: AntigravityTrajectoryVersion,
+      database?: DatabaseSync,
     ) => void,
   ) {}
 
@@ -33,6 +35,7 @@ export class AntigravityDispatchStore {
     binding?: ManagedBinding,
     check?: AntigravityAdmissionCheck,
     requireUniqueCli = false,
+    database?: DatabaseSync,
   ) {
     const unavailable = (error?: unknown) => {
       if (check)
@@ -70,7 +73,7 @@ export class AntigravityDispatchStore {
     if (version.cli === null && !creating) throw unavailable();
     if (defaultBinding) {
       try {
-        this.verifyOrigin(binding, version);
+        this.verifyOrigin(binding, version, database);
       } catch (error) {
         throw unavailable(error);
       }
@@ -98,13 +101,13 @@ export class AntigravityDispatchStore {
     await this.checkWritable(binding?.storageScope === "shared-slot");
     // A published attachment does not prove ownership of the next default-library write.
     const requireUniqueCli = !creating && !binding;
-    const sample = () =>
-      this.version(nativeId, creating, binding, "dispatch-check", requireUniqueCli);
+    const sample = (database?: DatabaseSync) =>
+      this.version(nativeId, creating, binding, "dispatch-check", requireUniqueCli, database);
     const version = sample();
     return {
       version,
-      verify: () => {
-        const current = sample();
+      verify: (database?: DatabaseSync) => {
+        const current = sample(database);
         if (
           current.cli !== version.cli ||
           current.cliDatabaseIdentity !== version.cliDatabaseIdentity

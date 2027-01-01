@@ -296,6 +296,15 @@ function openDatabase(root: string) {
     throw error;
   }
 }
+function trajectoryWorkspaceRow(database: DatabaseSync, id: string) {
+  return database
+    .prepare(
+      `SELECT conversation_id, substr(workspace_uris,1,${MAX_METADATA + 1}) AS workspace_uris
+      FROM conversation_summaries WHERE conversation_id=?`,
+    )
+    .get(id.toLowerCase());
+}
+
 function databaseWorkspaces(row: Row): string[] {
   const uriValue: unknown = JSON.parse(text(row.workspace_uris));
   if (!Array.isArray(uriValue) || uriValue.length > 128)
@@ -439,6 +448,30 @@ export class AntigravityLocalStore {
     return this.#proveWorkspace(id, workspace, true);
   }
 
+  /** Read the unique workspace of a default-library trajectory from its native summary. */
+  defaultTrajectory(id: string) {
+    if (this.storage) return null;
+    const version = this.trajectoryVersion(id, true, true);
+    if (!version.cliDatabaseIdentity || version.appIde) return null;
+    const root = this.#cliRoot();
+    const source = root && openDatabase(root);
+    if (!source) return null;
+    try {
+      const row = trajectoryWorkspaceRow(source.db, id);
+      if (!row) return null;
+      const urls: unknown = JSON.parse(text(row.workspace_uris));
+      if (!Array.isArray(urls) || urls.length !== 1) return null;
+      const workspace = filePath(urls[0]);
+      if (!workspace) return null;
+      source.verify(true);
+      const current = this.trajectoryVersion(id, true, true);
+      if (current.cli !== version.cli || current.appIde) return null;
+      return { workspace: pathIdentity(workspace), physicalIdentity: version.cliDatabaseIdentity };
+    } finally {
+      source.db.close();
+    }
+  }
+
   #proveWorkspace(id: string, workspace: string, requireUniqueCli: boolean) {
     const version = this.trajectoryVersion(id, true, requireUniqueCli);
     if (!version.cliDatabaseIdentity || version.appIde)
@@ -447,12 +480,7 @@ export class AntigravityLocalStore {
     const source = root && openDatabase(root);
     if (!source) throw new Error("session-unavailable");
     try {
-      const row = source.db
-        .prepare(
-          `SELECT conversation_id, substr(workspace_uris,1,${MAX_METADATA + 1}) AS workspace_uris
-          FROM conversation_summaries WHERE conversation_id=?`,
-        )
-        .get(id.toLowerCase());
+      const row = trajectoryWorkspaceRow(source.db, id);
       if (!row) throw new AntigravitySharedWorkspacePending("session-unavailable");
       const workspaces = new Set(databaseWorkspaces(row).map(pathIdentity));
       if (!workspaces.has(pathIdentity(workspace)) || (requireUniqueCli && workspaces.size !== 1))

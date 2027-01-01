@@ -33,13 +33,17 @@ vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-sessions",
     readEvents = sources.acp.readEvents;
   },
 }));
-vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-local-store", () => ({
-  AntigravityLocalStore: class {
-    list = sources.local.list;
-    events = sources.local.events;
-    trajectoryVersion = sources.local.trajectoryVersion;
-  },
-}));
+vi.mock(
+  import("../../../packages/backend/src/agents/antigravity/antigravity-local-store"),
+  async (importOriginal) => ({
+    ...(await importOriginal()),
+    AntigravityLocalStore: class {
+      list = sources.local.list;
+      events = sources.local.events;
+      trajectoryVersion = sources.local.trajectoryVersion;
+    },
+  }),
+);
 vi.mock("../../../packages/backend/src/agents/antigravity/antigravity-local-runtime", () => ({
   AntigravityLocalRuntime: class {
     constructor() {

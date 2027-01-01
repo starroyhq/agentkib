@@ -1595,9 +1595,11 @@ describe.runIf(process.platform !== "win32")("Devin sessions run by AgentKib", (
           result: { accepted: true },
         });
       } else {
-        expect(await f.web.managedControl(stop, false, { delegated: true })).toMatchObject({
-          accepted: true,
-        });
+        const beforeWorkerDispatch = vi.fn();
+        expect(
+          await f.web.managedControl(stop, false, { delegated: true, beforeWorkerDispatch }),
+        ).toMatchObject({ accepted: true });
+        expect(beforeWorkerDispatch).toHaveBeenCalled();
       }
       await expect(ended.promise).resolves.toBe("cancelled");
       expect(await queue()).toMatchObject({

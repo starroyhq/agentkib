@@ -223,27 +223,33 @@ export function findTransitionWritePorts(file, source) {
       /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE)\s+worker_report_(?:deliveries|messages)\b/iu;
     const commandSql =
       /\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+managed_commands\b/iu;
-    if (
+    const draftMutation =
       protectedFields.has(field) ||
       (target && roots(target, parents)) ||
       (field === "input" &&
         target &&
         (queue || node.right?.value === "") &&
         /^(?:item|work|current|waiting)$/u.test(target.object?.name)) ||
-      (arrayWrites.has(call) && roots(receiver, parents)) ||
-      reportCalls.has(call) ||
-      (queueCalls.has(call) && (call !== "finishManagedCommand" || restrictedCommandSink)) ||
-      ((call === "exec" ||
+      (arrayWrites.has(call) && roots(receiver, parents));
+    const sqlMutation =
+      (call === "exec" ||
         (call === "run" && calledSql) ||
         (call === "prepare" && parents.at(-1)?.type !== "VariableDeclarator")) &&
-        typeof sql === "string" &&
-        (protectedSqlPattern.test(sql) ||
-          reportProjectionSql.test(sql) ||
-          workerDispatchSql.test(sql) ||
-          (restrictedCommandSink && commandSql.test(sql)))) ||
-      (file.endsWith("/antigravity/antigravity-acp.ts") &&
-        call === "write" &&
-        property(receiver) === "writer")
+      typeof sql === "string" &&
+      (protectedSqlPattern.test(sql) ||
+        reportProjectionSql.test(sql) ||
+        workerDispatchSql.test(sql) ||
+        (restrictedCommandSink && commandSql.test(sql)));
+    const nativeWrite =
+      file.endsWith("/antigravity/antigravity-acp.ts") &&
+      call === "write" &&
+      property(receiver) === "writer";
+    if (
+      draftMutation ||
+      sqlMutation ||
+      nativeWrite ||
+      reportCalls.has(call) ||
+      (queueCalls.has(call) && (call !== "finishManagedCommand" || restrictedCommandSink))
     ) {
       const member = [...parents].reverse().find((entry) => entry.type === "MethodDefinition");
       const fn = [...parents].reverse().find((entry) => entry.type === "FunctionDeclaration");
@@ -257,6 +263,10 @@ export function findTransitionWritePorts(file, source) {
         owner,
         expression: normalize(expression),
         line: source.slice(0, node.start).split("\n").length,
+        column: node.start - source.lastIndexOf("\n", node.start - 1),
+        start: node.start,
+        end: node.end,
+        kind: sqlMutation ? "sql" : nativeWrite ? "native" : draftMutation ? "draft" : "delegate",
         first: enclosing.start ?? 0,
         last: enclosing.end,
       });

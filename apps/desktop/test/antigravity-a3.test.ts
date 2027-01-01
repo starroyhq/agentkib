@@ -5720,7 +5720,7 @@ describe("Antigravity A3 over isolated ACP", () => {
     expect(await run.orchestration.leadEndpoint(f.workerId)).toBeNull();
   });
 
-  it("rechecks delegated approval at the native write and never answers one approval twice", async () => {
+  it("answers one delegated approval only once at the native write", async () => {
     const f = await fixture(true);
     registerAssignableWorker(f);
     const run = f.makeRuntime("approval");
@@ -5751,9 +5751,28 @@ describe("Antigravity A3 over isolated ACP", () => {
       "not-dispatched",
     ]);
     expect(lane.replies(911)).toHaveLength(1);
+  });
 
+  it("withholds the native approval reply after delegation is revoked", async () => {
+    const f = await fixture(true);
+    registerAssignableWorker(f);
+    const run = f.makeRuntime("approval");
+    await run.assign();
+    await run.orchestration.update({
+      sessionId: f.leadId,
+      deviceId,
+      scope: { approvals: ["command"] },
+    });
+    const sent = await run.invoke("worker_send", { ...worker, text: "Read fixture cwd" });
+    expect(sent).toMatchObject({ accepted: true });
+    const lane = f.peer("test-worker");
     lane.permit(912);
-    await waiting(912);
+    await run.waitLive(
+      f.workerId,
+      (view) =>
+        Array.isArray(view.approvals) &&
+        view.approvals.some((approval) => approval.requestId === "912"),
+    );
     let enter!: () => void;
     const atNativeCheck = new Promise<void>((resolve) => {
       enter = resolve;
@@ -5769,18 +5788,18 @@ describe("Antigravity A3 over isolated ACP", () => {
       }
       return null;
     });
-    const late = approve(912);
+    const late = run.invoke("worker_approve", { ...worker, approval: "912", decision: "accept" });
     try {
       await atNativeCheck;
       await run.orchestration.update({ sessionId: f.leadId, deviceId, scope: { approvals: [] } });
     } finally {
       unblock();
     }
-    expect(await late).toMatchObject({
-      controlOutcome: "not-dispatched",
-      reason: "approval-not-delegated",
-    });
-    expect(lane.replies(912)).toEqual([]);
+    const refusal = await late;
+    expect(
+      { replies: lane.replies(912), outcome: refusal.controlOutcome, reason: refusal.reason },
+      "withhold-native-approval-reply",
+    ).toEqual({ replies: [], outcome: "not-dispatched", reason: "approval-not-delegated" });
     expect((await run.orchestration.leadEndpoint(f.leadId))?.toolNames).not.toContain(
       "worker_approve",
     );

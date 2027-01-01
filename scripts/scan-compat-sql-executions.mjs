@@ -25,6 +25,12 @@ const wrappers = new Set([
 ]);
 const terminals = new Set(["run", "get", "all", "iterate"]);
 const sqlArguments = new Set(["exec", "run", "get", "all", "rows", "one"]);
+const statementConfiguration = new Set([
+  "setAllowBareNamedParameters",
+  "setAllowUnknownNamedParameters",
+  "setReadBigInts",
+  "setReturnArrays",
+]);
 const protectedTable =
   /^(?:managed_|worker_|orchestration_|claude_|codex_|queue_|dsh_|antigravity_|lead_)/i;
 const unknown = "⟪dynamic⟫";
@@ -76,6 +82,7 @@ function indexModule(file, source, nodeModules) {
     program,
     parents: new WeakMap(),
     bindings: new WeakMap(),
+    references: new Map(),
     exports: new Map(),
   };
 
@@ -86,6 +93,11 @@ function indexModule(file, source, nodeModules) {
         if (typeof child?.type === "string") module.parents.set(child, node);
     }
     if (scopes.has(node.type)) module.bindings.set(node, new Map());
+    if (node.type === "Identifier") {
+      const references = module.references.get(node.name) ?? [];
+      references.push(node);
+      module.references.set(node.name, references);
+    }
     const scope = enclosingScope(node, module);
     const bind = (id, binding) => scope?.set(id.name, binding);
 
@@ -326,7 +338,7 @@ function resolver(nodeModules, modules) {
     }
   }
 
-  return { definition, evaluate };
+  return evaluate;
 }
 
 const sqlTokens =
@@ -393,21 +405,129 @@ function position(source, offset) {
   };
 }
 
-function statementSql(call, definition) {
+function databaseReceiver(callee) {
+  const receiver = unwrap(callee.object);
+  return /^(?:db|database|.*Db|.*Database)$/u.test(receiver?.name ?? memberName(receiver) ?? "");
+}
+
+function argumentSql(call) {
   const callee = unwrap(call.callee);
   const method = memberName(callee);
-  if (terminals.has(method)) {
-    const prepared = definition(callee.object);
-    if (prepared?.type === "CallExpression" && memberName(unwrap(prepared.callee)) === "prepare")
-      return { input: prepared.arguments[0], prepared };
+  if (sqlArguments.has(method))
+    return { input: call.arguments[0], generic: method !== "exec" || !databaseReceiver(callee) };
+}
+
+function propertyReference(node, parent) {
+  return (
+    (parent?.type === "MemberExpression" || parent?.type === "Property") &&
+    !parent.computed &&
+    (parent.property === node || (parent.key === node && parent.value !== node))
+  );
+}
+
+// Follow the statement value, including any enclosing literal fields, until a
+// known execution or a proved discard. Every other use leaves an open write
+// obligation even when another use of this same statement was resolved.
+function preparedUses(prepared, module) {
+  const calls = new Set();
+  const escapes = new Set();
+  const visited = new WeakMap();
+  const parentOf = (node) => module.parents.get(node);
+
+  function follow(node, path) {
+    const parent = parentOf(node);
+    if (!parent || path.length > 64) {
+      escapes.add(parent ?? node);
+      return;
+    }
+    const state = JSON.stringify(path);
+    const previous = visited.get(node) ?? new Set();
+    if (previous.has(state)) return;
+    previous.add(state);
+    visited.set(node, previous);
+
+    if (wrappers.has(parent.type)) return follow(parent, path);
+    if (parent.type === "AwaitExpression") return follow(parent, path);
+    if (
+      parent.type === "ExpressionStatement" ||
+      (parent.type === "UnaryExpression" && parent.operator === "void")
+    )
+      return;
+    if (parent.type === "ConditionalExpression") {
+      if (parent.test !== node) follow(parent, path);
+      return;
+    }
+    if (parent.type === "LogicalExpression") {
+      // An actual statement (or its containing object) is truthy. It cannot
+      // escape when it is only the left-hand test of an && expression.
+      if (parent.right === node || parent.operator !== "&&") follow(parent, path);
+      return;
+    }
+
+    if (parent.type === "VariableDeclarator" && parent.init === node) {
+      const declaration = parentOf(parent);
+      const id = parent.id;
+      if (declaration?.kind === "const" && id.type === "Identifier") {
+        if (parentOf(declaration)?.type === "ExportNamedDeclaration") escapes.add(id);
+        const owner = scopeBinding(id, module);
+        if (owner) {
+          for (const reference of module.references.get(id.name) ?? []) {
+            if (reference === id || propertyReference(reference, parentOf(reference))) continue;
+            if (scopeBinding(reference, module) === owner) follow(reference, path);
+          }
+          return;
+        }
+      }
+    }
+
+    if (parent.type === "Property" && parent.value === node) {
+      const object = parentOf(parent);
+      const name = (!parent.computed || parent.key.type === "Literal") && keyName(parent.key);
+      if (name !== false && name !== undefined && object?.type === "ObjectExpression")
+        return follow(object, [String(name), ...path]);
+    }
+    if (parent.type === "ArrayExpression") {
+      const index = parent.elements.indexOf(node);
+      if (index >= 0 && !parent.elements.some((element) => element?.type === "SpreadElement"))
+        return follow(parent, [String(index), ...path]);
+    }
+    if (parent.type === "MemberExpression" && parent.object === node) {
+      const name = memberName(parent);
+      if (name !== undefined) {
+        if (path.length) {
+          if (String(name) === path[0]) follow(parent, path.slice(1));
+          return;
+        }
+        let execution = parentOf(parent);
+        while (wrappers.has(execution?.type)) execution = parentOf(execution);
+        if (execution?.type === "CallExpression" && unwrap(execution.callee) === parent) {
+          if (terminals.has(name)) {
+            calls.add(execution);
+            return;
+          }
+          if (statementConfiguration.has(name)) return;
+        }
+      }
+    }
+    escapes.add(parent);
   }
-  if (sqlArguments.has(method)) {
-    const receiver = unwrap(callee.object);
-    const databaseName = /^(?:db|database|.*Db|.*Database)$/u.test(
-      receiver?.name ?? memberName(receiver) ?? "",
-    );
-    return { input: call.arguments[0], generic: method !== "exec" || !databaseName };
-  }
+
+  follow(prepared, []);
+  return { calls, escapes };
+}
+
+function coordinate(module, node) {
+  return {
+    file: module.file,
+    owner: lexicalOwner(node, module),
+    ...position(module.source, node.start),
+    start: node.start,
+    end: node.end,
+  };
+}
+
+function sourceText(module, node) {
+  return module.source.slice(node.start, node.end).replace(/\s+/gu, " ").trim();
 }
 
 export function scanSqlExecutions(sources) {
@@ -421,16 +541,57 @@ export function scanSqlExecutions(sources) {
       errors.push(`${file}: ${error.message}`);
     }
   }
-  const { definition, evaluate } = resolver(nodeModules, modules);
+  const evaluate = resolver(nodeModules, modules);
   const rows = [];
   const covered = new Map();
   for (const module of modules.values()) {
     const offsets = new Set();
     covered.set(module.file, offsets);
+    const preparedByCall = new Map();
+    const escapeCounts = new Map();
+    const calls = [];
     walk(module.program, (call) => {
       if (call.type !== "CallExpression") return;
-      const candidate = statementSql(call, definition);
-      if (!candidate?.input) return;
+      calls.push(call);
+      const callee = unwrap(call.callee);
+      if (memberName(callee) !== "prepare" || callee.property.type === "PrivateIdentifier") return;
+      const input = call.arguments[0];
+      if (!input) return;
+      const usages = preparedUses(call, module);
+      for (const execution of usages.calls) {
+        const candidates = preparedByCall.get(execution) ?? [];
+        candidates.push({ input, prepared: call });
+        preparedByCall.set(execution, candidates);
+      }
+      if (!usages.escapes.size) return;
+      const previews = evaluate(input).filter((preview) => typeof preview === "string");
+      const writeExpressions = new Set(
+        previews.flatMap((preview) => sqlWrites(preview).map(({ expression }) => expression)),
+      );
+      // Once a prepare value escapes, an opaque string input is a possible
+      // write regardless of the name used for the receiver.
+      if (previews.some((preview) => preview.includes(unknown))) writeExpressions.add(unknown);
+      if (!writeExpressions.size) return;
+      for (const escape of usages.escapes) {
+        const statement = (escapeCounts.get(escape) ?? 0) + 1;
+        escapeCounts.set(escape, statement);
+        rows.push({
+          ...coordinate(module, escape),
+          operation: "SQL",
+          table: unknown,
+          statement,
+          expression: `${sourceText(module, call)} → ${sourceText(module, escape)} : ${[...writeExpressions].sort().join(" | ")}`,
+          execution: sourceText(module, escape),
+          source: "sql",
+          unresolved: true,
+        });
+      }
+    });
+    const executions = calls.flatMap((call) =>
+      (preparedByCall.get(call) ?? [argumentSql(call)]).map((candidate) => ({ call, candidate })),
+    );
+    for (const { call, candidate } of executions) {
+      if (!candidate?.input) continue;
       const previews = evaluate(candidate.input).map(stringValue);
       const matches = new Map();
       for (const preview of previews) {
@@ -444,22 +605,14 @@ export function scanSqlExecutions(sources) {
       if (matches.size) {
         // The reverse inventory also sees some direct prepare calls. Keep one
         // physical row for the execution and retain independent delegates.
-        for (const node of [call, candidate.prepared].filter(Boolean)) {
-          const { line } = position(module.source, node.start);
-          const text = module.source.slice(node.start, node.end).replace(/\s+/gu, " ").trim();
-          offsets.add(JSON.stringify([line, text]));
-        }
+        for (const node of [call, candidate.prepared].filter(Boolean))
+          offsets.add(JSON.stringify([node.start, node.end]));
       }
-      const location = position(module.source, call.start);
-      const owner = lexicalOwner(call, module);
-      const execution = module.source
-        .slice(call.callee.start, call.callee.end)
-        .replace(/\s+/gu, " ");
+      const location = coordinate(module, call);
+      const execution = sourceText(module, call.callee);
       for (const { expressions, ...match } of matches.values()) {
         const expression = [...expressions].sort().join(" | ");
         rows.push({
-          file: module.file,
-          owner,
           ...location,
           ...match,
           expression,
@@ -469,22 +622,17 @@ export function scanSqlExecutions(sources) {
         });
       }
       if (!candidate.generic && previews.includes(unknown)) {
-        const expression = module.source
-          .slice(candidate.input.start, candidate.input.end)
-          .replace(/\s+/gu, " ");
         rows.push({
-          file: module.file,
-          owner,
           ...location,
           operation: "SQL",
           table: unknown,
-          expression,
+          expression: sourceText(module, candidate.input),
           execution,
           source: "sql",
           unresolved: true,
         });
       }
-    });
+    }
   }
   return { rows, errors, covered };
 }

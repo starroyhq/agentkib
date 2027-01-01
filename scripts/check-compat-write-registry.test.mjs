@@ -15,13 +15,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { transitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-ports.mjs";
+import { debtPath, witnessExecutionErrors } from "./compat-write-registry-evidence.mjs";
 import {
-  debtPath,
-  freezeCompatWriteDebt,
-  witnessExecutionErrors,
-} from "./compat-write-registry-evidence.mjs";
-import {
-  physicalReport,
   phaseForReport,
   registryPath,
   validateCompatWriteRegistry,
@@ -78,13 +73,18 @@ test("keeps migrated and retired domains at G2", () => {
   assert.deepEqual(phase, { current: "G2", green: true, next: "H3" });
 });
 
-test("executes a real witness and requires its production mutation to turn red", () => {
-  const result = executeCompatWitnesses(registry, { limit: 1 });
+test("detects managed dispatch without its lock-time authority in the named refusal assertion", () => {
+  const port = registry.writePorts.find((entry) => entry.id === "managed-command-dispatch");
+  const result = executeCompatWitnesses({ ...registry, writePorts: [port] });
   assert.equal(result.mutations.length, 2);
   assert.ok(result.mutations.every(({ result: status }) => status === "red"));
+  const refusal = result.mutations.find(({ kind }) => kind === "withhold");
+  assert.equal(refusal.directional, true);
+  assert.match(refusal.detail, /^AssertionError: withhold-managed-dispatch-after-authority-loss:/);
+  assert.equal(result.completed, true);
 });
 
-test("mutates the AGY native write method body and observes both witness failures", () => {
+test("detects an unguarded AGY native approval reply in the named refusal assertion", () => {
   const port = registry.writePorts.find((entry) => entry.id === "antigravity-native-frame");
   const result = executeCompatWitnesses({ ...registry, writePorts: [port] });
   assert.deepEqual(
@@ -94,6 +94,10 @@ test("mutates the AGY native write method body and observes both witness failure
       ["withhold", "red"],
     ],
   );
+  const refusal = result.mutations.find(({ kind }) => kind === "withhold");
+  assert.equal(refusal.directional, true);
+  assert.match(refusal.detail, /^AssertionError: withhold-native-approval-reply:/);
+  assert.equal(result.completed, true);
 });
 
 test("detects a source marker removed from a real temporary copy", () => {
@@ -240,6 +244,37 @@ function withCliFixture(files, verify) {
   }
 }
 
+function freezeCliFixture(fixture, fixtureRegistry, reverse) {
+  const registryFile = join(fixture, registryPath);
+  mkdirSync(dirname(registryFile), { recursive: true });
+  writeFileSync(registryFile, JSON.stringify(fixtureRegistry));
+  writeFileSync(
+    join(fixture, "apps/desktop/test/fixtures/transition-write-ports.mjs"),
+    `export const transitionWritePorts = ${JSON.stringify(reverse)};\n`,
+  );
+  execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `
+      import { readFileSync, writeFileSync } from "node:fs";
+      import { auditTransitionWritePorts } from "./apps/desktop/test/fixtures/transition-write-port-inventory.mjs";
+      import { physicalReport, registryPath } from "./scripts/check-compat-write-registry.mjs";
+      import { debtPath, freezeCompatWriteDebt } from "./scripts/compat-write-registry-evidence.mjs";
+      import { scanPhysicalWritePorts } from "./scripts/scan-compat-write-ports.mjs";
+      const registry = JSON.parse(readFileSync(registryPath, "utf8"));
+      const physical = scanPhysicalWritePorts();
+      const reverse = auditTransitionWritePorts(undefined, { diagnosticOnly: true });
+      if (physical.errors.length) throw new Error(physical.errors.join("\\n"));
+      const { debt } = physicalReport(registry, physical, reverse);
+      writeFileSync(debtPath, JSON.stringify(freezeCompatWriteDebt(debt, registry)));
+    `,
+    ],
+    { cwd: fixture },
+  );
+}
+
 test("blocks a new unmarked physical write and a synchronized marker and registry deletion", () => {
   const witnesses = registry.writePorts.flatMap((port) =>
     [port.allow.witness.file, port.withhold.witness.file, port.physicalWitness?.file].filter(
@@ -314,7 +349,49 @@ test("blocks a new unmarked physical write and a synchronized marker and registr
   });
 });
 
-test("hard CLI refuses a debt-only G1 made from the real registered native frame", () => {
+test("pure draft evidence cannot match SQL on the same line", () => {
+  const file = "agents/claude/claude-host-transaction.ts";
+  const path = `packages/backend/src/${file}`;
+  const reverse = transitionWritePorts.filter(
+    (row) => row.file === file && row.expression === "state.settledRequests ??= []",
+  );
+  assert.equal(reverse.length, 1);
+  withCliFixture([path], (fixture, run) => {
+    freezeCliFixture(fixture, { schemaVersion: 1, writePorts: [] }, reverse);
+    const baseline = run();
+    assert.equal(baseline.status, 0, baseline.stderr);
+    assert.equal(baseline.report.classification.exemptRead, 1);
+    const filePath = join(fixture, path);
+    const source = readFileSync(filePath, "utf8");
+    const draft = "    state.settledRequests ??= [];";
+    assert.ok(source.includes(draft));
+    const prepare =
+      '    const s = database.prepare("UPDATE managed_sessions SET record=record WHERE 0");';
+    for (const update of [
+      "    if (s.run().changes === 0) state.settledRequests ??= [];",
+      "    if (s.run().changes === 0) {\n      state.settledRequests ??= [];\n    }",
+    ]) {
+      writeFileSync(filePath, source.replace(draft, `${prepare}\n${update}`));
+      const result = run();
+      assert.equal(result.status, 1, result.stderr);
+      assert.equal(
+        result.report.classification.exemptRead,
+        baseline.report.classification.exemptRead,
+      );
+      assert.ok(result.report.classification.violation > baseline.report.classification.violation);
+      assert.match(
+        result.stderr,
+        /new write-port debt: agents\/claude\/claude-host-transaction\.ts:\d+:\d+ commitClaudeHostTransaction UPDATE managed_sessions/,
+      );
+    }
+    writeFileSync(filePath, source);
+    const restored = run();
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.deepEqual(restored.report, baseline.report);
+  });
+});
+
+test("hard CLI refuses a debt-only G1 and unproven lifecycle changes to a real registered writer", () => {
   const port = structuredClone(
     registry.writePorts.find((entry) => entry.id === "antigravity-native-frame"),
   );
@@ -351,24 +428,8 @@ test("hard CLI refuses a debt-only G1 made from the real registered native frame
         ({ file, owner }) => file === backendFile && owner === "write",
       );
       assert.equal(reverse.length, 1);
-      writeFileSync(
-        join(fixture, "apps/desktop/test/fixtures/transition-write-ports.mjs"),
-        `export const transitionWritePorts = ${JSON.stringify(reverse)};\n`,
-      );
       const isolatedRegistry = { schemaVersion: 1, writePorts: [port] };
-      mkdirSync(dirname(join(fixture, registryPath)), { recursive: true });
-      writeFileSync(join(fixture, registryPath), JSON.stringify(isolatedRegistry));
-      const physical = scanPhysicalWritePorts(fixture);
-      const { debt } = physicalReport(isolatedRegistry, physical, {
-        ports: physical.rows
-          .filter(({ owner }) => owner === "write")
-          .map((row) => ({ ...row, disposition: "permit" })),
-        drift: { missing: [], stale: [], missingPermits: [] },
-      });
-      writeFileSync(
-        join(fixture, debtPath),
-        JSON.stringify(freezeCompatWriteDebt(debt, isolatedRegistry)),
-      );
+      freezeCliFixture(fixture, isolatedRegistry, reverse);
 
       const advisory = run();
       assert.equal(advisory.status, 0, advisory.stderr);
@@ -384,6 +445,36 @@ test("hard CLI refuses a debt-only G1 made from the real registered native frame
         assert.match(hard.stderr, /hard gate requires G2 or later \(current: G1\)/);
         assert.doesNotMatch(hard.stdout, /ports verified/);
       }
+      for (const classification of ["retired", "exempt-read", "migrated"]) {
+        writeFileSync(
+          join(fixture, registryPath),
+          JSON.stringify({
+            ...isolatedRegistry,
+            writePorts: [{ ...port, classification }],
+          }),
+        );
+        for (const [args, env] of [
+          [[], {}],
+          [["--hard"], {}],
+          [[], { COMPAT_WRITE_REGISTRY_HARD_GATE: "1" }],
+        ]) {
+          const result = run(args, env);
+          assert.equal(result.status, 1, result.stderr);
+          assert.equal(result.report.phase.current, "G1");
+          assert.equal(result.report.phase.green, false);
+          assert.deepEqual(
+            result.report.unprovenLifecycle.map(({ id, classification }) => [id, classification]),
+            [[port.id, classification]],
+          );
+          assert.match(
+            result.stderr,
+            new RegExp(`${port.id}: ${classification} requires independent proof`),
+          );
+          assert.doesNotMatch(result.stdout, /ports verified/);
+        }
+      }
+      writeFileSync(join(fixture, registryPath), JSON.stringify(isolatedRegistry));
+      assert.deepEqual(run().report, advisory.report);
     },
   );
 });
@@ -399,9 +490,21 @@ test("requires the exact allow, withhold and physical baseline and detection set
   const result = {
     completed: true,
     baselines: targets.map(([kind, target]) => ({ id: port.id, kind, target, result: "passed" })),
-    mutations: targets.map(([kind, target]) => ({ id: port.id, kind, target, result: "red" })),
+    mutations: targets.map(([kind, target]) => ({
+      id: port.id,
+      kind,
+      target,
+      result: "red",
+      directional: kind === "withhold",
+    })),
   };
   assert.deepEqual(witnessExecutionErrors(scopedRegistry, result), []);
+  const genericRefusal = structuredClone(result);
+  genericRefusal.mutations.find(({ kind }) => kind === "withhold").directional = false;
+  assert.match(
+    witnessExecutionErrors(scopedRegistry, genericRefusal).join("\n"),
+    /queued-upload-evidence:withhold:callPoint has no refusal-specific detection/,
+  );
   const withoutPhysicalBaseline = { ...result, baselines: result.baselines.slice(0, -1) };
   assert.match(
     witnessExecutionErrors(scopedRegistry, withoutPhysicalBaseline).join("\n"),
@@ -637,7 +740,8 @@ test("requires the natural Antigravity terminal to produce its allow and withhel
     ],
   );
   assert.ok(report.mutations.every(({ detail }) => detail.includes("to match object")));
-  assert.equal(report.completed, true);
+  assert.equal(report.undirectedWithhold, 1);
+  assert.equal(report.completed, false);
 });
 
 test("executes the physical queued upload witness before requiring its permit-removal assertion", () => {
@@ -651,7 +755,8 @@ test("executes the physical queued upload witness before requiring its permit-re
   const mutation = report.mutations.find(({ kind }) => kind === "physical");
   assert.equal(mutation?.target, "physicalWrite");
   assert.match(mutation.detail, /expected undefined to be defined/);
-  assert.equal(report.completed, true);
+  assert.equal(report.undirectedWithhold, 1);
+  assert.equal(report.completed, false);
 });
 
 test("does not score a broken transform, skipped witness, or ordinary throw as detection", async () => {
@@ -688,4 +793,16 @@ test("does not score a broken transform, skipped witness, or ordinary throw as d
     result(report("failed", [`AssertionError: expected one terminal\n${witnessStack}`])),
     "red",
   );
+  const directed = (message) =>
+    classifyWitnessRun(
+      completed,
+      report("failed", [`AssertionError: ${message}\n${witnessStack}`]),
+      file,
+      pattern,
+      [title],
+      "withhold-terminal",
+    ).result;
+  assert.equal(directed("expected normal setup to succeed"), "nonAssertion");
+  assert.equal(directed("withhold-terminal-neighbor: unexpectedly wrote a frame"), "nonAssertion");
+  assert.equal(directed("withhold-terminal: unexpectedly wrote a frame"), "red");
 });

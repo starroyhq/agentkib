@@ -22,10 +22,12 @@
       },
       "withhold": {
         "witness": {
-          "file": "apps/desktop/test/native-control-evidence.test.ts",
-          "anchor": "does not settle a native receipt with $label",
-          "entry": "acceptNativeControlReceipt",
+          "file": "apps/desktop/test/session-baseline/antigravity.test.ts",
+          "anchor": "rechecks released %s with %s before %s (allowed %s, dispatch lock %s)",
+          "caseName": "rechecks released pending with disappears before send (allowed false, dispatch lock true)",
+          "entry": "backend.rpc",
           "operation": "dispatchManagedCommandInTransaction",
+          "assertion": "withhold-managed-dispatch-after-authority-loss",
           "callPoint": {
             "file": "packages/backend/src/sessions/queue-evidence-commit.ts",
             "symbol": "dispatchManagedCommandInTransaction"
@@ -297,7 +299,7 @@
       "allow": {
         "witness": {
           "file": "apps/desktop/test/antigravity-a3.test.ts",
-          "anchor": "rechecks delegated approval at the native write and never answers one approval twice",
+          "anchor": "answers one delegated approval only once at the native write",
           "entry": "run.invoke",
           "operation": "async #write",
           "callPoint": {
@@ -309,9 +311,10 @@
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/antigravity-a3.test.ts",
-          "anchor": "does not extend the original stop to another turn, an unknown outcome or a disabled policy",
+          "anchor": "withholds the native approval reply after delegation is revoked",
           "entry": "run.invoke",
           "operation": "async #write",
+          "assertion": "withhold-native-approval-reply",
           "callPoint": {
             "file": "packages/backend/src/agents/antigravity/antigravity-acp.ts",
             "symbol": "async #write"

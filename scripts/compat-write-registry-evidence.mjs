@@ -79,10 +79,12 @@ export function witnessExecutionErrors(registry, execution) {
     ["mutations", "red"],
   ]) {
     const unseen = new Set(expected);
-    for (const { id, kind, target, result } of execution?.[field] ?? []) {
+    for (const { id, kind, target, result, directional } of execution?.[field] ?? []) {
       const key = `${id}:${kind}:${target}`;
       if (!unseen.delete(key)) errors.push(`witness ${field}: unexpected or duplicate ${key}`);
       if (result !== status) errors.push(`witness ${field}: ${key} = ${result}`);
+      if (field === "mutations" && kind === "withhold" && directional !== true)
+        errors.push(`witness ${field}: ${key} has no refusal-specific detection`);
     }
     for (const key of unseen) errors.push(`witness ${field}: missing ${key}`);
   }

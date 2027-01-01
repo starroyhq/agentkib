@@ -101,7 +101,7 @@ export function scanPhysicalWritePorts(root = process.cwd()) {
   for (const [file, source] of sources) {
     try {
       for (const row of findTransitionWritePorts(file, source)) {
-        if (!covered.get(file)?.has(JSON.stringify([row.line, row.expression])))
+        if (!covered.get(file)?.has(JSON.stringify([row.start, row.end])))
           rows.push({ ...row, source: "transition-inventory" });
       }
     } catch (error) {

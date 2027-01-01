@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { auditTransitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-port-inventory.mjs";
 import { transitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-ports.mjs";
 import {
@@ -12,10 +13,22 @@ import {
 import { executeCompatWitnesses } from "./run-compat-write-witnesses.mjs";
 import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-write-ports.mjs";
 
+const requireWeb = createRequire(new URL("../apps/web/package.json", import.meta.url));
+const { parseSync } = await import(pathToFileURL(requireWeb.resolve("vite")));
+
 export const registryPath = "docs/development/compat-write-port-registry.json";
 const productionPath = /^(?:apps\/desktop\/electron\/main|packages\/backend\/src)\//;
 const witnessPath = /^apps\/desktop\/test\//;
 const requiredWitnesses = ["allow", "withhold"];
+const activeRegistryBucket = new Map([
+  ["permit", "permit"],
+  ["legacy-registered", "legacyRegistered"],
+]);
+const lifecycleProof = new Map([
+  ["migrated", "D takeover and old-writer refusal"],
+  ["retired", "absence of the physical write"],
+  ["exempt-read", "read-only or disjoint physical scope"],
+]);
 
 function text(root, file) {
   if (typeof root?.readFile === "function") return root.readFile(file);
@@ -29,51 +42,82 @@ function hasExactToken(source, token) {
   return new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`).test(source);
 }
 
+function walkSyntax(node, visit) {
+  if (typeof node?.type !== "string") return;
+  visit(node);
+  for (const child of Object.values(node)) {
+    if (Array.isArray(child)) child.forEach((entry) => walkSyntax(entry, visit));
+    else walkSyntax(child, visit);
+  }
+}
+
+function testCallee(node) {
+  if (node?.type === "Identifier") return ["it", "test", "describe"].includes(node.name);
+  if (node?.type !== "CallExpression") return false;
+  const modifier = node.callee;
+  return (
+    modifier?.type === "MemberExpression" &&
+    !modifier.computed &&
+    ["each", "skipIf"].includes(modifier.property.name) &&
+    testCallee(modifier.object)
+  );
+}
+
+function memberPath(node) {
+  if (node?.type === "Identifier") return node.name;
+  if (node?.type !== "MemberExpression" || node.computed) return;
+  const receiver = memberPath(node.object);
+  if (receiver && node.property.type === "Identifier") return `${receiver}.${node.property.name}`;
+}
+
 function testWitness(source, witness, callPoint) {
   if (
-    new Set(["const", "let", "var", "function", "class", "return", "expect", "assert"]).has(
-      witness.entry,
-    )
+    witness.callPoint?.file !== callPoint?.file ||
+    witness.callPoint?.symbol !== callPoint?.symbol ||
+    ["expect", "assert"].includes(witness.entry)
   )
     return false;
-  const escaped = witness.anchor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const title = new RegExp(
-    "(?:it|test|describe)(?:\\.each)?\\s*\\([\\s\\S]{0,500}?[\"']" + escaped + "[\"']",
-  );
-  const match = title.exec(source);
-  if (!match) return false;
-  const callbackStart = source.indexOf("=>", match.index + match[0].length);
-  const opening = source.indexOf("{", callbackStart < 0 ? match.index : callbackStart);
-  if (opening < 0) return false;
-  let depth = 0;
-  for (let index = opening; index < source.length; index += 1) {
-    if (source[index] === "{") depth += 1;
-    if (source[index] === "}" && --depth === 0) {
-      const body = source.slice(match.index, index + 1);
-      const escapedEntry = witness.entry.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const entryPattern = new RegExp(`\\b${escapedEntry}\\s*\\(`);
-      const entryRoot = witness.entry.split(".", 1)[0];
-      const escapedRoot = entryRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const localFunction = new RegExp(
-        `(?:function\\s+${escapedRoot}\\s*\\(|(?:const|let|var)\\s+${escapedRoot}\\s*=\\s*(?:async\\s*)?\\()`,
-      );
-      const operationPattern = witness.operation
-        ? new RegExp(
-            `\\b${escapedEntry}\\s*\\(\\s*["']${witness.operation.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}["']`,
-          )
-        : null;
-      const boundCallPoint = witness.callPoint;
-      return (
-        entryPattern.test(body) &&
-        (witness.operation === callPoint?.symbol || operationPattern?.test(body) === true) &&
-        boundCallPoint?.file === callPoint?.file &&
-        boundCallPoint?.symbol === callPoint?.symbol &&
-        !localFunction.test(body) &&
-        /\b(?:expect|assert)\s*\(/.test(body)
-      );
-    }
-  }
-  return false;
+
+  const { program, errors } = parseSync(witness.file, source);
+  if (!program || errors.length) return false;
+  const callbacks = [];
+  const isFunction = (node) =>
+    ["ArrowFunctionExpression", "FunctionExpression", "FunctionDeclaration"].includes(node?.type);
+  walkSyntax(program, (node) => {
+    if (
+      node.type === "CallExpression" &&
+      testCallee(node.callee) &&
+      node.arguments[0]?.value === witness.anchor &&
+      isFunction(node.arguments[1])
+    )
+      callbacks.push(node.arguments[1].body);
+  });
+  if (callbacks.length !== 1) return false;
+
+  const entryRoot = witness.entry.split(".", 1)[0];
+  let localEntry = false;
+  let entersProduction = false;
+  let assertsOutcome = false;
+  walkSyntax(callbacks[0], (node) => {
+    if (
+      node.id?.name === entryRoot &&
+      (node.type === "FunctionDeclaration" || isFunction(node.init))
+    )
+      localEntry = true;
+    if (node.type !== "CallExpression") return;
+    const callee = memberPath(node.callee);
+    if (
+      callee === witness.entry &&
+      (witness.operation === callPoint?.symbol || witness.operation === node.arguments[0]?.value)
+    )
+      entersProduction = true;
+    if (
+      (callee === "expect" || callee === "assert") &&
+      (!witness.assertion || node.arguments[1]?.value === witness.assertion)
+    )
+      assertsOutcome = true;
+  });
+  return !localEntry && entersProduction && assertsOutcome;
 }
 
 function compareScannedPorts(registry, scanned, errors) {
@@ -103,9 +147,7 @@ function compareScannedPorts(registry, scanned, errors) {
 
 function validatePortClassification(port, prefix, errors) {
   const classification = port.classification;
-  if (
-    !["permit", "legacy-registered", "exempt-read", "migrated", "retired"].includes(classification)
-  ) {
+  if (!activeRegistryBucket.has(classification) && !lifecycleProof.has(classification)) {
     errors.push(`${prefix}: classification must be explicit`);
     return;
   }
@@ -158,7 +200,9 @@ function canonicalPhysicalRows(rows) {
       operation,
       target,
       row.line,
-      row.column ?? 0,
+      row.column,
+      row.start,
+      row.end,
       row.statement ?? 0,
       expression,
     ].join("|");
@@ -176,6 +220,7 @@ export function phaseForReport({
   registryOutsideReverse = [],
   registryOnly = [],
   missingPermits = 0,
+  unprovenLifecycle = [],
   classification,
   drift,
 }) {
@@ -190,6 +235,7 @@ export function phaseForReport({
       : classification.violation ||
           classification.legacyRegistered ||
           classification.permit ||
+          unprovenLifecycle.length ||
           drift.missing.length ||
           drift.stale.length
         ? "G1"
@@ -222,25 +268,21 @@ export function physicalReport(registry, physical, reverse) {
       : []),
   ];
   const registryKeys = new Set(registry.writePorts.flatMap((port) => portKeys(port)));
-  const reverseByKey = new Map();
+  const bySite = new Map();
+  const site = ({ file, owner, start, end }) =>
+    Number.isSafeInteger(start) && Number.isSafeInteger(end) && end > start
+      ? JSON.stringify([key(file, owner), start, end])
+      : undefined;
   for (const port of reverse.ports) {
-    const reverseKey = key(port.file, port.owner);
-    const rows = reverseByKey.get(reverseKey) ?? [];
-    rows.push(port.disposition);
-    reverseByKey.set(reverseKey, rows);
+    const location = site(port);
+    if (location === undefined) continue;
+    const ports = bySite.get(location) ?? [];
+    ports.push(port);
+    bySite.set(location, ports);
   }
-  const physicalOnly = { permit: 0, pure: 0, removed: 0, unclassified: 0 };
-  for (const row of physical.rows) {
-    if (registryKeys.has(key(row.file, row.owner))) continue;
-    const dispositions = reverseByKey.get(key(row.file, row.owner));
-    if (!dispositions?.length) physicalOnly.unclassified += 1;
-    else {
-      const disposition = dispositions[0];
-      physicalOnly[disposition] += 1;
-    }
-  }
-  const physicalKeys = new Set(physical.rows.map((row) => key(row.file, row.owner)));
   const canonical = canonicalPhysicalRows(physical.rows);
+  const physicalKeys = new Set(physical.rows.map((row) => key(row.file, row.owner)));
+  const physicalOnly = { permit: 0, pure: 0, removed: 0, unclassified: 0 };
   const unresolvedSql = canonical.flatMap(({ row }) =>
     row.unresolved
       ? [
@@ -254,13 +296,13 @@ export function physicalReport(registry, physical, reverse) {
         ]
       : [],
   );
-  const reverseByLocation = new Map();
-  for (const port of reverse.ports) {
-    const location = `${key(port.file, port.owner)}:${port.line}`;
-    const ports = reverseByLocation.get(location) ?? [];
-    ports.push(port);
-    reverseByLocation.set(location, ports);
-  }
+  // Active registry entries bind compatibility write points. A lifecycle
+  // label does not establish that a successor owns the write or an old writer is gone.
+  const unprovenLifecycle = registry.writePorts.flatMap(({ id, classification }) =>
+    lifecycleProof.has(classification)
+      ? [{ id, classification, requiredProof: lifecycleProof.get(classification) }]
+      : [],
+  );
   const canonicalByRegistry = new Map();
   const classification = {
     permit: 0,
@@ -280,16 +322,22 @@ export function physicalReport(registry, physical, reverse) {
   }
   const debt = [];
   for (const item of canonical) {
-    const matchedRegistry = registryByKey.get(key(item.row.file, item.row.owner)) ?? [];
+    const ownerKey = key(item.row.file, item.row.owner);
+    const matchedRegistry = registryByKey.get(ownerKey) ?? [];
     const registryIds = matchedRegistry.map((port) => port.id);
-    const reversePorts =
-      reverseByLocation.get(`${key(item.row.file, item.row.owner)}:${item.row.line}`) ?? [];
-    const reverseDisposition = reversePorts
-      .filter(
-        ({ column }) =>
-          column === undefined || item.row.column === undefined || column === item.row.column,
-      )
-      .map(({ disposition }) => disposition);
+    const reversePorts = bySite.get(site(item.row)) ?? [];
+    const disposition = reversePorts.length === 1 ? reversePorts[0].disposition : undefined;
+    // A pure entry describes a particular draft mutation, never SQL or a delegate.
+    const pureDraft =
+      disposition === "pure" &&
+      item.row.source === "transition-inventory" &&
+      item.row.kind === "draft" &&
+      reversePorts[0].kind === "draft";
+    if (!registryIds.length) {
+      if (disposition === "permit" && !item.row.unresolved) physicalOnly.permit += 1;
+      else if (pureDraft) physicalOnly.pure += 1;
+      else physicalOnly.unclassified += 1;
+    }
     const markDebt = (status) => {
       const { file, owner, line, column, operation, table, expression } = item.row;
       debt.push({
@@ -309,24 +357,16 @@ export function physicalReport(registry, physical, reverse) {
     if (item.row.unresolved) {
       classification.violation += 1;
       markDebt("unresolved");
-    } else if (registryIds.length === 1 && reverseDisposition.includes("permit")) {
+    } else if (registryIds.length === 1 && disposition === "permit") {
       const status = matchedRegistry[0].classification;
-      const bucket = {
-        permit: "permit",
-        "legacy-registered": "legacyRegistered",
-        "exempt-read": "exemptRead",
-        migrated: "migrated",
-        retired: "retired",
-      }[status];
+      const bucket = activeRegistryBucket.get(status);
       classification[bucket ?? "violation"] += 1;
-      if (!["migrated", "retired", "exemptRead"].includes(bucket)) markDebt(status);
+      markDebt(status);
+      if (!bucket) continue;
       const members = canonicalByRegistry.get(registryIds[0]) ?? [];
       members.push(item.physicalId);
       canonicalByRegistry.set(registryIds[0], members);
-    } else if (
-      registryIds.length === 0 &&
-      (reverseDisposition.includes("pure") || reverseDisposition.includes("removed"))
-    ) {
+    } else if (registryIds.length === 0 && pureDraft) {
       classification.exemptRead += 1;
     } else {
       classification.violation += 1;
@@ -377,6 +417,7 @@ export function physicalReport(registry, physical, reverse) {
     registryOnly,
     missingPermits: reverse.drift.missingPermits.length,
     classification,
+    unprovenLifecycle,
     drift: reverse.drift,
   });
   return {
@@ -397,6 +438,7 @@ export function physicalReport(registry, physical, reverse) {
     physicalOnly,
     registryOnly,
     classification,
+    unprovenLifecycle,
     registryMembers: Object.fromEntries(canonicalByRegistry),
     phase,
     drift: reverse.drift,
@@ -573,6 +615,11 @@ function main() {
     process.argv.includes("--hard") || process.env.COMPAT_WRITE_REGISTRY_HARD_GATE === "1";
   violations.push(...physical.errors.map((error) => `physical scanner: ${error}`));
   violations.push(...reverse.drift.missingPermits.map((location) => `missing permit: ${location}`));
+  for (const { id, classification, requiredProof } of report.unprovenLifecycle) {
+    violations.push(
+      `write-port ${id}: ${classification} requires independent proof of ${requiredProof}`,
+    );
+  }
 
   const frozen = JSON.parse(readFileSync(join(root, debtPath), "utf8"));
   const { newDebt, changedRegistrations } = inspectNewDebt(debt, registry, frozen);

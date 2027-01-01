@@ -86,7 +86,35 @@ function declarationBody(source, symbol) {
   throw new Error(`call point body is unbalanced: ${symbol}`);
 }
 
-function productionMutation(directory, port, target) {
+const refusalMutations = new Map([
+  [
+    "managed-command-dispatch",
+    {
+      file: "packages/backend/src/managed-ledger.ts",
+      before:
+        "    verifyAuthority?.(database);\n    dispatchManagedCommandInTransaction(database, requestId);",
+      after: "    dispatchManagedCommandInTransaction(database, requestId);",
+    },
+  ],
+  [
+    "antigravity-native-frame",
+    {
+      before:
+        '      beforeDispatch,\n      onWrite,\n      undefined,\n      () => traceAntigravityApprovalEnd(permission, "timed-out"),',
+      after:
+        '      undefined,\n      onWrite,\n      undefined,\n      () => traceAntigravityApprovalEnd(permission, "timed-out"),',
+    },
+  ],
+]);
+
+function productionMutation(directory, port, target, kind) {
+  const refusal = kind === "withhold" && refusalMutations.get(port.id);
+  if (refusal)
+    return {
+      file: join(directory, refusal.file ?? target.file),
+      requiresAssertion: true,
+      replace: (source) => replaceOnce(source, refusal.before, refusal.after),
+    };
   if (port.id === "antigravity-prompt-terminal")
     return {
       file: join(directory, "packages/backend/src/agents/antigravity/create-first-write.ts"),
@@ -138,8 +166,9 @@ function replaceOnce(source, previous, replacement) {
   return source.slice(0, index) + replacement + source.slice(index + previous.length);
 }
 
-function isWitnessAssertion(message, relativeFile) {
-  if (typeof message !== "string" || !message.startsWith("AssertionError: ")) return false;
+function isWitnessAssertion(message, relativeFile, assertion) {
+  const prefix = assertion ? `AssertionError: ${assertion}: ` : "AssertionError: ";
+  if (typeof message !== "string" || !message.startsWith(prefix)) return false;
   const sourceFrame = message
     .replaceAll("\\", "/")
     .split("\n")
@@ -147,7 +176,7 @@ function isWitnessAssertion(message, relativeFile) {
   return sourceFrame?.includes(`/apps/desktop/${relativeFile}:`) === true;
 }
 
-export function classifyWitnessRun(run, report, relativeFile, pattern, baselineNames) {
+export function classifyWitnessRun(run, report, relativeFile, pattern, baselineNames, assertion) {
   const output = `${run.stdout ?? ""}\n${run.stderr ?? ""}`;
   if (run.error || run.signal || run.status === null)
     return { result: "unexecuted", detail: run.error?.message ?? String(run.signal) };
@@ -193,7 +222,7 @@ export function classifyWitnessRun(run, report, relativeFile, pattern, baselineN
       ({ failureMessages }) =>
         Array.isArray(failureMessages) &&
         failureMessages.length > 0 &&
-        failureMessages.every((message) => isWitnessAssertion(message, relativeFile)),
+        failureMessages.every((message) => isWitnessAssertion(message, relativeFile, assertion)),
     )
   )
     return {
@@ -209,10 +238,17 @@ export function classifyWitnessRun(run, report, relativeFile, pattern, baselineN
   };
 }
 
-function testCommand(directory, witness, reportFile, baselineNames) {
+function testCommand(directory, witness, reportFile, baselineNames, assertion) {
   if (!witness?.file || !witness?.anchor)
     return { result: "unexecuted", detail: "missing witness file or anchor" };
-  const pattern = new RegExp(`^${titlePattern(witness.anchor)}$`);
+  const anchorPattern = new RegExp(`^${titlePattern(witness.anchor)}$`);
+  if (
+    witness.caseName !== undefined &&
+    (typeof witness.caseName !== "string" || !anchorPattern.test(witness.caseName))
+  )
+    return { result: "invalid", detail: "witness caseName does not match its anchor" };
+  const title = witness.caseName ? escapePattern(witness.caseName) : titlePattern(witness.anchor);
+  const pattern = new RegExp(`^${title}$`);
   const relativeFile = witness.file.replace(/^apps\/desktop\//, "");
   const project = filesystemWitnesses.has(relativeFile) ? "filesystem" : "desktop";
   rmSync(reportFile, { force: true });
@@ -226,7 +262,7 @@ function testCommand(directory, witness, reportFile, baselineNames) {
       "--no-cache",
       "--reporter=json",
       `--outputFile=${reportFile}`,
-      `--testNamePattern=(?:^| )${titlePattern(witness.anchor)}(?:$| )`,
+      `--testNamePattern=(?:^| )${title}(?:$| )`,
       relativeFile,
     ],
     {
@@ -242,7 +278,7 @@ function testCommand(directory, witness, reportFile, baselineNames) {
   } catch {
     // A missing or malformed report cannot prove that a test assertion ran.
   }
-  return classifyWitnessRun(run, report, relativeFile, pattern, baselineNames);
+  return classifyWitnessRun(run, report, relativeFile, pattern, baselineNames, assertion);
 }
 
 function prepareWorktree() {
@@ -305,6 +341,32 @@ function witnessPlans(registry, limit) {
   ]);
 }
 
+function runWitnessMutation(directory, port, target, key, witness, reportFile, names) {
+  let mutation;
+  let original;
+  try {
+    mutation = productionMutation(directory, port, target, key.kind);
+    if (mutation.requiresAssertion && !/^[a-z][a-z0-9-]+$/.test(witness.assertion ?? ""))
+      throw new Error("directional mutation requires a registered assertion");
+    original = readFileSync(mutation.file, "utf8");
+    writeFileSync(mutation.file, mutation.replace(original));
+  } catch (error) {
+    if (original !== undefined) writeFileSync(mutation.file, original);
+    return { ...key, result: "invalid", detail: error.message };
+  }
+  try {
+    const outcome = testCommand(directory, witness, reportFile, names, witness.assertion);
+    return {
+      ...key,
+      ...outcome,
+      result: outcome.result === "passed" ? "stayedGreen" : outcome.result,
+      ...(key.kind === "withhold" && { directional: mutation.requiresAssertion === true }),
+    };
+  } finally {
+    writeFileSync(mutation.file, original);
+  }
+}
+
 export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
   if (limit !== Infinity && (!Number.isSafeInteger(limit) || limit < 1))
     throw new Error("compatibility witness limit must be a positive integer");
@@ -319,43 +381,20 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
   try {
     for (const { port, target, witnesses } of plans) {
       expected[target.kind] += witnesses.length;
-      const rows = witnesses.map(([kind, witness]) => {
+      for (const [kind, witness] of witnesses) {
         if (!target.file || !target.symbol || !witness?.file || !witness?.anchor) missing++;
         const key = { id: port.id, kind, target: target.kind };
         const observation = testCommand(directory, witness, reportFile);
         const result = observation.result === "red" ? "baselineFailed" : observation.result;
         baselines.push({ ...key, ...observation, result });
-        if (result === "passed") production.push({ file: witness.file, ...key });
-        return { key, witness, observation };
-      });
-      let mutation;
-      let mutationError;
-      try {
-        mutation = productionMutation(directory, port, target);
-        mutation.original = readFileSync(mutation.file, "utf8");
-        writeFileSync(mutation.file, mutation.replace(mutation.original));
-      } catch (error) {
-        mutationError = error;
-      }
-      try {
-        for (const { key, witness, observation } of rows) {
-          if (observation.result !== "passed") {
-            mutations.push({ ...key, result: "unexecuted", detail: "witness baseline failed" });
-            continue;
-          }
-          if (mutationError) {
-            mutations.push({ ...key, result: "invalid", detail: mutationError.message });
-            continue;
-          }
-          const outcome = testCommand(directory, witness, reportFile, observation.names);
-          mutations.push({
-            ...key,
-            ...outcome,
-            result: outcome.result === "passed" ? "stayedGreen" : outcome.result,
-          });
+        if (result !== "passed") {
+          mutations.push({ ...key, result: "unexecuted", detail: "witness baseline failed" });
+          continue;
         }
-      } finally {
-        if (mutation?.original !== undefined) writeFileSync(mutation.file, mutation.original);
+        production.push({ file: witness.file, ...key });
+        mutations.push(
+          runWitnessMutation(directory, port, target, key, witness, reportFile, observation.names),
+        );
       }
     }
   } finally {
@@ -369,13 +408,20 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
   const physicalBaselines = baselines.filter(
     ({ target, result }) => target === "physicalWrite" && result === "passed",
   ).length;
+  const undirectedWithhold = mutations.filter(
+    ({ kind, result, directional }) =>
+      kind === "withhold" && result === "red" && directional !== true,
+  ).length;
   return {
     production,
     baselines,
     mutations,
     expected,
     completed:
-      missing === 0 && production.length === expectedCount && count("red") === expectedCount,
+      missing === 0 &&
+      production.length === expectedCount &&
+      count("red") === expectedCount &&
+      undirectedWithhold === 0,
     red: count("red", "callPoint"),
     invalid: count("invalid", "callPoint"),
     physicalBaselines,
@@ -385,6 +431,7 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
     unexecuted: count("unexecuted"),
     nonAssertion: count("nonAssertion"),
     stayedGreen: count("stayedGreen"),
+    undirectedWithhold,
     detectionRate: expectedCount ? count("red") / expectedCount : 0,
   };
 }

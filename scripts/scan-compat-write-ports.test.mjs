@@ -69,6 +69,112 @@ test("counts two dispatch executions of the same imported SQL on the same line",
   assert.equal(after[1].expression, before[0].expression);
 });
 
+test("finds a dispatch through a prepared statement held in an object field", (t) => {
+  const directory = temporaryBackend(t);
+  const before = dispatchRows(directory);
+  assert.equal(before.length, 1);
+  const execution = "database.prepare(dispatchCreateSql(pending)).get({ ...key, association });";
+  mutate(
+    directory,
+    create,
+    `const updated = ${execution}`,
+    `if (privateDispatch) {
+      const writes = { extra: database.prepare(dispatchCreateSql(pending)) };
+      const extra = writes.extra;
+      extra.get({ ...key, association });
+    }
+    const updated = ${execution}`,
+  );
+  const after = dispatchRows(directory);
+  const indirect = after.find(({ execution }) => execution === "extra.get");
+  assert.equal(after.length, 2);
+  assert.ok(indirect);
+  assert.equal(indirect.expression, before[0].expression);
+  const source = readFileSync(join(directory, backend, create), "utf8");
+  assert.equal(source.slice(indirect.start, indirect.end), "extra.get({ ...key, association })");
+});
+
+test("reports a prepared write escaping to an unverified caller", (t) => {
+  const directory = temporaryBackend(t);
+  const execution = "database.prepare(dispatchCreateSql(pending)).get({ ...key, association });";
+  mutate(
+    directory,
+    create,
+    `const updated = ${execution}`,
+    `if (privateDispatch) {
+      const execute = ({ extra }: { extra: ReturnType<typeof database.prepare> }) =>
+        extra.get({ ...key, association });
+      execute({ extra: database.prepare(dispatchCreateSql(pending)) });
+    }
+    const updated = ${execution}`,
+  );
+  assert.equal(dispatchRows(directory).length, 1);
+  const uncertain = physicalRows(directory).filter(
+    ({ file, owner, unresolved }) =>
+      file === create && owner === "dispatchAntigravityFirstWrite" && unresolved,
+  );
+  assert.equal(uncertain.length, 1);
+  assert.equal(
+    uncertain[0].execution,
+    "execute({ extra: database.prepare(dispatchCreateSql(pending)) })",
+  );
+});
+
+test("reports opaque prepared SQL escaping from an aliased database receiver", (t) => {
+  const directory = temporaryBackend(t);
+  const execution = "database.prepare(dispatchCreateSql(pending)).get({ ...key, association });";
+  mutate(
+    directory,
+    create,
+    `const updated = ${execution}`,
+    `if (privateDispatch) {
+      const connection = database;
+      const createSql = (condition: string) => {
+        if (condition) return dispatchCreateSql(condition);
+        return dispatchCreateSql("");
+      };
+      const execute = ({ extra }: { extra: ReturnType<typeof connection.prepare> }) =>
+        extra.get({ ...key, association });
+      execute({ extra: connection.prepare(createSql(pending)) });
+    }
+    const updated = ${execution}`,
+  );
+  assert.equal(dispatchRows(directory).length, 1);
+  const uncertain = physicalRows(directory).find(
+    ({ file, owner, unresolved, execution }) =>
+      file === create &&
+      owner === "dispatchAntigravityFirstWrite" &&
+      unresolved &&
+      execution === "execute({ extra: connection.prepare(createSql(pending)) })",
+  );
+  assert.ok(uncertain);
+});
+
+test("keeps an unresolved computed use alongside a known prepared execution", (t) => {
+  const directory = temporaryBackend(t);
+  const execution = "database.prepare(dispatchCreateSql(pending)).get({ ...key, association });";
+  mutate(
+    directory,
+    create,
+    `const updated = ${execution}`,
+    `const writes = { extra: database.prepare(dispatchCreateSql(pending)) };
+    const updated = writes.extra.get({ ...key, association });
+    const field = String(privateDispatch ? "extra" : "");
+    writes[field]?.get({ ...key, association });`,
+  );
+  const [resolved] = dispatchRows(directory);
+  assert.equal(dispatchRows(directory).length, 1);
+  assert.equal(resolved.execution, "writes.extra.get");
+  const uncertain = physicalRows(directory).find(
+    ({ file, owner, unresolved, execution }) =>
+      file === create &&
+      owner === "dispatchAntigravityFirstWrite" &&
+      unresolved &&
+      execution === "writes[field]",
+  );
+  assert.ok(uncertain);
+});
+
 test("detects a WHERE change inside the imported dispatch factory at its execution site", (t) => {
   const directory = temporaryBackend(t);
   const before = dispatchRows(directory);

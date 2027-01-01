@@ -128,6 +128,11 @@ export class ClaudeLogRead implements SessionLogObserver {
     return this.#lineage.opening;
   }
 
+  hasPublishedVersion(stat: BigIntStats): boolean {
+    const published = this.#lineage.proof?.generation.stat;
+    return published !== undefined && sameSessionLogVersion(published, stat);
+  }
+
   current(): boolean {
     return this.attached() && this.slot.lineage === this.#lineage;
   }

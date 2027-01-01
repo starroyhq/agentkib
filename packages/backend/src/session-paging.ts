@@ -508,10 +508,13 @@ export class SessionPaging {
       let fd = await open();
       try {
         const originalScope = read?.scope;
+        const publishedVersion = read?.hasPublishedVersion(fd.opened);
         const initialSource = preparePageSource(fd);
         let prepared = initialSource ? await initialSource : undefined;
         if (prepared && prepared.source.scope !== originalScope) {
-          if (cursor !== null) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+          // A published version with contradictory bytes must fail this request.
+          if (cursor !== null || publishedVersion)
+            throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
           // Preparing the new source retired the old byte view. Obtain both
           // the byte view and the opening proof again before reading any page bytes.
           const preparedScope = prepared.source.scope;

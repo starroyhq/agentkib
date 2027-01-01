@@ -12,6 +12,9 @@ const create = "agents/antigravity/create-first-write.ts";
 const registration = "agents/antigravity/create-registration.ts";
 const bindings = "sessions/managed-bindings.ts";
 const transitionSink = "managed/transition-write-sink.ts";
+const dispatchSql = "dispatchCreateSql(pending)";
+const dispatchArgs = "{ ...key, association }";
+const dispatchAssignment = `const updated = database.prepare(${dispatchSql}).get(${dispatchArgs});`;
 
 function temporaryBackend(t, files = [create, registration]) {
   const directory = mkdtempSync(join(tmpdir(), "compat-sql-probe-"));
@@ -47,6 +50,114 @@ function originRows(directory) {
       file === create && owner === "settleAntigravityCreate" && table === "managed_session_origins",
   );
 }
+
+function dispatchSiteRows(directory) {
+  return physicalRows(directory).filter(
+    ({ file, owner }) => file === create && owner === "dispatchAntigravityFirstWrite",
+  );
+}
+
+for (const [method, call] of [
+  ["at", `writes.at(0)?.get(${dispatchArgs})`],
+  ["forEach", `writes.forEach((stmt) => stmt.get(${dispatchArgs}))`],
+]) {
+  test(`retains the obligation when ${method} consumes a prepared statement array`, (t) => {
+    const directory = temporaryBackend(t);
+    const before = dispatchSiteRows(directory);
+    mutate(
+      directory,
+      create,
+      dispatchAssignment,
+      `if (privateDispatch) {
+        const writes = [database.prepare(${dispatchSql})];
+        ${call};
+      }
+      ${dispatchAssignment}`,
+    );
+    const after = dispatchSiteRows(directory);
+    assert.equal(after.length, before.length + 1);
+    const unresolved = after.find((row) => row.unresolved);
+    assert.ok(unresolved);
+    assert.match(unresolved.execution, new RegExp(`^writes\\.${method}\\(`));
+    assert.match(unresolved.expression, /UPDATE managed_commands/u);
+  });
+}
+
+for (const suffix of [" ", ";"]) {
+  test(`keeps an unresolved SQL fragment after adding ${JSON.stringify(suffix)}`, (t) => {
+    const directory = temporaryBackend(t);
+    const before = dispatchSiteRows(directory);
+    const addition = `database.prepare(${dispatchSql}.trim() + ${JSON.stringify(suffix)})`;
+    mutate(
+      directory,
+      create,
+      dispatchAssignment,
+      `if (privateDispatch) ${addition}.get(${dispatchArgs});\n    ${dispatchAssignment}`,
+    );
+    const after = dispatchSiteRows(directory);
+    assert.equal(after.length, before.length + 1);
+    const unresolved = after.find((row) => row.unresolved);
+    assert.ok(unresolved);
+    assert.equal(unresolved.execution, `${addition}.get`);
+  });
+}
+
+test("an unresolved write cannot account for an opaque companion statement", (t) => {
+  const directory = temporaryBackend(t);
+  const opaqueStatement =
+    "database.exec(`UPDATE managed_commands SET result=${association}; ${dispatchCreateSql(pending).trim()}`);";
+  mutate(
+    directory,
+    create,
+    dispatchAssignment,
+    `if (privateDispatch) ${opaqueStatement}\n    ${dispatchAssignment}`,
+  );
+  const rows = dispatchSiteRows(directory).filter(({ execution }) => execution === "database.exec");
+  assert.deepEqual(
+    rows.map(({ operation, unresolved }) => [operation, unresolved]),
+    [
+      ["UPDATE", true],
+      ["SQL", true],
+    ],
+  );
+});
+
+test("a sole write stays visible after replacing its execution shape", (t) => {
+  const before = dispatchSiteRows(temporaryBackend(t));
+  for (const replacement of [
+    `const writes = [database.prepare(${dispatchSql})];
+     const updated = writes.at(0)?.get(${dispatchArgs});`,
+    `const updated = database.prepare(${dispatchSql}.trim() + " ").get(${dispatchArgs});`,
+  ]) {
+    const directory = temporaryBackend(t);
+    mutate(directory, create, dispatchAssignment, replacement);
+    const after = dispatchSiteRows(directory);
+    assert.equal(after.length, before.length);
+    assert.equal(after.filter((row) => row.unresolved).length, 1);
+  }
+});
+
+test("keeps static reads, configuration, and discarded values out of write findings", (t) => {
+  const directory = temporaryBackend(t);
+  const before = dispatchSiteRows(directory);
+  mutate(
+    directory,
+    create,
+    dispatchAssignment,
+    `const reads = [database.prepare("SELECT 1")];
+    reads.forEach((stmt) => stmt.get());
+    database.exec("PRAGMA busy_timeout = 1000");
+    database.prepare(${dispatchSql}).setAllowBareNamedParameters(false);
+    const discarded = [database.prepare(${dispatchSql}), "unrelated"];
+    void discarded.length;
+    void discarded[1];
+    ${dispatchAssignment}`,
+  );
+  assert.deepEqual(
+    dispatchSiteRows(directory).map(({ expression, execution }) => ({ expression, execution })),
+    before.map(({ expression, execution }) => ({ expression, execution })),
+  );
+});
 
 test("counts two dispatch executions of the same imported SQL on the same line", (t) => {
   const directory = temporaryBackend(t);

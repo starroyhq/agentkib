@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { auditTransitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-port-inventory.mjs";
 import { transitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-ports.mjs";
 import {
@@ -10,11 +9,9 @@ import {
   inspectNewDebt,
   witnessExecutionErrors,
 } from "./compat-write-registry-evidence.mjs";
+import { refusalWitnessPlan, testWitness } from "./compat-write-witness-source.mjs";
 import { executeCompatWitnesses } from "./run-compat-write-witnesses.mjs";
 import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-write-ports.mjs";
-
-const requireWeb = createRequire(new URL("../apps/web/package.json", import.meta.url));
-const { parseSync } = await import(pathToFileURL(requireWeb.resolve("vite")));
 
 export const registryPath = "docs/development/compat-write-port-registry.json";
 const productionPath = /^(?:apps\/desktop\/electron\/main|packages\/backend\/src)\//;
@@ -40,84 +37,6 @@ function text(root, file) {
 function hasExactToken(source, token) {
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`).test(source);
-}
-
-function walkSyntax(node, visit) {
-  if (typeof node?.type !== "string") return;
-  visit(node);
-  for (const child of Object.values(node)) {
-    if (Array.isArray(child)) child.forEach((entry) => walkSyntax(entry, visit));
-    else walkSyntax(child, visit);
-  }
-}
-
-function testCallee(node) {
-  if (node?.type === "Identifier") return ["it", "test", "describe"].includes(node.name);
-  if (node?.type !== "CallExpression") return false;
-  const modifier = node.callee;
-  return (
-    modifier?.type === "MemberExpression" &&
-    !modifier.computed &&
-    ["each", "skipIf"].includes(modifier.property.name) &&
-    testCallee(modifier.object)
-  );
-}
-
-function memberPath(node) {
-  if (node?.type === "Identifier") return node.name;
-  if (node?.type !== "MemberExpression" || node.computed) return;
-  const receiver = memberPath(node.object);
-  if (receiver && node.property.type === "Identifier") return `${receiver}.${node.property.name}`;
-}
-
-function testWitness(source, witness, callPoint) {
-  if (
-    witness.callPoint?.file !== callPoint?.file ||
-    witness.callPoint?.symbol !== callPoint?.symbol ||
-    ["expect", "assert"].includes(witness.entry)
-  )
-    return false;
-
-  const { program, errors } = parseSync(witness.file, source);
-  if (!program || errors.length) return false;
-  const callbacks = [];
-  const isFunction = (node) =>
-    ["ArrowFunctionExpression", "FunctionExpression", "FunctionDeclaration"].includes(node?.type);
-  walkSyntax(program, (node) => {
-    if (
-      node.type === "CallExpression" &&
-      testCallee(node.callee) &&
-      node.arguments[0]?.value === witness.anchor &&
-      isFunction(node.arguments[1])
-    )
-      callbacks.push(node.arguments[1].body);
-  });
-  if (callbacks.length !== 1) return false;
-
-  const entryRoot = witness.entry.split(".", 1)[0];
-  let localEntry = false;
-  let entersProduction = false;
-  let assertsOutcome = false;
-  walkSyntax(callbacks[0], (node) => {
-    if (
-      node.id?.name === entryRoot &&
-      (node.type === "FunctionDeclaration" || isFunction(node.init))
-    )
-      localEntry = true;
-    if (node.type !== "CallExpression") return;
-    const callee = memberPath(node.callee);
-    if (
-      callee === witness.entry &&
-      (witness.operation === callPoint?.symbol || witness.operation === node.arguments[0]?.value)
-    )
-      entersProduction = true;
-    if (
-      (callee === "expect" || callee === "assert") &&
-      (!witness.assertion || node.arguments[1]?.value === witness.assertion)
-    )
-      assertsOutcome = true;
-  });
-  return !localEntry && entersProduction && assertsOutcome;
 }
 
 function compareScannedPorts(registry, scanned, errors) {
@@ -589,8 +508,13 @@ export function validateCompatWriteRegistry(registry, root = process.cwd()) {
         errors.push(`${prefix}.${kind}: witness must be a desktop test`);
       const source = text(root, witness.file);
       if (source === null) errors.push(`${prefix}.${kind}: witness file missing ${witness.file}`);
-      else if (!testWitness(source, witness, port.callPoint))
-        errors.push(`${prefix}.${kind}: anchor drift in ${witness.file}`);
+      else {
+        const plan = refusalWitnessPlan(port.id, kind);
+        if (!testWitness(source, witness, port.callPoint, plan))
+          errors.push(
+            `${prefix}.${kind}: ${plan ? "write-attempt binding drift" : "anchor drift"} in ${witness.file}`,
+          );
+      }
     }
   }
   return errors;

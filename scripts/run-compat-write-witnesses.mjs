@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { refusalWitnessPlan, testWitness } from "./compat-write-witness-source.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const vitest = fileURLToPath(
@@ -86,29 +87,8 @@ function declarationBody(source, symbol) {
   throw new Error(`call point body is unbalanced: ${symbol}`);
 }
 
-const refusalMutations = new Map([
-  [
-    "managed-command-dispatch",
-    {
-      file: "packages/backend/src/managed-ledger.ts",
-      before:
-        "    verifyAuthority?.(database);\n    dispatchManagedCommandInTransaction(database, requestId);",
-      after: "    dispatchManagedCommandInTransaction(database, requestId);",
-    },
-  ],
-  [
-    "antigravity-native-frame",
-    {
-      before:
-        '      beforeDispatch,\n      onWrite,\n      undefined,\n      () => traceAntigravityApprovalEnd(permission, "timed-out"),',
-      after:
-        '      undefined,\n      onWrite,\n      undefined,\n      () => traceAntigravityApprovalEnd(permission, "timed-out"),',
-    },
-  ],
-]);
-
 function productionMutation(directory, port, target, kind) {
-  const refusal = kind === "withhold" && refusalMutations.get(port.id);
+  const refusal = refusalWitnessPlan(port.id, kind)?.mutation;
   if (refusal)
     return {
       file: join(directory, refusal.file ?? target.file),
@@ -367,6 +347,17 @@ function runWitnessMutation(directory, port, target, key, witness, reportFile, n
   }
 }
 
+function validRefusalSource(directory, witness, target, plan) {
+  if (typeof witness?.file !== "string" || !witness.file.startsWith("apps/desktop/test/"))
+    return false;
+  try {
+    const source = readFileSync(join(directory, witness.file), "utf8");
+    return testWitness(source, witness, target, plan);
+  } catch {
+    return false;
+  }
+}
+
 export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
   if (limit !== Infinity && (!Number.isSafeInteger(limit) || limit < 1))
     throw new Error("compatibility witness limit must be a positive integer");
@@ -384,6 +375,12 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
       for (const [kind, witness] of witnesses) {
         if (!target.file || !target.symbol || !witness?.file || !witness?.anchor) missing++;
         const key = { id: port.id, kind, target: target.kind };
+        const refusal = refusalWitnessPlan(port.id, kind);
+        if (refusal && !validRefusalSource(directory, witness, target, refusal)) {
+          baselines.push({ ...key, result: "invalid", detail: "write-attempt binding drift" });
+          mutations.push({ ...key, result: "unexecuted", detail: "write-attempt binding drift" });
+          continue;
+        }
         const observation = testCommand(directory, witness, reportFile);
         const result = observation.result === "red" ? "baselineFailed" : observation.result;
         baselines.push({ ...key, ...observation, result });

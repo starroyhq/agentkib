@@ -494,15 +494,21 @@ function preparedUses(prepared, module) {
     if (parent.type === "MemberExpression" && parent.object === node) {
       const name = memberName(parent);
       if (name !== undefined) {
+        let invocation = parentOf(parent);
+        while (wrappers.has(invocation?.type)) invocation = parentOf(invocation);
+        const call = invocation?.type === "CallExpression" && unwrap(invocation.callee) === parent;
+        const tag =
+          invocation?.type === "TaggedTemplateExpression" && unwrap(invocation.tag) === parent;
         if (path.length) {
           if (String(name) === path[0]) follow(parent, path.slice(1));
+          // A disjoint field read does not carry the statement. A method
+          // invocation can use the entire container as its receiver.
+          else if (call || tag) escapes.add(invocation);
           return;
         }
-        let execution = parentOf(parent);
-        while (wrappers.has(execution?.type)) execution = parentOf(execution);
-        if (execution?.type === "CallExpression" && unwrap(execution.callee) === parent) {
+        if (call) {
           if (terminals.has(name)) {
-            calls.add(execution);
+            calls.add(invocation);
             return;
           }
           if (statementConfiguration.has(name)) return;
@@ -594,8 +600,17 @@ export function scanSqlExecutions(sources) {
       if (!candidate?.input) continue;
       const previews = evaluate(candidate.input).map(stringValue);
       const matches = new Map();
+      let unresolvedPreview = false;
       for (const preview of previews) {
-        for (const row of sqlWrites(preview)) {
+        const writes = sqlWrites(preview);
+        if (preview.includes(unknown)) {
+          const accounted = writes.reduce(
+            (count, { expression }) => count + expression.split(unknown).length - 1,
+            0,
+          );
+          if (preview.split(unknown).length - 1 > accounted) unresolvedPreview = true;
+        }
+        for (const row of writes) {
           const id = JSON.stringify([row.operation, row.table, row.statement]);
           const match = matches.get(id);
           if (match) match.expressions.add(row.expression);
@@ -621,7 +636,7 @@ export function scanSqlExecutions(sources) {
           ...(expression.includes(unknown) ? { unresolved: true } : {}),
         });
       }
-      if (!candidate.generic && previews.includes(unknown)) {
+      if (!candidate.generic && unresolvedPreview) {
         rows.push({
           ...location,
           operation: "SQL",

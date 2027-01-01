@@ -205,6 +205,7 @@ function withCliFixture(files, verify) {
     for (const file of [
       "scripts/check-compat-write-registry.mjs",
       "scripts/compat-write-registry-evidence.mjs",
+      "scripts/compat-write-witness-source.mjs",
       "scripts/scan-compat-write-ports.mjs",
       "scripts/scan-compat-sql-executions.mjs",
       "scripts/run-compat-write-witnesses.mjs",
@@ -274,6 +275,109 @@ function freezeCliFixture(fixture, fixtureRegistry, reverse) {
     { cwd: fixture },
   );
 }
+
+const refusalPortIds = ["antigravity-native-frame", "managed-command-dispatch"];
+
+function refusalRegistry() {
+  return {
+    schemaVersion: registry.schemaVersion,
+    writePorts: structuredClone(
+      refusalPortIds.map((id) => registry.writePorts.find((port) => port.id === id)),
+    ),
+  };
+}
+
+test("the CLI binds refusal witnesses to the write attempt whose result reaches the oracle", () => {
+  const scoped = refusalRegistry();
+  const callFiles = new Set(scoped.writePorts.map((port) => port.callPoint.file));
+  scoped.writePorts.push(
+    ...registry.writePorts.filter(
+      (port) => callFiles.has(port.callPoint.file) && !refusalPortIds.includes(port.id),
+    ),
+  );
+  const files = scoped.writePorts.flatMap((port) => [
+    port.callPoint.file,
+    port.allow.witness.file,
+    port.withhold.witness.file,
+  ]);
+  withCliFixture([...new Set(files)], (fixture, run) => {
+    freezeCliFixture(fixture, scoped, []);
+    const baseline = run();
+    assert.equal(baseline.status, 0, baseline.stderr);
+    const config = join(fixture, registryPath);
+    for (const [index, field, value] of [
+      [0, "entry", "fixture"],
+      [1, "entry", "privateClaimRow"],
+      [0, "operation", "worker_send"],
+      [1, "operation", "live"],
+      [
+        1,
+        "caseName",
+        "rechecks released pending with disappears before settings (allowed false, dispatch lock true)",
+      ],
+    ]) {
+      const variant = structuredClone(scoped);
+      variant.writePorts[index].withhold.witness[field] = value;
+      writeFileSync(config, JSON.stringify(variant));
+      const result = run();
+      assert.equal(result.status, 1, result.stderr);
+      assert.deepEqual(result.report.newDebt, []);
+      assert.match(
+        result.stderr,
+        new RegExp(`writePorts\\[${index}\\]\\.withhold: write-attempt binding drift`),
+      );
+    }
+    writeFileSync(config, JSON.stringify(scoped));
+
+    const approval = join(fixture, scoped.writePorts[0].withhold.witness.file);
+    const source = readFileSync(approval, "utf8");
+    const projection = "outcome: refusal.controlOutcome, reason: refusal.reason";
+    assert.equal(source.split(projection).length, 2);
+    // The real approval call is still present. The oracle now reads the earlier send.
+    writeFileSync(
+      approval,
+      source.replace(projection, "outcome: sent.controlOutcome, reason: sent.reason"),
+    );
+    const misboundResult = run();
+    assert.equal(misboundResult.status, 1, misboundResult.stderr);
+    assert.match(misboundResult.stderr, /writePorts\[0\]\.withhold: write-attempt binding drift/);
+    writeFileSync(approval, source);
+    const restored = run();
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.deepEqual(restored.report, baseline.report);
+  });
+});
+
+test("standalone witness execution rejects unrelated operations and read-only entries", () => {
+  const scoped = refusalRegistry();
+  scoped.writePorts[0].withhold.witness.operation = "worker_send";
+  scoped.writePorts[1].withhold.witness.entry = "privateClaimRow";
+  const result = executeCompatWitnesses(scoped);
+  assert.equal(result.completed, false);
+  assert.deepEqual(
+    result.baselines.map(({ id, kind, result }) => [id, kind, result]),
+    [
+      ["antigravity-native-frame", "allow", "passed"],
+      ["antigravity-native-frame", "withhold", "invalid"],
+      ["managed-command-dispatch", "allow", "passed"],
+      ["managed-command-dispatch", "withhold", "invalid"],
+    ],
+  );
+  assert.deepEqual(
+    result.mutations.map(({ id, kind, result, detail }) => [
+      id,
+      kind,
+      result,
+      kind === "withhold" ? detail : null,
+    ]),
+    [
+      ["antigravity-native-frame", "allow", "red", null],
+      ["antigravity-native-frame", "withhold", "unexecuted", "write-attempt binding drift"],
+      ["managed-command-dispatch", "allow", "red", null],
+      ["managed-command-dispatch", "withhold", "unexecuted", "write-attempt binding drift"],
+    ],
+  );
+});
 
 test("blocks a new unmarked physical write and a synchronized marker and registry deletion", () => {
   const witnesses = registry.writePorts.flatMap((port) =>

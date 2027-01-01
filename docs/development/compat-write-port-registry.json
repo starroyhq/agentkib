@@ -26,7 +26,7 @@
           "anchor": "rechecks released %s with %s before %s (allowed %s, dispatch lock %s)",
           "caseName": "rechecks released pending with disappears before send (allowed false, dispatch lock true)",
           "entry": "backend.rpc",
-          "operation": "dispatchManagedCommandInTransaction",
+          "operation": "send",
           "assertion": "withhold-managed-dispatch-after-authority-loss",
           "callPoint": {
             "file": "packages/backend/src/sessions/queue-evidence-commit.ts",
@@ -313,7 +313,7 @@
           "file": "apps/desktop/test/antigravity-a3.test.ts",
           "anchor": "withholds the native approval reply after delegation is revoked",
           "entry": "run.invoke",
-          "operation": "async #write",
+          "operation": "worker_approve",
           "assertion": "withhold-native-approval-reply",
           "callPoint": {
             "file": "packages/backend/src/agents/antigravity/antigravity-acp.ts",

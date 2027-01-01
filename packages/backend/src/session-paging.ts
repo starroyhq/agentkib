@@ -775,7 +775,7 @@ export class SessionPaging {
               window,
               physical,
               retainWindow,
-              cursor !== null || retain || !!imageScanBudget,
+              cursor !== null || retain,
               fd.invalidateBytes,
             )
         : undefined;

@@ -453,6 +453,66 @@ test("blocks a new unmarked physical write and a synchronized marker and registr
   });
 });
 
+test("the CLI accounts for accessor writes and passes proved read and configuration uses", () => {
+  const directory = "packages/backend/src/agents/antigravity";
+  const file = `${directory}/create-first-write.ts`;
+  withCliFixture([file, `${directory}/create-registration.ts`], (fixture, run) => {
+    freezeCliFixture(fixture, { schemaVersion: 1, writePorts: [] }, []);
+    const baseline = run();
+    assert.equal(baseline.status, 0, baseline.stderr);
+    const path = join(fixture, file);
+    const source = readFileSync(path, "utf8");
+    const prepare = "database.prepare(dispatchCreateSql(pending))";
+    const args = "{ ...key, association }";
+    const dispatch = `const updated = ${prepare}.get(${args});`;
+    assert.equal(source.split(dispatch).length, 2);
+    const record = `const writes = { stmt: ${prepare}, get extra() { return this.stmt; } };`;
+
+    for (const [name, replacement, confidence, rowDelta] of [
+      ["getter write", `${record} writes.extra.get(${args}); ${dispatch}`, "suspected-write", 1],
+      ["direct write", `${record} writes.stmt.get(${args}); ${dispatch}`, "confirmed-write", 1],
+      [
+        "sole getter write",
+        `${record} const updated = writes.extra.get(${args});`,
+        "suspected-write",
+        0,
+      ],
+      [
+        "fixed read",
+        `const writes = [${prepare}, database.prepare("SELECT 1")]; writes.at(1)?.get(); ${dispatch}`,
+        null,
+        0,
+      ],
+      [
+        "statement configuration",
+        `const writes = [${prepare}]; writes.at(0)?.setReadBigInts(false); ${dispatch}`,
+        null,
+        0,
+      ],
+    ]) {
+      writeFileSync(path, source.replace(dispatch, replacement));
+      const result = run();
+      assert.equal(result.status, confidence ? 1 : 0, `${name}: ${result.stderr}`);
+      assert.equal(result.report.canonicalRows, baseline.report.canonicalRows + rowDelta, name);
+      if (confidence) {
+        assert.equal(
+          result.report.sqlWriteConfidence[confidence],
+          baseline.report.sqlWriteConfidence[confidence] + 1,
+          name,
+        );
+        assert.match(result.stderr, /new write-port debt: .* dispatchAntigravityFirstWrite /, name);
+      } else {
+        assert.deepEqual(result.report, baseline.report, name);
+      }
+    }
+
+    writeFileSync(path, source);
+    const restored = run();
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.deepEqual(restored.report, baseline.report);
+  });
+});
+
 test("pure draft evidence cannot match SQL on the same line", () => {
   const file = "agents/claude/claude-host-transaction.ts";
   const path = `packages/backend/src/${file}`;

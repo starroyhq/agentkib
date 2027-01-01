@@ -1688,7 +1688,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     return { native, session, requestId: request.requestId };
   }
 
-  it.skipIf(process.platform === "win32").each(["present", "missing"] as const)(
+  it.skipIf(process.platform === "win32").each(["present", "missing", "unproven intent"] as const)(
     "reads the original strict-private continuation after a backend restart with its terminal witness %s",
     async (witness) => {
       await openPrivateBackend();
@@ -1711,6 +1711,34 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       expect(promptFrames()).toHaveLength(2);
       const prompt = promptFrames()[1]!;
       expect(prompt.params).toEqual({ sessionId: native, prompt: [{ type: "text", text }] });
+      if (witness === "unproven intent") {
+        const db = privateLedger(false);
+        try {
+          db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
+          expect(
+            db
+              .prepare(
+                "UPDATE managed_commands SET submitted_intent_snapshot=NULL WHERE request_id=?",
+              )
+              .run(requestId).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+        await finishPrivateCreate(session, prompt);
+        const row = privateClaimRow(requestId);
+        expect(row).toMatchObject({
+          phase: "resolved",
+          preservation_state: "unknown-unproven",
+          settlement_state: "withheld",
+        });
+        expect(JSON.parse(String(row?.evidence))).not.toHaveProperty("agyPromptTerminal");
+        expect(await host.http(`/requests/${requestId}`)).toMatchObject({
+          body: { found: true, requestId, status: "unknown", reason: "submitted-intent-unproven" },
+        });
+        expect(promptFrames()).toHaveLength(2);
+        return;
+      }
       await finishPrivateCreate(session, prompt);
 
       const settled = privateClaimRow(requestId);

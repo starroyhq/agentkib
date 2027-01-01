@@ -35,6 +35,7 @@ export class ManagedCodexEventBridge {
       value: unknown,
       result: AppliedCodexEvent,
       state: ManagedCodexState,
+      verifiedCompletion?: true,
     ) => void,
     /**
      * Exclude auxiliary threads at intake and recheck before application, since history
@@ -171,7 +172,7 @@ export class ManagedCodexEventBridge {
         const observed = verified?.replyText
           ? { ...result, turnReply: verified.replyText }
           : result;
-        this.onApplied?.(value, observed, this.state);
+        this.onApplied?.(value, observed, this.state, verified && true);
       }
     });
   }

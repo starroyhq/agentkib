@@ -193,14 +193,8 @@ export function openManagedLedger(
         "settlement_state",
       ].every((name) => columns.has(name))
     ) {
-      const origins = database
-        .prepare(
-          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_session_origins'",
-        )
-        .get();
       managedLedgerSchema.reconcileManagedLedgerSchema(
         database,
-        Boolean(origins),
         beginManagedLedgerWrite,
         normalizeManagedStates,
       );
@@ -209,6 +203,12 @@ export function openManagedLedger(
       return database;
     }
     beginManagedLedgerWrite(database);
+    // Do not recreate lost provenance while repairing the ordinary command schema.
+    if (
+      managedLedgerSchema.readManagedLedgerSchemaVersion(database) !== 0 &&
+      !hasLedgerTable(database, "managed_session_origins")
+    )
+      throw new Error("control-outcome-unconfirmed");
     database.exec(
       "CREATE TABLE IF NOT EXISTS managed_sessions(id TEXT PRIMARY KEY, record TEXT NOT NULL);" +
         "CREATE TABLE IF NOT EXISTS managed_session_origins(session_id TEXT PRIMARY KEY, create_request_id TEXT NOT NULL UNIQUE, native_id TEXT NOT NULL, device_id TEXT NOT NULL, workspace_id TEXT NOT NULL, runtime_boot_id TEXT NOT NULL, cli_database_identity TEXT NOT NULL, request_fingerprint TEXT NOT NULL, claim_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL, origin_state TEXT NOT NULL CHECK(origin_state='accepted-completed'));" +
@@ -635,11 +635,16 @@ function nativeIdFromStoredRecord(value: unknown): string | undefined {
   }
 }
 
-export function dispatchManagedCommand(dataDir: string, requestId: string): void {
+export function dispatchManagedCommand(
+  dataDir: string,
+  requestId: string,
+  verifyAuthority?: (database: DatabaseSync) => void,
+): void {
   const database = openManagedLedger(dataDir);
   if (!database) throw new Error("session-unavailable");
   try {
     beginManagedLedgerWrite(database);
+    verifyAuthority?.(database);
     dispatchManagedCommandInTransaction(database, requestId);
     const session = database
       .prepare("SELECT session_id FROM managed_commands WHERE request_id=?")
@@ -827,20 +832,30 @@ export function managedSessionHasPendingCommands(dataDir: string, sessionId: str
   return managedSessionHasCommand(dataDir, sessionId, true);
 }
 
+/** The passive Codex queue does not depend on a request that has only attempted to attach. */
+export function managedSessionHasUnknownQueueReadCommands(dataDir: string, sessionId: string) {
+  return managedSessionHasCommand(dataDir, sessionId, false, "no-wait", true);
+}
+
 function managedSessionHasCommand(
   dataDir: string,
   sessionId: string,
   includePrepared: boolean,
   mode?: "no-wait",
+  excludeAttachmentOnly = false,
 ) {
   const database = openManagedLedgerForRead(dataDir, mode);
   if (!database) return false;
   try {
     if (!hasLedgerTable(database, "managed_commands")) return false;
     const phase = includePrepared ? "phase IN ('prepared','dispatched')" : "phase='dispatched'";
+    const business =
+      excludeAttachmentOnly && commandColumns(database).has("evidence")
+        ? " AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.executionMode') IS NOT 'codex-managed' OR json_type(evidence,'$.attachmentOnly') IS NOT 'true' ELSE 1 END"
+        : "";
     const row = database
       .prepare(
-        `SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND ${phase}) AS found`,
+        `SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND ${phase}${business}) AS found`,
       )
       .get(sessionId) as { found: number };
     return row.found === 1;

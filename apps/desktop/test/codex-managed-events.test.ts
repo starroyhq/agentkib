@@ -197,6 +197,27 @@ it.each(["notification", "RPC reply", "notification during a new turn"] as const
     cleanups.push(() => web.closeAsync());
 
     vi.setSystemTime(at(5));
+    const beforeUnverified = f.methods.length;
+    expect(await start("fresh")).toMatchObject({
+      accepted: false,
+      reason: "model-unverified",
+      controlOutcome: "not-dispatched",
+    });
+    expect(f.methods.slice(beforeUnverified)).not.toContain("thread/resume");
+    expect(f.methods.slice(beforeUnverified)).not.toContain("turn/start");
+    const state = await live();
+    expect(
+      await web.managedControl({
+        operation: "settings",
+        sessionId: f.summary.id,
+        requestId: randomUUID(),
+        deviceId: "fixture",
+        runtimeBootId: state.runtimeBootId,
+        expectedRevision: state.revision,
+        experimentalEnabled: true,
+        model: "model-a",
+      }),
+    ).toMatchObject({ accepted: true });
     expect(await start("fresh")).toMatchObject({ accepted: true });
     expect(codexOrderingActivity(f.root)).toEqual({ activity_ms: at(5), kind: 2 });
     if (source === "notification during a new turn") {

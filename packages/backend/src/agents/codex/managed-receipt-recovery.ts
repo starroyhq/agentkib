@@ -8,7 +8,7 @@ import {
   readUnknownManagedCommands,
   readUnknownManagedCommandsBySession,
 } from "../../managed-ledger";
-import { codexPromptRecorded, codexStopRecorded } from "../../native-control-evidence";
+import { codexPromptEvidence, codexStopRecorded } from "../../native-control-evidence";
 import { canonicalize, pathIdentity } from "../../paths";
 import type { SessionReaders } from "../../session-readers";
 import { codexWriterLockPath } from "./owner-wait";
@@ -20,6 +20,7 @@ import { managedRecordSchema } from "./managed-session-catalog";
 import type { ManagedRecord } from "./managed-records";
 import { queueReadFactsChanged } from "../../sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
+import { findCodexHistoryDelivery } from "./codex-turn-history-match";
 
 type Context = {
   dataDir: string;
@@ -180,28 +181,34 @@ function retireClosedCodexExecutionReceipts(record: ManagedRecord, context: Cont
     const file = transcript(latest);
     if (!file?.endsWith(".jsonl")) return false;
     if (restart) return retireWorkerRestartLease(dataDir, restart);
-    const outcomes = eligible().map(({ requestId, evidence }) => {
+    const outcomes = eligible().flatMap(({ requestId, evidence }) => {
       const stop = evidence?.operation === "stop";
       const turnId = typeof evidence?.turnId === "string" ? evidence.turnId : undefined;
-      const proven = stop
-        ? !!turnId && codexStopRecorded(file, turnId)
-        : codexPromptRecorded(
-            file,
-            nativeId,
-            requestId,
-            evidence?.operation === "steer" ? turnId : undefined,
-          );
-      return {
-        requestId,
-        sessionId: record.id,
-        runtimeBootId: evidence?.runtimeBootId,
-        accepted: proven,
-        completed: proven && stop,
-        controlOutcome: proven ? "accepted" : REMOTE_CONTROL_OUTCOMES.unknown,
-        ...(proven
-          ? { reconciled: true, ...(stop ? { turnId, completionObserved: true } : {}) }
-          : { reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }),
-      };
+      const prompt =
+        stop || evidence?.attachmentOnly === true
+          ? undefined
+          : codexPromptEvidence(
+              file,
+              nativeId,
+              requestId,
+              evidence?.operation === "steer" ? turnId : undefined,
+            );
+      // The retired-writer absence rule cannot settle an explicitly conflicting delivery.
+      if (prompt === "conflict") return [];
+      const proven = stop ? !!turnId && codexStopRecorded(file, turnId) : prompt === "matched";
+      return [
+        {
+          requestId,
+          sessionId: record.id,
+          runtimeBootId: evidence?.runtimeBootId,
+          accepted: proven,
+          completed: proven && stop,
+          controlOutcome: proven ? "accepted" : REMOTE_CONTROL_OUTCOMES.unknown,
+          ...(proven
+            ? { reconciled: true, ...(stop ? { turnId, completionObserved: true } : {}) }
+            : { reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed }),
+        },
+      ];
     });
     if (outcomes.length === 0 || transcript(latest) !== file) return false;
 
@@ -219,16 +226,21 @@ export function managedCommandReconciles(
   evidence: Record<string, unknown> | null,
   thread: Record<string, unknown>,
 ): boolean {
-  if (!evidence) return false;
+  if (!evidence || evidence.attachmentOnly === true) return false;
   if (["create", "adopt", "resume"].includes(String(evidence.operation)))
     return typeof thread.id === "string";
   const turns = Array.isArray(thread.turns) ? thread.turns.filter(isObject) : [];
-  if (["send", "steer", "queue-add", "queue-start"].includes(String(evidence.operation)))
-    return turns.some((turn) =>
-      (Array.isArray(turn.items) ? turn.items.filter(isObject) : []).some(
-        (item) => item.type === "userMessage" && item.clientId === requestId,
-      ),
+  if (["send", "steer", "queue-add", "queue-start"].includes(String(evidence.operation))) {
+    const expectedTurn = evidence.operation === "steer" ? evidence.turnId : undefined;
+    if (evidence.operation === "steer" && typeof expectedTurn !== "string") return false;
+    return (
+      findCodexHistoryDelivery(
+        turns,
+        requestId,
+        typeof expectedTurn === "string" ? expectedTurn : undefined,
+      ).kind === "matched"
     );
+  }
   if (evidence.operation === "stop")
     return turns.some(
       (turn) =>

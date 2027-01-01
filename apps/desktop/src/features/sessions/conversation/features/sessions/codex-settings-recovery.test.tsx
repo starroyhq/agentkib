@@ -97,6 +97,58 @@ describe("Codex settings recovery on desktop", () => {
     expect(state.control).not.toHaveBeenCalled();
   });
 
+  it.each(["unverified", "confirmed", "denied"] as const)(
+    "only submits a writable same-name model when the old choice is unverified (%s)",
+    async (status) => {
+      state.noticeReason = "model-unverified";
+      state.controlReady = true;
+      vi.mocked(state.client.sessionSettings).mockResolvedValue({
+        ...settings,
+        current: { modelId: "listed-model", effort: "low" },
+        selected: { modelId: "listed-model", effort: "low" },
+        nextTurnModelAvailability:
+          status === "unverified"
+            ? { available: false, reason: "model-unverified" }
+            : { available: true, verification: "on-use" },
+        options: {
+          ...settings.options,
+          models: settings.options.models.map((model) => ({
+            ...model,
+            availability:
+              status === "denied"
+                ? { available: false, reason: "account-restricted" }
+                : { available: true, verification: "on-use" },
+          })),
+        },
+      });
+      render(
+        <SessionComposerControls
+          session={state}
+          resources={[]}
+          setResources={vi.fn()}
+          openPhoneFiles={vi.fn()}
+          disabled={false}
+        />,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: "Change model" }));
+      const models = await screen.findByRole("dialog", { name: composerModelCopy["en-US"].model });
+      const model = within(models).getByRole("button", { name: /Listed model/ });
+      if (status === "denied") expect(model).toBeDisabled();
+      fireEvent.click(model);
+      if (status === "unverified") {
+        await waitFor(() =>
+          expect(state.runSessionAction).toHaveBeenCalledExactlyOnceWith(
+            "settings",
+            expect.objectContaining({ model: "listed-model" }),
+          ),
+        );
+      } else {
+        expect(state.runSessionAction).not.toHaveBeenCalled();
+      }
+      expect(state.control).not.toHaveBeenCalled();
+    },
+  );
+
   it("does not offer recovery for an uncertain receipt", () => {
     state.notice = "uncertain";
     render(

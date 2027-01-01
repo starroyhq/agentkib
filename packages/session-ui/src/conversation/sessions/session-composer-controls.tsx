@@ -64,7 +64,7 @@ import {
 } from "../../session-composer-capabilities";
 import { SessionComposerToolbar } from "../../session-composer-toolbar";
 import { SessionContextUsageGauge } from "../../session-context-usage-gauge";
-import { settingsNoticeGroup } from "../../session-control-receipts";
+import { isModelRefusalReason, settingsNoticeGroup } from "../../session-control-receipts";
 import { useSessionPlatform } from "../../session-platform";
 import { sessionModelSettings } from "../../agents/session-model-settings";
 import { sessionDegradationEntry } from "../../agents/session-degradation";
@@ -1400,7 +1400,7 @@ export function SessionComposerControls({
       {notice === "notDispatched" &&
         (preparesSettings
           ? nativeModels?.rejectsModel(noticeReason)
-          : noticeReason === "unsupported-model" || noticeReason === "unsupported-effort") && (
+          : isModelRefusalReason(noticeReason)) && (
           <div role="status" className="space-y-1 px-1 text-xs leading-5 text-muted-foreground">
             <p>{reason(noticeReason)}</p>
             <Button

@@ -132,9 +132,10 @@ export type PendingSendPreview = PendingSend & {
 export type ControlKind = "send" | "stop" | "approve" | "answer";
 import { sessionDegradationEntry, type DegradedWriteRefusal } from "./agents/session-degradation";
 import { DEVIN_TURN_REASONS } from "./devin-terminal";
-type ModelRefusal = "unsupported-model" | "unsupported-effort";
+type ModelRefusal = "unsupported-model" | "unsupported-effort" | "account-restricted";
 type CodexSettingsRecoveryReason =
   | ModelRefusal
+  | "model-unverified"
   | "native-model-unconfirmed"
   | "native-effort-unconfirmed"
   | "codex-desktop-ipc-unavailable";
@@ -176,6 +177,7 @@ export type NotDispatchedReason =
   | DevinRefusal;
 
 function modelRefusal(reasons: (string | undefined)[]): ModelRefusal | undefined {
+  if (reasons.includes("account-restricted")) return "account-restricted";
   if (reasons.includes("unsupported-model") || reasons.includes("unsupported_model"))
     return "unsupported-model";
   if (reasons.includes("unsupported-effort") || reasons.includes("unsupported_effort"))
@@ -216,6 +218,8 @@ export function sessionControlRefusalReason(
   return reasons.find(
     (reason): reason is CodexSettingsRecoveryReason =>
       reason === "unsupported-model" ||
+      reason === "account-restricted" ||
+      reason === "model-unverified" ||
       reason === "unsupported-effort" ||
       reason === "native-model-unconfirmed" ||
       reason === "native-effort-unconfirmed" ||

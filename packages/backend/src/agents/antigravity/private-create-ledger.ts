@@ -4,8 +4,10 @@ import {
   isAgyManagedProfileEvidence,
   submittedIntentSnapshotIsProven,
 } from "../../managed/submitted-intent-replay";
+import { readManagedLedgerSchemaVersion } from "../../managed/managed-ledger-schema";
 import {
   readManagedBindingFrom,
+  managedBindingOriginColumn,
   type ManagedBinding,
   type ManagedBindingIdentity,
 } from "../../sessions/managed-bindings";
@@ -16,6 +18,11 @@ import { isRecord } from "./antigravity-frame-value";
 import { readCreateOriginSql, readOriginBindingFrom } from "./create-origin-binding";
 import { verifiedCreateWithoutPrompt } from "./upgrade-command-candidates";
 import { exactBindingLease } from "./upgrade-command-proof";
+import {
+  classifyReleasedCreateDomain,
+  releasedPendingCreate,
+  type ReleasedCreateContext,
+} from "./released-create-proof";
 
 type Target = { sessionId: string; nativeId?: string; workspaceId?: string };
 type Action =
@@ -30,6 +37,7 @@ type Action =
       target: Target;
       physicalIdentity: () => string | null;
       privateFacility: boolean;
+      released: ReleasedCreateContext;
     }
   | {
       kind: "bound";
@@ -159,7 +167,12 @@ function bindingsForTarget(database: DatabaseSync, target: Target) {
 }
 
 function readOrigins(database: DatabaseSync, target: Target, selected?: ManagedBinding) {
-  if (!hasTable(database, "managed_session_origins")) return [];
+  // Compatibility: Unversioned ledgers can predate the origin table.
+  if (!hasTable(database, "managed_session_origins")) {
+    if (readManagedLedgerSchemaVersion(database) !== 0)
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
+    return [];
+  }
   // Compile the real read even when no row is associated.
   database.prepare(readCreateOriginSql);
   return database
@@ -333,6 +346,24 @@ function hasSettledNeighborOrigin(
   return origin?.createRequestId === requestId && origin.claimFailureFields.length === 0;
 }
 
+function hasCreateRegistration(database: DatabaseSync, row: Command, nativeId?: string) {
+  if (!hasTable(database, "managed_session_origins"))
+    throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  if (
+    database
+      .prepare(`SELECT 1 FROM managed_session_origins
+      WHERE create_request_id=? OR claim_id=? OR native_id=? COLLATE NOCASE LIMIT 1`)
+      .get(row.request_id, row.session_id, nativeId ?? null)
+  )
+    return true;
+  if (!hasTable(database, "managed_bindings")) return false;
+  const origin = managedBindingOriginColumn(database);
+  return !!database
+    .prepare(`SELECT 1 FROM managed_bindings
+    WHERE ${origin}=? OR (provider='antigravity' AND native_id=? COLLATE NOCASE) LIMIT 1`)
+    .get(row.request_id, nativeId ?? null);
+}
+
 function classifyHistory(
   database: DatabaseSync,
   action: Action,
@@ -492,24 +523,53 @@ function classifyHistory(
     }
 
     if (unresolvedTarget) continue;
-    // Compatibility: An unlocated older create cannot authorize another target.
-    // A unique settled origin only permits its own non-private continuation.
     if (
       action.kind === "unbound" &&
       !action.privateFacility &&
-      authorizedRequest &&
-      evidence &&
-      isAgyManagedProfileEvidence(evidence) &&
-      !Object.hasOwn(evidence, "agyPrivateCreate") &&
-      !Object.hasOwn(evidence, "agyLease") &&
-      !Object.hasOwn(evidence, "agyCreateSessionId") &&
-      row.phase === "dispatched" &&
-      row.ledger_row_state === "dispatched" &&
-      row.settlement_state === "pending" &&
-      row.result === null &&
-      !!physical()
-    )
-      continue;
+      target.nativeId &&
+      target.workspaceId &&
+      sessionKey(target.nativeId) === target.sessionId
+    ) {
+      const candidate = releasedPendingCreate(
+        row,
+        evidence,
+        readRecord(row.intent),
+        action.released.runtimeBootId,
+      );
+      // Compatibility: An unlocated older create cannot authorize another target.
+      // A unique settled origin only permits its own non-private continuation.
+      const settledNeighbor =
+        authorizedRequest &&
+        evidence &&
+        isAgyManagedProfileEvidence(evidence) &&
+        !Object.hasOwn(evidence, "agyPrivateCreate") &&
+        !Object.hasOwn(evidence, "agyLease") &&
+        !Object.hasOwn(evidence, "agyCreateSessionId") &&
+        row.phase === "dispatched" &&
+        row.ledger_row_state === "dispatched" &&
+        row.settlement_state === "pending" &&
+        row.result === null;
+      if (candidate || settledNeighbor) {
+        const ownFile = physical();
+        const oldFile = currentNative(otherNative) ? trajectory(otherNative) : null;
+        // Current physical association is counterevidence even when the old
+        // workspace or summary has retired, or the target has a settled origin.
+        if (ownFile && oldFile === ownFile) return "refused";
+        if (candidate && hasCreateRegistration(database, row, candidate.nativeId)) return "refused";
+        if (candidate) {
+          const domain = classifyReleasedCreateDomain(
+            candidate,
+            { nativeId: target.nativeId, workspaceId: target.workspaceId },
+            ownFile,
+            oldFile,
+            action.released,
+          );
+          if (domain === "conflict") return "refused";
+          if (domain === "independent") continue;
+        }
+        if (settledNeighbor && ownFile) continue;
+      }
+    }
     return "refused";
   }
   if (history.size) return "refused";
@@ -521,7 +581,9 @@ function readActionProof(
   action: Action,
   sessionKey: (native: string) => string,
   trajectory: (native: string) => string | null,
+  dispatchDatabase?: DatabaseSync,
 ) {
+  if (dispatchDatabase) return classifyHistory(dispatchDatabase, action, sessionKey, trajectory);
   return withManagedLedgerReader(
     dataDir,
     (database) => {
@@ -545,6 +607,8 @@ export function assertNoUnboundPrivateCreate(
   privateFacility: boolean,
   trajectory: (native: string) => string | null,
   sessionKey: (native: string) => string,
+  released: ReleasedCreateContext,
+  dispatchDatabase?: DatabaseSync,
 ) {
   const decision = readActionProof(
     dataDir,
@@ -552,10 +616,12 @@ export function assertNoUnboundPrivateCreate(
       kind: "unbound",
       target,
       privateFacility,
+      released,
       physicalIdentity: () => (target.nativeId ? trajectory(target.nativeId) : null),
     },
     sessionKey,
     trajectory,
+    dispatchDatabase,
   );
   if (decision === "allowed" || (!target.nativeId && decision === "resolve-target")) return;
   // A fresh data root has no ledger before any managed action.
@@ -571,6 +637,7 @@ export function assertPrivateBindingAction(
   sessionKey: (native: string) => string,
   trajectory: (native: string) => string | null,
   verifyPrivateScope: (physicalIdentity: string) => void,
+  dispatchDatabase?: DatabaseSync,
 ) {
   if (
     readActionProof(
@@ -585,6 +652,7 @@ export function assertPrivateBindingAction(
       },
       sessionKey,
       trajectory,
+      dispatchDatabase,
     ) !== "allowed"
   )
     throw refuse();

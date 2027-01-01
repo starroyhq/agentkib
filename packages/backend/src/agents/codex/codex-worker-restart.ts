@@ -1,6 +1,12 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { setTimeout as delay } from "node:timers/promises";
 import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
 import type { CodexAppServerSession } from "./codex-app-server";
+import type { CodexModelTurns } from "./codex-model-turn-observation";
+import type { CodexRunnerCredentials } from "./codex-runner-credentials";
+import { captureCodexSendAccountGeneration } from "./codex-send-auth";
+import { CodexControlError } from "./control-reasons";
+import type { CodexQuitModelTarget } from "./codex-quit-model-source";
 import type { EndedTurn } from "./codex-external-turns";
 import {
   MINIMUM_CODEX_WRITER_VERSION,
@@ -60,6 +66,33 @@ export async function restartCodexWorker(
           reason: error instanceof Error ? error.message : "control-preflight-rejected",
         };
   }
+}
+
+export async function captureCodexWorkerRestart(
+  runner: {
+    modelTurns: CodexModelTurns;
+    session: CodexAppServerSession;
+    credentials: CodexRunnerCredentials;
+  },
+  turnId: string | null | undefined,
+  target: CodexQuitModelTarget,
+) {
+  const sameTurn = runner.modelTurns.captureTurnOwnership(turnId);
+  const original = runner.modelTurns.turnAccount(turnId);
+  const transfer = original?.transfer;
+  if (!original || !transfer?.matchesTarget(target))
+    throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
+  const sameAccount = captureCodexSendAccountGeneration(runner.session);
+  const current = () =>
+    transfer.matchesTarget(target) && sameTurn() && sameAccount() && !runner.credentials.changed();
+  // Read on the old writer before interrupting to catch a silent change before it stops work.
+  try {
+    await original.recheck();
+  } catch {
+    throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
+  }
+  if (!current()) throw new CodexControlError(REMOTE_ERROR_CODES.modelUnverified);
+  return { current, transfer };
 }
 
 export async function runExclusiveCodexWorkerRestart(

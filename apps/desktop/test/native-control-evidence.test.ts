@@ -24,7 +24,7 @@ import {
 import * as transitionAuthorityModule from "../../../packages/backend/src/sessions/transition-authority";
 import {
   claudePromptRecorded,
-  codexPromptRecorded,
+  codexPromptEvidence,
   codexStopRecorded,
 } from "../../../packages/backend/src/native-control-evidence";
 
@@ -164,12 +164,17 @@ it("uses Codex native client and turn IDs without inferring from old user messag
     { type: "turn_aborted", turn_id: turnId, reason: "replaced" },
     { type: "turn_aborted", turn_id: randomUUID(), reason: "interrupted" },
   );
-  expect(codexPromptRecorded(transcript, threadId, requestId)).toBe(false);
+  expect(codexPromptEvidence(transcript, threadId, requestId)).toBe("missing");
   expect(codexStopRecorded(transcript, turnId)).toBe(false);
   append(prompt, { type: "turn_aborted", turn_id: turnId, reason: "interrupted" });
-  expect(codexPromptRecorded(transcript, threadId, requestId)).toBe(true);
-  expect(codexPromptRecorded(transcript, threadId, requestId, turnId)).toBe(true);
-  expect(codexPromptRecorded(transcript, threadId, requestId, randomUUID())).toBe(false);
+  expect(codexPromptEvidence(transcript, threadId, requestId)).toBe("matched");
+  expect(codexPromptEvidence(transcript, threadId, requestId, turnId)).toBe("matched");
+  expect(codexPromptEvidence(transcript, threadId, requestId, randomUUID())).toBe("conflict");
+  append(prompt);
+  expect(codexPromptEvidence(transcript, threadId, requestId)).toBe("matched");
+  append({ ...prompt, turn_id: randomUUID() });
+  expect(codexPromptEvidence(transcript, threadId, requestId)).toBe("conflict");
+  expect(codexPromptEvidence(transcript, threadId, requestId, turnId)).toBe("conflict");
   expect(codexStopRecorded(transcript, turnId)).toBe(true);
 });
 

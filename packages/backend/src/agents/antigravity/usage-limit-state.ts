@@ -117,8 +117,10 @@ function readQuota(
   target: AntigravityTarget,
   physicalLibrary: string | null | undefined,
   projection?: QuotaProjection,
+  database?: DatabaseSync,
 ): State {
   try {
+    if (database) return readQuotaFrom(database, sessionId, target, physicalLibrary, projection);
     return withManagedLedgerReader(
       dataDir,
       (db) => {
@@ -175,8 +177,9 @@ export function assertAntigravityQuotaAllowsSend(
   sessionId: string,
   target: AntigravityTarget,
   physicalLibrary: string | null | undefined,
+  database?: DatabaseSync,
 ): void {
-  const quota = readQuota(dataDir, sessionId, target, physicalLibrary);
+  const quota = readQuota(dataDir, sessionId, target, physicalLibrary, undefined, database);
   if (quota)
     throw new AcpUndispatchedError(
       quota === "unverified" ? "control-outcome-unconfirmed" : AGY_QUOTA_REASON,

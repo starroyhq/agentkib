@@ -4,6 +4,7 @@ import { canonicalize } from "../../paths";
 import {
   readManagedRecord,
   managedSessionHasUnknownCommands,
+  managedSessionHasUnknownQueueReadCommands,
   readUnknownManagedCommands,
 } from "../../managed-ledger";
 import type { QueueReadWitness } from "../../sessions/queue-read-world";
@@ -197,7 +198,9 @@ export function observeCodexQueueTarget(
         row.released,
         row.archived,
       ],
-      managedSessionHasUnknownCommands(host.dataDir, id, "no-wait"),
+      capabilities
+        ? managedSessionHasUnknownCommands(host.dataDir, id, "no-wait")
+        : managedSessionHasUnknownQueueReadCommands(host.dataDir, id),
     ]);
   });
   if (capabilities) {

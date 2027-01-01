@@ -18,6 +18,7 @@ import { CodexSessions } from "../../../../packages/backend/src/agents/codex/cod
 import { Commands } from "../../../../packages/backend/src/commands";
 import { BackendStore } from "../../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../../packages/backend/src/web-read";
+import { chatgptAccount } from "./codex-account-protocol";
 
 export const nativeId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 export const forkId = "aaaaaaaa-bbbb-4ccc-8ddd-ffffffffffff";
@@ -177,6 +178,8 @@ export function fixture(
     closed = false;
     userAgent = serverUserAgent;
     closeFailure?: Error;
+    #turnCount = 0;
+    #defaultTurn = "new-turn";
     async request(method: string, params: unknown, dispatch?: () => void): Promise<unknown> {
       const incoming = dispatch ? beforeNativeDispatch?.(method, this) : undefined;
       if (incoming) await incoming;
@@ -193,13 +196,13 @@ export function fixture(
         throw new Error("app-server exited");
       }
       if (method === "thread/resume" && nativeFailure) throw nativeFailure;
-      if (method === "model/list") return { data: models };
+      if (method === "model/list") return { data: models, nextCursor: null };
       if (method === "collaborationMode/list") {
         if (collaborationModes instanceof Error) throw collaborationModes;
         return collaborationModes;
       }
       if (method === "thread/goal/get") return { goal: null };
-      if (method === "account/read") return { account: { type: "chatgpt" } };
+      if (method === "account/read") return chatgptAccount("fixture-user");
       if (method === "account/rateLimits/read") {
         if (rateLimits instanceof Error) throw rateLimits;
         return rateLimits;
@@ -218,9 +221,10 @@ export function fixture(
         };
       if (method === "turn/start") {
         if (turnFailure) throw turnFailure;
-        return { turn: { id: "new-turn", status: "inProgress" } };
+        if (this.#turnCount++) this.#defaultTurn = randomUUID();
+        return { turn: { id: this.#defaultTurn, status: "inProgress" } };
       }
-      if (method === "turn/steer") return { turnId: "new-turn" };
+      if (method === "turn/steer") return { turnId: this.#defaultTurn };
       if (method === "thread/backgroundTerminals/clean") return {};
       if (method === "thread/delete") {
         deletes.push({
@@ -311,7 +315,10 @@ export function fixture(
     complete(turn: Record<string, unknown> = {}) {
       this.emit("notification", {
         method: "turn/completed",
-        params: { threadId: nativeId, turn: { id: "new-turn", status: "completed", ...turn } },
+        params: {
+          threadId: nativeId,
+          turn: { id: this.#defaultTurn, status: "completed", ...turn },
+        },
       });
     }
     activateGoal() {

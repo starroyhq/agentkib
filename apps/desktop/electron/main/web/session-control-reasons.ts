@@ -358,6 +358,15 @@ export function settingsActionRefusal(operation: string, reason: unknown) {
     return HttpError.fromContract(REMOTE_ERROR_CONTRACT.staleState, reason);
 }
 
+/** Preserve model guidance only for a correlated refusal on the original send. */
+export function sendModelReceiptRefusal(operation: string, reason: unknown) {
+  if (operation !== "send") return;
+  if (reason === REMOTE_ERROR_CODES.accountRestricted)
+    return HttpError.fromContract(REMOTE_ERROR_CONTRACT.accountRestricted);
+  if (reason === REMOTE_ERROR_CODES.modelUnverified)
+    return HttpError.fromContract(REMOTE_ERROR_CONTRACT.modelUnverified);
+}
+
 /** Only validations inside the AgentKib-owned serial queue transaction can issue these receipts. */
 function serialQueueTransactionReason(operation: string, executionMode: unknown, reason: unknown) {
   if (!isSerialQueueMode(executionMode)) return undefined;

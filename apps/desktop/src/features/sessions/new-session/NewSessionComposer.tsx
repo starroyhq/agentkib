@@ -347,6 +347,7 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
     !locked &&
     !session.unknown &&
     !permissionUnavailable &&
+    !sessionModel.selectionUnavailable &&
     (!planning || offersPlan) &&
     (!resources.length ||
       (resourcesAllowed && !resourceNeedsMessage && !resourceNeedsReselection)) &&
@@ -839,6 +840,13 @@ export function NewSessionComposer(props: NewSessionComposerProps) {
                   icon={<SlidersHorizontal className="size-3.5 shrink-0" aria-hidden />}
                 />
               ) : undefined
+            }
+            modelFeedback={
+              sessionModel.selectionUnavailable && (
+                <span role="status" className="text-xs text-destructive-text">
+                  {sessionReason(locale, "model-unverified").text}
+                </span>
+              )
             }
             action={
               <ComposerPrimaryAction label={sendLabel} disabled={!canSend} loading={locked} />

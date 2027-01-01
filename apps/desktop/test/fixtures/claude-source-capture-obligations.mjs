@@ -17,9 +17,34 @@ const S = "agents/claude/claude-sessions.ts";
 const L = "session-log-reader.ts";
 const J = "jsonl.ts";
 const P = "session-paging.ts";
+const BR = "agents/claude/claude-bridge.ts";
+const N = "agents/claude/claude-native-bridge-target.ts";
+const D = "agents/claude/claude-terminal-display.ts";
+const SP = "agents/claude/session-provider.ts";
 
-export const claudeSourceCaptureFiles = [I, R, M, H, X, T, E, O, C, B, S, L, J, P];
+export const claudeSourceCaptureFiles = [I, R, M, H, X, T, E, O, C, B, S, L, J, P, BR, N, D, SP];
 export const readClaudeSourceCaptureFile = (file) => readFileSync(new URL(file, backend), "utf8");
+
+// A route declaration cannot remove an entire origin or forwarding stage
+// from the contract. Each slot represents one required producer or consumer.
+const requiredBridgeSlots = [
+  [BR, "management", "target", 3],
+  [I, "request.target", "nativeBridgeTarget"],
+  [M, "nativeBridgeTarget", "discoverClaudeNativeBridgeTarget"],
+  [N, "discoverClaudeNativeBridgeTarget", "observeClaudeLookup"],
+  [N, "discoverClaudeNativeBridgeTarget", "list"],
+  [R, "list", "list"],
+  [H, "createClaudeHistoryReader.list", "list"],
+  [I, "request", "displayLive"],
+  [SP, "legacyRoute", "displayLive"],
+  [I, "request.observeDisplay", "observeClaudeWorkspaceLookup"],
+  [BR, "displayLive", "observeDisplay"],
+  [BR, "displayLive", "observe"],
+  [D, "observe", "read"],
+  [D, "read", "readClaudeTerminalTurnEvidence"],
+  [E, "readClaudeTerminalTurnEvidence", "readVerifiedClaudeTail"],
+  [E, "readVerifiedClaudeTail", "observeClaudeTranscriptLog"],
+];
 
 const fsSamples = new Set([
   "lstatSync",
@@ -253,6 +278,27 @@ function inventory(file, input) {
       (file === C &&
         owner.startsWith("observeBound.asyncObserver") &&
         ["sample", "observeOpeningBytes"].includes(name));
+    const bridgeRoute =
+      (file === I && ["nativeBridgeTarget", "displayLive"].includes(name)) ||
+      (file === SP && name === "displayLive" && object === "this.bridge") ||
+      (file === BR &&
+        ((owner === "management" && name === "target" && object === "this.options") ||
+          (owner === "displayLive" && ["observeDisplay", "observe"].includes(name)))) ||
+      (file === M &&
+        owner === "nativeBridgeTarget" &&
+        name === "discoverClaudeNativeBridgeTarget") ||
+      (file === N &&
+        owner === "discoverClaudeNativeBridgeTarget" &&
+        ["list", "claudeControlWorkspace", "verifiedClaudeBridgeTranscript"].includes(name)) ||
+      (file === R &&
+        owner === "list" &&
+        name === "list" &&
+        object === "reader" &&
+        inBranch(ancestors, node, 'agent!=="antigravity"', "consequent", input)) ||
+      (file === D &&
+        ((owner === "observe" && name === "read") ||
+          (owner === "read" &&
+            ["verifiedTranscript", "readClaudeTerminalTurnEvidence"].includes(name))));
     const physical =
       dynamicFs ||
       (fsSamples.has(name) &&
@@ -266,7 +312,8 @@ function inventory(file, input) {
       !scopedRoute &&
       !asyncSample &&
       !asyncRoute &&
-      !entry
+      !entry &&
+      !bridgeRoute
     )
       return;
     const args = node.arguments.map((argument) =>
@@ -342,11 +389,17 @@ const openAndStat = (file, binding) => [
 
 // §8.2.2–6. Index and catalog metadata cannot stand in for observations of an
 // already bound transcript. Each verifier entry and physical sample has its own row.
-const obligations = new Map([
+export const claudeSourceCaptureRegistrations = new Map([
   [
     I,
     [
-      ...at("request", "historyVersion(sessionId)"),
+      ...at("request", "historyVersion(sessionId)", "displayLive(sessionId,live)"),
+      ...at("request.target", "nativeBridgeTarget(id,nativeId,activeWorkspace,acquiring)"),
+      ...at("request.autoTarget", "nativeBridgeTarget(id,nativeId,cwd,acquiring)"),
+      ...at(
+        "request.observeDisplay",
+        "observeClaudeWorkspaceLookup(nativeId,registeredWorkspace,read)",
+      ),
       ...at(
         "request.readTerminalObservation",
         "claudeControlWorkspace(target.nativeId,target.registeredWorkspace)",
@@ -362,6 +415,7 @@ const obligations = new Map([
   [
     R,
     [
+      ...at("list", "list(workspace,selection.matches)"),
       ...at("constructor.imageScope", "imageScope(native,workspace)"),
       ...at(
         "constructor.verifiedClaudeNativeSource",
@@ -473,6 +527,10 @@ const obligations = new Map([
   [
     M,
     [
+      ...at(
+        "nativeBridgeTarget",
+        "discoverClaudeNativeBridgeTarget(this,id,nativeId,activeWorkspace)",
+      ),
       ...at("sessionOperations", "observation(id,{searchEarlier:true})"),
       ...at(
         "live",
@@ -521,6 +579,7 @@ const obligations = new Map([
       ),
       ...at("createClaudeHistoryReader.events", "list(null)", "imageScope(native,workspace)"),
       ...at("createClaudeHistoryReader.image", "imageScope(native,workspace)"),
+      ...at("createClaudeHistoryReader.list", "list(workspace)"),
     ],
   ],
   [
@@ -746,9 +805,64 @@ const obligations = new Map([
       ),
     ],
   ],
+  [
+    BR,
+    [
+      ...at(
+        "management",
+        "target(input.sessionId,previous.target.nativeId,previous.target.workspace)",
+        "target(input.sessionId)",
+        "target(input.sessionId)",
+      ),
+      ...at(
+        "displayLive",
+        'observe(live.status==="running"?lease:undefined,()=>this.options.validate(row.target,false,row.bindingId),()=>this.#connections.get(id)===lease&&this.#online(id))',
+        "observeDisplay(row.target,read)",
+      ),
+    ],
+  ],
+  [
+    N,
+    at(
+      "discoverClaudeNativeBridgeTarget",
+      'observeClaudeLookup(id,registeredWorkspace,true,()=>sessions.list("claude-code",registeredWorkspace),false)',
+      'list("claude-code",registeredWorkspace) >observeClaudeLookup',
+      "claudeControlWorkspace(nativeId,registeredWorkspace)",
+      "verifiedClaudeBridgeTranscript(nativeId,sourceWorkspace,workspace)",
+    ),
+  ],
+  [
+    D,
+    [
+      ...at("observe", "read(lease,turnId,verifiedTranscript,isCurrent)"),
+      ...at(
+        "read",
+        "verifiedTranscript()",
+        "readClaudeTerminalTurnEvidence(transcript,lease.identity.nativeId)",
+      ),
+    ],
+  ],
+  [SP, at("legacyRoute", "displayLive(sessionId,liveasRecord<string,unknown>)")],
 ]);
 
 const exclusions = [
+  [
+    BR,
+    "bridge registry, discovery, and socket metadata independent of transcript sampling",
+    [
+      ...at(
+        "constructor",
+        "lstatSync(registry)",
+        "lstatSync(registry)",
+        'readFileSync(registry,"utf8")',
+        "lstatSync(file)",
+        'readFileSync(file,"utf8")',
+      ),
+      ...at("removeDiscovery", 'readFileSync(file,"utf8")'),
+      ...at("readLegacyBindings", "lstatSync(legacyDataDir)", "lstatSync(root)"),
+      ...at("listen", "lstatSync(socket)"),
+    ],
+  ],
   [
     R,
     "Git administration marker",
@@ -784,10 +898,7 @@ const exclusions = [
   [
     H,
     "ownerless catalog enumeration",
-    [
-      ...at("createClaudeHistoryReader.list", "list(workspace)"),
-      ...at("createClaudeHistoryReader.catalogListing", "list(null)"),
-    ],
+    at("createClaudeHistoryReader.catalogListing", "list(null)"),
   ],
   [
     S,
@@ -831,6 +942,44 @@ const exclusions = [
 // Local data dependencies and refusals are separate from counts. A call after the
 // early return, or a reducer given a different sample, cannot satisfy the contract.
 const shapes = [
+  [
+    SP,
+    "legacyRoute",
+    [
+      'case"live":request=async({sessionId,experimentalEnabled,terminalDisplay})=>',
+      'returnterminalDisplay===true&&live&&typeoflive==="object"?this.bridge.displayLive(sessionId,liveasRecord<string,unknown>):live;',
+    ],
+  ],
+
+  [
+    I,
+    "request.observeDisplay",
+    [
+      "({nativeId,registeredWorkspace},read)=>",
+      "readers.observeClaudeWorkspaceLookup(nativeId,registeredWorkspace,read)",
+    ],
+  ],
+  [
+    BR,
+    "displayLive",
+    [
+      "constrow=this.#bindings.get(id);",
+      "constlease=this.#connections.get(id);",
+      "constread=()=>this.#terminalDisplay.observe(",
+      "await(this.options.observeDisplay?.(row.target,read)??read());",
+    ],
+  ],
+  [
+    N,
+    "discoverClaudeNativeBridgeTarget",
+    [
+      "constindexed=store.sessions.get(id);",
+      "constregisteredWorkspace=canonicalize(store.workspacePath(indexed.workspace_id));",
+      "if(!nativeId){constlisting=awaitsessions.observeClaudeLookup(",
+      'store.sessions.id("claude-code",candidate.native_ref)===id',
+    ],
+  ],
+
   [
     R,
     "verifiedClaudeControlSource",
@@ -881,7 +1030,7 @@ const shapes = [
       'summary.agent!=="claude-code"||summary.sidechain',
       "constroot=canonicalize(this.store.workspacePath(summary.workspace_id));",
       "constlocate=()=>this.#locateClaudeReadSourceInWorkspace(id,summary.workspace_id,root);",
-      "returnthis.#observeClaudeLookup(id,root,true,()=>read(readClaudeSourceInScope(this,id,locate)),sampleUnseen)",
+      "returnthis.observeClaudeLookup(id,root,true,()=>read(readClaudeSourceInScope(this,id,locate)),sampleUnseen)",
     ],
   ],
   [
@@ -890,7 +1039,7 @@ const shapes = [
     [
       "constref=native.native_ref,agent=native.agent;",
       "constread=()=>reader.events({native,workspace,offset,count,transcript,",
-      "returnreader.nativeWorkspaceSource&&!transcript?this.#observeClaudeLookup(this.store.id(agent,ref),workspace,false,read,false):read();",
+      "returnreader.nativeWorkspaceSource&&!transcript?this.observeClaudeLookup(this.store.id(agent,ref),workspace,false,read,false):read();",
     ],
   ],
   [
@@ -1261,7 +1410,14 @@ const shapes = [
   ],
 ];
 
-export function auditClaudeSourceCapture({ read = readClaudeSourceCaptureFile } = {}) {
+export function auditClaudeSourceCapture({
+  read = readClaudeSourceCaptureFile,
+  expected = claudeSourceCaptureRegistrations,
+} = {}) {
+  const missingRegistrations = requiredBridgeSlots.filter(([file, owner, method, count = 1]) => {
+    const prefix = `${owner} ${method}(`;
+    return (expected.get(file) ?? []).filter((entry) => entry.startsWith(prefix)).length !== count;
+  });
   const matched = [];
   const excluded = [];
   const missing = [];
@@ -1280,7 +1436,7 @@ export function auditClaudeSourceCapture({ read = readClaudeSourceCaptureFile } 
         (reason ? excluded : matched).push({ file, line, signature, reason });
       }
     };
-    classify(obligations.get(file));
+    classify(expected.get(file) ?? []);
     for (const [target, reason, expected] of exclusions)
       if (target === file) classify(expected, reason);
     additional.push(...rows.map((row) => ({ file, line: row.line, signature: describe(row) })));
@@ -1295,5 +1451,5 @@ export function auditClaudeSourceCapture({ read = readClaudeSourceCaptureFile } 
       }
     }
   }
-  return { matched, excluded, missing, additional, misplaced };
+  return { matched, excluded, missing, additional, misplaced, missingRegistrations };
 }

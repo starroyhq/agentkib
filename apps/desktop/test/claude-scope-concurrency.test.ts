@@ -1767,3 +1767,234 @@ it("R7 peer leaves the observing ticket live when its own newer fingerprint agre
     await receive();
   }
 });
+
+it.each([true, false])(
+  "R8 keeps the original witness through the last coalesced close (overlap=%s)",
+  async (overlap) => {
+    const { file, entry, page, evict } = nativeFixture();
+    const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
+    const initial = Buffer.from(
+      entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Shared tail"),
+    );
+    writeFileSync(file, initial);
+    const original = await page("original short ticket");
+    expect(original.next_cursor).toEqual(expect.any(String));
+    await evict();
+
+    const firstWindow = latch();
+    const waiterOpened = Promise.withResolvers<void>();
+    const waiterClose = latch();
+    let producerReads = 0;
+    let waiterReads = 0;
+    let closingActor: string | undefined;
+    io.afterRead = (call) => {
+      if (call.file !== file || call.openingRecord) return;
+      if (call.request === "background waiter") waiterReads++;
+      if (call.request === "background producer" && producerReads++ === 0)
+        return firstWindow.hold();
+    };
+    io.afterStat = (call) => {
+      if (
+        call.file === file &&
+        call.request === "background waiter" &&
+        call.location === "descriptor"
+      )
+        waiterOpened.resolve();
+    };
+    io.afterClose = (path) => {
+      const actor = request.getStore()?.name;
+      if (path !== file || !actor?.startsWith("background ")) return;
+      closingActor = actor;
+      return waiterClose.hold();
+    };
+
+    const producer = outcome(page("background producer", null, 6, false));
+    let waiter: typeof producer | undefined;
+    const opensBefore = io.opens.filter((path) => path === file).length;
+    try {
+      await waitForIo(firstWindow.waiting, producer);
+      waiter = outcome(page("background waiter", null, 6, false));
+      await waitForIo(waiterOpened.promise, waiter);
+      // Detach the shared reader so the last user's release waits for the actual close.
+      await evict();
+      expect(io.opens.filter((path) => path === file)).toHaveLength(opensBefore + 1);
+      firstWindow.release();
+      await waitForIo(waiterClose.waiting, waiter);
+      expect(closingActor).toBe("background waiter");
+      expect(await producer).toMatchObject({
+        value: {
+          events: [
+            { content: "Opening row" },
+            { content: "Shared head" },
+            { content: "Shared tail" },
+          ],
+          next_cursor: null,
+        },
+      });
+      expect(producerReads).toBeGreaterThan(0);
+      expect(waiterReads).toBe(0);
+      io.afterStat = io.afterRead = io.afterClose = undefined;
+
+      appendFileSync(file, entry(4, "Long-only row"));
+      const { next_cursor: longCursor } = await page("long ticket ready");
+      expect(longCursor).toEqual(expect.any(String));
+      const tailPosition = lstatSync(file).size - 4096;
+      appendFileSync(file, entry(5, "Extend long snapshot"));
+      const changedAt = initial.indexOf("Shared head");
+      if (overlap) overwriteNativeText(file, changedAt, "Edited part");
+      appendFileSync(file, entry(6, "Show the later version"));
+
+      let sampledHead: string | undefined;
+      io.afterRead = (call) => {
+        if (call.file !== file) return;
+        if (call.request === "background waiter") waiterReads++;
+        if (call.request === "prove amended head" && call.position === 0 && call.size === 4096)
+          sampledHead = call.bytes.subarray(changedAt, changedAt + "Edited part".length).toString();
+      };
+      io.beforeRead = (call) => {
+        if (
+          call.file === file &&
+          call.request === "prove amended head" &&
+          call.position === tailPosition &&
+          call.size === 4096
+        )
+          throw Object.assign(new Error("Tail unavailable"), { code: "EIO" });
+      };
+      await expect(page("prove amended head", longCursor)).rejects.toMatchObject({ code: "EIO" });
+      expect(sampledHead).toBe(overlap ? "Edited part" : "Shared head");
+
+      waiterClose.release();
+      const waiting = await waiter;
+      expect(waiterReads).toBe(0);
+      if (overlap) overwriteNativeText(file, changedAt, "Shared head");
+      appendFileSync(file, entry(7, "Restored"));
+      const old = await outcome(page("restore old", original.next_cursor));
+      if (overlap) {
+        expect.soft(waiting).toEqual({ error: expect.objectContaining({ message: stale }) });
+        expect.soft(old).toEqual({ error: expect.objectContaining({ message: stale }) });
+      } else {
+        expect(waiting).toMatchObject({
+          value: {
+            events: [
+              { content: "Opening row" },
+              { content: "Shared head" },
+              { content: "Shared tail" },
+            ],
+          },
+        });
+        expect(old).toMatchObject({ value: { events: [{ content: "Shared head" }] } });
+      }
+    } finally {
+      firstWindow.release();
+      waiterClose.release();
+      io.afterRead = io.beforeRead = io.afterStat = io.afterClose = undefined;
+      await Promise.all([producer, waiter]);
+    }
+  },
+);
+
+it.each(["changed", "stable", "unrelated"] as const)(
+  "R8 publishes the fresh head sample from a growing first page (%s)",
+  async (mode) => {
+    const { file, entry, page, evict } = nativeFixture();
+    const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
+    const short = Buffer.from(
+      entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Shared tail"),
+    );
+    writeFileSync(file, short);
+    const original = await page("short ticket");
+    const { next_cursor: alias } = await page("same short snapshot alias");
+    expect(original.next_cursor).toEqual(expect.any(String));
+    expect(alias).toEqual(expect.any(String));
+    expect(alias).not.toBe(original.next_cursor);
+    scopeOf(original);
+
+    const late = await holdAfterNativeClose(file, "late", evict, () => page("late", null, 2, true));
+    let finishContinuation: (() => Promise<unknown>) | undefined;
+    try {
+      const extension = Buffer.from(entry(4, "Long-only row"));
+      appendFileSync(file, extension);
+      const tailPosition = lstatSync(file).size - 4096;
+      const deliver = await holdAfterNativeClose(file, "verified short page", evict, () =>
+        page("verified short page", original.next_cursor),
+      );
+      finishContinuation = deliver;
+      const headPosition = short.indexOf("Shared head");
+      const changedAt =
+        mode === "unrelated" ? short.length + extension.indexOf("Long-only row") : headPosition;
+      const actor = "B growing";
+      let grew = false;
+      let tailFailed = false;
+      let sampledHead: string | undefined;
+      io.beforeStat = (call) => {
+        if (call.file !== file || call.request !== actor) return;
+        if (call.location !== "descriptor" || call.ordinal !== 2) return;
+        if (mode !== "stable")
+          overwriteNativeText(
+            file,
+            changedAt,
+            mode === "unrelated" ? "Long-only cut" : "Edited part",
+          );
+        appendFileSync(file, entry(5, "Growth"));
+        grew = true;
+      };
+      io.afterRead = (call) => {
+        if (
+          grew &&
+          call.file === file &&
+          call.request === actor &&
+          call.position === 0 &&
+          call.size === 4096
+        )
+          sampledHead = call.bytes
+            .subarray(headPosition, headPosition + "Edited part".length)
+            .toString();
+      };
+      io.beforeRead = (call) => {
+        if (
+          grew &&
+          call.file === file &&
+          call.request === actor &&
+          call.position === tailPosition &&
+          call.size === 4096
+        ) {
+          tailFailed = true;
+          throw Object.assign(new Error("B tail unavailable"), { code: "EIO" });
+        }
+      };
+
+      await expect(page(actor, null, 2, true)).rejects.toMatchObject({ code: "EIO" });
+      expect(tailFailed).toBe(true);
+      expect(sampledHead).toBe(mode === "changed" ? "Edited part" : "Shared head");
+      io.beforeStat = io.afterRead = io.beforeRead = undefined;
+
+      const result = await deliver();
+      const peer = await late();
+      if (mode !== "stable")
+        overwriteNativeText(
+          file,
+          changedAt,
+          mode === "unrelated" ? "Long-only row" : "Shared head",
+        );
+      appendFileSync(file, entry(6, "Growth after restore"));
+      const old = await outcome(page("old", original.next_cursor));
+      const aliasResult = await outcome(page("alias", alias));
+
+      for (const candidate of [result, peer, old, aliasResult]) {
+        if (mode === "changed")
+          expect.soft(candidate).toEqual({ error: expect.objectContaining({ message: stale }) });
+        else
+          expect.soft(candidate).toMatchObject({
+            value: {
+              events: expect.arrayContaining([expect.objectContaining({ content: "Shared head" })]),
+            },
+          });
+      }
+      if (mode === "changed") expect.soft(peer).not.toHaveProperty("value");
+      else expect.soft(peer).toMatchObject({ value: { next_cursor: expect.any(String) } });
+    } finally {
+      io.beforeStat = io.afterRead = io.beforeRead = undefined;
+      await Promise.all([finishContinuation?.(), late()]);
+    }
+  },
+);

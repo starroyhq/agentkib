@@ -11,10 +11,13 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
+import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -50,6 +53,7 @@ import { existingFileLeaseBusy } from "../../../packages/backend/src/managed-ses
 import { SessionCatalogStream } from "../../../packages/backend/src/session-catalog-stream";
 import * as nativeLogs from "../../../packages/backend/src/session-log-reader";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import type { ConversationEventPage } from "../../../packages/backend/src/session-events";
 import { WebReadRequests } from "../../../packages/backend/src/web-read";
 import { ConversationHub } from "../electron/main/conversation-hub";
 import {
@@ -85,6 +89,8 @@ import {
   type ConversationSessionSummary,
 } from "@agentkib/web-client";
 import { createFakeClaude, processAlive } from "./fixtures/claude-fake-cli";
+
+vi.mock("node:fs", async (original) => ({ ...(await original<typeof import("node:fs")>()) }));
 
 vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
@@ -698,6 +704,181 @@ describe.skipIf(process.platform !== "darwin")(
         if (fixture.directory) rmSync(fixture.directory, { recursive: true, force: true });
       }
     });
+
+    function appendHistoryMarker(number: number): string {
+      const entry =
+        JSON.stringify({
+          type: "user",
+          uuid: randomUUID(),
+          timestamp: `2026-10-16T00:0${number}:00Z`,
+          sessionId: nativeId,
+          cwd: workspace,
+          message: { role: "user", content: `Read marker ${number}` },
+        }) + "\n";
+      appendFileSync(source, entry);
+      sourceBytes += entry;
+      return entry;
+    }
+
+    const readBridgeHistory = (cursor: string | null = null) =>
+      rpc<ConversationEventPage>(RUNTIME_METHODS.sessionRequest, {
+        host: { request: { operation: "events", sessionId, cursor, limit: 1 } },
+      });
+
+    it("R8 records the final target sample during the real manual bridge challenge", async () => {
+      const prefix = sourceBytes;
+      const row = appendHistoryMarker(1);
+      await rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
+        workspaceId: "workspace",
+        force: true,
+      });
+      const first = await readBridgeHistory();
+      expect(first.next_cursor).toBeTypeOf("string");
+      const before = statSync(source);
+      const take = fs.statSync;
+      const increase = Error.stackTraceLimit;
+      Error.stackTraceLimit = 46;
+      const samples: number[] = [];
+      const probe = vi.spyOn(fs, "statSync").mockImplementation(((...args: unknown[]) => {
+        const sample = () => Reflect.apply(take, fs, args) as fs.Stats | fs.BigIntStats;
+        if (args[0] !== source || samples.length) return sample();
+        const stack = new Error().stack ?? "";
+        if (!stack.includes("discoverClaudeNativeBridgeTarget") || !stack.includes("Array.filter"))
+          return sample();
+        truncateSync(source, Buffer.byteLength(prefix));
+        try {
+          const stat = sample();
+          samples.push(Number(stat.size));
+          return stat;
+        } finally {
+          appendFileSync(source, row);
+        }
+      }) as typeof fs.statSync);
+      try {
+        await expect(
+          rpc("claude.managed", {
+            operation: "bridge-challenge",
+            sessionId,
+            deviceId: "agentkib-local-owner",
+          }),
+        ).resolves.toMatchObject({ challenge: expect.any(String) });
+      } finally {
+        probe.mockRestore();
+        Error.stackTraceLimit = increase;
+      }
+      expect(samples).toEqual([Buffer.byteLength(prefix)]);
+      expect(readFileSync(source, "utf8")).toBe(sourceBytes);
+      expect(statSync(source).ino).toBe(before.ino);
+      appendHistoryMarker(2);
+      await expect
+        .soft(readBridgeHistory(first.next_cursor))
+        .rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+      expect
+        .soft((await readBridgeHistory()).block_source_scope)
+        .not.toBe(first.block_source_scope);
+    });
+
+    it.each(["short", "missing", "stable", "EIO"] as const)(
+      "R8 terminal display forwards the asynchronous path sample to history (%s)",
+      async (mode) => {
+        await connect();
+        const prefix = sourceBytes;
+        const row = appendHistoryMarker(1);
+        await rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
+          workspaceId: "workspace",
+          force: true,
+        });
+        await events({ type: "turn-start", turnId: randomUUID(), revision: 2 });
+        const first = await readBridgeHistory();
+        expect(first.next_cursor).toBeTypeOf("string");
+        expect(first.block_source_scope).toBeTypeOf("string");
+        const take = fsPromises.lstat;
+        const before = statSync(source);
+        const moved = source + ".away";
+        const samples: (number | string | undefined)[] = [];
+        const inDisplay = new AsyncLocalStorage<boolean>();
+        const displayLive = ClaudeBridge.prototype.displayLive;
+        const display = vi
+          .spyOn(ClaudeBridge.prototype, "displayLive")
+          .mockImplementation(function (...args) {
+            return inDisplay.run(true, () => displayLive.apply(this, args));
+          });
+        const probe = vi.spyOn(fsPromises, "lstat").mockImplementation((async (
+          ...args: unknown[]
+        ) => {
+          const sample = () =>
+            Reflect.apply(take, fsPromises, args) as Promise<fs.Stats | fs.BigIntStats>;
+          if (args[0] !== source || !inDisplay.getStore() || samples.length) return sample();
+          if (mode === "short") truncateSync(source, Buffer.byteLength(prefix));
+          if (mode === "missing") renameSync(source, moved);
+          try {
+            if (mode === "EIO")
+              throw Object.assign(new Error("fixture read failure"), { code: "EIO" });
+            const stat = await sample();
+            samples.push(Number(stat.size));
+            return stat;
+          } catch (error) {
+            samples.push((error as NodeJS.ErrnoException).code);
+            throw error;
+          } finally {
+            if (mode === "short") appendFileSync(source, row);
+            if (mode === "missing") renameSync(moved, source);
+          }
+        }) as typeof fsPromises.lstat);
+        let subscription: SessionSubscription | undefined;
+        try {
+          const failure = await rpc<SessionSubscription>(RUNTIME_METHODS.sessionsSubscribe, {
+            sessionId,
+          }).then(
+            (value) => {
+              subscription = value;
+            },
+            (error: unknown) => error,
+          );
+          const items = JSON.stringify(subscription?.events[0]?.payload?.items ?? []);
+          if (mode === "short" || mode === "missing") {
+            expect.soft(failure).toEqual(
+              expect.objectContaining({
+                message: expect.stringContaining(REMOTE_ERROR_CODES.transcriptCursorStale),
+              }),
+            );
+            expect.soft(items).not.toContain("Read marker 1");
+          } else {
+            expect(failure).toBeUndefined();
+            expect(items).toContain("Read marker 1");
+          }
+        } finally {
+          display.mockRestore();
+          probe.mockRestore();
+          if (subscription)
+            await rpc(RUNTIME_METHODS.sessionsUnsubscribe, {
+              subscriptionId: subscription.subscriptionId,
+            });
+        }
+        const observed =
+          mode === "EIO"
+            ? "EIO"
+            : mode === "missing"
+              ? "ENOENT"
+              : Buffer.byteLength(mode === "short" ? prefix : prefix + row);
+        expect(samples).toEqual([observed]);
+        expect(readFileSync(source, "utf8")).toBe(sourceBytes);
+        expect(statSync(source).ino).toBe(before.ino);
+        appendHistoryMarker(2);
+        const retry = readBridgeHistory(first.next_cursor);
+        const invalid = mode === "short" || mode === "missing";
+        if (invalid)
+          await expect.soft(retry).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+        else
+          await expect.soft(retry).resolves.toMatchObject({
+            events: [{ content: "Synthetic original history" }],
+          });
+        const refreshed = await readBridgeHistory();
+        if (invalid) expect.soft(refreshed.block_source_scope).not.toBe(first.block_source_scope);
+        else expect.soft(refreshed.block_source_scope).toBe(first.block_source_scope);
+      },
+      15_000,
+    );
 
     it("shares a completed directory projection with paired display reads while keeping scope reads fresh", async () => {
       const request = vi.spyOn(WebReadRequests.prototype, "request");

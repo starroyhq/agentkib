@@ -2180,3 +2180,125 @@ it.each([
   },
   16000,
 );
+
+it.each(["short", "missing", "stable", "other source short"] as const)(
+  "R8 indexed manual bridge lookup observes only the requested source (%s)",
+  async (mode) => {
+    const f = createFakeClaude("agentkib-bridge-lookup-scope-");
+    directories.push(f.root);
+    const project = join(f.config, "projects", "fixture");
+    mkdirSync(project, { recursive: true });
+    const nativeRef = "A1234567-8BCD-4000-8000-A123456789BC";
+    const otherRef = "B1234567-8BCD-4000-8000-A123456789BC";
+    const row = (id: number, sessionId = nativeRef) =>
+      encode({
+        ...assistant(uuid(id), text, id - 2),
+        sessionId,
+        cwd: f.workspace,
+        timestamp: "2026-10-01T00:00:00.000Z",
+      });
+    const source = join(project, `${nativeRef}.jsonl`);
+    const other = join(project, `${otherRef}.jsonl`);
+    writeFileSync(source, row(2) + row(3));
+    writeFileSync(other, row(5, otherRef) + row(6, otherRef));
+    const store = new BackendStore(join(f.root, "backend.db"));
+    const commands = new Commands();
+    const readers = new SessionReaders(store.sessions, commands, f.environment, {
+      profiles: () => [],
+    });
+    const owner = new ClaudeManagedReadOwner(
+      store,
+      readers,
+      commands,
+      f.root,
+      f.environment,
+      randomUUID(),
+      { publish: () => {}, alias: () => {} },
+    );
+    try {
+      store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+        "fixture",
+        f.workspace,
+        "Fixture",
+        "healthy",
+        "2026-10-01T00:00:00.000Z",
+      );
+      const catalog = await readers.list("claude-code", f.workspace);
+      store.sessions.sync("fixture", "claude-code", catalog.sessions);
+      const sessionId = store.sessions.id("claude-code", nativeRef);
+      const otherId = store.sessions.id("claude-code", otherRef);
+      const read = (id: string, cursor: string | null = null) =>
+        readers.events({ sessionId: id, cursor, limit: 1 });
+      const initial = await read(sessionId);
+      const independent = await read(otherId);
+      expect(initial.next_cursor).toEqual(expect.any(String));
+      expect(initial.block_source_scope).toEqual(expect.any(String));
+      expect(independent.next_cursor).toEqual(expect.any(String));
+      expect(independent.block_source_scope).toEqual(expect.any(String));
+
+      const sampleOther = mode === "other source short";
+      const file = sampleOther ? other : source;
+      const prefix = sampleOther ? row(5, otherRef) : row(2);
+      const suffix = sampleOther ? row(6, otherRef) : row(3);
+      const before = lstatSync(file);
+      const moved = file + ".away";
+      let hits = 0;
+      let observed: number | string | undefined;
+      const short = mode === "short" || sampleOther;
+      const missing = mode === "missing";
+      io.ownershipBoundary = {
+        file,
+        filterStat(sample) {
+          hits++;
+          if (short) truncateSync(file, Buffer.byteLength(prefix));
+          if (missing) renameSync(file, moved);
+          try {
+            const stat = sample();
+            observed = Number(stat.size);
+            return stat;
+          } catch (error) {
+            observed = (error as NodeJS.ErrnoException).code;
+            throw error;
+          } finally {
+            if (short) appendFileSync(file, suffix);
+            if (missing) renameSync(moved, file);
+          }
+        },
+      };
+      try {
+        const target = owner.nativeBridgeTarget(sessionId);
+        if (missing) await expect(target).rejects.toThrow("session-unavailable");
+        else await expect(target).resolves.toMatchObject({ sessionId, nativeId: nativeRef });
+      } finally {
+        io.ownershipBoundary = undefined;
+      }
+      expect(hits).toBe(1);
+      expect(observed).toBe(
+        missing ? "ENOENT" : Buffer.byteLength(short ? prefix : prefix + suffix),
+      );
+      expect(readFileSync(file, "utf8")).toBe(prefix + suffix);
+      expect(lstatSync(file).ino).toBe(before.ino);
+      appendFileSync(source, row(4));
+      appendFileSync(other, row(7, otherRef));
+
+      const retry = read(sessionId, initial.next_cursor);
+      const invalid = mode === "short" || missing;
+      if (invalid)
+        await expect.soft(retry).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+      else await expect.soft(retry).resolves.toMatchObject({ events: [{ id: uuid(2) }] });
+      const refreshed = await read(sessionId);
+      if (invalid) expect.soft(refreshed.block_source_scope).not.toBe(initial.block_source_scope);
+      else expect.soft(refreshed.block_source_scope).toBe(initial.block_source_scope);
+      expect((await read(otherId)).block_source_scope).toBe(independent.block_source_scope);
+      await expect(read(otherId, independent.next_cursor)).resolves.toMatchObject({
+        events: [{ id: uuid(5) }],
+      });
+    } finally {
+      await owner.shutdown();
+      readers.close();
+      commands.close();
+      store.close();
+    }
+  },
+);

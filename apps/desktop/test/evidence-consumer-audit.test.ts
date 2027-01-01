@@ -17,10 +17,12 @@ import {
 import { resolveConsumerLocations } from "./fixtures/evidence-consumer-locations.mjs";
 import {
   auditClaudeSourceCapture,
+  claudeSourceCaptureRegistrations,
   readClaudeSourceCaptureFile,
 } from "./fixtures/claude-source-capture-obligations.mjs";
 import {
   auditClaudePageCapture,
+  claudePageCaptureRegistrations,
   readClaudePageCaptureFile,
 } from "./fixtures/claude-page-capture-obligations.mjs";
 import {
@@ -37,13 +39,23 @@ it("accounts for Claude's actual source samples against the original binding in 
   const { matched, excluded, ...difference } = auditClaudeSourceCapture();
   expect(matched.length).toBeGreaterThan(100);
   expect(excluded.every(({ reason }) => reason)).toBe(true);
-  expect(difference).toEqual({ missing: [], additional: [], misplaced: [] });
+  expect(difference).toEqual({
+    missing: [],
+    additional: [],
+    misplaced: [],
+    missingRegistrations: [],
+  });
 });
 
 it("accounts for Claude snapshot capture and every page, cursor, and cache handoff", () => {
   const { matched, ...difference } = auditClaudePageCapture();
   expect(matched.length).toBeGreaterThan(50);
-  expect(difference).toEqual({ missing: [], additional: [], outOfOrder: [] });
+  expect(difference).toEqual({
+    missing: [],
+    additional: [],
+    outOfOrder: [],
+    missingRegistrations: [],
+  });
 });
 
 it.each([
@@ -86,6 +98,92 @@ it.each([
     expect(result[proof]).not.toHaveLength(0);
   },
 );
+
+it.each([
+  [
+    "fingerprint yields the original snapshot",
+    "witnessFor: pageWitness?.snapshot",
+    "witnessFor: undefined",
+  ],
+  [
+    "Claude pages collect evidence independently of input tickets",
+    "const collectWitness = claudeBlockSource !== undefined && !rollout;",
+    "const collectWitness = false;",
+  ],
+  [
+    "coalesced waiter takes the original witness",
+    "this.#retainPageWitness(dependency, active.dependency)",
+    "this.#retainPageWitness(dependency, undefined)",
+  ],
+] as const)("matches the required production slot for %s", (stage, expression, replacement) => {
+  const file = "session-paging.ts";
+  const source = readClaudePageCaptureFile(file);
+  expect(source.split(expression)).toHaveLength(2);
+  const result = auditClaudePageCapture({
+    read: (path: string) =>
+      path === file ? source.replace(expression, replacement) : readClaudePageCaptureFile(path),
+  });
+  expect(result.missing).toContainEqual(expect.objectContaining({ stage, file }));
+  expect(result.missingRegistrations).toEqual([]);
+});
+
+it("rejects deletion of a required witness registration with unchanged production", () => {
+  const stage = "fingerprint yields the original snapshot";
+  const expected = claudePageCaptureRegistrations.filter((slot) => slot.stage !== stage);
+  const result = auditClaudePageCapture({ expected });
+  expect(expected).toHaveLength(claudePageCaptureRegistrations.length - 1);
+  expect(result.missingRegistrations).toEqual([[stage, "fingerprint", "yield"]]);
+  expect(result.additional).toContainEqual(
+    expect.objectContaining({ method: "fingerprint", kind: "yield" }),
+  );
+});
+
+it("still scans a publication module when all its registrations are removed", () => {
+  const file = "session-history-errors.ts";
+  const expected = claudePageCaptureRegistrations.filter((slot) => slot.file !== file);
+  const result = auditClaudePageCapture({ expected });
+  expect(result.additional).toContainEqual(
+    expect.objectContaining({ file, method: "readSessionHistory", name: "requireHistoryDelivery" }),
+  );
+});
+
+it.each([
+  [
+    "agents/claude/claude-native-bridge-target.ts",
+    "discoverClaudeNativeBridgeTarget",
+    'sessions.list("claude-code", registeredWorkspace)',
+    'sessions.list("claude-code", activeWorkspace ?? registeredWorkspace)',
+    "observeClaudeLookup",
+  ],
+  [
+    "agents/claude/claude-bridge.ts",
+    "displayLive",
+    "this.options.observeDisplay?.(row.target, read)",
+    "this.options.observeDisplay?.(row.target, async () => {})",
+    "observeDisplay",
+  ],
+] as const)("matches the bound bridge arguments in %s", (file, owner, original, changed, call) => {
+  const source = readClaudeSourceCaptureFile(file);
+  expect(source.split(original)).toHaveLength(2);
+  const result = auditClaudeSourceCapture({
+    read: (path: string) =>
+      path === file ? source.replace(original, changed) : readClaudeSourceCaptureFile(path),
+  });
+  expect(result.missing).toContainEqual(
+    expect.objectContaining({ file, signature: expect.stringMatching(`^${owner} ${call}[(]`) }),
+  );
+});
+
+it("rejects deletion of a bridge source registration with unchanged production", () => {
+  const file = "agents/claude/claude-bridge.ts";
+  const expected = new Map(claudeSourceCaptureRegistrations);
+  expect(expected.delete(file)).toBe(true);
+  const result = auditClaudeSourceCapture({ expected });
+  expect(result.missingRegistrations).toContainEqual([file, "displayLive", "observeDisplay"]);
+  expect(result.additional).toContainEqual(
+    expect.objectContaining({ file, signature: "displayLive observeDisplay(row.target,read)" }),
+  );
+});
 
 it("detects a new bare candidate sample and a lookup rebind in Claude's production inventory", () => {
   const file = "agents/claude/claude-sessions.ts";

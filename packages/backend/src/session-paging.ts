@@ -82,7 +82,11 @@ interface Snapshot {
 type FingerprintWindow = { position: number; bytes: Buffer };
 type PageWitness = { snapshot: Snapshot; windows: FingerprintWindow[]; fresh: boolean };
 type WitnessState = "unopposed" | "compatible" | "insufficient" | "disproved";
-type PendingPageWitness = PageWitness & { blockScope: string; status: WitnessState };
+type PendingPageWitness = PageWitness & {
+  blockScope: string;
+  status: WitnessState;
+  owner?: PageDependency;
+};
 type SnapshotConflictKind = "version" | "prefix";
 type SnapshotLoss = { snapshot: Snapshot; kind: SnapshotConflictKind };
 type PageDependency = {
@@ -91,6 +95,10 @@ type PageDependency = {
   bytesCurrent?: () => boolean;
   losses?: SnapshotLoss[];
   revoked: boolean;
+  witness?: PendingPageWitness;
+  joinedReaders: number;
+  releaseWitnessOnIdle?: true;
+  sharedWitnessOwner?: PageDependency;
 };
 function sameSnapshot(left: Snapshot, right: Snapshot, kind: SnapshotConflictKind): boolean {
   return (
@@ -484,7 +492,6 @@ export class SessionPaging {
       : undefined;
     const dependency = read && this.#capturePageDependency(read.scope);
     let witness: PendingPageWitness | undefined;
-    let observed: PendingPageWitness | undefined;
     try {
       const fd = await openSessionLog(file, read).catch((error) => {
         if (error instanceof Error && error.message === REMOTE_ERROR_CODES.transcriptCursorStale)
@@ -505,7 +512,8 @@ export class SessionPaging {
         const bindSnapshot = (snapshot: Snapshot, samples?: PageWitness) => {
           if (!dependency) return;
           this.#bindPageDependency(dependency, snapshot);
-          if (samples && !observed) observed = this.#registerWitness(samples, dependency.scope);
+          if (samples && !dependency.witness)
+            dependency.witness = this.#registerWitness(samples, dependency.scope, dependency);
         };
         const verify = async () => {
           if (!read) return;
@@ -574,8 +582,8 @@ export class SessionPaging {
           delivery.proof &&
           read.usable(delivery.proof)
         ) {
-          this.#releaseWitness(observed);
-          observed = undefined;
+          this.#releaseWitness(dependency?.witness);
+          if (dependency) dependency.witness = undefined;
           witness = this.#registerWitness(independent, read.scope);
         }
       } finally {
@@ -607,7 +615,7 @@ export class SessionPaging {
       return dependency ? bindHistoryDelivery(page, check) : page;
     } finally {
       this.#releaseWitness(witness);
-      this.#releaseWitness(observed);
+      this.#releasePageWitness(dependency);
       read?.release();
     }
   }
@@ -669,7 +677,11 @@ export class SessionPaging {
       !active.dependency?.losses?.length &&
       this.#pageDependencyCurrent(active.dependency)
     ) {
+      this.#retainPageWitness(dependency, active.dependency);
       const result = await active.pending;
+      const witness = active.dependency?.witness;
+      if (source && !context.rollout && (!witness || !this.#pendingWitnesses.has(witness)))
+        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
       if (dependency && result.dependency?.snapshot)
         this.#bindPageDependency(dependency, result.dependency.snapshot);
       return { ...result, candidate: { page: structuredClone(result.candidate.page) } };
@@ -823,7 +835,7 @@ export class SessionPaging {
         trailing: true,
       };
     }
-    const collectWitness = claudeBlockSource !== undefined && cursor !== null && !rollout;
+    const collectWitness = claudeBlockSource !== undefined && !rollout;
     if (cursor !== null) bindSnapshot?.(state.snapshot);
     const firstWitness = yield* this.#validate(
       file,
@@ -1018,7 +1030,7 @@ export class SessionPaging {
     if (this.#pageDependencies.size > DEAD_DEPENDENCY_SWEEP_THRESHOLD)
       for (const reference of this.#pageDependencies)
         if (!reference.deref()) this.#pageDependencies.delete(reference);
-    const dependency: PageDependency = { scope, revoked: false };
+    const dependency: PageDependency = { scope, revoked: false, joinedReaders: 0 };
     this.#pageDependencies.add(new WeakRef(dependency));
     return dependency;
   }
@@ -1079,10 +1091,39 @@ export class SessionPaging {
         this.#forgetCursor(key);
   }
 
-  #registerWitness(witness: PageWitness, blockScope: string): PendingPageWitness | undefined {
+  #retainPageWitness(consumer?: PageDependency, owner?: PageDependency): void {
+    if (!consumer || !owner) return;
+    // The original window may still be in flight. Reserve the same witness before awaiting it.
+    consumer.sharedWitnessOwner = owner;
+    owner.joinedReaders++;
+  }
+
+  #releasePageWitness(dependency?: PageDependency): void {
+    if (!dependency) return;
+    const owner = dependency.sharedWitnessOwner;
+    if (owner) {
+      dependency.sharedWitnessOwner = undefined;
+      owner.joinedReaders--;
+      this.#releaseIdlePageWitness(owner);
+    }
+    dependency.releaseWitnessOnIdle = true;
+    this.#releaseIdlePageWitness(dependency);
+  }
+
+  #releaseIdlePageWitness(dependency: PageDependency): void {
+    if (!dependency.releaseWitnessOnIdle || dependency.joinedReaders !== 0) return;
+    this.#releaseWitness(dependency.witness);
+    dependency.witness = undefined;
+  }
+
+  #registerWitness(
+    witness: PageWitness,
+    blockScope: string,
+    owner?: PageDependency,
+  ): PendingPageWitness | undefined {
     const bytes = witness.windows.reduce((total, range) => total + range.bytes.length, 0);
     if (this.#cachedBytes() + this.#pendingWitnessBytes + bytes > MAX_CACHE_BYTES) return;
-    const pending: PendingPageWitness = { ...witness, blockScope, status: "unopposed" };
+    const pending: PendingPageWitness = { ...witness, blockScope, status: "unopposed", owner };
     this.#pendingWitnesses.add(pending);
     this.#pendingWitnessBytes += bytes;
     return pending;
@@ -1151,8 +1192,10 @@ export class SessionPaging {
     const cachedBytes = this.#cachedBytes();
     for (const witness of this.#pendingWitnesses) {
       if (cachedBytes + size + this.#pendingWitnessBytes <= MAX_CACHE_BYTES) break;
-      this.#releaseWitness(witness);
+      if (!witness.owner?.joinedReaders) this.#releaseWitness(witness);
     }
+    if (cachedBytes + size + this.#pendingWitnessBytes > MAX_CACHE_BYTES)
+      throw new Error("TRANSCRIPT_SCAN_STATE_LIMIT");
     const next = `history-v1-${randomUUID()}`;
     this.#states.set(next, {
       created: now,

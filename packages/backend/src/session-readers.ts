@@ -734,7 +734,7 @@ export class SessionReaders {
       throw new Error("session-not-controllable");
     const root = canonicalize(this.store.workspacePath(summary.workspace_id));
     const locate = () => this.#locateClaudeReadSourceInWorkspace(id, summary.workspace_id, root);
-    return this.#observeClaudeLookup(
+    return this.observeClaudeLookup(
       id,
       root,
       true,
@@ -768,7 +768,7 @@ export class SessionReaders {
     return withClaudeSourceObservation(sources, read, false);
   }
 
-  #observeClaudeLookup<T>(
+  observeClaudeLookup<T>(
     id: string,
     workspace: string,
     nested: boolean,
@@ -1066,7 +1066,7 @@ export class SessionReaders {
       // Resolve ownership and the transcript together for each request.
       const lookup = reader.resolve.bind(reader, id, workspace);
       const source = await (reader.nativeWorkspaceSource
-        ? this.#observeClaudeLookup(id, workspace, false, lookup)
+        ? this.observeClaudeLookup(id, workspace, false, lookup)
         : lookup());
       verifyIndexedBinding(workspace);
       if (source) return { summary, ...source, providerResolved: true as const };
@@ -1356,7 +1356,7 @@ export class SessionReaders {
           codexManagedMessageIds,
         });
       return reader.nativeWorkspaceSource && !transcript
-        ? this.#observeClaudeLookup(this.store.id(agent, ref), workspace, false, read, false)
+        ? this.observeClaudeLookup(this.store.id(agent, ref), workspace, false, read, false)
         : read();
     }
     switch (agent) {

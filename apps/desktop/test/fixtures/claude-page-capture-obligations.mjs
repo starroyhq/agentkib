@@ -18,7 +18,30 @@ const turnMeta = "agents/claude/claude-turn-meta.ts";
 const projection = "agents/claude/claude-host-state-projection.ts";
 const errors = "session-history-errors.ts";
 
+// Keep the scan roots independent of the declaration list. Removing the
+// last declaration in a module still leaves its live handoff in the scan.
+const pageCaptureFiles = [paging, log, snapshot, stream, owner, turnMeta, projection, errors];
+const requiredWitnessSlots = [
+  ["fingerprint yields the original snapshot", "fingerprint", "yield"],
+  ["Claude pages collect evidence independently of input tickets", "readPage", "binding"],
+  ["initial validation receives the collection decision", "readPage", "witness-call"],
+  ["last validation receives the collection decision", "readPage", "witness-call"],
+  ["validation fingerprints with its original witness", "validate", "witness-call"],
+  ["registered windows belong to original dependency", "readTranscript", "call"],
+  ["coalesced waiter takes the original witness", "readBackgroundPage", "call"],
+  ["coalesced waiter awaits the original producer", "readBackgroundPage", "await"],
+  ["coalesced waiter reads the original witness", "readBackgroundPage", "binding"],
+  ["coalesced waiter checks the retained witness", "readBackgroundPage", "call", "condition"],
+  [
+    "each consumer releases its borrowed witness after handoff",
+    "readTranscript",
+    "call",
+    "finally",
+  ],
+];
+
 const rawText = (text) => text.replace(/\s+/gu, " ").trim();
+const compact = (text) => text.replace(/\s+/gu, "").replace(/,([)}\]])/gu, "$1");
 const nameOf = (node) => node?.name ?? node?.value;
 const ownerOf = (node) =>
   node.type === "MethodDefinition"
@@ -34,11 +57,12 @@ const handoffs = new Set([
   "historyDeliveryCurrent",
 ]);
 
-const site = (stage, file, method, expression, find) => ({
+const site = (stage, file, method, expression, find, kind = "call") => ({
   stage,
   file,
   method,
-  expression: rawText(expression),
+  kind,
+  expression: kind === "call" ? rawText(expression) : compact(expression),
   find,
 });
 
@@ -130,6 +154,9 @@ const pagingCalls = new Set([
   "capturePageDependency",
   "bindPageDependency",
   "bindSnapshot",
+  "registerWitness",
+  "retainPageWitness",
+  "releasePageWitness",
   "pageDependencyCurrent",
   "recordPrefixEvidence",
   "invalidateSnapshot",
@@ -153,6 +180,22 @@ const pagingPorts = [
   ["capture before opening", "readTranscript", "this.#capturePageDependency(read.scope)"],
   ["source observer reaches descriptor", "readTranscript", "openSessionLog(file, read)"],
   ["bind original snapshot", "readTranscript", "this.#bindPageDependency(dependency, snapshot)"],
+  [
+    "registered windows belong to original dependency",
+    "readTranscript",
+    "this.#registerWitness(samples, dependency.scope, dependency)",
+  ],
+  [
+    "each consumer releases its borrowed witness after handoff",
+    "readTranscript",
+    "this.#releasePageWitness(dependency)",
+    "finally",
+  ],
+  [
+    "an independently verified ticket holds its own witness",
+    "readTranscript",
+    "this.#registerWitness(independent, read.scope)",
+  ],
   [
     "full or version mismatch",
     "readTranscript",
@@ -238,6 +281,17 @@ const pagingPorts = [
     "coalescing only current producer",
     "readBackgroundPage",
     "this.#pageDependencyCurrent(active.dependency)",
+    "condition",
+  ],
+  [
+    "coalesced waiter takes the original witness",
+    "readBackgroundPage",
+    "this.#retainPageWitness(dependency, active.dependency)",
+  ],
+  [
+    "coalesced waiter checks the retained witness",
+    "readBackgroundPage",
+    "this.#pendingWitnesses.has(witness)",
     "condition",
   ],
   [
@@ -353,8 +407,79 @@ const logPorts = [
   ),
 ];
 
+const witnessSlots = [
+  site(
+    "coalesced waiter reads the original witness",
+    paging,
+    "readBackgroundPage",
+    "witness = active.dependency?.witness",
+    undefined,
+    "binding",
+  ),
+  site(
+    "coalesced waiter awaits the original producer",
+    paging,
+    "readBackgroundPage",
+    "await active.pending",
+    undefined,
+    "await",
+  ),
+  site(
+    "validation fingerprints with its original witness",
+    paging,
+    "validate",
+    "fingerprint(snapshot.length, fresh, rollout, witness)",
+    undefined,
+    "witness-call",
+  ),
+  site(
+    "fingerprint yields the original snapshot",
+    paging,
+    "fingerprint",
+    "yield { ...range, fresh, witnessFor: pageWitness?.snapshot }",
+    undefined,
+    "yield",
+  ),
+  site(
+    "Claude pages collect evidence independently of input tickets",
+    paging,
+    "readPage",
+    "collectWitness = claudeBlockSource !== undefined && !rollout",
+    undefined,
+    "binding",
+  ),
+  ...["initial", "last"].map((position) =>
+    site(
+      `${position} validation receives the collection decision`,
+      paging,
+      "readPage",
+      "this.#validate(file, format, imageScope, state, rollout, collectWitness)",
+      undefined,
+      "witness-call",
+    ),
+  ),
+];
+
+export const claudePageCaptureRegistrations = [
+  ...projectionPorts,
+  ...upperCachePorts,
+  ...pagingPorts,
+  ...proofPorts,
+  ...logPorts,
+  ...witnessSlots,
+];
+
 const mustPrecede = [
   ["capture before opening", "source observer reaches descriptor"],
+  ["last check", "each consumer releases its borrowed witness after handoff"],
+  ["coalesced waiter takes the original witness", "coalesced waiter awaits the original producer"],
+  ["coalesced waiter awaits the original producer", "coalesced waiter reads the original witness"],
+  ["coalesced waiter reads the original witness", "coalesced waiter checks the retained witness"],
+  ["coalesced waiter checks the retained witness", "coalesced waiter shares original snapshot"],
+  [
+    "initial validation receives the collection decision",
+    "original proof windows retained before delivery",
+  ],
   ["actual descriptor release", "bind selected producers to last check"],
   ["bind selected producers to last check", "last check"],
   ["last check", "body and next-ticket handoff"],
@@ -403,11 +528,53 @@ function collect(file, source) {
   };
   const result = [];
   walk(program, (node, ancestors) => {
+    const method = ancestors.map(ownerOf).filter(Boolean).at(-1);
+    const special =
+      file === paging &&
+      ((method === "fingerprint" &&
+        node.type === "YieldExpression" &&
+        unwrap(node.argument)?.type === "ObjectExpression" &&
+        "yield") ||
+        (method === "readPage" &&
+          node.type === "VariableDeclarator" &&
+          node.id.name === "collectWitness" &&
+          "binding") ||
+        (method === "readPage" &&
+          node.type === "CallExpression" &&
+          property(node.callee) === "validate" &&
+          "witness-call") ||
+        (method === "validate" &&
+          node.type === "CallExpression" &&
+          unwrap(node.callee)?.name === "fingerprint" &&
+          "witness-call") ||
+        (method === "readBackgroundPage" &&
+          node.type === "VariableDeclarator" &&
+          node.id.name === "witness" &&
+          "binding") ||
+        (method === "readBackgroundPage" &&
+          node.type === "AwaitExpression" &&
+          code(node.argument) === "active.pending" &&
+          "await"));
+    if (special) {
+      result.push({
+        file,
+        method,
+        kind: special,
+        expression: compact(code(node)),
+        start: node.start,
+      });
+      return;
+    }
     if (node.type !== "CallExpression") return;
     const callee = resolve(node.callee, ancestors);
     const name =
       callee.type === "Identifier" ? (imports.get(callee.name) ?? callee.name) : property(callee);
     const receiver = callee.object ? code(resolve(callee.object, ancestors)) : undefined;
+    const checksRetainedWitness =
+      file === paging &&
+      method === "readBackgroundPage" &&
+      receiver === "this.#pendingWitnesses" &&
+      name === "has";
     const physicalPageRead =
       file === paging &&
       ((receiver === "fd" && ["read", "readCurrent", "stat"].includes(name)) ||
@@ -423,6 +590,7 @@ function collect(file, source) {
     if (
       !handoffs.has(name) &&
       !physicalPageRead &&
+      !checksRetainedWitness &&
       !upperPort &&
       !bytePort &&
       !(
@@ -431,7 +599,6 @@ function collect(file, source) {
       )
     )
       return;
-    const method = ancestors.map(ownerOf).filter(Boolean).at(-1);
     const condition = ancestors.some(
       (parent) =>
         parent.type === "IfStatement" &&
@@ -439,6 +606,13 @@ function collect(file, source) {
         node.end <= parent.test.end,
     );
     const awaited = ancestors.at(-1)?.type === "AwaitExpression";
+    const finalizer = ancestors.some(
+      (parent) =>
+        parent.type === "TryStatement" &&
+        parent.finalizer &&
+        parent.finalizer.start <= node.start &&
+        node.end <= parent.finalizer.end,
+    );
     const byteRefill = ancestors.some(
       (parent) =>
         parent.type === "IfStatement" &&
@@ -448,9 +622,11 @@ function collect(file, source) {
       file,
       method,
       name,
+      kind: "call",
       expression: code(node),
       condition,
       awaited,
+      finalizer,
       byteRefill,
       start: node.start,
     });
@@ -458,28 +634,36 @@ function collect(file, source) {
   return result;
 }
 
-export function auditClaudePageCapture({ read = readClaudePageCaptureFile } = {}) {
-  const expected = [
-    ...projectionPorts,
-    ...upperCachePorts,
-    ...pagingPorts,
-    ...proofPorts,
-    ...logPorts,
-  ];
-  const files = new Set(expected.map(({ file }) => file));
-  const actual = [...files].flatMap((file) => collect(file, read(file)));
+export function auditClaudePageCapture({
+  read = readClaudePageCaptureFile,
+  expected = claudePageCaptureRegistrations,
+} = {}) {
+  const missingRegistrations = requiredWitnessSlots.filter(
+    ([stage, method, kind, requiredPlacement]) =>
+      expected.filter(
+        (entry) =>
+          entry.stage === stage &&
+          entry.file === paging &&
+          entry.method === method &&
+          entry.kind === kind &&
+          entry.find === requiredPlacement,
+      ).length !== 1,
+  );
+  const actual = pageCaptureFiles.flatMap((file) => collect(file, read(file)));
   const matched = [];
   const missing = [];
-  for (const { stage, file, method, expression, find } of expected) {
+  for (const { stage, file, method, kind, expression, find } of expected) {
     const position = actual.findIndex(
       (site) =>
         site.file === file &&
         site.method === method &&
+        site.kind === kind &&
         (find === "prefix"
           ? site.expression.startsWith(expression)
           : site.expression === expression) &&
         (find !== "condition" || site.condition) &&
         (find !== "awaited" || site.awaited) &&
+        (find !== "finally" || site.finalizer) &&
         (find !== "byte-refill" || site.byteRefill),
     );
     if (position < 0) missing.push({ stage, file, method, expression });
@@ -490,5 +674,5 @@ export function auditClaudePageCapture({ read = readClaudePageCaptureFile } = {}
     const b = matched.find(({ stage }) => stage === next);
     return !a || !b || a.file !== b.file || a.method !== b.method || a.start >= b.start;
   });
-  return { matched, missing, additional: actual, outOfOrder };
+  return { matched, missing, additional: actual, outOfOrder, missingRegistrations };
 }

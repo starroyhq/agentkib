@@ -1146,8 +1146,8 @@ export class TypeScriptBackend {
           (id) => this.#sessionStream?.hasSubscribers(id) ?? false,
           (target) => this.#webRead?.codexActiveTurn(target) ?? null,
         );
+        const readers = this.#sessions!;
         const readTerminalObservation = (target: ClaudeBridgeTarget, searchEarlier: boolean) => {
-          const readers = this.#sessions!;
           const source = readers.claudeControlWorkspace(
             target.nativeId,
             target.registeredWorkspace,
@@ -1226,7 +1226,9 @@ export class TypeScriptBackend {
             if (target.workspaceId !== workspace.id) throw new Error("session-workspace-mismatch");
             return target;
           },
-          validate: claudeBridgeTranscriptValidator(dataDir, claudeOwner, this.#sessions!),
+          validate: claudeBridgeTranscriptValidator(dataDir, claudeOwner, readers),
+          observeDisplay: ({ nativeId, registeredWorkspace }, read) =>
+            readers.observeClaudeWorkspaceLookup(nativeId, registeredWorkspace, read),
           observation: (target) => readTerminalObservation(target, true),
           permission: (target) => {
             const recent = readTerminalObservation(target, false).permissionMode;

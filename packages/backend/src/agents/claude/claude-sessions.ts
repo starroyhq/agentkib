@@ -703,9 +703,11 @@ export class ClaudeSessions {
         expectedFile
           ? (entry, file) => {
               if (entry.name.toLowerCase() !== expectedFile) return;
-              const metadata = lstatSync(file, { throwIfNoEntry: false });
+              const metadata = sampleClaudeTranscriptPath(file, () =>
+                lstatSync(file, { bigint: true, throwIfNoEntry: false }),
+              );
               // Seen during the CLI's first append: a zero-byte regular file still has no history.
-              if (metadata && (!metadata.isFile() || metadata.size !== 0))
+              if (metadata && (!metadata.isFile() || metadata.size !== 0n))
                 hasTranscriptCandidate = true;
             }
           : undefined,

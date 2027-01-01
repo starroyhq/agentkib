@@ -16,6 +16,14 @@ import {
 } from "./fixtures/evidence-consumer-audit.mjs";
 import { resolveConsumerLocations } from "./fixtures/evidence-consumer-locations.mjs";
 import {
+  auditClaudeSourceCapture,
+  readClaudeSourceCaptureFile,
+} from "./fixtures/claude-source-capture-obligations.mjs";
+import {
+  auditClaudePageCapture,
+  readClaudePageCaptureFile,
+} from "./fixtures/claude-page-capture-obligations.mjs";
+import {
   addConsumerMutationRecords,
   consumerMutations,
 } from "./fixtures/evidence-consumer-mutations.mjs";
@@ -24,6 +32,75 @@ import {
   auditTransitionWritePorts,
   findTransitionWritePorts,
 } from "./fixtures/transition-write-port-inventory.mjs";
+
+it("accounts for Claude's actual source samples against the original binding in both directions", () => {
+  const { matched, excluded, ...difference } = auditClaudeSourceCapture();
+  expect(matched.length).toBeGreaterThan(100);
+  expect(excluded.every(({ reason }) => reason)).toBe(true);
+  expect(difference).toEqual({ missing: [], additional: [], misplaced: [] });
+});
+
+it("accounts for Claude snapshot capture and every page, cursor, and cache handoff", () => {
+  const { matched, ...difference } = auditClaudePageCapture();
+  expect(matched.length).toBeGreaterThan(50);
+  expect(difference).toEqual({ missing: [], additional: [], outOfOrder: [] });
+});
+
+it.each([
+  [
+    "the observed window",
+    "observeWindow?.(witnessFor, { position, bytes })",
+    "observeWindow?.(witnessFor, { position, bytes: Buffer.alloc(0) })",
+    "missing",
+  ],
+  [
+    "the original snapshot",
+    "bindSnapshot?.(state.snapshot)",
+    "bindSnapshot?.(latest.snapshot)",
+    "missing",
+  ],
+  ["the awaited close", "await fd.close()", "void fd.close()", "outOfOrder"],
+  ["the final check", "      check();", "", "outOfOrder"],
+  [
+    "the producer on cache refill",
+    "this.#cachePage(delivery.cache, page, delivery.dependency)",
+    "this.#cachePage(delivery.cache, page)",
+    "missing",
+  ],
+  [
+    "a bare cursor publication through an alias",
+    "    this.#states.set(next, {",
+    "    const tickets = this.#states; tickets.set(next, state);\n    this.#states.set(next, {",
+    "additional",
+  ],
+] as const)(
+  "detects drift at %s in the production page census",
+  (_name, original, changed, proof) => {
+    const file = "session-paging.ts";
+    const source = readClaudePageCaptureFile(file);
+    expect(source.split(original)).toHaveLength(2);
+    const result = auditClaudePageCapture({
+      read: (path: string) =>
+        path === file ? source.replace(original, changed) : readClaudePageCaptureFile(path),
+    });
+    expect(result[proof]).not.toHaveLength(0);
+  },
+);
+
+it("detects a new bare candidate sample and a lookup rebind in Claude's production inventory", () => {
+  const file = "agents/claude/claude-sessions.ts";
+  const source = readClaudeSourceCaptureFile(file);
+  const original = "lstatSync(file, { bigint: true, throwIfNoEntry: false })";
+  expect(source.split(original)).toHaveLength(2);
+  const result = auditClaudeSourceCapture({
+    read: (path: string) =>
+      path === file
+        ? source.replace(original, "lstatSync(otherFile, { bigint: true, throwIfNoEntry: false })")
+        : readClaudeSourceCaptureFile(path),
+  });
+  expect(result.missing).not.toHaveLength(0);
+  expect(result.additional).not.toHaveLength(0);
+});
 
 it("rejects an unregistered mutation through an aliased report collection in a new module", () => {
   expect(

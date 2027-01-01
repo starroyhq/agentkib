@@ -159,6 +159,12 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         if (id !== nativeId) throw new Error("unverified-session-identity");
         return transcript;
       },
+      withVerifiedClaudeReadSource<T>(
+        id: string,
+        read: (source: ReturnType<SessionReaders["verifiedClaudeReadSource"]>) => T,
+      ) {
+        return read((this as unknown as SessionReaders).verifiedClaudeReadSource(id));
+      },
       verifiedClaudeReadSource: () => ({
         nativeId,
         workspaceId: "workspace",

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   lstatSync,
@@ -22,6 +23,12 @@ import {
   ClaudeManagedRunnerProcess,
   ClaudeRunnerState,
 } from "../../../packages/backend/src/agents/claude/claude-managed-runner";
+import { ClaudeManagedReadOwner } from "../../../packages/backend/src/agents/claude/claude-managed-read";
+import { claudeProjectKey } from "../../../packages/backend/src/agents/claude/claude-project-path";
+import {
+  completeClaudeTail,
+  readVerifiedClaudeTail,
+} from "../../../packages/backend/src/agents/claude/claude-terminal-turn-evidence";
 import { Commands } from "../../../packages/backend/src/commands";
 import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
@@ -63,6 +70,12 @@ const io = vi.hoisted(() => ({
       }
     | undefined,
   retirement: undefined as { file: string; complete: () => void } | undefined,
+  ownershipLstat: undefined as
+    | {
+        file: string;
+        sample(sample: () => Stats | BigIntStats | undefined): Stats | BigIntStats | undefined;
+      }
+    | undefined,
   ownershipBoundary: undefined as
     | {
         file: string;
@@ -98,6 +111,17 @@ vi.mock("node:fs", async (importOriginal) => {
       return sample();
     }) as typeof fs.statSync,
     lstatSync: ((...args: unknown[]) => {
+      const extra = io.ownershipLstat;
+      if (
+        extra?.file === args[0] &&
+        (args[1] as { throwIfNoEntry?: boolean } | undefined)?.throwIfNoEntry === false &&
+        new Error().stack?.includes("ClaudeSessions.list")
+      ) {
+        io.ownershipLstat = undefined;
+        return extra.sample(
+          () => Reflect.apply(fs.lstatSync, fs, args) as Stats | BigIntStats | undefined,
+        );
+      }
       const stat = Reflect.apply(fs.lstatSync, fs, args) as Stats | BigIntStats | undefined;
       return withMatchingMetadata(args[0], stat);
     }) as typeof fs.lstatSync,
@@ -1813,3 +1837,346 @@ it("marks a temporary text block without a verified file as unconfirmed", async 
     ),
   ).toBeNull();
 });
+
+it.each([
+  ...["events", "historyVersion"].flatMap((op) =>
+    [
+      "stat missing",
+      "stat short",
+      "open missing",
+      "stat same",
+      "open same",
+      "open EIO",
+      "pending short",
+      "pending missing",
+      "pending same",
+    ].map((mode) => ({ op, mode })),
+  ),
+  ...["descriptor short", "final path short", "opening change", "read EIO", "same"].map((mode) => ({
+    op: "handover",
+    mode,
+  })),
+])(
+  "keeps the original Claude owner observation ($op, $mode)",
+  async ({ op, mode }) => {
+    const f = createFakeClaude("agentkib-scope-owner-");
+    directories.push(f.root);
+    const store = new BackendStore(join(f.root, "backend.db"));
+    store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+      "workspace",
+      f.workspace,
+      "test",
+      "healthy",
+      new Date().toISOString(),
+    );
+    const cmds = new Commands();
+    vi.spyOn(cmds, "run").mockImplementation(async (_cmd, args) => ({
+      success: true,
+      bytes: Buffer.from(
+        args[0] === "--version"
+          ? "2.1.311 (Claude Code)\n"
+          : args[0] === "auth"
+            ? '{"loggedIn":true}'
+            : args[0] === "agents"
+              ? "[]\n"
+              : "",
+      ),
+      error: "",
+      truncated: false,
+      exitCode: 0,
+    }));
+    const sessions = new SessionReaders(store.sessions, cmds, f.environment, {
+      profiles: () => [],
+    });
+    const calls: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const pauses = new Map(["pause1", "pause2"].map((k) => [k, Promise.withResolvers<void>()]));
+    const deltaSeen = Promise.withResolvers<void>();
+    const owner = new ClaudeManagedReadOwner(
+      store,
+      sessions,
+      cmds,
+      f.root,
+      f.environment,
+      randomUUID(),
+      {
+        publish: (_id, type, payload, live) => {
+          if (type === "state")
+            for (const approval of live?.approvals ?? []) pauses.get(approval.requestId)?.resolve();
+          if (type === "text-delta" || type === "item-upsert") calls.push({ type, payload });
+          if (type === "text-delta" && payload.text === " second") deltaSeen.resolve();
+        },
+        alias: () => {},
+      },
+    );
+    const dir = join(f.config, "projects", claudeProjectKey(f.workspace).key);
+    mkdirSync(dir, { recursive: true });
+    const deviceId = "synthetic-browser";
+    const approval = (key: string) => [
+      {
+        type: "control_request",
+        request_id: key,
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "mcp__fixture__continue",
+          input: {},
+          tool_use_id: "toolu_" + key,
+        },
+      },
+      { __wait: key },
+    ];
+    const delta = (value: string) =>
+      stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: value } });
+    f.setPlan({
+      onUser: [
+        ...approval("pause1"),
+        stream({ type: "message_start", message: { id: messageId, role: "assistant" } }),
+        stream({
+          type: "content_block_start",
+          index: 1,
+          content_block: { type: "text", text: "" },
+        }),
+        delta("First"),
+        ...approval("pause2"),
+        delta(" second"),
+      ],
+    });
+    try {
+      const created = await owner.request({
+        operation: "create",
+        workspaceId: "workspace",
+        deviceId,
+        requestId: randomUUID(),
+      });
+      const id = created.sessionId;
+      const nid = created.sourceSessionId;
+      const file = join(dir, nid + ".jsonl");
+      const turn = randomUUID();
+      async function control(operation: string, fields: Record<string, unknown>) {
+        const live = await owner.live(id, true);
+        const res = await owner.request({
+          operation,
+          sessionId: id,
+          requestId: randomUUID(),
+          deviceId,
+          runtimeBootId: owner.bootId,
+          expectedRevision: live.revision,
+          experimentalEnabled: true,
+          ...fields,
+        });
+        expect(res).toMatchObject({ accepted: true });
+      }
+      const wait = (key: string) => pauses.get(key)!.promise;
+      const eventPage = (cursor: string | null = null) =>
+        owner.request({ operation: "events", sessionId: id, cursor, limit: 1 });
+      await control("send", { requestId: turn, text: "Owner example" });
+      await wait("pause1");
+      const user = encode({
+        type: "user",
+        uuid: turn,
+        parentUuid: null,
+        sessionId: nid,
+        cwd: f.workspace,
+        isSidechain: false,
+        timestamp: new Date().toISOString(),
+        message: { role: "user", content: "Owner example" },
+      });
+      const first = encode({
+        ...assistant(uuid(3), text, 1),
+        sessionId: nid,
+        cwd: f.workspace,
+        timestamp: new Date().toISOString(),
+      });
+      writeFileSync(file, user + first);
+      const initial = await eventPage();
+      expect(initial.next_cursor).toEqual(expect.any(String));
+      const old = initial.block_source_scope;
+      expect(old).toEqual(expect.any(String));
+      const approve = (approvalId: string) =>
+        control("approve", { turnId: turn, approvalId, decision: "deny" });
+      await approve("pause1");
+      await wait("pause2");
+      const before = calls.find(
+        (v) => v.type === "text-delta" && v.payload.text === "First",
+      )?.payload;
+      expect(before?.block_identity?.scope).toBe(old);
+      await retireReader(dir, file, "LRU", () => eventPage());
+      const moved = join(dir, "away");
+      const beforeStat = lstatSync(file);
+      let observed: string | number | undefined;
+      let stack: string[] = [];
+      let hits = 0;
+      let readResult: string;
+      if (op === "handover") {
+        const source = user + first;
+        const changed = user.replace("Owner example", "Other example") + first;
+        expect(Buffer.byteLength(changed)).toBe(beforeStat.size);
+        let opened = false;
+        let descriptorSamples = 0;
+        io.witness = {
+          file,
+          opened() {
+            if (mode !== "descriptor short" || opened) return;
+            opened = true;
+            truncateSync(file, Buffer.byteLength(user));
+          },
+          descriptor(stat) {
+            if (mode === "final path short" && ++descriptorSamples === 3)
+              truncateSync(file, Buffer.byteLength(user));
+            if (
+              mode !== "descriptor short" ||
+              Number(stat.size) !== Buffer.byteLength(user) ||
+              hits
+            )
+              return;
+            hits++;
+            appendFileSync(file, first);
+          },
+          beforeRead(position) {
+            if (position !== 0) return;
+            if (mode === "read EIO") {
+              hits++;
+              throw Object.assign(new Error("observed EIO"), { code: "EIO" });
+            }
+            if (mode === "opening change") writeFileSync(file, changed);
+          },
+          read(_handle, position, _length, bytesRead, bytes) {
+            if (position !== 0 || mode.endsWith("short")) return;
+            expect(bytesRead).toBe(Buffer.byteLength(source));
+            expect(bytes.toString("utf8")).toBe(mode === "opening change" ? changed : source);
+            hits++;
+            if (mode === "opening change") writeFileSync(file, source);
+          },
+          path(stat) {
+            if (mode !== "final path short" || Number(stat?.size) !== Buffer.byteLength(user))
+              return;
+            hits++;
+            appendFileSync(file, first);
+          },
+        };
+        try {
+          const result = await sessions.observeClaudeNativeLookup(nid, f.workspace, () =>
+            readVerifiedClaudeTail(file, async (log, stat) => {
+              for await (const line of completeClaudeTail(log, Number(stat.size)))
+                expect(line).toBeInstanceOf(Buffer);
+              return "complete";
+            }),
+          );
+          expect(result).toBe(
+            mode === "opening change" || mode === "read EIO" || mode === "final path short"
+              ? undefined
+              : "complete",
+          );
+          expect(hits).toBe(1);
+        } finally {
+          io.witness = undefined;
+        }
+      } else {
+        const candidateMissing = mode === "pending missing";
+        const observe = <T extends number | Stats | BigIntStats | undefined>(
+          sample: () => T,
+        ): T => {
+          hits++;
+          stack = (new Error().stack ?? "")
+            .split("\n")
+            .filter(
+              (x) =>
+                x.includes("claudeFirstEvents") ||
+                x.includes("claudeFirstTranscript") ||
+                x.includes("historyVersion") ||
+                x.includes("ClaudeManagedReadOwner.events") ||
+                x.includes("verifyHeader"),
+            )
+            .map((x) => x.trim().split("(")[0]);
+          if (mode.endsWith("missing")) renameSync(file, moved);
+          if (mode.endsWith("short")) truncateSync(file, Buffer.byteLength(user));
+          try {
+            if (mode.endsWith("EIO"))
+              throw Object.assign(new Error("simulated EIO"), { code: "EIO" });
+            const r = sample();
+            observed = typeof r === "number" ? "opened" : r ? Number(r.size) : "absent";
+            return r;
+          } catch (e) {
+            observed = (e as NodeJS.ErrnoException).code;
+            throw e;
+          } finally {
+            if (mode.endsWith("short")) appendFileSync(file, first);
+            if (candidateMissing) renameSync(moved, file);
+          }
+        };
+        if (mode.startsWith("pending")) io.ownershipLstat = { file, sample: observe };
+        else
+          io.ownershipBoundary = {
+            file,
+            ...(mode.startsWith("stat") ? { filterStat: observe } : { headerOpen: observe }),
+          };
+        const lines = Error.stackTraceLimit;
+        Error.stackTraceLimit = 32;
+        try {
+          if (op === "historyVersion") {
+            const v = await owner.historyVersion(id);
+            readResult = v === null ? "unversioned" : "versioned";
+          } else {
+            const value = await eventPage();
+            readResult = value.block_source_scope === old ? "old" : "new";
+          }
+        } catch (e) {
+          const error = e as NodeJS.ErrnoException;
+          readResult = error.code ?? error.message;
+        } finally {
+          Error.stackTraceLimit = lines;
+          io.ownershipLstat = undefined;
+          io.ownershipBoundary = undefined;
+          if (mode.endsWith("missing") && !candidateMissing && hits) renameSync(moved, file);
+        }
+        expect(hits).toBe(1);
+        expect(
+          stack.some((line) =>
+            line.includes(
+              op === "events"
+                ? "ClaudeManagedReadOwner.events"
+                : "ClaudeManagedReadOwner.historyVersion",
+            ),
+          ),
+        ).toBe(true);
+        if (mode.endsWith("missing")) expect(observed).toBe(candidateMissing ? "absent" : "ENOENT");
+        if (mode.endsWith("short")) expect(observed).toBe(Buffer.byteLength(user));
+        if (mode.endsWith("EIO")) expect(readResult).toBe("EIO");
+      }
+      expect(lstatSync(file).ino).toBe(beforeStat.ino);
+      expect(readFileSync(file, "utf8")).toBe(user + first);
+      appendFileSync(
+        file,
+        encode({
+          ...assistant(uuid(4), text, 2),
+          sessionId: nid,
+          cwd: f.workspace,
+          timestamp: new Date().toISOString(),
+        }),
+      );
+      await approve("pause2");
+      await deltaSeen.promise;
+      const second = calls.find((v) => v.type === "text-delta" && v.payload.text === " second")
+        .payload.block_identity;
+      const same = (await eventPage()).block_source_scope === old;
+      const retry = await eventPage(initial.next_cursor).then(
+        (v) => v.events[0]?.content,
+        (e) => e.message,
+      );
+      const bad = mode.endsWith("missing") || mode.endsWith("short") || mode === "opening change";
+      expect.soft(same).toBe(!bad);
+      if (bad) expect.soft(second).toBeNull();
+      else expect.soft(second?.scope).toBe(old);
+      expect.soft(retry).toBe(bad ? "TRANSCRIPT_CURSOR_STALE" : "Owner example");
+    } finally {
+      io.ownershipBoundary = undefined;
+      io.ownershipLstat = undefined;
+      await owner.shutdown();
+      sessions.close();
+      cmds.close();
+      store.close();
+      vi.restoreAllMocks();
+    }
+  },
+  16000,
+);

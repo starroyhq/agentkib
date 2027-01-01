@@ -16,6 +16,7 @@ export type SessionLogGeneration = { fileVersion: string; stat: BigIntStats };
 type Version = {
   stat: BigIntStats;
   generation: SessionLogGeneration;
+  reuse: object;
   blocks: Map<number, Block>;
   ready: Promise<void>;
   reads: Map<string, Promise<Buffer>>;
@@ -38,6 +39,7 @@ export interface SessionLogSnapshot {
   readonly opened: BigIntStats;
   bytesCurrent(): boolean;
   invalidateBytes(force?: boolean): void;
+  invalidateReusableBytes(): void;
   generation(): Promise<SessionLogGeneration>;
   currentGeneration(): Promise<SessionLogGeneration | undefined>;
   observeGeneration(): Promise<GenerationObservation | undefined>;
@@ -149,6 +151,19 @@ async function readBytes(
   return bytes.subarray(0, filled);
 }
 
+type ByteEpochs = { version: object; reuse: object };
+
+function captureByteUse(epochs: ByteEpochs) {
+  const version = epochs.version;
+  let reused: object | undefined;
+  return {
+    current: () => version === epochs.version && (reused === undefined || reused === epochs.reuse),
+    reuse(epoch: object) {
+      reused ??= epoch;
+    },
+  };
+}
+
 /** Cached bytes belong to this path and an open descriptor, which pins the inode. */
 class SessionLog {
   users = 0;
@@ -156,7 +171,7 @@ class SessionLog {
   #fd?: Promise<FileHandle>;
   #idle?: NodeJS.Timeout;
   #version?: Version;
-  #byteEpoch = {};
+  #epochs: ByteEpochs = { version: {}, reuse: {} };
 
   constructor(
     readonly id: string,
@@ -202,8 +217,8 @@ class SessionLog {
       observer?.assertCurrent();
       if (!opened.isFile() || !sameSessionLogSource(info, opened))
         throw new Error("transcript replaced while opening");
-      const epoch = this.#byteEpoch;
-      const bytesCurrent = () => epoch === this.#byteEpoch;
+      const byteUse = captureByteUse(this.#epochs);
+      const bytesCurrent = byteUse.current;
       const version = this.#select(fd, opened, observer);
       const stat = (options?: { bigint: true }) => (options ? descriptorStat() : fd.stat());
       const observeGeneration = async () => {
@@ -222,7 +237,12 @@ class SessionLog {
         bytesCurrent,
         invalidateBytes: (force = false) => {
           if (!force && !bytesCurrent()) return;
-          this.#byteEpoch = {};
+          this.#epochs.version = {};
+          this.invalidateVersion();
+        },
+        invalidateReusableBytes: () => {
+          // A peer can disprove shared bytes while its own direct fingerprint stays independent.
+          this.#epochs.reuse = {};
           this.invalidateVersion();
         },
         generation: async () => {
@@ -247,7 +267,9 @@ class SessionLog {
               length - filled,
               SESSION_LOG_BLOCK_BYTES - (at % SESSION_LOG_BLOCK_BYTES),
             );
-            const part = await this.#block(fd, version, at, count, observer);
+            const part = await this.#block(fd, version, at, count, observer, () =>
+              byteUse.reuse(version.reuse),
+            );
             part.copy(buffer, offset + filled);
             filled += part.length;
             if (part.length < count) break;
@@ -291,6 +313,7 @@ class SessionLog {
     const version: Version = {
       stat,
       generation: { fileVersion, stat },
+      reuse: this.#epochs.reuse,
       blocks: new Map(),
       reads: new Map(),
       ready: Promise.resolve(),
@@ -329,31 +352,42 @@ class SessionLog {
     version: Version,
     position: number,
     length: number,
-    observer?: SessionLogObserver,
+    observer: SessionLogObserver | undefined,
+    reuse: () => void,
   ): Promise<Buffer> {
     // Appends racing this read can be observed by its caller, but never seed
     // this version with bytes that weren't in its opening snapshot.
-    if (BigInt(position + length) > version.stat.size)
+    if (version.reuse !== this.#epochs.reuse || BigInt(position + length) > version.stat.size)
       return readBytes(fd, position, length, observer);
     const key = Math.floor(position / SESSION_LOG_BLOCK_BYTES);
     const cached = version.blocks.get(key);
     if (cached && cached.position <= position) {
       const index = position - cached.position;
-      if (index + length <= cached.bytes.length)
+      if (index + length <= cached.bytes.length) {
+        reuse();
         return cached.bytes.subarray(index, index + length);
+      }
     }
     const request = `${position}:${length}`;
     const active = version.reads.get(request);
-    if (active) return active;
+    if (active) {
+      reuse();
+      return active;
+    }
     const loading = (async () => {
       const retained = cached?.position === position ? cached.bytes : undefined;
+      if (retained) reuse();
       const bytes = retained
         ? Buffer.concat([
             retained,
             await readBytes(fd, position + retained.length, length - retained.length, observer),
           ])
         : await readBytes(fd, position, length, observer);
-      if (bytes.length === length && this.#version === version) {
+      if (
+        bytes.length === length &&
+        this.#version === version &&
+        version.reuse === this.#epochs.reuse
+      ) {
         if (!version.first || position < version.first.position)
           version.first = { position, bytes: Buffer.from(bytes.subarray(0, APPEND_PROBE_BYTES)) };
         const end = position + bytes.length;

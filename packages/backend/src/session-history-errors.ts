@@ -4,6 +4,7 @@ import {
   sessionHistoryReadReason,
 } from "@agentkib/runtime-protocol";
 import { RpcFault } from "./rpc";
+import { requireHistoryDelivery } from "./sessions/history-delivery";
 
 export const HISTORY_READ_CLASSES = [
   "retryable-transient",
@@ -170,7 +171,7 @@ export async function readSessionHistory<T>(
   let attempt = 0;
   while (true) {
     try {
-      return await read();
+      return requireHistoryDelivery(await read());
     } catch (error) {
       attempt += 1;
       const classification = classifySessionHistoryError(error);

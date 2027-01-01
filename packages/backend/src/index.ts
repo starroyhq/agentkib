@@ -235,6 +235,7 @@ import {
 } from "./session-catalog-stream";
 import { mergeCodexFollowerSnapshot } from "./agents/codex/codex-follower-stream";
 import { SessionSnapshotHistory, snapshotHistoryFromNativePage } from "./session-snapshot-history";
+import { carryHistoryDelivery, requireHistoryDelivery } from "./sessions/history-delivery";
 import {
   observeManagedCommandResolutions,
   retainManagedLedgerReaders,
@@ -1151,19 +1152,21 @@ export class TypeScriptBackend {
             target.nativeId,
             target.registeredWorkspace,
           );
-          const transcript = readers.verifiedClaudeControlTarget(target.nativeId, source);
-          if (target.workspace !== source)
-            readers.verifyClaudeBridgeWorktree(target.nativeId, source, target.workspace);
-          const observation = readClaudeTranscriptObservation(
-            transcript,
-            target.nativeId,
-            searchEarlier ? "terminal-usage" : false,
-          );
-          // Recheck the source after the bounded optional read, without touching a native worker.
-          readers.verifiedClaudeControlTarget(target.nativeId, source);
-          if (target.workspace !== source)
-            readers.verifyClaudeBridgeWorktree(target.nativeId, source, target.workspace);
-          return observation;
+          return readers.observeClaudeNativeLookup(target.nativeId, source, () => {
+            const transcript = readers.verifiedClaudeControlTarget(target.nativeId, source);
+            if (target.workspace !== source)
+              readers.verifyClaudeBridgeWorktree(target.nativeId, source, target.workspace);
+            const observation = readClaudeTranscriptObservation(
+              transcript,
+              target.nativeId,
+              searchEarlier ? "terminal-usage" : false,
+            );
+            // Recheck the source after the bounded optional read, without touching a native worker.
+            readers.verifiedClaudeControlTarget(target.nativeId, source);
+            if (target.workspace !== source)
+              readers.verifyClaudeBridgeWorktree(target.nativeId, source, target.workspace);
+            return observation;
+          });
         };
         const claudePluginDirectory = this.environment.AGENTKIB_CLAUDE_PLUGIN_DIR ?? "";
         this.#claudeBridge = new ClaudeBridge({
@@ -1457,7 +1460,7 @@ export class TypeScriptBackend {
                   : await readHistory();
             signal.throwIfAborted();
             const follower = this.#webRead?.readFollowerSnapshot(sessionId);
-            return {
+            return carryHistoryDelivery(history, {
               live: withSessionActivities(
                 (await this.#claudeBridge?.displayLive(sessionId, live)) ?? live,
                 this.#usesStreamSubagents(live)
@@ -1468,7 +1471,7 @@ export class TypeScriptBackend {
                 sessionId,
                 follower ? mergeCodexFollowerSnapshot(history, follower) : history,
               ),
-            };
+            });
           },
           sessionStreamNotifier(this.notify, (id) => this.#historySearch?.refresh(id)),
           (sessionId) => {
@@ -3630,7 +3633,7 @@ export class TypeScriptBackend {
       after.created_at !== before.created_at
     )
       throw new Error("session-unavailable");
-    return result;
+    return requireHistoryDelivery(result);
   }
   #setChoice(params: Record<string, unknown>, key: string, values: readonly string[]): unknown {
     if (typeof params.preference !== "string" || !values.includes(params.preference))

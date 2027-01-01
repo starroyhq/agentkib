@@ -2,6 +2,7 @@ import type { ConversationTurnMeta } from "@agentkib/runtime-protocol";
 import { beginManagedLedgerWrite, openManagedLedger } from "../../managed-ledger";
 import type { ConversationEventPage } from "../../session-events";
 import { cleanTurnSummary } from "../../session-turn-summary";
+import { carryHistoryDelivery } from "../../sessions/history-delivery";
 import { isClaudeToolItemId } from "./claude-frame-policy";
 
 /**
@@ -182,12 +183,12 @@ export class ClaudeTurnMetaStore {
       return page;
     }
     if (!stored.size) return page;
-    return {
+    return carryHistoryDelivery(page, {
       ...page,
       events: page.events.map((event) => {
         const meta = anchors.has(event) ? stored.get(event.id) : undefined;
         return meta ? { ...event, turn_meta: meta } : event;
       }),
-    };
+    });
   }
 }

@@ -15,6 +15,7 @@ import {
 } from "../../sessions/claude-source-observation";
 
 const MAX_SOURCES = 128;
+let slotOrder = 0;
 
 export type ClaudeOpeningRecord = { fingerprint: string; recordUnverified?: true };
 export type ClaudeLogProof = { generation: SessionLogGeneration; sequence: number };
@@ -31,6 +32,7 @@ type Lineage = {
   cursors: number;
 };
 type Slot = {
+  readonly order: number;
   lineage?: Lineage;
   tail: Promise<void>;
   sequence: number;
@@ -137,8 +139,10 @@ export class ClaudeLogRead implements SessionLogObserver {
   sample(
     location: "path" | "open" | "descriptor",
     read: () => Promise<BigIntStats>,
+    observeOnly = false,
   ): Promise<BigIntStats> {
     const observation = this.slot.tail.then(async () => {
+      if (observeOnly && !this.current()) return read();
       this.assertCurrent();
       const firstPath = location === "path" && this.#firstPath;
       if (firstPath) this.#firstPath = false;
@@ -151,17 +155,25 @@ export class ClaudeLogRead implements SessionLogObserver {
         if (this.current() && location !== "descriptor" && pathLost(error)) this.#retire();
         throw error;
       }
+      if (observeOnly && !this.current()) return stat;
       this.assertCurrent();
       const overlaps = sequence < this.slot.synchronousThrough;
-      if (this.#lineage.file !== this.file || breaksContinuity(previous, stat)) {
+      if (
+        this.#lineage.file !== this.file ||
+        breaksContinuity(previous, stat) ||
+        (location === "path" && !stat.isFile())
+      ) {
         this.#retire();
+        if (observeOnly) return stat;
         if (overlaps || !firstPath || !this.allowsNewLineage) throw staleClaudeLog();
         this.#startLineage(stat);
       } else {
         // An ownership check can run while the asynchronous syscall is pending.
         // Only equal samples can safely share the result across that overlap.
-        if (overlaps && !sameSessionLogVersion(this.#lineage.observed!, stat))
+        if (overlaps && !sameSessionLogVersion(this.#lineage.observed!, stat)) {
+          if (observeOnly) return stat;
           throw staleClaudeLog();
+        }
         if (!overlaps) recordStat(this.#lineage, stat, sequence);
       }
       this.#sequences.set(stat, overlaps ? this.slot.synchronousThrough : sequence);
@@ -287,6 +299,7 @@ export class ClaudeLogContinuity {
       readers: 0,
       sequence: 0,
       synchronousThrough: 0,
+      order: ++slotOrder,
       tail: Promise.resolve(),
     };
     const lineage = (slot.lineage ??= newLineage(file));
@@ -313,10 +326,25 @@ export class ClaudeLogContinuity {
       if (!lineage?.nativeRef || !bound || !matches(key, lineage.nativeRef)) continue;
       const current = () => this.#slots.get(key) === slot && slot.lineage === lineage;
       sources.push({
+        owner: this,
+        key,
         file: lineage.file,
+        order: slot.order,
+        asyncObserver() {
+          const read = new ClaudeLogRead(lineage.file, slot, lineage, false, current, () => {});
+          return {
+            sample: (location, take) => read.sample(location, take, true),
+            assertCurrent() {},
+            observeOpeningBytes: (position, prefix) => read.observeOpeningBytes(position, prefix),
+          };
+        },
         stat(location, stat) {
           if (!current()) return;
-          if (breaksContinuity(lineage.observed, stat) || (location === "path" && !stat.isFile())) {
+          if (
+            !stat ||
+            breaksContinuity(lineage.observed, stat) ||
+            (location === "path" && !stat.isFile())
+          ) {
             retire(slot, lineage);
             return;
           }

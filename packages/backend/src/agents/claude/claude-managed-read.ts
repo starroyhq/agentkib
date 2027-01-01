@@ -29,6 +29,7 @@ import {
   registerClaudeInPlace,
 } from "./claude-in-place-adoption";
 import { setTimeout as sleep } from "node:timers/promises";
+import { claudeObservedHistoryVersion } from "../../sessions/claude-source-observation";
 import {
   claudeContinuationTiming,
   type ClaudeContinuationOptions,
@@ -184,6 +185,7 @@ import {
   proveClaudeHandoverSettings,
   prepareClaudeTerminalSend,
   stageUnboundClaudeWorkerSend,
+  observeClaudeHandover,
   readClaudeHandoverPermission,
   readClaudeHandoverSettings,
   type LiveHandover,
@@ -357,7 +359,7 @@ import { createClaudeUsageLimitAccountReader } from "./claude-usage-limit-accoun
 import { createClaudeGoalReportEndpoint } from "./claude-goal-report";
 import { projectContextUsage } from "../../context-usage";
 import { projectClaudeManagedActivities, publicBackgroundTasks } from "./claude-managed-activities";
-import { bindClaudeSavedTranscriptReads } from "./claude-context-usage";
+import { bindClaudeSavedTranscriptReads, claudeSavedHistoryIdentity } from "./claude-context-usage";
 import { type SubagentObservation, type SubagentParent } from "../../session-subagents";
 import {
   ClaudeManagedRunnerProcess,
@@ -1019,7 +1021,7 @@ export class ClaudeManagedReadOwner {
   }
 
   #savedTranscript = bindClaudeSavedTranscriptReads(
-    (id) => this.sessions.verifiedClaudeReadSource(id),
+    () => this.sessions,
     (...args) => this.continuation.retainedTerminalUsage?.(...args),
   );
 
@@ -3171,8 +3173,9 @@ export class ClaudeManagedReadOwner {
       return { available: false, reason };
     }
     try {
-      const { nativeId } = source.target;
-      readClaudeHandoverPermission(this.#terminalHandoverTranscript(source), nativeId);
+      observeClaudeHandover(this.sessions, source, (nativeId) =>
+        readClaudeHandoverPermission(this.#terminalHandoverTranscript(source), nativeId),
+      );
       return { available: true };
     } catch (error) {
       return {
@@ -3188,8 +3191,9 @@ export class ClaudeManagedReadOwner {
   }
 
   async terminalHandoverModel(source: ClaudeTerminalHandoverSource) {
-    const transcript = this.#terminalHandoverTranscript(source);
-    return readClaudeTerminalMainModel(transcript, source.target.nativeId);
+    return observeClaudeHandover(this.sessions, source, (nativeId) =>
+      readClaudeTerminalMainModel(this.#terminalHandoverTranscript(source), nativeId),
+    );
   }
 
   #terminalHandoverSettings(
@@ -3197,8 +3201,14 @@ export class ClaudeManagedReadOwner {
     active?: LiveHandover,
     worker = false,
   ) {
-    const transcript = this.#terminalHandoverTranscript(source);
-    return readClaudeHandoverSettings(transcript, source.target.nativeId, active, worker);
+    return observeClaudeHandover(this.sessions, source, (nativeId) =>
+      readClaudeHandoverSettings(
+        this.#terminalHandoverTranscript(source),
+        nativeId,
+        active,
+        worker,
+      ),
+    );
   }
 
   #terminalHandoverSettingsProof(
@@ -3584,7 +3594,8 @@ export class ClaudeManagedReadOwner {
       // Keep the binding and its reports intact until this send passes admission.
       if (source && handover)
         return { record, terminalAdoption: { bridge: handover, bindingId: source.bindingId } };
-      if (worker && before) return await stageUnboundClaudeWorkerSend(record, before);
+      if (worker && before)
+        return await stageUnboundClaudeWorkerSend(record, before, this.sessions);
       this.#save(record, true);
       return { record };
     } catch (error) {
@@ -5154,33 +5165,40 @@ export class ClaudeManagedReadOwner {
     if (!record) {
       // A status observation needs identity, not a complete history document or
       // a control fingerprint. Mutations retain their fresh #resolveNative proof.
-      const target = this.sessions.verifiedClaudeReadSource(id);
-      const reason = await this.idleSendRefusal(id, {
-        target,
-        version,
-        freshOwnership,
-        worker: false,
+      return this.sessions.withVerifiedClaudeReadSource(id, async (target) => {
+        const reason = await this.idleSendRefusal(id, {
+          target,
+          version,
+          freshOwnership,
+          worker: false,
+        });
+        if (this.#load(id)) {
+          this.#ownershipCache.forget(id);
+          if (ownershipReadAttempt > 0) throw new Error("claude-owner-check-unavailable");
+          return this.#live(
+            id,
+            controls,
+            ownershipReadAttempt + 1,
+            freshOwnership,
+            captureSettings,
+          );
+        }
+        const unconfirmed = claudeHasPendingOwnership(this.dataDir, id);
+        const host = this.#observedHostState(id);
+        captureSettings?.(captureClaudeSettings(host, null, null, undefined, unconfirmed));
+        const live = unownedClaudeLive(
+          id,
+          this.bootId,
+          target,
+          reason,
+          unconfirmed,
+          host.revision,
+          controls,
+          version,
+          this.#savedTranscript.observation(id, { source: target }).usage,
+        );
+        return this.#sendHistory.capture(id, live, null, host);
       });
-      if (this.#load(id)) {
-        this.#ownershipCache.forget(id);
-        if (ownershipReadAttempt > 0) throw new Error("claude-owner-check-unavailable");
-        return this.#live(id, controls, ownershipReadAttempt + 1, freshOwnership, captureSettings);
-      }
-      const unconfirmed = claudeHasPendingOwnership(this.dataDir, id);
-      const host = this.#observedHostState(id);
-      captureSettings?.(captureClaudeSettings(host, null, null, undefined, unconfirmed));
-      const live = unownedClaudeLive(
-        id,
-        this.bootId,
-        target,
-        reason,
-        unconfirmed,
-        host.revision,
-        controls,
-        version,
-        this.#savedTranscript.observation(id, { source: target }).usage,
-      );
-      return this.#sendHistory.capture(id, live, null, host);
     }
     this.#validate(record);
     const previousOwner = claudeLiveOwner(record, this.#runners.get(id), this.#starting.has(id));
@@ -6600,51 +6618,30 @@ export class ClaudeManagedReadOwner {
   /** Only invalidates observation projections; never proves ownership or control admission. */
   async historyVersion(id: string): Promise<string | null> {
     const record = this.#load(id);
-    const indexed = this.store.sessions.get(id);
-    const indexedIdentity = indexed
-      ? [
-          indexed.agent,
-          indexed.workspace_id,
-          indexed.sidechain,
-          this.store.workspacePath(indexed.workspace_id),
-        ]
-      : null;
-    let transcript: string;
-    let identity: unknown[];
+    const { indexedIdentity, identity } = claudeSavedHistoryIdentity(this.store, id, record);
     if (record) {
       this.#validate(record);
-      identity = [
-        record.createdAt,
-        record.nativeId,
-        record.workspaceId,
-        record.workspace,
-        record.home,
-        record.fresh,
-      ];
       if (record.fresh) return JSON.stringify([id, indexedIdentity, identity, "empty"]);
       // Stream snapshots can include a submitted row before the transcript changes.
       const runner = this.#runners.get(id);
       identity.push(this.#turnMetaRevisions.get(id) ?? 0, runner?.publishedUserInput?.id);
-      const verified = this.#mayAwaitFirstTranscript(record)
-        ? this.sessions.claudeFirstTranscript(record.nativeId, record.workspace)
-        : this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace);
-      // The first turn's live projection can change independently of the native transcript.
-      if (!verified || runner?.firstTurnItems().length) return null;
-      transcript = verified;
-    } else {
-      const source = this.sessions.verifiedClaudeReadSource(id);
-      transcript = source.transcript;
-      identity = [source.nativeId, source.workspaceId, source.workspace];
+      return this.sessions.observeClaudeNativeLookup(record.nativeId, record.workspace, () => {
+        const verified = this.#mayAwaitFirstTranscript(record)
+          ? this.sessions.claudeFirstTranscript(record.nativeId, record.workspace)
+          : this.sessions.verifiedClaudeControlTarget(record.nativeId, record.workspace);
+        return !verified || runner?.firstTurnItems().length
+          ? null
+          : claudeObservedHistoryVersion(id, indexedIdentity, identity, verified);
+      });
     }
-    const stat = lstatSync(transcript, { bigint: true });
-    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("invalid-Claude-transcript");
-    return JSON.stringify([
-      id,
-      indexedIdentity,
-      identity,
-      transcript,
-      ...[stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String),
-    ]);
+    return this.sessions.withVerifiedClaudeReadSource(id, (source) =>
+      claudeObservedHistoryVersion(
+        id,
+        indexedIdentity,
+        [source.nativeId, source.workspaceId, source.workspace],
+        source.transcript,
+      ),
+    );
   }
 
   #rememberConfirmedOptions(id: string): void {

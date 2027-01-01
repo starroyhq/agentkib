@@ -8,7 +8,9 @@ import {
   SESSION_LOG_BLOCK_BYTES,
   sessionLogIdentity,
   type SessionLogSnapshot,
+  type SessionLogObserver,
 } from "../../session-log-reader";
+import { observeClaudeTranscriptLog } from "../../sessions/claude-source-observation";
 import { claudeNativeFailure } from "./claude-native-failure";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
 
@@ -38,6 +40,7 @@ type Node = Link & {
   model?: string;
 };
 type NativeTurn = Omit<ClaudeTerminalTurnEvidence, "transcriptIdentity">;
+const tailObservers = new WeakMap<SessionLogSnapshot, SessionLogObserver>();
 const evidenceCache = new Map<string, { version: BigIntStats; turn: NativeTurn }>();
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -58,6 +61,7 @@ export async function* completeClaudeTail(
   }: { maxBytes?: number; maxLineBytes?: number; checkBudget?: () => void } = {},
 ): AsyncGenerator<Buffer> {
   const floor = Math.max(0, size - maxBytes);
+  const observer = tailObservers.get(log);
   let fragments: Buffer[] = [];
   let fragmentBytes = 0;
   const checkLine = (bytes: number) => {
@@ -85,6 +89,7 @@ export async function* completeClaudeTail(
         return;
       }
       filled += bytesRead;
+      if (start === 0) observer?.observeOpeningBytes(0, block.subarray(0, filled));
     }
     // An unfinished newer prompt could otherwise make an older completion look current.
     if (end === size && block.at(-1) !== 10) {
@@ -270,8 +275,12 @@ export async function readVerifiedClaudeTail<T>(
   read: (log: SessionLogSnapshot, version: BigIntStats) => Promise<T | undefined>,
   checkBudget?: () => void,
 ): Promise<T | undefined> {
+  const observer = observeClaudeTranscriptLog(transcript);
   try {
-    const log = await openSessionLog(transcript);
+    const log = await (observer
+      ? openSessionLog(transcript, observer)
+      : openSessionLog(transcript));
+    if (observer) tailObservers.set(log, observer);
     try {
       checkBudget?.();
       const before = await log.stat({ bigint: true });
@@ -282,7 +291,8 @@ export async function readVerifiedClaudeTail<T>(
       if (result === undefined) return undefined;
       const after = await log.stat({ bigint: true });
       checkBudget?.();
-      const current = await lstat(transcript, { bigint: true });
+      const takePath = () => lstat(transcript, { bigint: true });
+      const current = await (observer ? observer.sample("path", takePath) : takePath());
       checkBudget?.();
       if (
         !sameClaudeTranscript(before, after) ||

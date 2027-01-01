@@ -299,6 +299,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         };
       };
       const sessions = {
+        observeClaudeNativeLookup: <T>(_nativeId: string, _workspace: string, read: () => T) =>
+          read(),
         verifiedClaudeControlTarget: transcript,
         claudeFirstTranscript: firstTranscript,
         claudeFirstEvents: async (id: string) => (firstTranscript(id) ? readHistory(id) : null),

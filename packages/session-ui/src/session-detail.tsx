@@ -25,6 +25,7 @@ import {
   type SessionTurnLive,
 } from "./session-turn-status";
 import { SessionTranscript, type SessionTranscriptProps } from "./session-transcript";
+import { SessionPlanProgressPanel, sessionPlanProgress } from "./session-plan-progress";
 import { planQuoteDraftEdit } from "./transcript-quote";
 import { useTranscriptFollow, type TranscriptReadingPositionStore } from "./use-transcript-follow";
 import { SessionIndexRail } from "./session-index-rail";
@@ -59,7 +60,9 @@ export interface SessionDetailProps {
           Pick<
             Live,
             | "blockIdentityProjection"
+            | "executionLocation"
             | "executionMode"
+            | "planProgress"
             | "streamText"
             | "streamTextTruncated"
             | "transcriptTurnId"
@@ -156,6 +159,7 @@ export function SessionDetail({
     history.online === false
       ? undefined
       : sessionTurnStatus(sessionId, turnLive, history.externalTurn);
+  const plan = sessionPlanProgress(desktop && history.online === true ? live : undefined);
   const nativeStatus =
     turnLive?.sessionId === sessionId ? dshNativeStatusDisplay(turnLive, locale) : undefined;
   const activeLabel =
@@ -361,6 +365,22 @@ export function SessionDetail({
     return () => viewport?.removeEventListener("scrollend", finishJump);
   }, [viewportRef]);
 
+  const jumpToBottom = awayFromBottom && (
+    <div
+      role={desktop ? undefined : "status"}
+      className="pointer-events-none absolute -top-12 inset-x-0 z-10 flex justify-center"
+    >
+      <button
+        type="button"
+        aria-label={jumpLabel}
+        title={jumpLabel}
+        className="pointer-events-auto flex size-10 items-center justify-center rounded-full border border-border bg-background p-0 text-muted-foreground shadow-sm transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={resume}
+      >
+        <ArrowDown size={20} aria-hidden="true" />
+      </button>
+    </div>
+  );
   const composerArea = (
     <div
       ref={composerRef}
@@ -386,22 +406,7 @@ export function SessionDetail({
         }
       }}
     >
-      {awayFromBottom && (
-        <div
-          role={desktop ? undefined : "status"}
-          className="pointer-events-none absolute -top-12 inset-x-0 flex justify-center"
-        >
-          <button
-            type="button"
-            aria-label={jumpLabel}
-            title={jumpLabel}
-            className="pointer-events-auto flex size-10 items-center justify-center rounded-full border border-border bg-background p-0 text-muted-foreground shadow-sm transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={resume}
-          >
-            <ArrowDown size={20} aria-hidden="true" />
-          </button>
-        </div>
-      )}
+      {!plan && jumpToBottom}
       <div className="flex flex-col gap-2">{composer}</div>
     </div>
   );
@@ -433,6 +438,144 @@ export function SessionDetail({
   const onlyMissingHistory =
     pageWarnings?.items.length === 1 &&
     pageWarnings.items[0].code === CLAUDE_MISSING_HISTORY_WARNING;
+  const transcriptArea = (
+    <section
+      className="reader-scroll relative flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain pt-4 [scrollbar-gutter:stable] [@container_session-plan-space_(max-height:5rem)]:pt-0"
+      tabIndex={0}
+      ref={viewportRef}
+    >
+      {page && index?.sessionId === sessionId && index.entries.length >= 3 && (
+        <div className="pointer-events-none sticky top-0 z-15 h-0 shrink-0">
+          <SessionIndexRail
+            key={sessionId}
+            entries={index.entries}
+            host={{ reader: viewportRef, layout, onNavigate: jumpFromIndex }}
+            locale={locale}
+          />
+        </div>
+      )}
+      {history.unavailable ? (
+        <div className="px-4 pb-2 md:px-8">{history.unavailable}</div>
+      ) : !page ? (
+        <LoadingSkeleton
+          key={sessionId}
+          label={labels.loading}
+          layout="conversation"
+          className="mx-auto w-full max-w-3xl px-4"
+        />
+      ) : (
+        <div ref={contentRef} className="reader-content min-w-0 shrink-0 px-4 pb-2 md:px-8">
+          {beforeTranscript}
+          {history.localCacheOnly && (
+            <p role="status" className="mx-auto max-w-3xl py-2 text-xs text-muted-foreground">
+              {history.localCacheOnly}
+            </p>
+          )}
+          {onlyMissingHistory ? (
+            <p role="status" className="mx-auto max-w-3xl py-2 text-xs text-muted-foreground">
+              {pageWarnings.items[0].phrase}
+            </p>
+          ) : pageWarnings && pageWarnings.items.length > 0 ? (
+            <aside
+              role={pageWarnings.suppressEmptyState ? "alert" : "status"}
+              data-history-warnings="true"
+              className="mx-auto mb-5 flex max-w-3xl flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300"
+            >
+              <span className="min-w-0 flex-1">
+                {pageWarnings.items.map((item) => item.phrase).join(" · ")}
+              </span>
+              {warningAction?.actionLabel && history.onRetryHistory && (
+                <button
+                  type="button"
+                  className="inline-flex h-6 shrink-0 items-center rounded-md border border-amber-500/35 bg-amber-500/12 px-2.5 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-amber-200"
+                  onClick={history.onRetryHistory}
+                >
+                  {warningAction.actionLabel}
+                </button>
+              )}
+            </aside>
+          ) : null}
+          <Transcript
+            key={sessionId}
+            sessionId={sessionId}
+            events={page.events}
+            pendingMessage={pending}
+            pendingMessagePreviews={history.pendingMessagePreviews}
+            sendPreviewCorrelation={history.sendPreviewCorrelation}
+            messageReceiptPhases={history.messageReceiptPhases}
+            streamText={liveStreamText}
+            streamTextTruncated={live?.streamTextTruncated}
+            liveTurnId={live?.transcriptTurnId ?? live?.turnId}
+            liveQuestions={live?.questions}
+            observesTerminalQuestions={history.observesTerminalQuestions}
+            activeTurnId={turn?.turnId}
+            incomplete={page.warnings.length > 0}
+            labels={labels}
+            locale={locale}
+            imageLoader={history.imageLoader}
+            mediaLoader={history.mediaLoader}
+            resultMarker={
+              result && resultAnchor && !resultAnchor.terminal
+                ? {
+                    eventId: resultAnchor.eventId,
+                    turnId: resultAnchor.turnId,
+                    id: result.id,
+                    label: readCopy[result.outcome],
+                    hideLabel: result.outcome === "completed",
+                  }
+                : undefined
+            }
+            hasEarlier={!!page.next_cursor}
+            canLoadEarlier={!!page.next_cursor && !!loadEarlier}
+            loadingEarlier={history.loadingEarlier}
+            historyDetailTurnId={history.detailTurnId}
+            onIndexEntries={onIndexEntries}
+            viewportRef={viewportRef}
+            onBeforeJump={jumpFromIndex}
+            earlierLabel={labels.earlier}
+            agentMark={agentMark}
+            onOpenSession={onOpenSession}
+            onLoadEarlier={readEarlier}
+            quote={
+              quote
+                ? {
+                    layout,
+                    agentLabel: quote.agentLabel,
+                    viewportRef,
+                    canQuote: () => Boolean(activeComposerTextarea()),
+                    onQuote: handleTranscriptQuote,
+                  }
+                : undefined
+            }
+          />
+          {currentReadState &&
+            !result &&
+            !pageWarnings?.suppressEmptyState &&
+            (threadStart || (!page.events.length && !turn)) && (
+              <p
+                data-read-result="threadStart"
+                className="mx-auto mt-4 w-full max-w-3xl text-xs text-muted-foreground"
+              >
+                {!page.events.length ? readCopy.empty : readCopy.manualUnread}
+              </p>
+            )}
+          {activeLabel && (
+            <p
+              role="status"
+              data-session-turn-status={turn?.kind}
+              className="mx-auto mt-4 flex w-full max-w-3xl items-center gap-2 text-sm text-muted-foreground"
+            >
+              <LoaderCircle
+                aria-hidden="true"
+                className="size-4 shrink-0 motion-safe:animate-spin"
+              />
+              {activeLabel}
+            </p>
+          )}
+        </div>
+      )}
+    </section>
+  );
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {operations}
@@ -441,142 +584,18 @@ export function SessionDetail({
           {statusBar}
         </div>
       )}
-      <section
-        className="reader-scroll relative min-h-0 flex flex-1 flex-col overflow-y-auto overscroll-contain pt-4 [scrollbar-gutter:stable]"
-        tabIndex={0}
-        ref={viewportRef}
+      <div
+        className={`flex min-h-0 flex-1 flex-col ${plan ? "[container:session-plan-space/size]" : ""}`}
       >
-        {page && index?.sessionId === sessionId && index.entries.length >= 3 && (
-          <div className="pointer-events-none sticky top-0 z-15 h-0 shrink-0">
-            <SessionIndexRail
-              key={sessionId}
-              entries={index.entries}
-              host={{ reader: viewportRef, layout, onNavigate: jumpFromIndex }}
-              locale={locale}
-            />
+        {transcriptArea}
+        {plan && (
+          // Size the plan against the space left after the composer and cards.
+          <div className="relative flex min-h-0 max-h-[65%] shrink flex-col px-3 pt-1 md:px-6 [@container_session-plan-space_(max-height:5rem)]:max-h-[calc(100%-1.5rem)] [@container_session-plan-space_(max-height:5rem)]:pt-0">
+            {jumpToBottom}
+            <SessionPlanProgressPanel key={sessionId} plan={plan} locale={locale} />
           </div>
         )}
-        {history.unavailable ? (
-          <div className="px-4 pb-2 md:px-8">{history.unavailable}</div>
-        ) : !page ? (
-          <LoadingSkeleton
-            key={sessionId}
-            label={labels.loading}
-            layout="conversation"
-            className="mx-auto w-full max-w-3xl px-4"
-          />
-        ) : (
-          <div ref={contentRef} className="reader-content min-w-0 shrink-0 px-4 pb-2 md:px-8">
-            {beforeTranscript}
-            {history.localCacheOnly && (
-              <p role="status" className="mx-auto max-w-3xl py-2 text-xs text-muted-foreground">
-                {history.localCacheOnly}
-              </p>
-            )}
-            {onlyMissingHistory ? (
-              <p role="status" className="mx-auto max-w-3xl py-2 text-xs text-muted-foreground">
-                {pageWarnings.items[0].phrase}
-              </p>
-            ) : pageWarnings && pageWarnings.items.length > 0 ? (
-              <aside
-                role={pageWarnings.suppressEmptyState ? "alert" : "status"}
-                data-history-warnings="true"
-                className="mx-auto mb-5 flex max-w-3xl flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/25 bg-amber-500/8 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-300"
-              >
-                <span className="min-w-0 flex-1">
-                  {pageWarnings.items.map((item) => item.phrase).join(" · ")}
-                </span>
-                {warningAction?.actionLabel && history.onRetryHistory && (
-                  <button
-                    type="button"
-                    className="inline-flex h-6 shrink-0 items-center rounded-md border border-amber-500/35 bg-amber-500/12 px-2.5 text-xs font-medium text-amber-900 transition-colors hover:bg-amber-500/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-amber-200"
-                    onClick={history.onRetryHistory}
-                  >
-                    {warningAction.actionLabel}
-                  </button>
-                )}
-              </aside>
-            ) : null}
-            <Transcript
-              key={sessionId}
-              sessionId={sessionId}
-              events={page.events}
-              pendingMessage={pending}
-              pendingMessagePreviews={history.pendingMessagePreviews}
-              sendPreviewCorrelation={history.sendPreviewCorrelation}
-              messageReceiptPhases={history.messageReceiptPhases}
-              streamText={liveStreamText}
-              streamTextTruncated={live?.streamTextTruncated}
-              liveTurnId={live?.transcriptTurnId ?? live?.turnId}
-              liveQuestions={live?.questions}
-              observesTerminalQuestions={history.observesTerminalQuestions}
-              activeTurnId={turn?.turnId}
-              incomplete={page.warnings.length > 0}
-              labels={labels}
-              locale={locale}
-              imageLoader={history.imageLoader}
-              mediaLoader={history.mediaLoader}
-              resultMarker={
-                result && resultAnchor && !resultAnchor.terminal
-                  ? {
-                      eventId: resultAnchor.eventId,
-                      turnId: resultAnchor.turnId,
-                      id: result.id,
-                      label: readCopy[result.outcome],
-                      hideLabel: result.outcome === "completed",
-                    }
-                  : undefined
-              }
-              hasEarlier={!!page.next_cursor}
-              canLoadEarlier={!!page.next_cursor && !!loadEarlier}
-              loadingEarlier={history.loadingEarlier}
-              historyDetailTurnId={history.detailTurnId}
-              onIndexEntries={onIndexEntries}
-              viewportRef={viewportRef}
-              onBeforeJump={jumpFromIndex}
-              earlierLabel={labels.earlier}
-              agentMark={agentMark}
-              onOpenSession={onOpenSession}
-              onLoadEarlier={readEarlier}
-              quote={
-                quote
-                  ? {
-                      layout,
-                      agentLabel: quote.agentLabel,
-                      viewportRef,
-                      canQuote: () => Boolean(activeComposerTextarea()),
-                      onQuote: handleTranscriptQuote,
-                    }
-                  : undefined
-              }
-            />
-            {currentReadState &&
-              !result &&
-              !pageWarnings?.suppressEmptyState &&
-              (threadStart || (!page.events.length && !turn)) && (
-                <p
-                  data-read-result="threadStart"
-                  className="mx-auto mt-4 w-full max-w-3xl text-xs text-muted-foreground"
-                >
-                  {!page.events.length ? readCopy.empty : readCopy.manualUnread}
-                </p>
-              )}
-            {activeLabel && (
-              <p
-                role="status"
-                data-session-turn-status={turn?.kind}
-                className="mx-auto mt-4 flex w-full max-w-3xl items-center gap-2 text-sm text-muted-foreground"
-              >
-                <LoaderCircle
-                  aria-hidden="true"
-                  className="size-4 shrink-0 motion-safe:animate-spin"
-                />
-                {activeLabel}
-              </p>
-            )}
-          </div>
-        )}
-      </section>
+      </div>
       {/* A focused composer must not scroll the transcript when Chromium reveals its caret. */}
       {composerArea}
     </div>

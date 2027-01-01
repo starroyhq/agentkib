@@ -1,13 +1,15 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { useLayoutEffect } from "react";
+import { useLayoutEffect, useReducer } from "react";
 import { act, cleanup, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   WebClient,
   type Access,
   type ConversationClientBridge,
+  type ConversationCatalog,
   type ConversationEventPage,
   type Live,
   type SessionStreamHandlers,
@@ -59,9 +61,22 @@ const live = (sessionId = "first", revision = 1): Live => ({
 async function mountDesktopConversation(
   sessionIds: readonly string[] = ["first", "second"],
   accessOverrides: Partial<Access> = {},
+  agent: "claude-code" | "antigravity" | "codex" = "claude-code",
 ) {
   const streams = new Map<string, SessionStreamHandlers>();
   const closeStream = vi.fn<(id: string) => void>();
+  const catalog: ConversationCatalog = {
+    indexEnabled: true,
+    complete: true,
+    sessions: sessionIds.map((sessionId) => ({
+      id: sessionId,
+      agent,
+      workspace_id: "workspace",
+      availability: "readable",
+      archived: false,
+      sidechain: false,
+    })),
+  };
   const bridge: ConversationClientBridge = {
     async request<Result>(path: string) {
       const operation = path.split("?")[0];
@@ -78,17 +93,7 @@ async function mountDesktopConversation(
               ...accessOverrides,
             }
           : operation === "catalog"
-            ? {
-                indexEnabled: true,
-                sessions: sessionIds.map((sessionId) => ({
-                  id: sessionId,
-                  agent: "claude-code",
-                  workspace_id: "workspace",
-                  availability: "readable",
-                  archived: false,
-                  sidechain: false,
-                })),
-              }
+            ? catalog
             : operation === "events"
               ? page(`${id} history`)
               : operation === "live"
@@ -108,14 +113,21 @@ async function mountDesktopConversation(
 
   const client = new WebClient(undefined, { type: "same-origin" }, bridge);
   const currentRef: { current: SessionController | undefined } = { current: undefined };
+  let remountReader: () => void;
 
   function Harness() {
-    const controller = useSessionController({ client, embedded: true });
+    const controller = useSessionController({
+      client,
+      embedded: true,
+    });
+    const [readerKey, remount] = useReducer((key: number) => key + 1, 0);
     useLayoutEffect(() => {
       currentRef.current = controller;
-    });
+      remountReader = remount;
+    }, [controller, remount]);
     return (
       <SessionReader
+        key={readerKey}
         session={controller}
         agent="Claude Code"
         addContextLabel="Add context"
@@ -189,8 +201,192 @@ async function mountDesktopConversation(
     disconnect,
     openFirstOnline,
     bannerText,
+    remountReader: () => act(() => remountReader()),
   };
 }
+
+it("renders the selected desktop session's ACP plan and replaces it on live updates", async () => {
+  const host = await mountDesktopConversation(["first", "second"], {}, "antigravity");
+  await host.openFirstOnline();
+  const turnId = "acp-turn";
+  const plan: NonNullable<Live["planProgress"]> = {
+    turnId,
+    currentStepId: "testing",
+    steps: [
+      { id: "prepare", text: "Check the workspace", status: "completed" },
+      { id: "testing", text: "Run targeted tests", status: "in_progress" },
+      { id: "report", text: "Summarize results", status: "pending" },
+    ],
+  };
+  host.emit(1, "state", {
+    status: "running",
+    executionMode: "acp-managed",
+    turnId,
+    revision: 2,
+    planProgress: plan,
+  });
+
+  expect(screen.getAllByRole("listitem").map((row) => row.firstElementChild?.textContent)).toEqual(
+    plan.steps.map((step) => step.text),
+  );
+  expect(screen.getByText("Run targeted tests").closest("li")).toHaveAttribute(
+    "aria-current",
+    "step",
+  );
+
+  const user = userEvent.setup();
+  const summary = screen.getByText("1/3").closest("summary")!;
+  const panel = summary.parentElement!;
+  expect(panel).toHaveAttribute("open");
+  await user.click(summary);
+  expect(panel).not.toHaveAttribute("open");
+
+  const completed = { id: "report", text: "Verification finished", status: "completed" } as const;
+  host.emit(2, "state", {
+    revision: 3,
+    planProgress: { turnId, currentStepId: null, steps: [completed] },
+  });
+  expect(screen.queryByText("Run targeted tests")).toBeNull();
+  expect(screen.getByText("1/1").closest("details")).toBe(panel);
+  expect(panel).not.toHaveAttribute("open");
+  await user.click(screen.getByText("1/1"));
+  expect(screen.getByText(completed.text)).toBeVisible();
+  host.emit(3, "state", { revision: 4, status: "idle", turnId: null });
+  expect(screen.queryByText(completed.text)).toBeNull();
+
+  host.emit(4, "state", { revision: 5, status: "running", turnId: "next-turn" });
+  expect(screen.queryByText(completed.text)).toBeNull();
+  host.emit(5, "state", { revision: 6, planProgress: { ...plan, turnId: "next-turn" } });
+  expect(screen.getByText("Run targeted tests")).toBeVisible();
+  host.emit(6, "state", {
+    revision: 7,
+    planProgress: { ...plan, turnId: "next-turn", truncated: true },
+  });
+  expect(screen.getByText("部分计划内容未显示")).toBeVisible();
+  expect(screen.queryByText("1/3")).toBeNull();
+  host.emit(7, "state", {
+    revision: 8,
+    planProgress: { turnId: "next-turn", currentStepId: null, steps: [] },
+  });
+  expect(screen.queryByText("本轮计划")).toBeNull();
+  host.emit(8, "state", { revision: 9, planProgress: { ...plan, turnId: "next-turn" } });
+  expect(screen.getByText("Run targeted tests")).toBeVisible();
+  host.emit(9, "state", { revision: 10, planProgress: null });
+  expect(screen.queryByText("Run targeted tests")).toBeNull();
+
+  host.emit(10, "state", { revision: 11, planProgress: { ...plan, turnId: "next-turn" } });
+  expect(screen.getByText("Run targeted tests")).toBeVisible();
+  await act(async () => {
+    await host.controller().choose("second");
+  });
+  expect(screen.queryByText("Run targeted tests")).toBeNull();
+});
+
+const currentPlan: NonNullable<Live["planProgress"]> = {
+  turnId: "current-turn",
+  currentStepId: "current-step",
+  steps: [{ id: "current-step", text: "Review the current plan", status: "in_progress" }],
+};
+const activePlanLive = {
+  ...live("first", 2),
+  status: "running",
+  executionLocation: "agentkib",
+  turnId: currentPlan.turnId,
+  planProgress: currentPlan,
+} satisfies Live;
+
+it.each([
+  { name: "approval", update: { status: "waiting-approval" }, visible: true },
+  { name: "stop in progress", update: { status: "stopping", cancelling: true }, visible: true },
+  { name: "turn ended", update: { status: "idle" }, visible: false },
+  { name: "process retired", update: { executionLocation: null }, visible: false },
+  { name: "owner changed", update: { ownershipReason: "claude-owner-busy" }, visible: false },
+  { name: "next turn", update: { turnId: "next-turn" }, visible: false },
+  { name: "missing turn", update: { turnId: null }, visible: false },
+  { name: "startup", update: { status: "starting" }, visible: false },
+  { name: "unknown outcome", update: { status: "outcome-unknown" }, visible: false },
+])("projects the plan from live state on $name", async ({ update, visible }) => {
+  const host = await mountDesktopConversation(["first"]);
+  await host.openFirstOnline();
+  host.emit(1, "state", activePlanLive);
+  expect(screen.getByText("Review the current plan")).toBeVisible();
+  host.emit(2, "state", { ...update, revision: 3 });
+  const step = screen.queryByText("Review the current plan");
+  if (visible) expect(step).toBeVisible();
+  else expect(step).toBeNull();
+});
+
+it.each(["still active", "ended while away", "retired while away"] as const)(
+  "uses the host snapshot when the selected plan's turn is %s",
+  async (round) => {
+    const mounted = await mountDesktopConversation();
+    await mounted.openFirstOnline();
+    mounted.emit(1, "state", activePlanLive);
+    expect(screen.getByText("Review the current plan")).toBeVisible();
+
+    await act(async () => mounted.controller().choose("second"));
+    const otherPlan = {
+      ...currentPlan,
+      steps: [{ ...currentPlan.steps[0]!, text: "Independent plan in B" }],
+    };
+    mounted.emit(
+      0,
+      "snapshot",
+      { live: { ...activePlanLive, sessionId: "second", planProgress: otherPlan } },
+      "second",
+    );
+    mounted.ready(0, "second");
+    expect(screen.getByText("Independent plan in B")).toBeVisible();
+    expect(screen.queryByText("Review the current plan")).toBeNull();
+
+    const state = {
+      ...activePlanLive,
+      revision: 3,
+      ...(round === "ended while away" && { status: "idle" }),
+      ...(round === "retired while away" && { executionLocation: null }),
+    };
+    const parked = mounted.streams.get("first");
+    mounted.emit(2, "state", state);
+    expect(screen.getByText("Independent plan in B")).toBeVisible();
+    await act(async () => mounted.controller().choose("first"));
+    expect(mounted.streams.get("first")).toBe(parked);
+    expect(mounted.controller().online).toBe(true);
+    const assertSelection = () => {
+      expect(screen.queryByText("Independent plan in B")).toBeNull();
+      if (round === "still active")
+        expect(screen.getByText("Review the current plan")).toBeVisible();
+      else expect(screen.queryByText("Review the current plan")).toBeNull();
+    };
+    assertSelection();
+    mounted.remountReader();
+    assertSelection();
+
+    cleanup();
+    const fresh = await mountDesktopConversation();
+    await act(async () => fresh.controller().choose("first"));
+    expect(screen.queryByText("Review the current plan")).toBeNull();
+    fresh.emit(0, "snapshot", { live: state });
+    fresh.ready(0);
+    expect(fresh.controller().online).toBe(true);
+    assertSelection();
+  },
+);
+
+it("uses the followed active turn and hides its plan on completion", async () => {
+  const host = await mountDesktopConversation(["first"], {}, "codex");
+  await host.openFirstOnline();
+  host.emit(1, "state", {
+    ...activePlanLive,
+    executionMode: "codex-follower",
+    executionLocation: "external",
+  });
+  expect(screen.getByText("Review the current plan").closest("li")).toHaveAttribute(
+    "aria-current",
+    "step",
+  );
+  host.emit(2, "state", { revision: 3, status: "idle", turnId: null });
+  expect(screen.queryByText("Review the current plan")).toBeNull();
+});
 
 describe("session online sustained-evidence degradation (desktop)", () => {
   it("keeps online true with zero banner flash on a 9ms fast-fail followed by 500ms retry recovery", async () => {

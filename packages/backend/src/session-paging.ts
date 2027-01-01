@@ -78,7 +78,10 @@ interface Snapshot {
   rollout?: SessionLogRollout;
 }
 class TranscriptSnapshotConflict extends Error {
-  constructor(readonly snapshot: Snapshot) {
+  constructor(
+    readonly snapshot: Snapshot,
+    readonly kind: "version" | "prefix",
+  ) {
     super(REMOTE_ERROR_CODES.transcriptCursorStale);
   }
 }
@@ -430,8 +433,8 @@ export class SessionPaging {
             prepared?.source,
           ).catch(async (error: unknown) => {
             if (read && error instanceof TranscriptSnapshotConflict) {
-              this.#discardConflictingCursors(error.snapshot, read.scope);
-              if (read.invalidatePages()) fd.invalidateBytes();
+              this.#discardConflictingCursors(error, read.scope);
+              if (error.kind === "prefix" && read.invalidatePages()) fd.invalidateBytes();
             }
             // A failed page can still have observed a path interruption.
             if (read?.current()) await fd.pathStat().catch(() => {});
@@ -831,7 +834,8 @@ export class SessionPaging {
     };
   }
 
-  #discardConflictingCursors(disproved: Snapshot, blockScope: string): void {
+  #discardConflictingCursors(conflict: TranscriptSnapshotConflict, blockScope: string): void {
+    const { snapshot: disproved, kind } = conflict;
     for (const [key, { state }] of this.#states) {
       const snapshot = state.snapshot;
       if (
@@ -841,8 +845,8 @@ export class SessionPaging {
         snapshot.identity === disproved.identity &&
         snapshot.length === disproved.length &&
         snapshot.fingerprint === disproved.fingerprint &&
-        snapshot.modified === disproved.modified &&
-        snapshot.changed === disproved.changed
+        (kind === "prefix" ||
+          (snapshot.modified === disproved.modified && snapshot.changed === disproved.changed))
       )
         this.#forgetCursor(key);
     }
@@ -899,11 +903,14 @@ export class SessionPaging {
       (!storageChanged &&
         (identity(metadata) !== snapshot.identity ||
           (metadata.size === length &&
-            (metadata.mtimeNs !== snapshot.modified || metadata.ctimeNs !== snapshot.changed)))) ||
-      (yield* fingerprint(snapshot.length, storageChanged || metadata.size !== length, rollout)) !==
-        snapshot.fingerprint
+            (metadata.mtimeNs !== snapshot.modified || metadata.ctimeNs !== snapshot.changed))))
     )
-      throw new TranscriptSnapshotConflict(snapshot);
+      throw new TranscriptSnapshotConflict(snapshot, "version");
+    if (
+      (yield* fingerprint(snapshot.length, storageChanged || metadata.size !== length, rollout)) !==
+      snapshot.fingerprint
+    )
+      throw new TranscriptSnapshotConflict(snapshot, "prefix");
     if (storageChanged) {
       state.snapshot = {
         ...snapshot,

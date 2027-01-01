@@ -838,45 +838,83 @@ it("rejects an unpublished background page once another reader disproves its sam
   }
 });
 
-it("retires both tickets for one disproved snapshot and keeps a shorter independent ticket", async () => {
-  const { file, entry, page } = nativeFixture();
-  const stable = entry(1, "Opening row") + entry(2, "Second row");
-  writeFileSync(file, stable);
-  const independent = await page("unaffected shorter ticket");
-  const scope = scopeOf(independent);
+it.each(["same timestamps", "new timestamps"])(
+  "retires both tickets for one disproved snapshot with %s and keeps a shorter independent ticket",
+  async (timestamps) => {
+    const { file, entry, page } = nativeFixture();
+    const stable = entry(1, "Opening row") + entry(2, "Second row");
+    writeFileSync(file, stable);
+    const independent = await page("unaffected shorter ticket");
+    const scope = scopeOf(independent);
 
-  const beforeEdit = stable + JSON.stringify({ type: "progress", data: "x".repeat(1_400) }) + "\n";
-  const editedRow = entry(3, "Synthetic note");
-  const textOffset =
-    Buffer.byteLength(beforeEdit) + Buffer.from(editedRow).indexOf("Synthetic note");
-  const end = JSON.stringify({ type: "progress", data: "x".repeat(80 * 1024) }) + "\n";
-  appendFileSync(file, beforeEdit.slice(stable.length) + editedRow + end);
-  const affected = await page("affected longer ticket");
-  const alias = await page("another ticket for the same snapshot");
-  expect(new Set([independent.next_cursor, affected.next_cursor, alias.next_cursor]).size).toBe(3);
-  expect([affected.next_cursor, alias.next_cursor]).toEqual([
-    expect.any(String),
-    expect.any(String),
-  ]);
-  expect(affected.events).toEqual(alias.events);
-  expect(scopeOf(affected)).toBe(scope);
-  expect(scopeOf(alias)).toBe(scope);
-  expect(textOffset).toBeGreaterThan(Buffer.byteLength(stable));
-  expect(textOffset + Buffer.byteLength("Synthetic note")).toBeLessThan(4096);
+    const beforeEdit =
+      stable + JSON.stringify({ type: "progress", data: "x".repeat(1_400) }) + "\n";
+    const editedRow = entry(3, "Synthetic note");
+    const textOffset =
+      Buffer.byteLength(beforeEdit) + Buffer.from(editedRow).indexOf("Synthetic note");
+    const end = JSON.stringify({ type: "progress", data: "x".repeat(80 * 1024) }) + "\n";
+    appendFileSync(file, beforeEdit.slice(stable.length) + editedRow + end);
+    const affected = await page("affected longer ticket");
+    if (timestamps === "new timestamps") {
+      const before = lstatSync(file, { bigint: true });
+      utimesSync(file, before.atime, new Date(Number(before.mtimeMs) + 2_000));
+      expect(lstatSync(file, { bigint: true }).mtimeNs).not.toBe(before.mtimeNs);
+    }
+    const alias = await page("another ticket for the same snapshot");
+    expect(new Set([independent.next_cursor, affected.next_cursor, alias.next_cursor]).size).toBe(
+      3,
+    );
+    expect([affected.next_cursor, alias.next_cursor]).toEqual([
+      expect.any(String),
+      expect.any(String),
+    ]);
+    expect(affected.events).toEqual(alias.events);
+    expect(scopeOf(affected)).toBe(scope);
+    expect(scopeOf(alias)).toBe(scope);
+    expect(textOffset).toBeGreaterThan(Buffer.byteLength(stable));
+    expect(textOffset + Buffer.byteLength("Synthetic note")).toBeLessThan(4096);
 
-  overwriteNativeText(file, textOffset, "Synthetic edit");
-  appendFileSync(file, entry(4, "Added after edit"));
-  await expect(page("disproved longer ticket", affected.next_cursor)).rejects.toThrow(stale);
-  overwriteNativeText(file, textOffset, "Synthetic note");
-  appendFileSync(file, entry(5, "Added after restoration"));
-  await expect
-    .soft(page("disproved longer ticket after restoration", affected.next_cursor))
-    .rejects.toThrow(stale);
-  await expect
-    .soft(page("alias of the disproved snapshot", alias.next_cursor))
-    .rejects.toThrow(stale);
-  await expect(page("independent shorter ticket", independent.next_cursor)).resolves.toMatchObject({
-    block_source_scope: scope,
-    events: [{ content: "Opening row" }],
-  });
+    overwriteNativeText(file, textOffset, "Synthetic edit");
+    appendFileSync(file, entry(4, "Added after edit"));
+    await expect(page("disproved longer ticket", affected.next_cursor)).rejects.toThrow(stale);
+    overwriteNativeText(file, textOffset, "Synthetic note");
+    appendFileSync(file, entry(5, "Added after restoration"));
+    await expect
+      .soft(page("disproved longer ticket after restoration", affected.next_cursor))
+      .rejects.toThrow(stale);
+    await expect
+      .soft(page("alias of the disproved snapshot", alias.next_cursor))
+      .rejects.toThrow(stale);
+    await expect(
+      page("independent shorter ticket", independent.next_cursor),
+    ).resolves.toMatchObject({
+      block_source_scope: scope,
+      events: [{ content: "Opening row" }],
+    });
+  },
+);
+
+it("keeps a newer matching cursor when the older cursor only fails its timestamp check", async () => {
+  const { file, entry, page, evict } = nativeFixture();
+  writeFileSync(file, entry(1, "Opening row") + entry(2, "Second row"));
+  const first = await page("older cursor");
+  const scope = scopeOf(first);
+  const before = lstatSync(file, { bigint: true });
+  utimesSync(file, before.atime, new Date(Number(before.mtimeMs) + 2_000));
+  expect(lstatSync(file, { bigint: true }).mtimeNs).not.toBe(before.mtimeNs);
+  const second = await page("newer cursor with the same prefix");
+  expect(scopeOf(second)).toBe(scope);
+  expect(second.events).toEqual(first.events);
+
+  const deliver = await holdAfterNativeClose(file, "valid timestamp", evict, () =>
+    page("valid timestamp", second.next_cursor),
+  );
+  try {
+    await expect(page("rejected timestamp", first.next_cursor)).rejects.toThrow(stale);
+    expect(await deliver()).toMatchObject({
+      value: { block_source_scope: scope, events: [{ content: "Opening row" }] },
+    });
+  } finally {
+    await deliver();
+  }
 });

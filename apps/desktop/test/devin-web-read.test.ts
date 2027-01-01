@@ -2,8 +2,10 @@ import { delegatedWorkerControlOptions } from "../../../packages/backend/src/orc
 // @vitest-environment node
 import {
   acpWorkerLifetimeCases,
+  acpWorkerStopCases,
   connectAcpFixtureLead,
   expectAcpWorkerLifetime,
+  expectAcpWorkerStop,
 } from "./fixtures/acp-worker-lifetime";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -3987,6 +3989,35 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
             .log("prompts.log")
             .split("\n")
             .filter((line) => line.includes(text)).length,
+      });
+    },
+    20_000,
+  );
+
+  it.each(acpWorkerStopCases)(
+    "guards a Devin delegated stop at native handoff ($boundary)",
+    async (testCase) => {
+      const f = fixture();
+      mkdirSync(path.dirname(f.trustMarker), { recursive: true });
+      writeFileSync(f.trustMarker, JSON.stringify({ trusted_paths: [f.workspace] }));
+      const { orchestration, assign, call } = project(f, true, undefined, true);
+      await assign();
+      const ended = Promise.withResolvers<void>();
+      f.web.observeLanes({ waiting: () => {}, turnEnded: () => ended.resolve() });
+      f.turn({ hold: true });
+      expect(
+        await call("worker_send", { worker: "worker-1", text: "Run the ACP fixture" }),
+      ).toMatchObject({ accepted: true });
+      await expectAcpWorkerStop(testCase, {
+        dataDir: f.root,
+        workspace: f.workspace,
+        workspaceId: "workspace",
+        workerSessionId: f.id,
+        nativeId: "brisk-otter",
+        deviceId: "desktop-local",
+        service: orchestration,
+        live: () => f.live(),
+        ended: () => ended.promise,
       });
     },
     20_000,

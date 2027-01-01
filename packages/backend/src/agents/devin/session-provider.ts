@@ -1092,7 +1092,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
       },
     );
     if (claimed) return claimed;
-    const source = request.operation === "send" ? beforeNativeDispatch?.effectSource : undefined;
+    const source = beforeNativeDispatch?.effectSource;
     let dispatched = false;
     const commitSendState = () => {
       const held = this.#limits.get(request.sessionId);
@@ -1198,7 +1198,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
         );
       } else {
         if (typeof request.turnId !== "string") throw new Error("missing-turn");
-        await record.runner.stop(request.turnId, request.expectedRevision, beforeDispatch);
+        await record.runner.stop(request.turnId, request.expectedRevision, beforeDispatch, source);
       }
       const result = {
         accepted: true,

@@ -1131,15 +1131,19 @@ describe("Codex quit continuation through the backend runtime", () => {
         ["app-server", "approve", "expires after handoff"],
         ["app-server", "answer", "expires after handoff"],
         ["follower", "approve", "expires after handoff"],
+        ["follower", "stop", 35_000],
+        ["follower", "stop", 35_001],
+        ["follower", "stop", "expires after handoff"],
       ] as const)(
         "rechecks terminal authority at the Codex %s %s wire after dispatch commits at age %s",
         async (route, operation, age) => {
           const follower = route === "follower";
           const f = await fixture({ affiliationOwner: true, useAppServerPipe: !follower });
           const send = operation === "send";
+          const stop = operation === "stop";
           const host = await codexWorkerTerminalLead(
             f,
-            send
+            send || stop
               ? undefined
               : {
                   approvals: ["command"],
@@ -1149,7 +1153,7 @@ describe("Codex quit continuation through the backend runtime", () => {
           const approval = operation === "approve";
           const nativeRequestId = 1_337;
           const turnId = "followed-turn";
-          let afterFollowerDecision: (() => void) | undefined;
+          let afterFollowerWrite: (() => void) | undefined;
           if (send || follower) f.finish();
           else if (approval) f.approveRequest(nativeRequestId);
           else f.questionRequest(nativeRequestId);
@@ -1167,15 +1171,18 @@ describe("Codex quit continuation through the backend runtime", () => {
             ]) as CodexFollowerConnection;
             socket.onFrame = (frame) => {
               if (frame.type === "request") {
-                if (frame.method === "thread-follower-command-approval-decision")
-                  afterFollowerDecision?.();
+                if (
+                  frame.method === "thread-follower-command-approval-decision" ||
+                  frame.method === "thread-follower-interrupt-turn"
+                )
+                  afterFollowerWrite?.();
                 socket.push({
                   type: "response",
                   requestId: frame.requestId,
                   resultType: "success",
                   handledByClientId: "owner",
                   method: frame.method,
-                  result: {},
+                  result: stop ? { ok: true, interruptedTurnId: turnId } : {},
                 });
               } else if (
                 frame.method === "thread-stream-following-changed" &&
@@ -1197,21 +1204,22 @@ describe("Codex quit continuation through the backend runtime", () => {
                         hostId: "local",
                         threadRuntimeStatus: { type: send ? "idle" : "active" },
                         turns: send ? [] : [{ turnId, status: "inProgress", items: [] }],
-                        requests: send
-                          ? []
-                          : [
-                              {
-                                id: nativeRequestId,
-                                method: "item/commandExecution/requestApproval",
-                                params: {
-                                  threadId,
-                                  turnId,
-                                  cwd: f.workspace,
-                                  command: "printf fixture",
-                                  availableDecisions: ["accept", "decline"],
+                        requests:
+                          send || stop
+                            ? []
+                            : [
+                                {
+                                  id: nativeRequestId,
+                                  method: "item/commandExecution/requestApproval",
+                                  params: {
+                                    threadId,
+                                    turnId,
+                                    cwd: f.workspace,
+                                    command: "printf fixture",
+                                    availableDecisions: ["accept", "decline"],
+                                  },
                                 },
-                              },
-                            ],
+                              ],
                       },
                     },
                   },
@@ -1229,11 +1237,13 @@ describe("Codex quit continuation through the backend runtime", () => {
           ).resolves.toMatchObject({
             ...(send
               ? { status: "idle" }
-              : {
-                  [approval ? "approvals" : "questions"]: [
-                    expect.objectContaining({ requestId: nativeRequestId, supported: true }),
-                  ],
-                }),
+              : stop
+                ? { status: "running", turnId, stopEnabled: true }
+                : {
+                    [approval ? "approvals" : "questions"]: [
+                      expect.objectContaining({ requestId: nativeRequestId, supported: true }),
+                    ],
+                  }),
             executionMode: follower ? "codex-follower" : "codex-managed",
           });
 
@@ -1243,7 +1253,7 @@ describe("Codex quit continuation through the backend runtime", () => {
             const expire = () => {
               clock.mockReturnValue(time + 35_001);
             };
-            afterFollowerDecision = expire;
+            afterFollowerWrite = expire;
             f.onPipeDecision(expire);
           }
           try {
@@ -1301,7 +1311,9 @@ describe("Codex quit continuation through the backend runtime", () => {
                       method ===
                       (send
                         ? "thread-follower-start-turn"
-                        : "thread-follower-command-approval-decision"),
+                        : stop
+                          ? "thread-follower-interrupt-turn"
+                          : "thread-follower-command-approval-decision"),
                   )
                 : send
                   ? f.pipeStarts
@@ -1314,23 +1326,25 @@ describe("Codex quit continuation through the backend runtime", () => {
               : await host.terminal
                   .post(
                     "/v1/lead-call",
-                    approval
-                      ? {
-                          name: "worker_approve",
-                          input: {
-                            worker: "worker-1",
-                            approval: String(nativeRequestId),
-                            decision: "accept",
+                    stop
+                      ? { name: "worker_stop", input: { worker: "worker-1" } }
+                      : approval
+                        ? {
+                            name: "worker_approve",
+                            input: {
+                              worker: "worker-1",
+                              approval: String(nativeRequestId),
+                              decision: "accept",
+                            },
+                          }
+                        : {
+                            name: "worker_answer",
+                            input: {
+                              worker: "worker-1",
+                              question: String(nativeRequestId),
+                              answers: { destination: "Here" },
+                            },
                           },
-                        }
-                      : {
-                          name: "worker_answer",
-                          input: {
-                            worker: "worker-1",
-                            question: String(nativeRequestId),
-                            answers: { destination: "Here" },
-                          },
-                        },
                   )
                   .then(({ text }) => JSON.parse(String(text)));
             const receipt = readControlReceipt(f.data, {
@@ -1344,7 +1358,15 @@ describe("Codex quit continuation through the backend runtime", () => {
               .soft(await host.terminal.local("bridge-status"))
               .toMatchObject({ connected: age === 35_000 });
             expect.soft(inputs).toHaveLength(live ? 1 : 0);
-            if (inputs.length && !send) {
+            if (inputs.length && stop) {
+              expect(inputs[0]).toMatchObject({
+                params: {
+                  conversationId: threadId,
+                  expectedTurnId: turnId,
+                  mode: "user-stop",
+                },
+              });
+            } else if (inputs.length && !send) {
               expect(inputs[0]).toMatchObject(
                 socket
                   ? {
@@ -1395,6 +1417,76 @@ describe("Codex quit continuation through the backend runtime", () => {
             });
           } finally {
             clock.mockRestore();
+          }
+        },
+      );
+
+      it.each(["before delete", "after delete"])(
+        "keeps an accepted owner wait when the terminal Worker stop expires %s",
+        async (window) => {
+          const f = await fixture({ affiliationOwner: true });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          await host.restart();
+          const release = acquirePortableFileLease(f.lock);
+          const prepare = DatabaseSync.prototype.prepare;
+          const run = StatementSync.prototype.run;
+          const time = Date.now();
+          const clock = vi.spyOn(Date, "now").mockReturnValue(time);
+          const owner = "agentkib-local-owner";
+          let changes = 0;
+          try {
+            const original = await host.send("Retain this accepted owner wait");
+            expect(original).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+            const prepared = vi
+              .spyOn(DatabaseSync.prototype, "prepare")
+              .mockImplementation(function (this: DatabaseSync, sql: string) {
+                const statement = prepare.call(this, sql);
+                if (window === "before delete" && sql.startsWith("DELETE FROM codex_owner_wait"))
+                  clock.mockReturnValue(time + 35_001);
+                return statement;
+              });
+            const deleted = vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args: Parameters<StatementSync["run"]>
+            ) {
+              const result = Reflect.apply(run, this, args) as ReturnType<StatementSync["run"]>;
+              if (this.sourceSQL.startsWith("DELETE FROM codex_owner_wait")) {
+                changes += Number(result.changes);
+                if (window === "after delete") clock.mockReturnValue(time + 35_001);
+              }
+              return result;
+            });
+            let result;
+            try {
+              const reply = await host.terminal.post("/v1/lead-call", {
+                name: "worker_stop",
+                input: { worker: "worker-1" },
+              });
+              result = JSON.parse(reply.text);
+            } finally {
+              deleted.mockRestore();
+              prepared.mockRestore();
+            }
+            expect(result).toMatchObject({
+              accepted: false,
+              controlOutcome: "not-dispatched",
+              reason: "lead-unavailable",
+            });
+            expect(changes).toBe(window === "before delete" ? 0 : 1);
+            expect(
+              readControlReceipt(f.data, { requestId: original.requestId, deviceId: owner }),
+            ).toMatchObject({ status: "accepted", ack: { status: "waiting-for-owner" } });
+            expect(
+              withManagedLedgerReader(f.data, (db) =>
+                db
+                  .prepare("SELECT request_id FROM codex_owner_wait WHERE request_id=?")
+                  .get(original.requestId),
+              ),
+            ).toEqual({ request_id: original.requestId });
+          } finally {
+            clock.mockRestore();
+            release();
           }
         },
       );

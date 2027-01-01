@@ -20,12 +20,14 @@ export function dispatchAcpSend(
   return traceWorker && source && guard ? traceWorker(dispatch, guard) : dispatch(guard);
 }
 
-/** Delegated approvals enter the same recorded ACP write boundary as delegated prompts. */
+/** Preserve the originating permit for each delegated ACP decision that can write. */
 export function dispatchAcpDecision(
   operation: unknown,
   delegated: boolean,
   prepare?: () => void,
   source?: EffectSourceCheck,
 ) {
-  return operation === "approve" && delegated ? acpDispatchGuard(prepare, source) : prepare;
+  return delegated && (operation === "approve" || operation === "stop")
+    ? acpDispatchGuard(prepare, source)
+    : prepare;
 }

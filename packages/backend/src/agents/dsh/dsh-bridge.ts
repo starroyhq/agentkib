@@ -13,7 +13,11 @@ import {
 } from "./dsh-control-evidence";
 import { DshControlContinuity, selectDshController } from "./dsh-control-continuity";
 import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
-import { offerDshCommands, type DshCommandWaiter } from "./dsh-command-delivery";
+import {
+  offerDshCommands,
+  type DshCommandResult,
+  type DshCommandWaiter,
+} from "./dsh-command-delivery";
 import { observeScheduledPreflightRefusal } from "../../sessions/control-claim-observation";
 import { QUIT_ADMISSION_TIMEOUT_MS } from "../../local-runtime-ipc";
 import { REMOTE_ERROR_CODES as roleCodes } from "@agentkib/runtime-protocol";
@@ -81,7 +85,7 @@ import {
 } from "./dsh-idle-admission";
 import { nativeTurn, turnIdOf } from "./dsh-turn-id";
 import { dshActivityCatalog, dshSubagentCatalog } from "./dsh-catalog";
-import { dshRefusal, dshUndelivered, queueDshPlainSend } from "./dsh-send-admission";
+import { classifyDshStop, dshRefusal, queueDshPlainSend } from "./dsh-send-admission";
 import type { DshPersonalSendQueue } from "./dsh-send-admission";
 import { controlView, dshQueueView, queuedFor, queueEditRefusal } from "./dsh-queue-view";
 import { dshNativeQueueContent, dshPromptContentSchema } from "../../sessions/serial-queue-input";
@@ -2039,7 +2043,7 @@ export class DshBridge {
     beforeOffer?: () => void,
     idle?: DshIdleAdmission,
     source?: EffectSourceCheck,
-  ): Promise<{ ok: boolean; value?: unknown; error?: string; outcome?: "timeout" }> {
+  ): Promise<DshCommandResult> {
     if (runtime.managed && command.type !== "quit-queues") {
       this.#managedTouched = Date.now();
       if (this.#idleReview) await this.#idleReview;
@@ -4418,13 +4422,16 @@ export class DshBridge {
       expectedRevision: revision,
       executionMode: DSH_EXECUTION_MODE,
     });
-    const controller = this.#controllers.captureCommand(
-      nativeId,
-      runtime,
-      () => this.#online(),
-      command,
-      nativeTurn(live.turnId),
-    );
+    const controller =
+      command.type === "cancel-turn" && !beforeControlDispatch
+        ? undefined
+        : this.#controllers.captureCommand(
+            nativeId,
+            runtime,
+            () => this.#online(),
+            command,
+            nativeTurn(live.turnId),
+          );
     if (controller === null) {
       if (idleDispatch) observeScheduledPreflightRefusal(requestId);
       return this.#result(id, requestId, "not-dispatched", roleCodes.workerStateUnavailable);
@@ -4525,23 +4532,7 @@ export class DshBridge {
         (answer?.found !== true || answer.settled !== true)
       )
         result = { ok: false, error: "unknown" };
-      if (command.type === "cancel-turn") {
-        const receipt = result.ok
-          ? (result.value as { sessionId?: unknown; turn?: unknown; accepted?: unknown } | null)
-          : null;
-        if (
-          receipt?.sessionId !== nativeId ||
-          receipt.turn !== command.turn ||
-          receipt.accepted !== true
-        ) {
-          // Only refusals known to precede the native dispatch can settle it as not dispatched.
-          if (
-            result.ok ||
-            !["stale-turn", "dsh-stop-unavailable", "not-dispatched"].includes(result.error ?? "")
-          )
-            result = { ok: false, error: "unknown" };
-        }
-      }
+      if (command.type === "cancel-turn") result = classifyDshStop(result, nativeId, command.turn);
       // Clients open a fork from the reply, as they do a Codex fork; still in flight, wait for
       // DSH to list it first.
       const child = result.ok ? (result.value as { sessionId?: unknown } | null)?.sessionId : null;

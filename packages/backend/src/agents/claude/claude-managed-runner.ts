@@ -111,6 +111,11 @@ import {
   type JsonObject,
 } from "./claude-managed-io";
 import type { ClaudeProcessTree, SupervisedClaudeChild } from "./claude-runner-supervisor";
+import {
+  interruptClaudeManagedTurn,
+  stopClaudeManagedTurn,
+  type ClaudeStopHandoff,
+} from "./claude-managed-stop";
 import { ClaudeStreamBlocks, type ClaudeBlockScopeProof } from "./claude-block-identity";
 import {
   ClaudeRunnerAuthEvidence,
@@ -2576,31 +2581,31 @@ export class ClaudeManagedRunnerProcess {
     );
   }
 
-  async stop(turnId: string, revision: number, beforeDispatch?: () => void): Promise<boolean> {
+  async stop(
+    turnId: string,
+    revision: number,
+    stage?: () => void,
+    source?: EffectSourceCheck,
+  ): Promise<boolean> {
     this.#assertUserWriteAvailable();
     this.state.assertCanStop(turnId, revision);
-    if (!this.#child) throw new Error("Claude session has not started");
-    // Where background work may outlive the turn, only the turn is ended, as Esc does in the
-    // terminal; the process, and what runs in the background, stays.
-    let dispatched = false;
-    const dispatch = () => {
-      this.#assertUserWriteAvailable();
-      this.state.assertCanStop(turnId, this.state.revision);
-      if (dispatched) return;
-      beforeDispatch?.();
-      dispatched = true;
-    };
-    const interrupted =
-      this.state.backgroundTasksEnabled && (await this.#interrupt(turnId, dispatch));
-    if (this.state.turnId !== turnId) return false;
-    if (interrupted || this.state.terminalResult?.turnId === turnId || this.state.status === "idle")
-      return dispatched && this.state.lastOutcome === "cancelled";
-    dispatch();
-    await this.#terminate();
-    // The interrupt may have moved the revision on, or ended the turn, before it gave up.
-    this.state.processStopped();
-    this.#notify();
-    return true;
+    const child = this.#child;
+    if (!child) throw new Error("Claude session has not started");
+    const stopped = await stopClaudeManagedTurn(this.state, turnId, {
+      assertTarget: () => {
+        this.#assertUserWriteAvailable();
+        if (child !== this.#child) throw new ClaudeUndispatchedError("stale-Claude-revision");
+      },
+      stage,
+      source,
+      interrupt: (write) => this.#interrupt(write),
+      terminate: (handoff) => this.#terminate(handoff),
+    });
+    if (stopped === "terminated") {
+      this.state.processStopped();
+      this.#notify();
+    }
+    return Boolean(stopped);
   }
 
   #restartReady(): boolean {
@@ -2672,35 +2677,17 @@ export class ClaudeManagedRunnerProcess {
    * background tasks. False when the turn did not end that way in time; the caller then ends the
    * process as before.
    */
-  async #interrupt(turnId: string, dispatch: () => void): Promise<boolean> {
+  #interrupt(write: (() => void) | sendTrace.ClaudeInputWrite): Promise<boolean> {
     if (!this.#child || this.#retiring || this.#configuring || !this.state.initialized)
-      return false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const turnEnded = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), this.options.interruptTimeoutMs ?? 5_000);
-      this.#interruptEnded = () => resolve(true);
-    });
-    try {
-      const acknowledgement = await this.#requestControl(
-        { subtype: "interrupt", cancel_queued: true },
-        this.options.interruptTimeoutMs ?? 5_000,
-        () => {
-          dispatch();
-          this.state.beginInterrupt(turnId, this.state.revision);
-        },
-      );
-      // A CLI that keeps a message for later would start a turn of it after this one.
-      if (Array.isArray(acknowledgement.still_queued) && acknowledgement.still_queued.length)
-        return false;
-      return await turnEnded;
-    } catch {
-      return false;
-    } finally {
-      clearTimeout(timer);
-      // Still marked when it gave up: a result of the turn that comes before the process is
-      // gone ends it as cancelled rather than as a failure.
-      this.#interruptEnded = undefined;
-    }
+      return Promise.resolve(false);
+    const timeout = this.options.interruptTimeoutMs ?? 5_000;
+    return interruptClaudeManagedTurn(
+      timeout,
+      () => this.#requestControl({ subtype: "interrupt", cancel_queued: true }, timeout, write),
+      (ended) => {
+        this.#interruptEnded = ended;
+      },
+    );
   }
 
   async shutdown(): Promise<void> {
@@ -3559,7 +3546,7 @@ export class ClaudeManagedRunnerProcess {
   async #requestControl(
     request: { subtype: string; [key: string]: unknown },
     timeoutMs?: number,
-    beforeWrite?: () => void,
+    beforeWrite?: (() => void) | sendTrace.ClaudeInputWrite,
   ): Promise<Record<string, unknown>> {
     if (!this.#child || !this.state.initialized || this.#controls.size >= 8)
       throw new Error("Claude control unavailable");
@@ -3676,10 +3663,10 @@ export class ClaudeManagedRunnerProcess {
       this.#notify();
     }
   }
-  async #terminate(): Promise<void> {
+  async #terminate(handoff?: ClaudeStopHandoff): Promise<void> {
     // Failure cleanup and host shutdown can arrive together for the same owned process tree.
     if (this.#terminating) return this.#terminating;
-    const terminating = this.#terminateWorker();
+    const terminating = this.#terminateWorker(handoff);
     this.#terminating = terminating;
     try {
       await terminating;
@@ -3699,8 +3686,8 @@ export class ClaudeManagedRunnerProcess {
     this.#initializing = undefined;
     this.#cleanupError = null;
   }
-  async #terminateWorker(): Promise<void> {
-    this.#steeringDeadline.clear();
+  async #terminateWorker(handoff?: ClaudeStopHandoff): Promise<void> {
+    if (!handoff) this.#steeringDeadline.clear();
     const child = this.#child;
     const tree = this.#tree;
     if (!child) return;
@@ -3708,14 +3695,30 @@ export class ClaudeManagedRunnerProcess {
       throw new Error(
         `Claude process cleanup unconfirmed: ${this.#cleanupError ?? "missing owned tree"}`,
       );
-    this.#stopping = true;
-    this.#closed = true;
-    this.#intentional.add(child);
-    this.#settingsAcknowledged = false;
-    this.#rejectControls(new Error("Claude worker stopped before control acknowledgement"));
-    this.#rejectInitialization?.(new Error("Claude worker stopped before initialization"));
+    let started = false;
+    const start = () => {
+      started = true;
+      if (handoff) this.#steeringDeadline.clear();
+      this.#stopping = this.#closed = true;
+      this.#intentional.add(child);
+      this.#settingsAcknowledged = false;
+      this.#rejectControls(new Error("Claude worker stopped before control acknowledgement"));
+      this.#rejectInitialization?.(new Error("Claude worker stopped before initialization"));
+    };
+    if (!handoff) start();
     try {
-      await tree.terminate(child);
+      await tree.terminate(
+        child,
+        handoff &&
+          ((write) =>
+            handoff(() => {
+              try {
+                write();
+              } finally {
+                start();
+              }
+            })),
+      );
       const mac = tree instanceof MacOwnedProcessTree;
       if (mac && !this.#cleanupError) this.options.onWriterTree?.(null, this.#subagentEpoch);
       this.#startupCleanupKind = mac ? "mac-owned-process-tree" : undefined;
@@ -3726,6 +3729,7 @@ export class ClaudeManagedRunnerProcess {
         this.#notify();
       }
     } catch (error) {
+      if (!started) throw error;
       this.#cleanupError = errorMessage(error);
       const { terminalResult, turnId, lastOutcome } = this.state;
       this.state.fail(`Claude process cleanup unconfirmed: ${this.#cleanupError}`);

@@ -7,7 +7,7 @@ export interface NativeProcessTree {
 }
 
 export interface WindowsProcessTree extends NativeProcessTree {
-  terminateAndConfirm(): Promise<void>;
+  terminateAndConfirm(handoff?: (write: () => void) => void): Promise<void>;
 }
 
 function bindings() {
@@ -109,12 +109,17 @@ export function windowsProcessTree(pid: number): WindowsProcessTree {
         this.close();
       }
     },
-    async terminateAndConfirm() {
+    async terminateAndConfirm(handoff) {
       if (exited) return;
       if (closed) throw new Error("Cannot confirm exit of a closed command job");
       // A caller using this as proof must place the process in the job before it can
       // start descendants. Termination alone cannot prove existing members have exited.
-      const terminateError = api.terminate(job, 1) ? undefined : api.error();
+      let terminateError: number | undefined;
+      const terminate = () => {
+        terminateError = api.terminate(job, 1) ? undefined : api.error();
+      };
+      if (handoff) handoff(terminate);
+      else terminate();
       const accounting = Buffer.alloc(api.accountingSize);
       const deadline = performance.now() + 2000;
       while (!closed) {

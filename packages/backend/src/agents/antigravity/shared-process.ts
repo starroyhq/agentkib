@@ -615,14 +615,18 @@ export class AntigravitySharedProcess {
             handoff(source, !created),
           );
         }),
-      cancel: (verify?: () => void) =>
+      cancel: (verify?: () => void, stop?: Parameters<AntigravityAcp["cancel"]>[2]) =>
         this.#operation(connection, async () => {
           checked();
-          return connection.client.cancel(id, () => {
-            this.#assertAttachmentLease(connection);
-            checked();
-            verify?.();
-          });
+          return connection.client.cancel(
+            id,
+            () => {
+              this.#assertAttachmentLease(connection);
+              checked();
+              verify?.();
+            },
+            stop && { ...stop, source: handoff(stop.source, true)! },
+          );
         }),
       setConfigOption: (key: string, value: string, verify?: () => void) =>
         this.#operation(connection, async () => {

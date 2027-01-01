@@ -1,7 +1,12 @@
 import { promptProgress } from "./acp-prompt-progress";
 import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { AcpControlNotWritten, AcpUndispatchedError } from "../acp/prompt-dispatch";
-import { AcpFrameNotWritten, writeAcpFrame, type AcpRequestTrace } from "../acp/frame-write";
+import {
+  AcpFrameNotWritten,
+  writeAcpFrame,
+  type AcpRequestTrace,
+  type AcpStopHandoff,
+} from "../acp/frame-write";
 import type { ChildProcess } from "node:child_process";
 import { spawnVerifiedAcp, type AcpLaunchTicket } from "../acp/native-launch";
 import { AcpReplayEnvelope } from "../acp/replay-envelope";
@@ -19,7 +24,15 @@ export {
   type AcpHandshakeCapabilities as AcpCompatibility,
 } from "./acp-compatibility";
 import { windowsProcessTree, type WindowsProcessTree } from "../../native-process";
-import { absolute, id, isRecord, sessionId, type AcpId } from "./antigravity-frame-value";
+import {
+  absolute,
+  id,
+  isRecord,
+  sessionId,
+  type AcpId,
+  type AcpMcpServer,
+  type AcpEvent,
+} from "./antigravity-frame-value";
 import { traceAntigravityApprovalEnd } from "./approval-trace";
 import { hasText } from "../../session-events";
 import { MAX_IMAGE_RECORD_BYTES, MAX_SESSION_IMAGE_BYTES } from "../../session-images";
@@ -38,44 +51,8 @@ export type { AcpPermission } from "../acp/permission-request";
 export const MAX_ACP_FRAME_BYTES = 1024 * 1024;
 export const MAX_ACP_PROMPT_BYTES = 64 * 1024;
 const SHARED_PROMPT_TIMEOUT_MS = 5 * 60_000;
-export type { AcpId } from "./antigravity-frame-value";
-/** An MCP server the client offers to one ACP session, for example a host's own tools. */
-export interface AcpMcpServer {
-  type: "http";
-  name: string;
-  url: string;
-  headers: { name: string; value: string }[];
-}
+export type { AcpEvent, AcpId, AcpMcpServer } from "./antigravity-frame-value";
 export { AcpUndispatchedError };
-export type AcpEvent =
-  | {
-      type: "response";
-      id: AcpId;
-      method: string;
-      sessionId?: string;
-      generation?: number;
-      result?: unknown;
-      error?: { code: bigint; message: string; data?: unknown };
-    }
-  | {
-      type: "request-unknown";
-      id: AcpId;
-      sessionId: string | null;
-      method: string;
-      generation: number;
-      reason: "timeout" | "closed" | "connection";
-    }
-  | {
-      type: "session-update";
-      sessionId: string;
-      generation?: number;
-      inputPosition?: number;
-      update: Record<string, unknown>;
-    }
-  | { type: "permission"; id: AcpId; generation?: number; request: AcpPermission }
-  | { type: "permission-cancelled"; id: AcpId; sessionId: string }
-  | { type: "unsupported-request"; id: AcpId; method: string }
-  | { type: "notification"; method: string; params: unknown };
 const closedError = () => new Error("ACP connection is closed or unusable");
 const timeoutError = () =>
   new Error("ACP operation timed out; completion is unknown and the client must be closed");
@@ -625,13 +602,34 @@ export class AntigravityAcp {
       throw new AcpUndispatchedError("operation-busy");
   }
 
-  cancel(value: string, beforeDispatch?: () => void): Promise<void> {
+  cancel(value: string, beforeDispatch?: () => void, handoff?: AcpStopHandoff): Promise<void> {
+    const original = this.#active.get(value);
+    const generation = this.#shared?.generation(value);
+    const verify = () => {
+      const current = this.#active.get(value);
+      const changed = current !== original || this.#shared?.generation(value) !== generation;
+      if (current === undefined || (handoff && changed) || this.#cancelled.has(value))
+        throw new AcpUndispatchedError("session-not-running");
+    };
     return this.#serialize(async () => {
       this.#ready();
-      if (!this.#active.has(value) || this.#cancelled.has(value))
-        throw new AcpUndispatchedError("session-not-running");
-      beforeDispatch?.();
-      await this.#write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: value } });
+      verify();
+      const frame = { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: value } };
+      if (handoff) {
+        const source = combineEffectSources(handoff.source, verify);
+        await this.#write(
+          frame,
+          beforeDispatch,
+          undefined,
+          undefined,
+          undefined,
+          source,
+          handoff.entered,
+        );
+      } else {
+        beforeDispatch?.();
+        await this.#write(frame);
+      }
       this.#cancelled.add(value);
       await this.#cancelPermissions(value);
     }, value);
@@ -1227,6 +1225,7 @@ export class AntigravityAcp {
     trace?: AcpRequestTrace,
     onTimeout?: () => void,
     source?: EffectSourceCheck,
+    entered?: () => void,
   ): Promise<void> {
     let bytes: Buffer;
     let remaining: number;
@@ -1285,6 +1284,7 @@ export class AntigravityAcp {
         authorize,
         trace,
         source,
+        entered,
       );
       this.#check();
     } catch (error) {

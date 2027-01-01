@@ -3,9 +3,10 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { windowsProcessTree } from "../../native-process";
+import type { ClaudeStopHandoff } from "./claude-managed-stop";
 
 export type ClaudeProcessTree = {
-  terminate(child: ChildProcess): Promise<void>;
+  terminate(child: ChildProcess, handoff?: ClaudeStopHandoff): Promise<void>;
   exitObservation?(): "pending" | "exited" | null;
 };
 export type SupervisedClaudeChild = ChildProcess & {
@@ -93,15 +94,19 @@ export function spawnClaudeSupervisor(
     ready,
     ownedProcessTree: {
       exitObservation: () => (closed ? (proven ? "exited" : null) : "pending"),
-      async terminate() {
+      async terminate(_target?: ChildProcess, handoff?: ClaudeStopHandoff) {
         if (job && !proven) {
-          await job.terminateAndConfirm();
+          await job.terminateAndConfirm(handoff);
           proven = true;
         } else if (!closed && child.connected) {
-          child.send("terminate", () => {
-            // A naturally exiting supervisor may have already sent proof when
-            // this write fails. Keep reading IPC through its normal close.
-          });
+          const terminate = () => {
+            child.send("terminate", () => {
+              // A naturally exiting supervisor may have already sent proof when
+              // this write fails. Keep reading IPC through its normal close.
+            });
+          };
+          if (handoff) handoff(terminate);
+          else terminate();
         }
         let timer: ReturnType<typeof setTimeout>;
         try {

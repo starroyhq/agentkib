@@ -2,9 +2,11 @@ import { delegatedWorkerControlOptions } from "../../../packages/backend/src/orc
 import * as quotaWrite from "../../../packages/backend/src/agents/antigravity/usage-limit-state";
 import {
   acpWorkerLifetimeCases,
+  acpWorkerStopCases,
   agyNativeDeadlineCases,
   connectAcpFixtureLead,
   expectAcpWorkerLifetime,
+  expectAcpWorkerStop,
 } from "./fixtures/acp-worker-lifetime";
 import { persistScheduledClaimFixture } from "./fixtures/persist-scheduled-claim";
 // @vitest-environment node
@@ -18111,6 +18113,36 @@ it.each([...acpWorkerLifetimeCases, ...agyNativeDeadlineCases])(
             (frame) =>
               frame.method === "session/prompt" && JSON.stringify(frame.params).includes(text),
           ).length,
+    });
+  },
+  20_000,
+);
+
+it.each(acpWorkerStopCases)(
+  "guards an Antigravity delegated stop at native handoff ($boundary)",
+  async (testCase) => {
+    const f = fixture();
+    const { sessionId } = await f.create();
+    await f.finishTurn(sessionId);
+    const { service, send } = await assignedWorker(
+      f,
+      sessionId,
+      new AsyncLocalStorage(),
+      undefined,
+      undefined,
+      f.web,
+      "claude-code",
+    );
+    expect(await send()).toMatchObject({ accepted: true });
+    await expectAcpWorkerStop(testCase, {
+      dataDir: f.data,
+      workspace: f.workspace,
+      workspaceId,
+      workerSessionId: sessionId,
+      nativeId: f.nativeId(sessionId),
+      deviceId,
+      service,
+      live: () => f.live(sessionId),
     });
   },
   20_000,

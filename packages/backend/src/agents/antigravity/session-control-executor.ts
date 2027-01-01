@@ -217,7 +217,7 @@ export async function executeControl(
     finishReport = resolve;
   });
   const controlSource =
-    request.operation === "send" || request.operation === "approve"
+    request.operation === "send" || request.operation === "approve" || request.operation === "stop"
       ? beforeNativeDispatch?.effectSource
       : undefined;
   let dispatched = false;
@@ -328,7 +328,6 @@ export async function executeControl(
     dispatched = true;
     observeFinalSendRoot(context.host, context.host.runtimeBootId, request, record);
   };
-  const controlOriginalTurn = (original: boolean) => beforeDispatch(undefined, original);
   try {
     if (request.operation === "send") {
       if (restrictNativePolicy) requireInteractiveMode(record.runner);
@@ -427,7 +426,12 @@ export async function executeControl(
       void context.dispatchStore.observeDispatch(record);
     } else if (request.operation === "stop") {
       if (typeof request.turnId !== "string") throw new Error("missing-turn");
-      await record.runner.stop(request.turnId, request.expectedRevision, controlOriginalTurn);
+      await record.runner.stop(
+        request.turnId,
+        request.expectedRevision,
+        (original, target) => beforeDispatch(undefined, original, target),
+        controlSource,
+      );
     } else if (request.operation === "approve") {
       if (
         request.approvalId === undefined ||

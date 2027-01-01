@@ -1465,7 +1465,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
       expect(observed(origin)).toMatchObject({ status: "queued" });
       dispatchChanged.mockClear();
       const prepared = await f.prepare();
-      f.send.mockImplementationOnce(async (request, dispatch) => {
+      f.send.mockImplementationOnce(async (request, dispatch, _policy, _item, drain) => {
         lead.forget(origin);
         if (!dropsRefusalReason) {
           dispatch();
@@ -1488,6 +1488,7 @@ describe("host-scheduled inputs for providers with a serial queue", () => {
             permit,
           },
           dispatch,
+          { target: () => {}, drain },
         );
         const status = admission.authorize(permit) ? "accepted" : "revoked";
         const native = idlePromptReply(admission.issued, { status });

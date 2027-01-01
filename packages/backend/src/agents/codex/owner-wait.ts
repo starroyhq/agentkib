@@ -249,7 +249,7 @@ export class CodexOwnerWait {
     return result;
   }
 
-  cancel(entry: OwnerWaitEntry): boolean {
+  cancel(entry: OwnerWaitEntry, source?: EffectSourceCheck): boolean {
     const { request } = entry;
     const removed = this.#settle(
       entry,
@@ -259,6 +259,7 @@ export class CodexOwnerWait {
         status: "cancelled",
       },
       "cancel",
+      source,
     );
     if (!removed) return false;
     this.#clear(request.sessionId);
@@ -266,7 +267,7 @@ export class CodexOwnerWait {
     return true;
   }
 
-  dismissInterrupted(entry: StoredWait): boolean {
+  dismissInterrupted(entry: StoredWait, source?: EffectSourceCheck): boolean {
     if (!entry.delivering || entry.bootId === this.deps.bootId) return false;
     const removed = this.#settle(
       entry,
@@ -277,6 +278,7 @@ export class CodexOwnerWait {
         reason: "control-outcome-unconfirmed",
       },
       "dismiss",
+      source,
     );
     if (removed) this.#changed(entry.request.sessionId);
     return removed;
@@ -553,6 +555,7 @@ export class CodexOwnerWait {
     entry: OwnerWaitEntry,
     result: Record<string, unknown>,
     mode: "sent" | "cancel" | "dismiss" = "sent",
+    source?: EffectSourceCheck,
   ): boolean {
     const { request } = entry;
     const settled =
@@ -567,7 +570,8 @@ export class CodexOwnerWait {
                 : "DELETE FROM codex_owner_wait WHERE session_id=? AND request_id=? AND boot_id=?";
           const key = [request.sessionId, request.requestId];
           if (mode !== "cancel") key.push(this.deps.bootId);
-          const removed = db.prepare(query).run(...key).changes === 1;
+          const remove = db.prepare(query);
+          const removed = applyManagedEffect(db, source, () => remove.run(...key).changes === 1);
           if (removed)
             db.prepare(
               "UPDATE managed_commands SET result=? WHERE request_id=? AND session_id=? AND phase='resolved'",

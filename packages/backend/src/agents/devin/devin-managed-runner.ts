@@ -1,4 +1,4 @@
-import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { scheduledControlAuthority } from "../../sessions/control-claim-observation";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -676,19 +676,51 @@ export class DevinManagedRunner {
     );
   }
 
-  async stop(turnId: string, expectedRevision: number, beforeDispatch: () => void) {
-    if (expectedRevision !== this.#revision) throw new Error("stale-or-disabled-control");
+  async stop(
+    turnId: string,
+    expectedRevision: number,
+    beforeDispatch: () => void,
+    source?: EffectSourceCheck,
+  ) {
     const acp = this.#acp;
     const session = this.#acpSession;
-    if (this.#status !== "running" || !acp || !session || turnId !== this.#turnId)
-      throw new Error("session-not-running");
-    beforeDispatch();
-    this.#status = "stopping";
-    this.#approvals.clear();
-    this.#revision++;
-    this.#publishState();
-    void acp.cancel(session).catch(() => acp.shutdown());
-    setTimeout(() => this.#acp === acp && acp.shutdown(), STOP_KILL_MS).unref();
+    const originalTurn = () => {
+      if (expectedRevision !== this.#revision) throw new Error("stale-or-disabled-control");
+      if (this.#status !== "running" || this.#acp !== acp || this.#turnId !== turnId)
+        throw new Error("session-not-running");
+    };
+    originalTurn();
+    if (!acp || !session) throw new Error("session-not-running");
+    const markStopping = () => {
+      this.#status = "stopping";
+      this.#approvals.clear();
+      this.#revision++;
+      this.#publishState();
+    };
+    const armStopDeadline = () => {
+      setTimeout(() => this.#acp === acp && acp.shutdown(), STOP_KILL_MS).unref();
+    };
+    if (!source) {
+      beforeDispatch();
+      markStopping();
+      void acp.cancel(session).catch(() => acp.shutdown());
+      armStopDeadline();
+      return;
+    }
+    let entered = false;
+    try {
+      await acp.cancel(session, beforeDispatch, {
+        source: combineEffectSources(source, originalTurn),
+        entered: () => {
+          entered = true;
+          armStopDeadline();
+          markStopping();
+        },
+      });
+    } catch (error) {
+      if (entered) void acp.shutdown();
+      throw error;
+    }
   }
 
   /** Answers a permission request Devin made in this turn with one of the offered options. */

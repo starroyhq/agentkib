@@ -20,11 +20,29 @@ const permissionCalls = new Set([
   "stageEffectEpochChanges",
 ]);
 const trackedCalls = new Map([
-  ["orchestration-service.ts", ["registerTask", "captureCodexFollowerApproval", "tool"]],
+  [
+    "orchestration-service.ts",
+    [
+      "registerTask",
+      "captureCodexFollowerApproval",
+      "tool",
+      "stop",
+      "stopLane",
+      "prepareWorkerStop",
+      "cancelDeferredCodexSend",
+    ],
+  ],
   ["orchestration/worker-effect.ts", ["withEffectPreparation", "combineEffectSources"]],
   ["agents/claude/claude-bridge.ts", ["captureClaudeBridgeCommand", "offerClaudeBridgeCommand"]],
   ["agents/claude/claude-bridge-connection.ts", ["capture", "combineEffectSources"]],
   ["agents/claude/claude-bridge-input-receipts.ts", ["dispatch", "writeClaudePoll"]],
+  ["agents/claude/claude-managed-read.ts", ["stop"]],
+  ["agents/claude/claude-managed-stop.ts", ["claudeInputWrite", "terminate"]],
+  ["agents/claude/claude-managed-runner.ts", ["terminate"]],
+  ["agents/claude/claude-runner-spawn.ts", ["handoff", "kill"]],
+  ["agents/claude/claude-runner-supervisor.ts", ["handoff", "terminateAndConfirm", "send"]],
+  ["mac-owned-process-tree.ts", ["handoff", "kill", "freeze", "signal"]],
+  ["native-process.ts", ["handoff", "terminate"]],
   [
     "agents/dsh/dsh-bridge.ts",
     [
@@ -41,28 +59,45 @@ const trackedCalls = new Map([
   ["agents/dsh/dsh-idle-admission.ts", ["admit", "offer"]],
   [
     "sessions/dsh-queued-effect.ts",
-    ["captureQueuedWorkerEffect", "watchDshQueuePause", "withEffectPreparation"],
+    [
+      "captureQueuedWorkerEffect",
+      "watchDshQueuePause",
+      "withEffectPreparation",
+      "verifyBeforeMark",
+    ],
   ],
   ["sessions/serial-session-queue.ts", ["captureDshQueuedEffect", "observeControlClaim"]],
   ["sessions/serial-provider-dispatch.ts", ["dispatch", "control"]],
   ["agents/claude/claude-host-transaction.ts", ["observeDshQueuePauseWrite"]],
-  ["agents/codex/session-provider.ts", ["codexFollowerApprovalSource"]],
+  [
+    "agents/codex/session-provider.ts",
+    ["codexFollowerApprovalSource", "dismissInterrupted", "cancel"],
+  ],
+  ["agents/codex/owner-wait.ts", ["settle"]],
+  ["agents/antigravity/antigravity-managed-runner.ts", ["cancel"]],
+  ["agents/antigravity/antigravity-acp.ts", ["write"]],
+  ["agents/antigravity/shared-process.ts", ["cancel"]],
+  ["agents/devin/devin-managed-runner.ts", ["cancel"]],
+  ["agents/devin/session-provider.ts", ["stop"]],
   ["agents/codex/follower-approval-selection.ts", ["stableJson"]],
   ["sessions/follower-approval-selection.ts", ["stableJson"]],
   [
     "orchestration/codex-worker-entry-refusal.ts",
     ["finishControlReceiptInTransaction", "commitReadDeliveryFacts"],
   ],
-  ["web-read.ts", ["dispatchSerialProvider"]],
-  ["index.ts", ["delegatedWorkerControlOptions", "auditApprovalDecision"]],
+  ["web-read.ts", ["dispatchSerialProvider", "dispatchAcpDecision"]],
+  [
+    "index.ts",
+    ["delegatedWorkerControlOptions", "auditApprovalDecision", "cancelDeferredCodexSend"],
+  ],
   ["managed-ledger.ts", ["dispatchManagedCommandInTransaction", "verifyAuthority"]],
   [
     "agents/antigravity/session-control-executor.ts",
-    ["dispatchManagedCommand", "commitAcpDispatch"],
+    ["dispatchManagedCommand", "commitAcpDispatch", "stop"],
   ],
 ]);
 const trackedBindings = new Map([
-  ["orchestration-service.ts", ["beforeDispatch"]],
+  ["orchestration-service.ts", ["beforeDispatch", "source"]],
   ["index.ts", ["options"]],
   ["agents/claude/claude-bridge-input-receipts.ts", ["source"]],
   ["agents/dsh/dsh-command-delivery.ts", ["check"]],
@@ -76,6 +111,17 @@ const trackedReturns = new Map([
   ["sessions/follower-approval-selection.ts", ["captureCodexFollowerApproval"]],
 ]);
 const nativeWriters = new Set(["stdin", "writer", "socket", "#socket"]);
+const stopOwners = new Map([
+  ["agents/claude/claude-managed-read.ts#stop", ["controlImpl"]],
+  ["agents/claude/claude-managed-runner.ts#terminate", ["terminate", "terminateWorker"]],
+  ["agents/claude/claude-runner-supervisor.ts#send", ["terminate"]],
+  ["agents/codex/session-provider.ts#cancel", ["cancelDeferredCodexSend"]],
+  ["agents/codex/session-provider.ts#dismissInterrupted", ["cancelDeferredCodexSend"]],
+  ["agents/codex/owner-wait.ts#settle", ["cancel", "dismissInterrupted"]],
+  ["native-process.ts#terminate", ["terminateAndConfirm"]],
+  ["agents/antigravity/antigravity-acp.ts#write", ["cancel"]],
+  ["mac-owned-process-tree.ts#signal", ["freeze", "terminate"]],
+]);
 const scopedHttp = /^agents\/(?:claude|dsh)\//u;
 const normalize = (value) => value.replace(/\s+/gu, " ").trim();
 const stripPrivateName = (name) => name?.replace(/^#/u, "");
@@ -179,6 +225,9 @@ export function findWorkerEffectPorts(file, source) {
     if (
       node.type === "VariableDeclarator" &&
       trackedBindings.get(file)?.includes(node.id.name) &&
+      (file !== "orchestration-service.ts" ||
+        node.id.name !== "source" ||
+        owner() === "stopLane") &&
       (file !== "index.ts" || owner() === "control") &&
       (file !== "agents/dsh/dsh-bridge.ts" || owner() === "control")
     )
@@ -235,13 +284,19 @@ export function findWorkerEffectPorts(file, source) {
     const forward =
       (method === "control" && file === "orchestration-service.ts" && names.has("lanes")) ||
       (method === "control" && file === "web-read.ts" && names.has("#codex")) ||
+      (file === "agents/codex/session-provider.ts" &&
+        ((owner() === "codexControl" &&
+          method === "request" &&
+          code(node.arguments[0]) === "method") ||
+          (owner() === "codexFollowerControl" && method === "mutate"))) ||
       (method === "call" && file === "orchestration-service.ts" && names.has("defer"));
+    const owners = stopOwners.get(`${file}#${method}`);
     if (
       !physical &&
       !producer &&
       !forward &&
       !permissionCalls.has(method) &&
-      !trackedCalls.get(file)?.includes(method)
+      !(trackedCalls.get(file)?.includes(method) && (!owners || owners.includes(owner())))
     )
       return;
     const proof = [...ancestors].reverse().find((parent, reverse) => {
@@ -264,7 +319,13 @@ export function findWorkerEffectPorts(file, source) {
       args: node.arguments.map(code),
       handoff: physical && proof ? callName(proof) : null,
       branches:
-        producer || ["observeWriter", "captureDshQueuedEffect"].includes(method)
+        producer ||
+        [
+          "observeWriter",
+          "captureDshQueuedEffect",
+          "verifyBeforeMark",
+          "dispatchAcpDecision",
+        ].includes(method)
           ? branches(ancestors)
           : [],
       line: line(),

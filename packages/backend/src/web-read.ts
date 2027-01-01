@@ -887,8 +887,11 @@ export class WebReadRequests {
             ),
           ),
         );
-      if (provider === this.#devin && authority)
-        return observeSettings(this.#devin.control(value, authority));
+      if (provider === this.#devin && authority) {
+        if (operation !== "stop") return observeSettings(this.#devin.control(value, authority));
+        const guard = dispatchAcpDecision(operation, delegated, authority, beforeWorkerDispatch);
+        return observeSettings(enter(() => this.#devin.control(value, guard)));
+      }
       return observeSettings(withQueueStop(() => provider.control(value)));
     });
   }

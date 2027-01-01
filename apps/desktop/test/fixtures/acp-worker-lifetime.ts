@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
 import { expect, vi } from "vitest";
+import { AntigravityAcp } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
 import { claudeProjectAgentBridge } from "../../../../packages/backend/src/agents/claude/claude-project-agent-bridge";
 import { DevinSessionProvider } from "../../../../packages/backend/src/agents/devin/session-provider";
@@ -322,6 +323,139 @@ export async function expectAcpWorkerLifetime(
   } finally {
     if (nativeDeadline) Error.stackTraceLimit = previousStackDepth;
     nativeClock?.mockRestore();
+    clock.mockRestore();
+    for (const cleanup of cleanups.reverse()) await cleanup();
+  }
+}
+
+export const acpWorkerStopCases = [
+  { boundary: "valid at commit", accepted: true },
+  { boundary: "expires after commit", accepted: false },
+  { boundary: "pause restored after commit", accepted: false },
+  { boundary: "expires after native handoff", accepted: true },
+] as const;
+
+type AcpWorkerStopCase = (typeof acpWorkerStopCases)[number];
+
+export async function expectAcpWorkerStop(
+  { boundary, accepted }: AcpWorkerStopCase,
+  context: AcpFixtureLead & {
+    workerSessionId: string;
+    nativeId: string;
+    deviceId: string;
+    live(): Promise<unknown>;
+    ended?(): Promise<unknown>;
+  },
+) {
+  const { dataDir, service, workerSessionId, nativeId, deviceId, live } = context;
+  const running = (await live()) as { turnId: string; status: string };
+  expect(running).toMatchObject({ turnId: expect.any(String), status: "running" });
+  const cleanups: Array<() => Promise<void>> = [];
+  const terminal = await connectAcpFixtureLead(cleanups, context);
+  const started = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(started);
+  const originalCancel = AntigravityAcp.prototype.cancel;
+  const frames: Array<{ sessionId: string }> = [];
+  const encountered = Promise.withResolvers<void>();
+  const cancel = vi.spyOn(AntigravityAcp.prototype, "cancel").mockImplementation(function (
+    this: AntigravityAcp,
+    ...args
+  ) {
+    const write = this.writer.write;
+    const physical = vi.spyOn(this.writer, "write").mockImplementation(function (
+      this: AntigravityAcp["writer"],
+      ...writeArgs: Parameters<typeof write>
+    ) {
+      const frame = JSON.parse(String(writeArgs[0]));
+      if (frame.method === "session/cancel") {
+        frames.push(frame.params);
+        if (boundary === "expires after native handoff") clock.mockReturnValue(started + 35_001);
+        encountered.resolve();
+      }
+      return Reflect.apply(write, this, writeArgs);
+    });
+    return originalCancel.apply(this, args).finally(() => physical.mockRestore());
+  });
+  const exec = DatabaseSync.prototype.exec;
+  let dispatch: DatabaseSync | undefined;
+  let committed = 0;
+  const observer = vi
+    .spyOn(DatabaseSync.prototype, "exec")
+    .mockImplementation(function (this: DatabaseSync, sql) {
+      if (
+        sql === "BEGIN IMMEDIATE" &&
+        !dispatch &&
+        new Error().stack?.includes("dispatchManagedCommand")
+      )
+        dispatch = this;
+      exec.call(this, sql);
+      if (this !== dispatch || sql !== "COMMIT") return;
+      committed++;
+      if (boundary === "expires after commit") clock.mockReturnValue(started + 35_001);
+      if (boundary === "valid at commit") clock.mockReturnValue(started + 35_000);
+      if (boundary === "pause restored after commit") {
+        expect(service.pause("fixture-lead").paused).toBe(true);
+        expect(service.resume("fixture-lead", deviceId).paused).toBe(false);
+      }
+    });
+  try {
+    const initial = await terminal.post("/v1/commands", {
+      afterCommandId: null,
+      waitMs: 0,
+      leadTools: true,
+    });
+    expect(initial.status).toBe(200);
+    const response = await terminal.post("/v1/lead-call", {
+      name: "worker_stop",
+      input: { worker: "worker-1" },
+    });
+    expect(response.status).toBe(200);
+    const result = JSON.parse(response.body.text) as { requestId: string };
+    const outcome = accepted ? "accepted" : "not-dispatched";
+    const reason =
+      boundary === "pause restored after commit" ? "delegation-paused" : "lead-unavailable";
+    expect.soft(result).toMatchObject({
+      requestId: expect.any(String),
+      accepted,
+      controlOutcome: outcome,
+      ...(!accepted && { reason }),
+    });
+    expect(committed).toBe(1);
+    if (accepted) await encountered.promise;
+    expect.soft(frames).toEqual(accepted ? [{ sessionId: nativeId }] : []);
+    expect
+      .soft(readControlReceipt(dataDir, { requestId: result.requestId, deviceId }))
+      .toMatchObject({
+        requestId: result.requestId,
+        sessionId: workerSessionId,
+        operation: "stop",
+        status: outcome,
+        ...(!accepted && { ack: { reason } }),
+      });
+    if (!accepted && frames.length === 0) {
+      expect(await live()).toMatchObject({
+        turnId: running.turnId,
+        status: "running",
+        stopEnabled: true,
+      });
+      expect(service.pause("fixture-lead").paused).toBe(true);
+      const person = await service.stopWorker("fixture-lead", workerSessionId, deviceId);
+      expect(person).toMatchObject({ accepted: true, requestId: expect.any(String) });
+      expect(person.requestId).not.toBe(result.requestId);
+      await encountered.promise;
+      expect(frames).toEqual([{ sessionId: nativeId }]);
+      expect(readControlReceipt(dataDir, { requestId: person.requestId!, deviceId })).toMatchObject(
+        {
+          requestId: person.requestId,
+          operation: "stop",
+          status: "accepted",
+        },
+      );
+    }
+    await context.ended?.();
+  } finally {
+    observer.mockRestore();
+    cancel.mockRestore();
     clock.mockRestore();
     for (const cleanup of cleanups.reverse()) await cleanup();
   }

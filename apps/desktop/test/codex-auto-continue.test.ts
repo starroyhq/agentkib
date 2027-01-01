@@ -11,6 +11,7 @@ import {
 import { openReadDeliveryService } from "@agentkib/backend/read-delivery-service";
 import { unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import type { ChildProcess } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -45,7 +46,10 @@ import {
   removeSupersededHistoryRows,
 } from "@agentkib/conversation-state";
 import { HostReadRefusal, REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { enterWorkerProvider } from "../../../packages/backend/src/orchestration/worker-effect";
+import {
+  delegatedWorkerControlOptions,
+  enterWorkerProvider,
+} from "../../../packages/backend/src/orchestration/worker-effect";
 import { captureCodexQueueCapabilities } from "../../../packages/backend/src/agents/codex/codex-cold-capabilities";
 import { codexQueueLocation } from "../../../packages/backend/src/agents/codex/codex-queue-read-binding";
 import { checkedCodexExecutionDirectory } from "../../../packages/backend/src/agents/codex/codex-execution-directory";
@@ -484,7 +488,9 @@ describe("cold Codex Worker dispatch account preflight", () => {
       f.root,
       "fixture-boot",
       {
-        control: (value) => f.web.managedControl(value),
+        control: (value, _intent, _interaction, source) =>
+          f.web.managedControl(value, false, delegatedWorkerControlOptions(source)),
+        cancelDeferredCodexSend: async (...args) => provider.cancelDeferredCodexSend(...args),
         deferCodexSend: async (...args) => {
           await beforeProviderRoute?.();
           return enterWorkerProvider(args[3]?.beforeWorkerDispatch, () =>
@@ -944,6 +950,178 @@ describe("cold Codex Worker dispatch account preflight", () => {
       ack: { status: "sent" },
     });
   });
+
+  const stopWorker = { worker: "worker-1" };
+
+  it.each([
+    "before change",
+    "root commit",
+    "valid",
+    "panel",
+    "before dismiss",
+    "valid dismiss",
+  ] as const)(
+    "uses this Worker stop's permission at Codex owner-wait cancellation (%s)",
+    async (window) => {
+      const { f, service, leadId, deviceId } = await leadWithColdWorker();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(false);
+      const locks = path.join(f.home, "thread-writer-locks");
+      mkdirSync(locks, { recursive: true });
+      cleanups.push(acquirePortableFileLease(path.join(locks, `${nativeId}.lock`)));
+      const { client } = await connectLead(service, leadId);
+      const waiting = JSON.parse((await client.callTool(sendTask)).content[0].text);
+      expect(waiting).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+      const dismiss = window === "before dismiss" || window === "valid dismiss";
+      if (dismiss) {
+        const db = openManagedLedger(f.root)!;
+        try {
+          expect(
+            db
+              .prepare("UPDATE codex_owner_wait SET delivering=1,boot_id=? WHERE request_id=?")
+              .run("old-runtime", waiting.requestId).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+      }
+      if (window === "panel") service.pause(leadId);
+
+      let cancelled = false;
+      const cancel = provider.cancelDeferredCodexSend.bind(provider);
+      vi.spyOn(provider, "cancelDeferredCodexSend").mockImplementation((...args) => {
+        if (window === "before change" || window === "before dismiss") cancelled = true;
+        return cancel(...args);
+      });
+      const run = StatementSync.prototype.run;
+      let staged = 0;
+      vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+        this: StatementSync,
+        ...args: Parameters<StatementSync["run"]>
+      ) {
+        const result = Reflect.apply(run, this, args) as ReturnType<StatementSync["run"]>;
+        if (this.sourceSQL.startsWith("DELETE FROM codex_owner_wait")) {
+          staged += Number(result.changes);
+          if (window === "root commit") cancelled = true;
+        }
+        return result;
+      });
+
+      const result =
+        window === "panel"
+          ? await service.stopWorker(leadId, f.summary.id, deviceId)
+          : JSON.parse(
+              (
+                await service.call(leadId, "worker_stop", stopWorker, {
+                  callerWait: createLeadCallerWait(() => cancelled),
+                })
+              ).text,
+            );
+      const firstChange = window === "before change" || window === "before dismiss";
+      const refused = firstChange || window === "root commit";
+      expect(result).toMatchObject(
+        refused
+          ? { accepted: false, reason: "lead-unavailable", controlOutcome: "not-dispatched" }
+          : dismiss
+            ? {
+                accepted: true,
+                dismissed: true,
+                controlOutcome: "unknown",
+                requestId: waiting.requestId,
+              }
+            : { accepted: true, cancelled: true, requestId: waiting.requestId },
+      );
+      expect(staged).toBe(firstChange ? 0 : 1);
+      const queued = withManagedLedgerReader(f.root, (db) =>
+        db.prepare("SELECT request_id FROM codex_owner_wait WHERE session_id=?").get(f.summary.id),
+      );
+      expect(queued ?? undefined).toEqual(refused ? { request_id: waiting.requestId } : undefined);
+      expect(f.methods).not.toContain("turn/interrupt");
+      expect(readControlReceipt(f.root, { requestId: waiting.requestId, deviceId })).toMatchObject({
+        ...(dismiss && !refused
+          ? { status: "unknown", ack: { controlOutcome: "unknown" } }
+          : { status: "accepted", ack: { status: refused ? "waiting-for-owner" : "cancelled" } }),
+      });
+    },
+  );
+
+  it.each(["before stdin", "after stdin", "valid", "panel"] as const)(
+    "uses this Worker stop's permission at the Codex App Server interrupt (%s)",
+    async (window) => {
+      const { f, service, leadId, deviceId } = await leadWithColdWorker();
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const active = await f.live();
+      expect(active).toMatchObject({ stopEnabled: true, turnId: expect.any(String) });
+      if (window === "panel") service.pause(leadId);
+      let cancelled = false;
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new PassThrough(),
+        stdin: new PassThrough(),
+        exitCode: null,
+        signalCode: null,
+      });
+      const AppServer = CodexAppServerSession as unknown as new (
+        child: ChildProcess,
+      ) => CodexAppServerSession;
+      const real = new AppServer(child as unknown as ChildProcess);
+      cleanups.push(() => {
+        child.emit("close", 0);
+        child.stdin.destroy();
+        child.stdout.destroy();
+      });
+      const frames: Array<Record<string, unknown>> = [];
+      child.stdin.on("data", (chunk: Buffer) => {
+        const frame = JSON.parse(chunk.toString());
+        frames.push(frame);
+        if (window === "after stdin") cancelled = true;
+        child.stdout.write(JSON.stringify({ id: frame.id, result: {} }) + "\n");
+      });
+      const runner = f.servers.at(-1)! as unknown as CodexAppServerSession;
+      const request = runner.request.bind(runner);
+      vi.spyOn(runner, "request").mockImplementation((...args) => {
+        if (args[0] !== "turn/interrupt") return request(...args);
+        if (window === "before stdin") {
+          const prepare = args[2];
+          args[2] = () => {
+            prepare?.();
+            cancelled = true;
+          };
+        }
+        return real.request(...args);
+      });
+      const result =
+        window === "panel"
+          ? await service.stopWorker(leadId, f.summary.id, deviceId)
+          : JSON.parse(
+              (
+                await service.call(leadId, "worker_stop", stopWorker, {
+                  callerWait: createLeadCallerWait(() => cancelled),
+                })
+              ).text,
+            );
+      const accepted = window !== "before stdin";
+      expect(result).toMatchObject(
+        accepted
+          ? { accepted: true }
+          : { accepted: false, reason: "lead-unavailable", controlOutcome: "not-dispatched" },
+      );
+      expect(frames).toEqual(
+        accepted
+          ? [
+              {
+                id: expect.any(Number),
+                method: "turn/interrupt",
+                params: { threadId: nativeId, turnId: active.turnId },
+              },
+            ]
+          : [],
+      );
+      expect(readControlReceipt(f.root, { requestId: result.requestId, deviceId })).toMatchObject({
+        operation: "stop",
+        status: accepted ? "accepted" : "not-dispatched",
+      });
+    },
+  );
 
   it("retries the account read for an internally delivered review", async () => {
     const { f, service, leadId, lane } = await leadWithColdWorker(true);

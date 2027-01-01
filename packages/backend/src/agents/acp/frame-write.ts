@@ -9,6 +9,8 @@ export type AcpRequestTrace = (
   result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed",
 ) => void;
 
+export type AcpStopHandoff = { source: EffectSourceCheck; entered(): void };
+
 export class AcpFrameNotWritten extends Error {
   constructor(readonly failure: unknown) {
     super("ACP frame authorization failed", { cause: failure });
@@ -25,6 +27,7 @@ export function writeAcpFrame(
   authorize: EffectSourceCheck,
   trace?: AcpRequestTrace,
   source?: EffectSourceCheck,
+  entered?: () => void,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(expire()), Math.max(0, remaining));
@@ -33,7 +36,7 @@ export function writeAcpFrame(
     try {
       deliverEffect(
         source ? [source, authorize] : [authorize],
-        () =>
+        () => {
           writer.write(bytes, (error) => {
             clearTimeout(timer);
             if (error) reject(error);
@@ -41,7 +44,9 @@ export function writeAcpFrame(
               delivered();
               resolve();
             }
-          }),
+          });
+          entered?.();
+        },
         [delivery],
       );
     } catch (error) {

@@ -206,6 +206,7 @@ export type LaneHost = {
   cancelDeferredCodexSend?(
     owner: DeferredCodexSendOwner,
     requestId: string,
+    source?: EffectSourceCheck,
   ): Promise<boolean | "dismissed">;
   live(sessionId: string, intent?: "send"): Promise<Record<string, unknown>>;
   /** Read-only active Workers not represented by the assignment catalog, when available. */

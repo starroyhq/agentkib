@@ -289,7 +289,7 @@ export function claudeNativeDispatch(
 ) {
   const worker = isClaudeWorkerControl(value);
   const check = claudeWorkerDispatchCheck(value);
-  const source = ["send", "steer", "approve", "answer"].includes(String(value.operation))
+  const source = ["send", "steer", "stop", "approve", "answer"].includes(String(value.operation))
     ? check
     : undefined;
   if (!worker && !check) return () => dispatch();

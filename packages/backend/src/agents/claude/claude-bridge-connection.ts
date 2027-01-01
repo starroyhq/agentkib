@@ -58,7 +58,7 @@ export function captureClaudeBridgeCommand(
 ): Pick<Pending, "beforeDispatch" | "workerTask"> {
   const source = claudeWorkerDispatchCheck(request);
   let beforeDispatch = source;
-  if (command.kind === "steer") {
+  if (command.kind === "steer" || (command.kind === "stop" && source)) {
     const active = (connection.steerTurn ??= new EffectEpoch()).capture();
     beforeDispatch = combineEffectSources(source, () => {
       if (!active() || connection.gap || connection.snapshot?.currentTurnId !== command.turnId)

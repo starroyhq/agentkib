@@ -1351,7 +1351,6 @@ export class ClaudeManagedReadOwner {
       runner = this.#newRunner(record, { leadTools }, quit?.launch);
       if (quit) this.#runnerSelections.set(runner, this.#hostState.read(id).settings);
     }
-
     const quitSources = quit && this.#quitResumeSources(id);
     try {
       switch (operation) {
@@ -1440,8 +1439,17 @@ export class ClaudeManagedReadOwner {
           break;
         case "stop":
           if (typeof value.turnId !== "string") throw new Error("missing-turn");
-          if (!(await runner.stop(value.turnId, runner.snapshot().revision, dispatchInput))) {
+          if (
+            !(await runner.stop(
+              value.turnId,
+              runner.snapshot().revision,
+              dispatchInput,
+              claudeWorkerDispatchCheck(value),
+            ))
+          ) {
             if (!dispatched) throw new ClaudeUndispatchedError("stale-Claude-revision");
+            if (claudeWorkerDispatchCheck(value))
+              throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
             break;
           }
           nativeAccepted = true;

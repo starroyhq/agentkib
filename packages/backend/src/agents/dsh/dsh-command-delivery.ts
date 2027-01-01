@@ -10,11 +10,19 @@ import {
 import type { DshIdleAdmission } from "./dsh-idle-admission";
 import { dshUndelivered } from "./dsh-send-admission";
 
+export type DshCommandResult = {
+  ok: boolean;
+  value?: unknown;
+  error?: string;
+  outcome?: "timeout";
+  beforeHandoff?: true;
+};
+
 export type DshCommandWaiter = {
   command: DshBridgeCommand;
   readonly delivery: EffectDelivery;
   readonly delivered: boolean;
-  settle(result: { ok: boolean; value?: unknown; error?: string; outcome?: "timeout" }): void;
+  settle(result: DshCommandResult): void;
   timer: ReturnType<typeof setTimeout>;
   beforeOffer?: () => void;
   source?: EffectSourceCheck;

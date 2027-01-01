@@ -6559,11 +6559,11 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
         owner,
         false,
         {
-        beforeNewSend: undefined,
-        callerWait: undefined,
-        beforeWorkerDispatch: expect.any(Function),
-      },
-    );
+          beforeNewSend: undefined,
+          callerWait: undefined,
+          beforeWorkerDispatch: expect.any(Function),
+        },
+      );
       const waiting = { status: "waiting-for-owner", reason: "codex-waiting-for-owner" };
       expect(parse(await orchestration.call(LEAD, "worker_list", {})).workers).toMatchObject([
         waiting,
@@ -6585,7 +6585,7 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
         requestId: result.requestId,
         cancelled: true,
       });
-      expect(cancel).toHaveBeenCalledExactlyOnceWith(owner, result.requestId);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(owner, result.requestId, expect.any(Function));
       expect(calls).toEqual([]);
       const bookkeeping = trace.mock.calls
         .map(([event]) => event)
@@ -6693,7 +6693,11 @@ describe("Codex Worker sends waiting for the desktop owner", () => {
         outcome: "unknown",
         reason: "control-outcome-unconfirmed",
       });
-      expect(cancel).toHaveBeenCalledExactlyOnceWith(owner, requestId);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(
+        owner,
+        requestId,
+        source === "tool" ? expect.any(Function) : undefined,
+      );
       expect(current.read(WORKER)).toBeUndefined();
       expect(readControlReceipt(root, { requestId, deviceId: DEVICE })).toMatchObject({
         found: true,

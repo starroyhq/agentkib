@@ -18,6 +18,145 @@ const steady = ["same turn", "allow"];
 const nativeWindow = "handoff";
 
 export const workerEffectWitnesses = [
+  ...cases(
+    follower,
+    "LStopFirst",
+    "first-change",
+    "keeps an accepted owner wait when the terminal Worker stop expires %s",
+    [["before delete", "withhold"]],
+    "darwin",
+  ),
+  ...cases(
+    follower,
+    "LStopCommit",
+    "root-commit",
+    "keeps an accepted owner wait when the terminal Worker stop expires %s",
+    [["after delete", "withhold"]],
+    "darwin",
+  ),
+  ...cases(
+    cancelled,
+    "LStopFirst",
+    "first-change",
+    "uses this Worker stop's permission at Codex owner-wait cancellation (%s)",
+    [
+      ["before change", "withhold"],
+      ["valid", "allow"],
+    ],
+  ),
+  ...cases(
+    cancelled,
+    "LStopCommit",
+    "root-commit",
+    "uses this Worker stop's permission at Codex owner-wait cancellation (%s)",
+    [
+      ["root commit", "withhold"],
+      ["panel", "allow"],
+    ],
+  ),
+  ...cases(
+    cancelled,
+    "LStopDismiss",
+    "root-commit",
+    "uses this Worker stop's permission at Codex owner-wait cancellation (%s)",
+    [
+      ["before dismiss", "withhold"],
+      ["valid dismiss", "allow"],
+    ],
+  ),
+  ...cases(
+    cancelled,
+    "LStopCodexStdin",
+    nativeWindow,
+    "uses this Worker stop's permission at the Codex App Server interrupt (%s)",
+    [
+      ["before stdin", "withhold"],
+      ["after stdin", "settle"],
+      ["valid", "allow"],
+      ["panel", "allow"],
+    ],
+  ),
+  ...cases(
+    follower,
+    "LStopCodexFollower",
+    nativeWindow,
+    "rechecks terminal authority at the Codex follower stop wire after dispatch commits at age %s",
+    [
+      ["35000", "allow"],
+      ["35001", "withhold"],
+      ["expires after handoff", "settle"],
+    ],
+    "darwin",
+  ),
+  ...cases(
+    integration,
+    "LStopDsh",
+    nativeWindow,
+    "checks a delegated DSH stop at the command batch handoff (%s)",
+    [
+      ["valid at offer", "allow"],
+      ["expires at handoff", "withhold"],
+      ["turn replaced before offer", "withhold"],
+      ["expires after handoff", "settle"],
+    ],
+    "darwin",
+  ),
+  ...cases(
+    integration,
+    "LStopClaudeTerminal",
+    nativeWindow,
+    "checks a delegated Claude terminal stop at its actual offer (%s)",
+    [
+      ["valid at offer", "allow"],
+      ["expires at handoff", "withhold"],
+      ["closes and reopens before offer", "withhold"],
+      ["turn replaced before offer", "withhold"],
+      ["expires after handoff", "settle"],
+    ],
+    "darwin",
+  ),
+  ...cases(
+    integration,
+    "LStopClaudeStdin",
+    nativeWindow,
+    "checks a delegated Claude managed interrupt at its physical handoff (%s)",
+    [
+      ["valid", "allow"],
+      ["expires at handoff", "withhold"],
+      ["expires after handoff", "settle"],
+      ["unfinished after handoff", "settle"],
+    ],
+    "darwin",
+  ),
+  ...cases(
+    integration,
+    "LStopClaudeSignal",
+    nativeWindow,
+    "checks a delegated Claude managed process stop at its physical handoff (%s)",
+    [
+      ["valid", "allow"],
+      ["expires at handoff", "withhold"],
+    ],
+    "darwin",
+  ),
+  ...[
+    ["antigravity-shared-worker-host.test.ts", "LStopAgy", "an Antigravity"],
+    ["devin-web-read.test.ts", "LStopDevin", "a Devin"],
+  ].flatMap(([file, obligation, agent]) =>
+    cases(
+      file,
+      obligation,
+      nativeWindow,
+      `guards ${agent} delegated stop at native handoff (%s)`,
+      [
+        ["valid at commit", "allow"],
+        ["expires after commit", "withhold"],
+        ["pause restored after commit", "withhold"],
+        ["expires after native handoff", "settle"],
+      ],
+      "darwin",
+    ),
+  ),
   ...cases(cancelled, "L1a", "first-change", "%s", [
     ["does not accept an owner wait after the MCP caller abandons the task", "withhold"],
   ]),
@@ -114,6 +253,12 @@ export const workerEffectWitnesses = [
     [["pause before take", "withhold"]],
     "darwin",
   ),
+  ...cases("serial-session-queue.test.ts", "R6d", "pre-mark-refusal", "%s", [
+    [
+      "settles only the removed deepseek-harness delegation and card when registration is lost after prepare",
+      "withhold",
+    ],
+  ]),
   ...cases(
     dsh,
     "R6c",
@@ -221,6 +366,72 @@ const dshIdleDelivery = [
 ];
 
 export const workerEffectPhases = {
+  LStopFirst: [
+    ["orchestration-service.ts", "call", "stop", "this"],
+    ["orchestration-service.ts", "stop", "stopLane", "this"],
+    ["orchestration-service.ts", "stopLane", "prepareWorkerStop"],
+    [worker, "prepareWorkerStop", "combineEffectSources"],
+    ["orchestration-service.ts", "stopLane", "cancelDeferredCodexSend", "this.lanes"],
+    ["index.ts", "cancelDeferredCodexSend", "cancelDeferredCodexSend"],
+    ["agents/codex/session-provider.ts", "cancelDeferredCodexSend", "cancel", "this.#ownerWait"],
+    ["agents/codex/owner-wait.ts", "cancel", "settle", "this"],
+    ["agents/codex/owner-wait.ts", "settle", "applyManagedEffect"],
+  ],
+  LStopCommit: [
+    ["agents/codex/owner-wait.ts", "settle", "applyManagedEffect"],
+    [managedWrite, "tracked", "assertEffectSources"],
+  ],
+  LStopDismiss: [
+    [
+      "agents/codex/session-provider.ts",
+      "cancelDeferredCodexSend",
+      "dismissInterrupted",
+      "this.#ownerWait",
+    ],
+    ["agents/codex/owner-wait.ts", "dismissInterrupted", "settle", "this"],
+  ],
+  LStopCodexStdin: [
+    ["orchestration-service.ts", "stopLane", "control", "this.lanes", "source"],
+    ["agents/codex/session-provider.ts", "codexControl", "request", "runner.session"],
+    ["agents/codex/codex-app-server.ts", "write", "write", "stdin"],
+  ],
+  LStopCodexFollower: [
+    ["agents/codex/session-provider.ts", "codexFollowerControl", "mutate", "follower.bridge"],
+    ["agents/codex/codex-follower-connection.ts", "write", "write", "this.#socket"],
+  ],
+  LStopDsh: [
+    [dshBridge, "control", "captureCommand"],
+    [dshDelivery, "offerDshCommands", "end", "response"],
+  ],
+  LStopClaudeTerminal: [
+    [claudeReceipt, "offerClaudeBridgeCommand", "source"],
+    [claudeReceipt, "writeClaudePoll", "end", "response"],
+  ],
+  LStopClaudeStdin: [
+    ["agents/claude/claude-managed-read.ts", "controlImpl", "stop", "runner"],
+    ["agents/claude/claude-managed-stop.ts", "stopClaudeManagedTurn", "claudeInputWrite"],
+  ],
+  LStopClaudeSignal: [
+    ["agents/claude/claude-managed-stop.ts", "stopClaudeManagedTurn", "deliverEffect"],
+    ["agents/claude/claude-managed-runner.ts", "terminateWorker", "terminate", "tree"],
+    ["mac-owned-process-tree.ts", "terminate", "freeze", "this", "beforeFirstSignal"],
+    ["mac-owned-process-tree.ts", "freeze", "signal", null, "handoff"],
+    ["mac-owned-process-tree.ts", "signal", "kill", "process"],
+    ["agents/claude/claude-runner-spawn.ts", "terminate", "kill", "process"],
+    ["agents/claude/claude-runner-supervisor.ts", "terminate", "terminateAndConfirm", "job"],
+    ["native-process.ts", "terminateAndConfirm", "terminate", "api"],
+  ],
+  LStopAgy: [
+    ["agents/antigravity/session-control-executor.ts", "executeControl", "stop", "record.runner"],
+    ["agents/antigravity/shared-process.ts", "cancel", "cancel", "connection.client"],
+    ["agents/antigravity/antigravity-acp.ts", "cancel", "write", "this", "source"],
+    ["agents/acp/frame-write.ts", "writeAcpFrame", "write", "writer"],
+  ],
+  LStopDevin: [
+    ["agents/devin/session-provider.ts", "executeControl", "stop", "record.runner"],
+    ["agents/antigravity/antigravity-acp.ts", "cancel", "write", "this", "source"],
+    ["agents/acp/frame-write.ts", "writeAcpFrame", "write", "writer"],
+  ],
   L1a: [
     [worker, "workerEffectSource", "withEffectPreparation"],
     ["orchestration-service.ts", "send", "registerTask"],
@@ -250,7 +461,10 @@ export const workerEffectPhases = {
     [dshBridge, "http", "offerDshCommands"],
     [dshDelivery, "offerDshCommands", "end", "response"],
   ],
-  R6d: dshIdleDelivery,
+  R6d: [
+    ...dshIdleDelivery,
+    ["sessions/dsh-queued-effect.ts", "captureDshQueuedEffect", "verifyBeforeMark"],
+  ],
   "R6d-personal": dshIdleDelivery,
   "D9f-command": followerDecision,
   "D9f-file-change": followerDecision,

@@ -360,13 +360,21 @@ function children(pid: number): number[] {
   }
 }
 
-function signal(identity: Identity, name: NodeJS.Signals): void {
+function signal(
+  identity: Identity,
+  name: NodeJS.Signals,
+  handoff?: (send: () => void) => void,
+): void {
   if (!alive(identity)) return;
-  try {
-    process.kill(identity.pid, name);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-  }
+  const send = () => {
+    try {
+      process.kill(identity.pid, name);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+  };
+  if (handoff) handoff(send);
+  else send();
 }
 
 /** Captures descendants by kernel birth identity and confirms termination, including detached children. */
@@ -436,26 +444,46 @@ export class MacOwnedProcessTree {
     }
   }
 
-  async terminate(child: ChildProcess): Promise<void> {
+  async terminate(child: ChildProcess, handoff?: (send: () => void) => void): Promise<void> {
     let failure: unknown;
+    let entered = false;
+    let refused = false;
+    const beforeFirstSignal =
+      handoff &&
+      ((send: () => void) => {
+        if (entered) return send();
+        try {
+          handoff(() => {
+            entered = true;
+            send();
+          });
+        } catch (error) {
+          refused = !entered;
+          throw error;
+        }
+      });
+    const recordFailure = (error: unknown) => {
+      if (refused) throw error;
+      failure ??= error;
+    };
     if (!this.#exitEvidence) {
       try {
-        this.#freeze();
+        this.#freeze(beforeFirstSignal);
       } catch (error) {
-        failure = error;
+        recordFailure(error);
       }
       for (const identity of this.#known.values()) {
         if (identity.pid === this.#root.pid) continue;
         try {
-          signal(identity, "SIGKILL");
+          signal(identity, "SIGKILL", beforeFirstSignal);
         } catch (error) {
-          failure ??= error;
+          recordFailure(error);
         }
       }
       try {
-        signal(this.#root, "SIGKILL");
+        signal(this.#root, "SIGKILL", beforeFirstSignal);
       } catch (error) {
-        failure ??= error;
+        recordFailure(error);
       }
       // Incomplete capture or a failed signal never supplies a proof for a later reader.
       if (failure === undefined) this.#exitEvidence = [...this.#known.values()].map(tuple);
@@ -472,7 +500,7 @@ export class MacOwnedProcessTree {
     return this.#exitEvidence;
   }
 
-  #freeze(): void {
+  #freeze(handoff?: (send: () => void) => void): void {
     if (!alive(this.#root)) throw new Error("owned root exited before frozen capture");
     const queue = [
       this.#root,
@@ -485,7 +513,7 @@ export class MacOwnedProcessTree {
       const parent = queue[offset]!;
       if (frozen.has(parent.pid)) continue;
       if (!alive(parent)) throw new Error("owned parent exited before frozen capture");
-      signal(parent, "SIGSTOP");
+      signal(parent, "SIGSTOP", handoff);
       const localDeadline = Math.min(deadline, Date.now() + 300);
       for (;;) {
         const current = info(parent.pid);

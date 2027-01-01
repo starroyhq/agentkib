@@ -22,7 +22,7 @@ import {
   antigravityPromptQuota,
   antigravityTurnFailure,
 } from "./antigravity-turn-failure";
-import { isRecord, textUpdate } from "./antigravity-frame-value";
+import { acpIdText, isRecord, textUpdate } from "./antigravity-frame-value";
 import { AntigravityPromptActivity, type AntigravityActivityWriter } from "./managed-activity";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -80,9 +80,6 @@ const PROMPT_STOP_REASONS = new Set([
 ]);
 type JsonRecord = Record<string, unknown>;
 
-function acpIdText(value: AcpId): string {
-  return typeof value === "bigint" ? value.toString() : value;
-}
 export type { AntigravityAttachOptions } from "./d4-session-attach-options";
 export { antigravityTurnFailure } from "./antigravity-turn-failure";
 export class AntigravityManagedRunner {
@@ -906,30 +903,31 @@ export class AntigravityManagedRunner {
   async stop(
     turnId: string,
     expectedRevision: number,
-    beforeDispatch?: (originalControl: true) => void,
+    beforeDispatch?: (originalControl: true, target?: EffectSourceCheck) => void,
+    source?: EffectSourceCheck,
   ): Promise<void> {
     this.#checkRevision(expectedRevision);
-    if (
-      this.#turnId !== turnId ||
-      !["running", "waiting-approval"].includes(this.#status) ||
-      this.#cancellingAt !== null
-    )
+    const active = () => this.#turnId === turnId && this.#cancellingAt === null;
+    if (!active() || !["running", "waiting-approval"].includes(this.#status))
       throw new Error("stale Antigravity turn");
     try {
-      const verify = () => {
-        if (
-          this.#turnId !== turnId ||
-          this.#cancellingAt !== null ||
-          this.#revision !== expectedRevision
-        )
+      const originalTurn = () => {
+        if (!active() || this.#revision !== expectedRevision)
           throw new AcpUndispatchedError("session-not-running");
-        beforeDispatch?.(true);
+      };
+      const entered = () => {
         this.#cancellingAt = Date.now();
         this.#promptActivity?.discard();
       };
+      const prepare = () => {
+        originalTurn();
+        beforeDispatch?.(true, source ? originalTurn : undefined);
+        if (!source) entered();
+      };
+      const handoff = source && { source: combineEffectSources(source, originalTurn), entered };
       await (this.#shared
-        ? this.#shared.cancel(verify)
-        : (this.client as AntigravityAcp).cancel(this.sessionId, verify));
+        ? this.#shared.cancel(prepare, handoff)
+        : (this.client as AntigravityAcp).cancel(this.sessionId, prepare, handoff));
       if (this.#turnId !== turnId) return;
       this.#approvals.clear();
       this.#status = "running";

@@ -973,7 +973,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     return this.host.runOperation(() => this.#ownerWait.schedule(ownerWaitSchedule.parse(value)));
   }
 
-  cancelDeferredCodexSend(owner: DeferredCodexSendOwner, requestId: string): boolean | "dismissed" {
+  cancelDeferredCodexSend(
+    owner: DeferredCodexSendOwner,
+    requestId: string,
+    source?: EffectSourceCheck,
+  ) {
     const entry = this.#ownerWait.read(owner.sessionId);
     if (
       entry?.request.requestId !== requestId ||
@@ -981,8 +985,9 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       stableJson(entry.worker) !== stableJson(owner)
     )
       return false;
-    if (entry.delivering) return this.#ownerWait.dismissInterrupted(entry) ? "dismissed" : false;
-    return this.#ownerWait.cancel(entry);
+    if (entry.delivering)
+      return this.#ownerWait.dismissInterrupted(entry, source) ? ("dismissed" as const) : false;
+    return this.#ownerWait.cancel(entry, source);
   }
 
   /** A delegated send was admitted by the lead after discovery found no window owner. */

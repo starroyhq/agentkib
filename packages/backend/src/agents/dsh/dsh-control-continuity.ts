@@ -131,6 +131,10 @@ export class DshControlContinuity<R extends Runtime> {
     const steers =
       (command.type === "prompt" && command.mode === "steer") ||
       (command.type === "queue" && command.action.kind === "steer");
+    if (command.type === "cancel-turn")
+      return (
+        this.capture(id, runtime, online(), { kind: "running-turn", turn: command.turn }) ?? null
+      );
     if (steers)
       return turn === null
         ? null

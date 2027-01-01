@@ -22,6 +22,7 @@ export function captureDshQueuedEffect(
     expiresAt: number;
   },
   dispatchAt: () => number | undefined,
+  verifyBeforeMark: () => void,
 ) {
   const { dataDir } = host.stateStore;
   const readOwner = (requestId: string) =>
@@ -37,6 +38,8 @@ export function captureDshQueuedEffect(
   const pause = watchDshQueuePause(dataDir, scope.key);
   const check = withEffectPreparation(
     () => {
+      const dispatchedAt = dispatchAt();
+      if (dispatchedAt === undefined) verifyBeforeMark();
       if (owner && workerTaskRequestId) {
         const liveOwner = readOwner(workerTaskRequestId);
         if (
@@ -50,7 +53,6 @@ export function captureDshQueuedEffect(
       const authority = host.scope(scope.sessionId);
       const state = host.stateStore.readableQueueForDrain(scope.key);
       const attempt = state?.work.find(({ id }) => id === item.id);
-      const dispatchedAt = dispatchAt();
       if (
         authority?.key !== scope.key ||
         authority.runtimeBootId !== scope.runtimeBootId ||

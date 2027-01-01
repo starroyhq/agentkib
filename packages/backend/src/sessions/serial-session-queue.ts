@@ -1259,6 +1259,7 @@ export class SerialSessionQueue {
     let localUnwritten = true;
     const claimed: ObservedClaim = { registered: false };
     const recordLocalRefusal = () => (localUnwritten = dispatchedAt === undefined);
+    const verifyBeforeMark = beforeScheduledControlWrite(assertCurrent, recordLocalRefusal);
     const beforeNativeDispatch = () => {
       try {
         markDispatch();
@@ -1309,7 +1310,13 @@ export class SerialSessionQueue {
         );
       }
       if (mode === executionModes["deepseek-harness"])
-        dshEffect = captureDshQueuedEffect(this, scope, permit, () => dispatchedAt);
+        dshEffect = captureDshQueuedEffect(
+          this,
+          scope,
+          permit,
+          () => dispatchedAt,
+          verifyBeforeMark,
+        );
       localUnwritten = false;
       const response = await observeControlClaim(
         sendRequest.requestId,
@@ -1324,7 +1331,7 @@ export class SerialSessionQueue {
             dshEffect?.check ?? assertCurrent,
             attachment,
           ),
-        codex ? undefined : beforeScheduledControlWrite(assertCurrent, recordLocalRefusal),
+        codex ? undefined : verifyBeforeMark,
         codex
           ? undefined
           : {

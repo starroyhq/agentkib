@@ -5,6 +5,7 @@ import path from "node:path";
 import { CLAUDE_BRIDGE_MANAGED_ENV } from "@agentkib/runtime-protocol";
 import { restrictRemotePath } from "../../remote-tls";
 import { spawnClaudeSupervisor, type SupervisedClaudeChild } from "./claude-runner-supervisor";
+import type { ClaudeStopHandoff } from "./claude-managed-stop";
 
 export function claudeManagedSpawnEnvironment(
   environment: NodeJS.ProcessEnv,
@@ -30,18 +31,22 @@ export class UnixProcessGroup {
     return new UnixProcessGroup(child.pid);
   }
 
-  async terminate(child: ChildProcess): Promise<void> {
+  async terminate(child: ChildProcess, handoff?: ClaudeStopHandoff): Promise<void> {
     let failure: unknown;
-    try {
-      process.kill(-this.processGroupId, "SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure = error;
-    }
-    try {
-      child.kill("SIGKILL");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure ??= error;
-    }
+    const terminate = () => {
+      try {
+        process.kill(-this.processGroupId, "SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure = error;
+      }
+      try {
+        child.kill("SIGKILL");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure ??= error;
+      }
+    };
+    if (handoff) handoff(terminate);
+    else terminate();
     if (child.exitCode === null && child.signalCode === null) {
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {

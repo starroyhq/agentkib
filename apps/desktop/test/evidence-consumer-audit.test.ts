@@ -98,6 +98,21 @@ it("reports new physical writers while following local receiver and bound method
 it.each([
   {
     file: "orchestration-service.ts",
+    label: "drops this Worker stop's caller wait",
+    original: "this.#stop(lead, input, options.callerWait)",
+    changed: "this.#stop(lead, input)",
+    port: "stop",
+  },
+  {
+    file: "agents/codex/owner-wait.ts",
+    label: "bypasses the owner-wait cancellation transaction permission",
+    original: "applyManagedEffect(db, source, () => remove.run(...key).changes === 1)",
+    changed: "remove.run(...key).changes === 1",
+    port: "applyManagedEffect",
+    missing: true,
+  },
+  {
+    file: "orchestration-service.ts",
     label: "loses the original selection before the audit",
     original: "captureCodexFollowerApproval(lane.sessionId, live, approval)",
     changed: "captureCodexFollowerApproval(lane.sessionId, current, approval)",
@@ -182,14 +197,15 @@ it("classifies first change, root commit and Provider entry as separate test wit
 
 it("declares the required call sites for each apply phase independently of the reverse census", () => {
   for (const [obligation, selectors] of Object.entries(workerEffectPhases)) {
-    for (const [file, owner, method, receiver] of selectors) {
+    for (const [file, owner, method, receiver, argument] of selectors) {
       expect(
         workerEffectPorts.filter(
-          ([path, scope, , name, object]) =>
+          ([path, scope, , name, object, args]) =>
             path === file &&
             scope === owner &&
             name === method &&
-            (receiver === undefined || object === receiver),
+            (receiver === undefined || object === receiver) &&
+            (argument === undefined || args.includes(argument)),
         ),
         `${obligation}: ${file}#${owner}.${method}`,
       ).toHaveLength(1);

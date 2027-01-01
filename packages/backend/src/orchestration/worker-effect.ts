@@ -165,6 +165,17 @@ export function workerEffectSource(
   );
 }
 
+export function prepareWorkerStop(
+  dataDir: string,
+  lead: Lead,
+  lane: Lane,
+  host: LaneHost,
+  caller: LeadCallerWait | undefined,
+): EffectSourceCheck {
+  const { worker } = captureWorkerAuthority(dataDir, lead, lane, host);
+  return combineEffectSources(worker, caller?.assertSource, caller?.assertWaiting)!;
+}
+
 export function prepareWorkerDecision(
   dataDir: string,
   lead: Lead,

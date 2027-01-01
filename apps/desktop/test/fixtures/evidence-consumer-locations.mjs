@@ -341,7 +341,10 @@ const locations = {
     ],
   ],
   "agy.original-control": [
-    ["agents/antigravity/antigravity-managed-runner.ts", "beforeDispatch?.(true);"],
+    [
+      "agents/antigravity/antigravity-managed-runner.ts",
+      "beforeDispatch?.(true, source ? originalTurn : undefined);",
+    ],
   ],
   "agy.original-fixed-rejection": [
     [

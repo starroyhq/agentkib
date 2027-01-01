@@ -2699,10 +2699,8 @@ export class TypeScriptBackend {
             (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args),
           ),
         ),
-      cancelDeferredCodexSend: (binding, requestId) =>
-        this.#withWebRead((owner) =>
-          owner.codexSessionProvider().cancelDeferredCodexSend(binding, requestId),
-        ),
+      cancelDeferredCodexSend: (...args) =>
+        this.#withWebRead((owner) => owner.codexSessionProvider().cancelDeferredCodexSend(...args)),
       refreshWorkerUsageLimit: (id, scope) =>
         this.#withWebRead((owner) => owner.refreshWorkerUsageLimit(id, session(id)?.agent, scope)),
       coldLeadQuotaAvailable: (id) =>

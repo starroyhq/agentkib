@@ -20,6 +20,7 @@ import {
 } from "./sessions/follower-approval-selection";
 import {
   captureWorkerAuthority,
+  prepareWorkerStop,
   prepareWorkerDecision,
   workerEffectSource,
 } from "./orchestration/worker-effect";
@@ -2170,7 +2171,7 @@ export class OrchestrationService {
             this.#workerSettings(lead, input, false),
           );
         case "worker_stop":
-          return await this.#stop(lead, input);
+          return await this.#stop(lead, input, options.callerWait);
         case "worker_restart":
           return await this.#restart(lead, input);
         case "worker_approve":
@@ -2873,8 +2874,9 @@ export class OrchestrationService {
     );
   }
 
-  async #stop(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
-    const result = await this.#stopLane(lead, this.#lane(lead, input), lead.deviceId, true);
+  async #stop(lead: Lead, input: Record<string, unknown>, callerWait?: LeadCallerWait) {
+    const lane = this.#lane(lead, input);
+    const result = await this.#stopLane(lead, lane, lead.deviceId, true, callerWait);
     return workerControlText({
       controlOutcome: result.accepted ? "accepted" : "not-dispatched",
       ...result,
@@ -3066,7 +3068,11 @@ export class OrchestrationService {
     lane: Lane,
     deviceId: string,
     delegated = false,
+    callerWait?: LeadCallerWait,
   ): Promise<WorkerStopResult> {
+    const source = delegated
+      ? prepareWorkerStop(this.registry.dataDir, lead, lane, this.lanes, callerWait)
+      : undefined;
     const { live, reason: stateReason } = await this.#readState(lane.sessionId);
     const wait = deferredCodexSend(lane, live);
     if (wait) {
@@ -3077,8 +3083,9 @@ export class OrchestrationService {
           REMOTE_ERROR_CODES.projectAgentFailed,
           delegated,
         );
+      const owner = codexWorkerSendOwner(lead, lane, deviceId);
       const cancelled = await this.lanes
-        .cancelDeferredCodexSend?.(codexWorkerSendOwner(lead, lane, deviceId), wait.requestId)
+        .cancelDeferredCodexSend?.(owner, wait.requestId, source)
         .catch((error: unknown) => ({ error }));
       if (cancelled === "dismissed" || typeof cancelled === "object")
         return workerStopCancellationUnknown(wait.requestId, cancelled, delegated);
@@ -3127,7 +3134,9 @@ export class OrchestrationService {
       turnId: live.turnId,
     };
     const { raw, result } = await workerControl(this.registry.dataDir, request, () =>
-      this.lanes.control(request),
+      source
+        ? this.lanes.control(request, undefined, undefined, source)
+        : this.lanes.control(request),
     );
     recordWorkerControl(
       this.registry,

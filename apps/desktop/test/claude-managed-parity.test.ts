@@ -384,7 +384,16 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     },
   } as unknown as BackendStore;
   const nativeEvents = vi.fn<SessionReaders["eventsForNative"]>();
+  const observe = <T>(_nativeId: string, _workspace: string, read: () => T) => read();
   const sessions = {
+    observeClaudeNativeLookup: observe,
+    observeClaudeWorkspaceLookup: observe,
+    withVerifiedClaudeReadSource<T>(
+      id: string,
+      read: (source: ReturnType<SessionReaders["verifiedClaudeReadSource"]>) => T,
+    ) {
+      return read((this as unknown as SessionReaders).verifiedClaudeReadSource(id));
+    },
     eventsForNative: nativeEvents,
     verifiedClaudeControlTarget: transcript,
     verifiedClaudeReadSource: (id: string) => ({

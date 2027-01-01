@@ -19,7 +19,11 @@ import {
   type SessionLogSnapshot,
 } from "./session-log-reader";
 import { isReparseOrSymlink } from "./native-files";
-import { TranscriptPathChangedError, transcriptOpenError } from "./session-history-errors";
+import {
+  TranscriptCacheLimitError,
+  TranscriptPathChangedError,
+  transcriptOpenError,
+} from "./session-history-errors";
 import { finiteJson } from "./config-merge";
 import { compareUtf8 } from "./workspaces";
 import {
@@ -41,16 +45,23 @@ import {
   type TranscriptToolOutput,
 } from "./session-event-parser";
 import { toolEventBytes } from "./conversation-tools";
+import { bindHistoryDelivery } from "./sessions/history-delivery";
 import { TurnSummaryProjection } from "./session-turn-summary";
 import { MAX_IMAGE_RECORD_BYTES, SessionImages } from "./session-images";
 import {
-  CLAUDE_SOURCE_HEAD_BYTES,
+  CLAUDE_TRANSCRIPT_READ_BUDGET,
   ClaudeBlockSources,
   type ClaudeBlockSource,
+  type ClaudeLogProof,
+  type ClaudeLogRead,
 } from "./agents/claude/claude-block-identity";
+
+import { CLAUDE_SOURCE_REOPEN_READ_BUDGET } from "./sessions/claude-read-scope";
+
 type TranscriptReadContext = HistoryScanContext & {
   toolOutput?: TranscriptToolOutput;
   rollout?: SessionLogRollout;
+  claudeSourceReadBytes?: number;
 };
 const EMPTY_BLOCK = Buffer.alloc(0);
 const SCAN_BYTES = 16 * 1024 * 1024,
@@ -63,16 +74,88 @@ const SCAN_BYTES = 16 * 1024 * 1024,
   MAX_LIVE_PAGES = 2,
   MAX_CACHE_BYTES = 64 * 1024 * 1024,
   TTL = 15 * 60 * 1000;
-interface Snapshot {
-  path: string;
-  scope: string;
+interface SnapshotVersion {
   length: number;
   modified: bigint;
   changed: bigint;
   identity: string;
+}
+interface Snapshot extends SnapshotVersion {
+  path: string;
+  scope: string;
   fingerprint: string;
   rollout?: SessionLogRollout;
 }
+type FingerprintWindow = { position: number; bytes: Buffer };
+type RetainedWindow = FingerprintWindow & { holders: number };
+type PageGeneration = {
+  scope: string;
+  version: number;
+  windows: Set<RetainedWindow>;
+  dependencies: Set<PageDependency>;
+  stopWatching?: () => void;
+  stopObservingBytes?: () => void;
+};
+type PageDependency = {
+  read: ClaudeLogRead;
+  page: PageGeneration;
+  bytesCurrent: () => boolean;
+  windows: Set<RetainedWindow>;
+  holders: number;
+  reading: boolean;
+  opened?: BigIntStats;
+  snapshot?: Snapshot;
+  versionRejected?: true;
+};
+type CursorRecord = {
+  created: number;
+  lastUsed: number;
+  state: State;
+  size: number;
+  pins: number;
+  dependency?: PageDependency;
+  release?: () => void;
+};
+type ObservePageWindow = (window: FingerprintWindow, physical: boolean) => void;
+
+function windowsConflict(left: FingerprintWindow, right: FingerprintWindow): boolean {
+  const start = Math.max(left.position, right.position);
+  const end = Math.min(left.position + left.bytes.length, right.position + right.bytes.length);
+  return (
+    end > start &&
+    !left.bytes
+      .subarray(start - left.position, end - left.position)
+      .equals(right.bytes.subarray(start - right.position, end - right.position))
+  );
+}
+
+function outsideWindow(window: FingerprintWindow, covered: FingerprintWindow): FingerprintWindow[] {
+  const start = Math.max(window.position, covered.position);
+  const end = Math.min(
+    window.position + window.bytes.length,
+    covered.position + covered.bytes.length,
+  );
+  if (end <= start) return [window];
+  const remaining: FingerprintWindow[] = [];
+  if (window.position < start)
+    remaining.push({
+      position: window.position,
+      bytes: window.bytes.subarray(0, start - window.position),
+    });
+  if (end < window.position + window.bytes.length)
+    remaining.push({ position: end, bytes: window.bytes.subarray(end - window.position) });
+  return remaining;
+}
+
+class TranscriptSnapshotConflict extends Error {
+  constructor(
+    readonly snapshot: Snapshot,
+    readonly reason: "version" | "prefix",
+  ) {
+    super(REMOTE_ERROR_CODES.transcriptCursorStale);
+  }
+}
+
 interface State extends EventState {
   snapshot: Snapshot;
   position: number;
@@ -81,6 +164,17 @@ interface State extends EventState {
   oversized: boolean;
   trailing: boolean;
 }
+type PageCandidate = {
+  page: ConversationEventPage;
+  cursor?: { state: State; size: number };
+};
+type PageDelivery = {
+  candidate: PageCandidate;
+  proof?: ClaudeLogProof;
+  dependency?: PageDependency;
+  releaseShared?: () => void;
+  cache?: { key: string; version: string };
+};
 function readExact(fd: number, length: number, offset: number): Buffer {
   const bytes = Buffer.allocUnsafe(length);
   let count = 0;
@@ -93,20 +187,38 @@ function readExact(fd: number, length: number, offset: number): Buffer {
 }
 async function readExactAsync(
   fd: SessionLogSnapshot,
-  { count, position, fresh }: BlockRead,
+  { count, position, fresh, fingerprint }: BlockRead,
+  read?: ClaudeLogRead,
+  observeWindow?: ObservePageWindow,
 ): Promise<Buffer> {
   const buffer = Buffer.allocUnsafe(count);
   let filled = 0;
+  const observeRead =
+    fingerprint && observeWindow
+      ? (position: number, bytes: Buffer) => observeWindow({ position, bytes }, true)
+      : undefined;
   while (filled < count) {
-    const { bytesRead } = await (fresh ? fd.readCurrent : fd.read)(
-      buffer,
-      filled,
-      count - filled,
-      position + filled,
-    );
+    const compareCache = fresh && observeRead ? fd.compareCachedRead() : undefined;
+    const { bytesRead } = fresh
+      ? await fd.readCurrent(
+          buffer,
+          filled,
+          count - filled,
+          position + filled,
+          position === 0
+            ? (bytesRead) =>
+                read?.observeOpeningBytes(position, buffer.subarray(0, filled + bytesRead))
+            : undefined,
+        )
+      : await fd.read(buffer, filled, count - filled, position + filled, observeRead);
     if (!bytesRead) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     filled += bytesRead;
+    if (fresh) {
+      compareCache?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled));
+      observeRead?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled));
+    }
   }
+  if (fingerprint) observeWindow?.({ position, bytes: buffer }, false);
   return buffer;
 }
 function openHistory(file: string): number {
@@ -136,7 +248,7 @@ function* fingerprint(
     { count, position: Math.max(0, length - count) },
   ];
   const hash = createHash("sha256");
-  for (const range of ranges) hash.update((yield { ...range, fresh }) as Buffer);
+  for (const range of ranges) hash.update((yield { ...range, fresh, fingerprint: true }) as Buffer);
   return hash.digest("hex");
 }
 function identity(metadata: BigIntStats): string {
@@ -147,7 +259,7 @@ function identity(metadata: BigIntStats): string {
 type RecordRead =
   | { type: "line"; offset: number; bytes: Buffer }
   | { type: "oversized" | "budget" | "end" };
-type BlockRead = { count: number; position: number; fresh?: boolean };
+type BlockRead = { count: number; position: number; fresh?: boolean; fingerprint?: true };
 type StatRead = { stat: true };
 type ReadSteps<R> = Generator<BlockRead | StatRead | null, R, Buffer | BigIntStats>;
 
@@ -276,11 +388,19 @@ function clone(state: State): State {
 export const UNRETAINED_CURSOR = "history-v1-unretained";
 /** Snapshot-bound reverse pages remain replayable without loading the whole native transcript. */
 export class SessionPaging {
-  #states = new Map<string, { created: number; state: State }>();
+  #states = new Map<string, CursorRecord>();
+  #retiredCursors = new Set<CursorRecord>();
+  #cursorBytes = 0;
+  #cursorAccess = 0;
+  #pageBytes = 0;
   #expiry?: ReturnType<typeof setTimeout>;
   #generation = 0;
-  #livePages = new Map<string, { version: string; page: ConversationEventPage }>();
-  #liveReads = new Map<string, Promise<ConversationEventPage>>();
+  #livePages = new Map<
+    string,
+    { version: string; page: ConversationEventPage; dependency?: PageDependency }
+  >();
+  #liveReads = new Map<string, { pending: Promise<PageDelivery>; dependency?: PageDependency }>();
+  #pageGenerations = new Map<string, PageGeneration>();
   readonly claudeBlocks = new ClaudeBlockSources();
   /**
    * Drops expired scan states when they expire. They were dropped only when another one was
@@ -288,13 +408,12 @@ export class SessionPaging {
    */
   #expireLater(): void {
     if (this.#expiry || !this.#states.size) return;
-    const oldest = Math.min(...[...this.#states.values()].map((cached) => cached.created));
+    const oldest = Math.min(...[...this.#states.values()].map((record) => record.created));
     this.#expiry = setTimeout(
       () => {
         this.#expiry = undefined;
         const now = performance.now();
-        for (const [key, cached] of this.#states)
-          if (now - cached.created >= TTL) this.#states.delete(key);
+        this.#pruneCursors(now);
         this.#expireLater();
       },
       Math.max(0, oldest + TTL - performance.now()),
@@ -304,8 +423,9 @@ export class SessionPaging {
   #images = new SessionImages();
   clear(): void {
     this.#generation++;
-    this.#states.clear();
-    this.#livePages.clear();
+    for (const key of this.#states.keys()) this.#forgetCursor(key);
+    for (const key of this.#livePages.keys()) this.#evictCachedPage(key);
+    for (const page of this.#pageGenerations.values()) this.#dropPageGeneration(page);
     this.#liveReads.clear();
     this.claudeBlocks.clear();
     this.#images.clear();
@@ -335,32 +455,44 @@ export class SessionPaging {
     imageScope = file,
     imageScanBudget?: { remainingBytes: number },
   ): ConversationEventPage {
-    const fd = openHistory(file);
+    const generation = this.#generation;
+    const input = this.#pinCursor(cursor);
     try {
-      const page = this.#readPage(
-        file,
-        cursor,
-        limit,
-        format,
-        context,
-        retain,
-        imageScope,
-        imageScanBudget,
-      );
-      let next = page.next();
-      while (!next.done) {
-        const block = next.value;
-        next = page.next(
-          !block
-            ? EMPTY_BLOCK
-            : "stat" in block
-              ? fstatSync(fd, { bigint: true })
-              : readExact(fd, block.count, block.position),
+      const fd = openHistory(file);
+      let candidate: PageCandidate;
+      try {
+        const page = this.#readPage(
+          file,
+          cursor,
+          limit,
+          format,
+          context,
+          retain,
+          imageScope,
+          imageScanBudget,
+          false,
+          undefined,
+          input,
         );
+        let next = page.next();
+        while (!next.done) {
+          const block = next.value;
+          next = page.next(
+            !block
+              ? EMPTY_BLOCK
+              : "stat" in block
+                ? fstatSync(fd, { bigint: true })
+                : readExact(fd, block.count, block.position),
+          );
+        }
+        candidate = next.value;
+      } finally {
+        closeSync(fd);
       }
-      return next.value;
+      this.#assertCursorCurrent(generation, cursor, input);
+      return this.#publishPage(candidate);
     } finally {
-      closeSync(fd);
+      if (input) this.#unpinCursor(cursor, input);
     }
   }
 
@@ -376,119 +508,253 @@ export class SessionPaging {
     claudeNativeId?: string,
   ): Promise<ConversationEventPage> {
     const generation = this.#generation;
-    const onOpenFailure = claudeNativeId && this.claudeBlocks.onOpenFailure(imageScope, file);
-    const fd = await openSessionLog(file).catch((error) => {
-      if (onOpenFailure) onOpenFailure();
-      throw transcriptOpenError(error);
-    });
+    const read = claudeNativeId
+      ? this.claudeBlocks.begin(imageScope, file, cursor === null)
+      : undefined;
+    const input = this.#pinCursor(cursor);
+    let dependency: PageDependency | undefined;
+    let delivery: PageDelivery | undefined;
     try {
-      const blockSource = claudeNativeId
-        ? await this.claudeBlocks.prepare(imageScope, claudeNativeId, file, fd)
-        : undefined;
-      const verifyBlockSource = async () => {
-        if (
-          blockSource &&
-          (!(await this.claudeBlocks.verify(blockSource, fd)) ||
-            !this.claudeBlocks.remember(blockSource))
-        )
-          throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
-      };
-      if (generation !== this.#generation)
-        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
-      const readPage = async () => {
-        const page = await this.#readTranscriptPage(
-          fd,
-          file,
-          cursor,
-          limit,
-          format,
-          context,
-          retain,
-          imageScope,
-          imageScanBudget,
-          blockSource,
-        ).catch(async (error: unknown) => {
-          if (blockSource) {
-            if (
-              cursor === null &&
-              error instanceof Error &&
-              error.message === REMOTE_ERROR_CODES.transcriptCursorStale
-            )
-              this.claudeBlocks.withdraw(blockSource);
-            else await this.claudeBlocks.verify(blockSource, fd);
-          }
-          throw error;
+      const open = () =>
+        openSessionLog(file, read).catch((error) => {
+          if (error instanceof Error && error.message === REMOTE_ERROR_CODES.transcriptCursorStale)
+            throw error;
+          throw transcriptOpenError(error);
         });
-        if (!blockSource) return page;
-        await verifyBlockSource();
-        return { ...page, block_source_scope: blockSource.scope };
-      };
-      // Only background snapshots have no cursor or image-scan budget to update.
-      if (cursor !== null || retain || imageScanBudget) return await readPage();
-
-      const metadata = blockSource ? fd.opened : await fd.stat({ bigint: true });
-      if (generation !== this.#generation)
-        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
-      const key = JSON.stringify([
-        file,
-        imageScope,
-        limit,
-        format,
-        context.workspace,
-        context.cwd,
-        context.home,
-        context.codexManagedMessageIds,
-        Boolean(context.toolOutput),
-      ]);
-      const version = [
-        identity(metadata),
-        metadata.size,
-        metadata.mtimeNs,
-        metadata.ctimeNs,
-        blockSource?.scope,
-      ].join(":");
-      const cached = this.#livePages.get(key);
-      if (
-        cached?.version === version &&
-        this.#images.hasReferences(
-          cached.page.events.flatMap((event) => event.images?.map((image) => image.id) ?? []),
-        )
-      ) {
-        this.#livePages.delete(key);
-        this.#livePages.set(key, cached);
-        if (blockSource) await verifyBlockSource();
-        return structuredClone(cached.page);
-      }
-      const request = JSON.stringify([key, version]);
-      const active = this.#liveReads.get(request);
-      if (active) return structuredClone(await active);
-      const loading = readPage();
-      this.#liveReads.set(request, loading);
+      const preparePageSource = (handle: SessionLogSnapshot) =>
+        read && claudeNativeId
+          ? this.claudeBlocks.preparePageSource(read, claudeNativeId, handle)
+          : undefined;
+      let fd = await open();
+      let pagingContext = context;
       try {
-        const page = await loading;
-        const current = await fd.stat({ bigint: true });
-        if (
-          this.#liveReads.get(request) === loading &&
-          identity(current) === identity(metadata) &&
-          current.size === metadata.size &&
-          current.mtimeNs === metadata.mtimeNs &&
-          current.ctimeNs === metadata.ctimeNs
-        ) {
-          this.#livePages.delete(key);
-          if (this.#livePages.size >= MAX_LIVE_PAGES)
-            this.#livePages.delete(this.#livePages.keys().next().value!);
-          this.#livePages.set(key, {
-            version,
-            page: structuredClone(page),
-          });
+        const originalScope = read?.scope;
+        const publishedVersion = read?.hasPublishedVersion(fd.opened);
+        const initialSource = preparePageSource(fd);
+        let prepared = initialSource ? await initialSource : undefined;
+        if (prepared && prepared.source.scope !== originalScope) {
+          // A published version with contradictory bytes must fail this request.
+          if (cursor !== null || publishedVersion)
+            throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+          // Preparing the new source retired the old byte view. Obtain both
+          // the byte view and the opening proof again before reading any page bytes.
+          const preparedScope = prepared.source.scope;
+          await fd.close();
+          fd = await open();
+          prepared = await preparePageSource(fd);
+          if (prepared?.source.scope !== preparedScope || !fd.bytesCurrent())
+            throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+          pagingContext = {
+            ...context,
+            claudeSourceReadBytes:
+              (context.claudeSourceReadBytes ?? 0) + CLAUDE_SOURCE_REOPEN_READ_BUDGET,
+          };
         }
-        return page;
+        if (read)
+          dependency = this.#capturePageDependency(
+            read,
+            fd.bytesCurrent,
+            cursor === null ? fd.opened : undefined,
+          );
+        if (input && input.dependency?.page !== dependency?.page)
+          throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+        const verify = async () => {
+          if (!read) return;
+          const proof = await this.claudeBlocks.verify(read, fd, prepared?.witness);
+          if (!proof) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+          return proof;
+        };
+        const load = async (): Promise<PageDelivery> => {
+          const candidate = await this.#readTranscriptPage(
+            fd,
+            file,
+            cursor,
+            limit,
+            format,
+            pagingContext,
+            retain,
+            imageScope,
+            imageScanBudget,
+            prepared?.source,
+            read,
+            dependency,
+            input,
+          ).catch(async (error: unknown) => {
+            if (dependency && error instanceof TranscriptSnapshotConflict) {
+              if (error.reason === "prefix")
+                this.#invalidatePageGeneration(dependency, fd.invalidateBytes);
+              else this.#invalidateSnapshotVersion(dependency.page, error.snapshot);
+            }
+            // A failed page can still have observed a path interruption.
+            if (read?.current()) await fd.pathStat().catch(() => {});
+            throw error;
+          });
+          const proof = await verify();
+          if (prepared) candidate.page.block_source_scope = prepared.source.scope;
+          return { candidate, proof, dependency };
+        };
+        if (generation !== this.#generation)
+          throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+        delivery =
+          cursor !== null || retain || imageScanBudget
+            ? await load()
+            : await this.#readBackgroundPage(
+                fd,
+                file,
+                limit,
+                format,
+                context,
+                imageScope,
+                prepared?.source,
+                dependency,
+                load,
+                verify,
+              );
       } finally {
-        if (this.#liveReads.get(request) === loading) this.#liveReads.delete(request);
+        await fd.close();
       }
+
+      // Release can wait on a real close. Check the lineage at the actual handoff.
+      const check = this.#pageHandoff(
+        generation,
+        read,
+        delivery.proof,
+        dependency,
+        delivery.dependency,
+        cursor,
+        input,
+      );
+      check();
+      if (read && (!delivery.proof || !read.publish(delivery.proof)))
+        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+      const page = this.#publishPage(delivery.candidate, dependency);
+      if (delivery.cache && (!read || (delivery.proof && read.canCache(delivery.proof))))
+        this.#cachePage(delivery.cache, page, delivery.dependency);
+      return dependency ? bindHistoryDelivery(page, check) : page;
     } finally {
-      await fd.close();
+      delivery?.releaseShared?.();
+      if (dependency) this.#releasePageReader(dependency);
+      if (input) this.#unpinCursor(cursor, input);
+      read?.release();
     }
+  }
+
+  async #readBackgroundPage(
+    fd: SessionLogSnapshot,
+    file: string,
+    limit: number,
+    format: "codex" | "claude-code",
+    context: TranscriptReadContext,
+    imageScope: string,
+    source: ClaudeBlockSource | undefined,
+    dependency: PageDependency | undefined,
+    load: () => Promise<PageDelivery>,
+    verify: () => Promise<ClaudeLogProof | undefined>,
+  ): Promise<PageDelivery> {
+    const metadata = source ? fd.opened : await fd.stat({ bigint: true });
+    const key = JSON.stringify([
+      file,
+      imageScope,
+      limit,
+      format,
+      context.workspace,
+      context.cwd,
+      context.home,
+      context.codexManagedMessageIds,
+      Boolean(context.toolOutput),
+    ]);
+    const version = [
+      identity(metadata),
+      metadata.size,
+      metadata.mtimeNs,
+      metadata.ctimeNs,
+      dependency?.page.scope,
+      dependency?.page.version,
+    ].join(":");
+    const cached = this.#livePages.get(key);
+    if (
+      cached?.version === version &&
+      this.#pageDependencyCurrent(cached.dependency) &&
+      this.#images.hasReferences(
+        cached.page.events.flatMap((event) => event.images?.map((image) => image.id) ?? []),
+      )
+    ) {
+      const releaseShared = cached.dependency && this.#retainPageEvidence(cached.dependency);
+      try {
+        return {
+          candidate: { page: structuredClone(cached.page) },
+          proof: await verify(),
+          dependency: cached.dependency,
+          cache: { key, version },
+          releaseShared,
+        };
+      } catch (error) {
+        releaseShared?.();
+        throw error;
+      }
+    }
+    const request = JSON.stringify([key, version]);
+    const active = this.#liveReads.get(request);
+    if (active && this.#pageDependencyCurrent(active.dependency)) {
+      const releaseShared = active.dependency && this.#retainPageEvidence(active.dependency);
+      try {
+        const result = await active.pending;
+        return {
+          ...result,
+          candidate: { page: structuredClone(result.candidate.page) },
+          releaseShared,
+        };
+      } catch (error) {
+        releaseShared?.();
+        throw error;
+      }
+    }
+    const loading = (async () => {
+      const result = await load();
+      const current = await fd.stat({ bigint: true });
+      if (
+        identity(current) === identity(metadata) &&
+        current.size === metadata.size &&
+        current.mtimeNs === metadata.mtimeNs &&
+        current.ctimeNs === metadata.ctimeNs
+      )
+        result.cache = { key, version };
+      return result;
+    })();
+    const flight = { pending: loading, dependency };
+    this.#liveReads.set(request, flight);
+    try {
+      return await loading;
+    } finally {
+      if (this.#liveReads.get(request) === flight) this.#liveReads.delete(request);
+    }
+  }
+
+  #cachePage(
+    cache: { key: string; version: string },
+    page: ConversationEventPage,
+    dependency?: PageDependency,
+  ): void {
+    if (!this.#pageDependencyCurrent(dependency)) return;
+    if (this.#livePages.get(cache.key)?.dependency === dependency)
+      this.#livePages.delete(cache.key);
+    else {
+      this.#evictCachedPage(cache.key);
+      if (dependency) this.#retainPageEvidence(dependency);
+    }
+    if (this.#livePages.size >= MAX_LIVE_PAGES)
+      this.#evictCachedPage(this.#livePages.keys().next().value!);
+    this.#livePages.set(cache.key, {
+      version: cache.version,
+      page: structuredClone(page),
+      dependency,
+    });
+  }
+
+  #evictCachedPage(key: string): void {
+    const owner = this.#livePages.get(key)?.dependency;
+    this.#livePages.delete(key);
+    if (owner) this.#releasePageEvidence(owner);
   }
 
   async #readTranscriptPage(
@@ -502,7 +768,10 @@ export class SessionPaging {
     imageScope: string,
     imageScanBudget?: { remainingBytes: number },
     blockSource?: ClaudeBlockSource,
-  ): Promise<ConversationEventPage> {
+    read?: ClaudeLogRead,
+    dependency?: PageDependency,
+    input?: CursorRecord,
+  ): Promise<PageCandidate> {
     const generation = this.#generation;
     const page = this.#readPage(
       file,
@@ -515,8 +784,15 @@ export class SessionPaging {
       imageScanBudget,
       cursor === null,
       blockSource,
+      input,
+      dependency && ((snapshot) => (dependency.snapshot = snapshot)),
     );
     let next = page.next();
+    const observeWindow =
+      dependency && !context.rollout
+        ? (window: FingerprintWindow, physical: boolean) =>
+            this.#observePageWindow(dependency, window, physical, cursor !== null || retain)
+        : undefined;
     // The first stat must describe the exact descriptor version that supplied the block identities.
     if (blockSource && !next.done) next = page.next(fd.opened);
     while (!next.done) {
@@ -524,7 +800,7 @@ export class SessionPaging {
       const bytes = block
         ? "stat" in block
           ? await fd.stat({ bigint: true })
-          : await readExactAsync(fd, block)
+          : await readExactAsync(fd, block, read, observeWindow)
         : await setImmediate(EMPTY_BLOCK);
       if (this.#generation !== generation)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
@@ -544,8 +820,10 @@ export class SessionPaging {
     imageScanBudget?: { remainingBytes: number },
     firstScreen = false,
     claudeBlockSource?: ClaudeBlockSource,
-  ): ReadSteps<ConversationEventPage> {
-    const { toolOutput, rollout, ...toolContext } = context;
+    input?: CursorRecord,
+    bindSnapshot?: (snapshot: Snapshot) => void,
+  ): ReadSteps<PageCandidate> {
+    const { toolOutput, rollout, claudeSourceReadBytes = 0, ...toolContext } = context;
     if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid event limit");
     const metadata = (yield { stat: true }) as BigIntStats;
     if (!metadata.isFile() || metadata.size > BigInt(Number.MAX_SAFE_INTEGER))
@@ -554,29 +832,31 @@ export class SessionPaging {
     if (cursor !== null) {
       if (!cursor.startsWith("history-v1-") || Buffer.byteLength(cursor) > 64)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorInvalid);
-      const cached = this.#states.get(cursor);
-      if (!cached || performance.now() - cached.created >= TTL)
-        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
-      state = clone(cached.state);
+      if (!input) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+      state = clone(input.state);
       if (Boolean(state.context.codexManagedMessageIds) !== Boolean(context.codexManagedMessageIds))
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorInvalid);
       if (claudeBlockSource && state.claudeBlockSource?.scope !== claudeBlockSource.scope)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+      bindSnapshot?.(state.snapshot);
     } else {
       const length = Number(metadata.size);
+      const snapshot: Snapshot = {
+        path: file,
+        scope: imageScope,
+        length,
+        modified: metadata.mtimeNs,
+        changed: metadata.ctimeNs,
+        identity: identity(metadata),
+        fingerprint: "",
+        rollout,
+      };
+      bindSnapshot?.(snapshot);
+      snapshot.fingerprint = yield* fingerprint(length, false, rollout);
       state = {
         ...initialEventState(format, toolContext),
         claudeBlockSource,
-        snapshot: {
-          path: file,
-          scope: imageScope,
-          length,
-          modified: metadata.mtimeNs,
-          changed: metadata.ctimeNs,
-          identity: identity(metadata),
-          fingerprint: yield* fingerprint(length, false, rollout),
-          rollout,
-        },
+        snapshot,
         position: length,
         fragments: [],
         fragmentBytes: 0,
@@ -591,7 +871,12 @@ export class SessionPaging {
     const reader = new ReverseReader(
         Math.min(
           firstScreen
-            ? FIRST_PAGE_BYTES - 24 * 1024 - (claudeBlockSource ? 2 * CLAUDE_SOURCE_HEAD_BYTES : 0)
+            ? Math.max(
+                0,
+                FIRST_PAGE_BYTES -
+                  24 * 1024 -
+                  (claudeBlockSource ? CLAUDE_TRANSCRIPT_READ_BUDGET + claudeSourceReadBytes : 0),
+              )
             : SCAN_BYTES,
           imageScanBudget?.remainingBytes ?? SCAN_BYTES,
         ),
@@ -740,36 +1025,335 @@ export class SessionPaging {
     if (groupByOpeningRecord)
       state.turnRangeStart = Math.max(0, state.turnRangeStart - events.length);
     if (state.associationWarning) warnings.add("TRANSCRIPT_ASSOCIATION_WINDOW");
-    let next: string | null = null;
     const older = state.position > 0 || state.pending.length > 0 || state.fragmentBytes > 0;
     attachTurnSummaries(events, older, warnings.size > 0);
-    if (older && !retain) next = UNRETAINED_CURSOR;
-    else if (older) {
-      const now = performance.now(),
-        size = estimatedBytes(state);
+    let pending: PageCandidate["cursor"];
+    if (older && retain) {
+      const size = estimatedBytes(state);
       if (size > MAX_CACHE_BYTES) throw new Error("TRANSCRIPT_SCAN_STATE_LIMIT");
-      for (const [key, cached] of this.#states)
-        if (now - cached.created >= TTL) this.#states.delete(key);
-      while (
-        this.#states.size >= MAX_STATES ||
-        [...this.#states.values()].reduce((sum, cached) => sum + estimatedBytes(cached.state), 0) +
-          size >
-          MAX_CACHE_BYTES
-      ) {
-        const oldest = [...this.#states].sort((a, b) => a[1].created - b[1].created)[0];
-        if (!oldest) break;
-        this.#states.delete(oldest[0]);
-      }
-      next = `history-v1-${randomUUID()}`;
-      this.#states.set(next, { created: now, state: clone(state) });
-      this.#expireLater();
+      pending = { state: clone(state), size };
     }
     return {
-      events: events.reverse(),
-      next_cursor: next,
-      warnings: [...warnings].sort(compareUtf8),
+      page: {
+        events: events.reverse(),
+        next_cursor: older && !retain ? UNRETAINED_CURSOR : null,
+        warnings: [...warnings].sort(compareUtf8),
+      },
+      cursor: pending,
     };
   }
+
+  #capturePageDependency(
+    read: ClaudeLogRead,
+    bytesCurrent: () => boolean,
+    opened?: BigIntStats,
+  ): PageDependency {
+    if (!read.pagesCurrent()) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+    const scope = read.scope;
+    let page = this.#pageGenerations.get(scope);
+    if (!page || page.version !== read.pageVersion) {
+      if (page) this.#retirePageGeneration(page);
+      const current: PageGeneration = {
+        scope,
+        version: read.pageVersion,
+        windows: new Set(),
+        dependencies: new Set(),
+      };
+      current.stopWatching = read.onPageInvalidated((previous) => {
+        if (!previous) this.#retirePageGeneration(current);
+        else
+          this.#invalidateSnapshotVersion(current, {
+            identity: identity(previous),
+            length: Number(previous.size),
+            modified: previous.mtimeNs,
+            changed: previous.ctimeNs,
+          });
+      });
+      current.stopObservingBytes = read.watchPageBytes((position, bytes) => {
+        this.#observePageBytes(current, read, { position, bytes });
+      });
+      this.#pageGenerations.set(scope, current);
+      page = current;
+    }
+    const dependency = {
+      read,
+      page,
+      bytesCurrent,
+      windows: new Set<RetainedWindow>(),
+      holders: 1,
+      reading: true,
+      opened,
+    };
+    page.dependencies.add(dependency);
+    return dependency;
+  }
+
+  #pageDependencyCurrent(dependency?: PageDependency): boolean {
+    return (
+      !dependency ||
+      (!dependency.versionRejected &&
+        (!dependency.opened || !dependency.read.versionRejected(dependency.opened)) &&
+        dependency.read.pagesCurrent() &&
+        dependency.bytesCurrent())
+    );
+  }
+
+  #pageHandoff(
+    generation: number,
+    read: ClaudeLogRead | undefined,
+    proof: ClaudeLogProof | undefined,
+    consumer: PageDependency | undefined,
+    producer: PageDependency | undefined,
+    cursor: string | null,
+    input: CursorRecord | undefined,
+  ): () => void {
+    return () => {
+      this.#assertCursorCurrent(generation, cursor, input);
+      if (
+        !this.#pageDependencyCurrent(consumer) ||
+        !this.#pageDependencyCurrent(producer) ||
+        (read && (!proof || !read.usable(proof)))
+      )
+        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+    };
+  }
+
+  #observePageBytes(page: PageGeneration, read: ClaudeLogRead, window: FingerprintWindow): void {
+    // The producer has already bound these physical bytes to this S/E. A
+    // rejected delivery may still carry a contradiction about that generation.
+    for (const previous of page.windows) {
+      if (!windowsConflict(previous, window)) continue;
+      read.invalidatePages();
+      return;
+    }
+  }
+
+  #observePageWindow(
+    dependency: PageDependency,
+    window: FingerprintWindow,
+    physical: boolean,
+    foreground: boolean,
+  ): void {
+    if (!this.#pageDependencyCurrent(dependency) || !window.bytes.length) return;
+    const { page } = dependency;
+    let uncovered = [window];
+    for (const previous of page.windows) {
+      const start = Math.max(previous.position, window.position);
+      const end = Math.min(
+        previous.position + previous.bytes.length,
+        window.position + window.bytes.length,
+      );
+      if (end <= start) continue;
+      if (!physical && windowsConflict(previous, window)) {
+        dependency.versionRejected = true;
+        return;
+      }
+      this.#holdWindow(dependency, previous);
+      uncovered = uncovered.flatMap((part) => outsideWindow(part, previous));
+    }
+    const bytes = uncovered.reduce((total, part) => total + part.bytes.length, 0);
+    if (!bytes) return;
+    this.#reservePageBytes(bytes, foreground);
+    let saved: RetainedWindow[];
+    try {
+      saved = uncovered.map((part) => ({
+        position: part.position,
+        bytes: Buffer.from(part.bytes),
+        holders: 0,
+      }));
+    } catch (error) {
+      this.#pageBytes -= bytes;
+      throw error;
+    }
+    for (const part of saved) {
+      page.windows.add(part);
+      this.#holdWindow(dependency, part);
+    }
+  }
+
+  #holdWindow(dependency: PageDependency, window: RetainedWindow): void {
+    if (dependency.windows.has(window)) return;
+    dependency.windows.add(window);
+    window.holders++;
+  }
+
+  #invalidatePageGeneration(dependency: PageDependency, invalidateBytes: () => void): void {
+    if (dependency.read.invalidatePages()) invalidateBytes();
+  }
+
+  #retirePageGeneration(page: PageGeneration): void {
+    for (const [key, record] of this.#states)
+      if (record.dependency?.page === page) this.#forgetCursor(key);
+    for (const [key, cached] of this.#livePages)
+      if (cached.dependency?.page === page) this.#evictCachedPage(key);
+    for (const [key, flight] of this.#liveReads)
+      if (flight.dependency?.page === page) this.#liveReads.delete(key);
+    this.#dropPageGeneration(page);
+  }
+
+  #invalidateSnapshotVersion(page: PageGeneration, snapshot: SnapshotVersion): void {
+    const matches = (candidate?: SnapshotVersion) =>
+      candidate?.identity === snapshot.identity &&
+      candidate.length === snapshot.length &&
+      candidate.modified === snapshot.modified &&
+      candidate.changed === snapshot.changed;
+    for (const dependency of page.dependencies)
+      if (matches(dependency.snapshot)) dependency.versionRejected = true;
+    for (const [key, { state, dependency }] of this.#states)
+      if (dependency?.page === page && matches(state.snapshot)) this.#forgetCursor(key);
+    for (const [key, { dependency }] of this.#livePages)
+      if (dependency?.page === page && matches(dependency.snapshot)) {
+        dependency.versionRejected = true;
+        this.#evictCachedPage(key);
+      }
+    for (const [key, { dependency }] of this.#liveReads)
+      if (dependency?.page === page && matches(dependency.snapshot)) this.#liveReads.delete(key);
+  }
+
+  #releasePageReader(dependency: PageDependency): void {
+    dependency.reading = false;
+    this.#releasePageEvidence(dependency);
+  }
+
+  #retainPageEvidence(dependency: PageDependency): () => void {
+    dependency.holders++;
+    return () => this.#releasePageEvidence(dependency);
+  }
+
+  #releasePageEvidence(dependency: PageDependency): void {
+    if (--dependency.holders) return;
+    const { page } = dependency;
+    for (const window of dependency.windows)
+      if (!--window.holders && page.windows.delete(window)) this.#pageBytes -= window.bytes.length;
+    dependency.windows.clear();
+    page.dependencies.delete(dependency);
+    if (!page.dependencies.size) this.#dropPageGeneration(page);
+  }
+
+  #dropPageGeneration(page: PageGeneration): void {
+    page.stopWatching?.();
+    page.stopObservingBytes?.();
+    if (this.#pageGenerations.get(page.scope) === page) this.#pageGenerations.delete(page.scope);
+  }
+
+  #activeCursor(key: string | null) {
+    if (key === null) return;
+    const record = this.#states.get(key);
+    if (record && performance.now() - record.created < TTL) return record;
+    if (record) this.#forgetCursor(key);
+  }
+
+  #assertCursorCurrent(generation: number, cursor: string | null, input?: CursorRecord): void {
+    if (generation !== this.#generation || (input && this.#activeCursor(cursor) !== input))
+      throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+  }
+
+  #pinCursor(key: string | null): CursorRecord | undefined {
+    const record = this.#activeCursor(key);
+    if (!record) return;
+    record.pins++;
+    record.lastUsed = ++this.#cursorAccess;
+    return record;
+  }
+
+  #unpinCursor(key: string | null, record: CursorRecord): void {
+    if (--record.pins) return;
+    if (this.#retiredCursors.delete(record)) this.#releaseCursor(record);
+    else this.#activeCursor(key);
+  }
+
+  #pruneCursors(now: number): void {
+    for (const [key, record] of this.#states)
+      if (now - record.created >= TTL) this.#forgetCursor(key);
+  }
+
+  #forgetCursor(key: string): void {
+    const record = this.#states.get(key);
+    if (!record) return;
+    this.#states.delete(key);
+    if (record.pins) this.#retiredCursors.add(record);
+    else this.#releaseCursor(record);
+  }
+
+  #releaseCursor(record: CursorRecord): void {
+    this.#cursorBytes -= record.size;
+    record.release?.();
+  }
+
+  #evictableCursorBytes(idle: CursorRecord[]): number {
+    let bytes = 0;
+    const dependencies = new Map<PageDependency, number>();
+    const windows = new Map<RetainedWindow, number>();
+    for (const { size, dependency } of idle) {
+      bytes += size;
+      if (dependency) dependencies.set(dependency, (dependencies.get(dependency) ?? 0) + 1);
+    }
+    // A shared window is freed only when every retaining dependency leaves.
+    for (const [dependency, releases] of dependencies) {
+      if (releases !== dependency.holders) continue;
+      for (const window of dependency.windows) {
+        const remaining = (windows.get(window) ?? window.holders) - 1;
+        if (remaining) windows.set(window, remaining);
+        else bytes += window.bytes.length;
+      }
+    }
+    return bytes;
+  }
+
+  #reservePageBytes(bytes: number, foreground: boolean, cursor = false): void {
+    this.#pruneCursors(performance.now());
+    const fits = (freedBytes = 0, freedStates = 0) =>
+      this.#cursorBytes + this.#pageBytes + bytes - freedBytes <= MAX_CACHE_BYTES &&
+      (!cursor || this.#states.size + this.#retiredCursors.size - freedStates < MAX_STATES);
+    for (const [key, { dependency }] of this.#livePages) {
+      if (fits()) break;
+      if (dependency && !dependency.reading) this.#evictCachedPage(key);
+    }
+    if (foreground && !fits()) {
+      const candidates = [...this.#states].filter(([, record]) => !record.pins);
+      if (
+        !fits(this.#evictableCursorBytes(candidates.map(([, record]) => record)), candidates.length)
+      )
+        throw new TranscriptCacheLimitError();
+      candidates.sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+      for (const [key] of candidates) {
+        if (fits()) break;
+        this.#forgetCursor(key);
+      }
+    }
+    if (!fits()) throw new TranscriptCacheLimitError();
+    if (!cursor) this.#pageBytes += bytes;
+  }
+
+  #publishPage(
+    { page, cursor }: PageCandidate,
+    dependency?: PageDependency,
+  ): ConversationEventPage {
+    if (!cursor) return page;
+    const { state, size } = cursor;
+    this.#reservePageBytes(size, true, true);
+    const next = `history-v1-${randomUUID()}`;
+    const releaseSource = dependency?.read.retainCursor();
+    const releaseEvidence = dependency && this.#retainPageEvidence(dependency);
+    this.#states.set(next, {
+      created: performance.now(),
+      lastUsed: ++this.#cursorAccess,
+      state,
+      size,
+      pins: 0,
+      dependency,
+      release:
+        dependency &&
+        (() => {
+          releaseSource?.();
+          releaseEvidence?.();
+        }),
+    });
+    this.#cursorBytes += size;
+    this.#expireLater();
+    return { ...page, next_cursor: next };
+  }
+
   *#validate(
     file: string,
     format: HistoryFormat,
@@ -790,11 +1374,12 @@ export class SessionPaging {
       (!storageChanged &&
         (identity(metadata) !== snapshot.identity ||
           (metadata.size === length &&
-            (metadata.mtimeNs !== snapshot.modified || metadata.ctimeNs !== snapshot.changed)))) ||
-      (yield* fingerprint(snapshot.length, storageChanged || metadata.size !== length, rollout)) !==
-        snapshot.fingerprint
+            (metadata.mtimeNs !== snapshot.modified || metadata.ctimeNs !== snapshot.changed))))
     )
-      throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+      throw new TranscriptSnapshotConflict(snapshot, "version");
+    const fresh = storageChanged || metadata.size !== length;
+    if ((yield* fingerprint(snapshot.length, fresh, rollout)) !== snapshot.fingerprint)
+      throw new TranscriptSnapshotConflict(snapshot, "prefix");
     if (storageChanged) {
       state.snapshot = {
         ...snapshot,

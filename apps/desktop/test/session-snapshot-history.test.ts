@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import {
+  bindHistoryDelivery,
+  requireHistoryDelivery,
+} from "../../../packages/backend/src/sessions/history-delivery";
 import {
   SessionSnapshotHistory,
   snapshotHistoryFromNativePage,
@@ -53,6 +58,52 @@ describe("snapshot history completeness", () => {
 });
 
 describe("unchanged stream history", () => {
+  it("checks the original page after the version read and refuses an invalidated projection", async () => {
+    const cache = new SessionSnapshotHistory();
+    const enteredVersionRead = Promise.withResolvers<void>();
+    const finishVersionRead = Promise.withResolvers<string>();
+    const version = vi.fn(async () => "same-metadata");
+    version
+      .mockImplementationOnce(async () => "same-metadata")
+      .mockImplementationOnce(() => {
+        enteredVersionRead.resolve();
+        return finishVersionRead.promise;
+      });
+    let invalidated = false;
+    const page = bindHistoryDelivery({ events: history("old page").items }, () => {
+      if (invalidated) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+    });
+    const load = vi.fn(async () => snapshotHistoryFromNativePage(page));
+    const pending = cache.read("session", version, load);
+    await enteredVersionRead.promise;
+    invalidated = true;
+    finishVersionRead.resolve("same-metadata");
+    await expect(pending).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+
+    load.mockImplementation(async () => history("new page"));
+    expect(await cache.read("session", version, load)).toEqual(history("new page"));
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves the original page's check across cache clones and reloads on proof loss", async () => {
+    const cache = new SessionSnapshotHistory();
+    const version = async () => "same-metadata";
+    let invalidated = false;
+    const page = bindHistoryDelivery({ events: history("old page").items }, () => {
+      if (invalidated) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+    });
+    const load = vi.fn(async () => snapshotHistoryFromNativePage(page));
+    await cache.read("session", version, load);
+    const cached = await cache.read("session", version, load);
+    expect(cached.items).toEqual(page.events);
+    expect(load).toHaveBeenCalledTimes(1);
+    invalidated = true;
+    expect(() => requireHistoryDelivery(cached)).toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+    load.mockImplementation(async () => history("new page"));
+    expect(await cache.read("session", version, load)).toEqual(history("new page"));
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   it("drops indexed history when ownership changes to an uncached source", async () => {
     const cache = new SessionSnapshotHistory();
     const load = vi.fn(async () => history("indexed"));

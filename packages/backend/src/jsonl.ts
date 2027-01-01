@@ -1,25 +1,68 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  type BigIntStats,
+} from "node:fs";
+import {
+  observeClaudeTranscriptDescriptor,
+  observeClaudeTranscriptBytes,
+  openObservedClaudeTranscript,
+  sampleClaudeTranscriptPath,
+} from "./sessions/claude-source-observation";
+
+export const JSON_LINE_READ_BLOCK_BYTES = 64 * 1024;
 /** Snapshot-length streaming keeps native metadata discovery independent of transcript size. */
 export function* jsonLines(
   file: string,
-  options: { bytes: number; lines?: number; rejectOversized?: boolean },
+  options: {
+    bytes: number;
+    lines?: number;
+    rejectOversized?: boolean;
+    onRead?: (bytes: number) => void;
+    readLimit?: () => number;
+    onOpen?: (stat: BigIntStats) => void;
+    observeTranscript?: boolean;
+  },
 ): Generator<{ line: number; value: unknown }> {
-  if (!lstatSync(file).isFile()) throw new Error("Transcript must be a regular file");
-  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const path = options.observeTranscript
+    ? sampleClaudeTranscriptPath(file, () => lstatSync(file, { bigint: true }))
+    : lstatSync(file);
+  if (!path.isFile()) throw new Error("Transcript must be a regular file");
+  const fd = options.observeTranscript
+    ? openObservedClaudeTranscript(file)
+    : openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const metadata = fstatSync(fd);
+    const observed =
+      options.observeTranscript || options.onOpen ? fstatSync(fd, { bigint: true }) : undefined;
+    const metadata = observed ?? fstatSync(fd);
+    if (observed) {
+      if (options.observeTranscript) observeClaudeTranscriptDescriptor(file, observed);
+      options.onOpen?.(observed);
+    }
+    const observe =
+      observed && options.observeTranscript
+        ? observeClaudeTranscriptBytes(file, observed, 0)
+        : undefined;
     if (!metadata.isFile()) throw new Error("Transcript must be a regular file");
     if (options.rejectOversized && metadata.size > options.bytes)
       throw new Error("Transcript exceeds the 256 MiB read limit");
-    const length = Math.min(metadata.size, options.bytes),
-      block = Buffer.allocUnsafe(65536);
+    const length = Math.min(Number(metadata.size), options.bytes),
+      block = Buffer.allocUnsafe(JSON_LINE_READ_BLOCK_BYTES);
     let position = 0,
       number = 0,
       size = 0,
       oversized = false;
     let fragments: Buffer[] = [];
     while (position < length && number < (options.lines ?? Infinity)) {
-      const count = readSync(fd, block, 0, Math.min(block.length, length - position), position);
+      const allowed = Math.min(block.length, length - position, options.readLimit?.() ?? Infinity);
+      if (allowed <= 0) return;
+      const count = readSync(fd, block, 0, allowed, position);
+      observe?.(position, block.subarray(0, count));
+      options.onRead?.(count);
       if (!count) break;
       position += count;
       let start = 0;

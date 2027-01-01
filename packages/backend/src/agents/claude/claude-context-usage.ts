@@ -1,4 +1,10 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, readSync } from "node:fs";
+import {
+  observeClaudeTranscriptDescriptor,
+  observeClaudeTranscriptBytes,
+  openObservedClaudeTranscript,
+  sampleClaudeTranscriptPath,
+} from "../../sessions/claude-source-observation";
 import type { ContextUsage } from "../../context-usage";
 import {
   normalizeObservedPermissionMode,
@@ -6,6 +12,8 @@ import {
 } from "./claude-managed-runner";
 
 import type { SessionReaders } from "../../session-readers";
+import type { BackendStore } from "../../store";
+import type { ClaudeRecord } from "./claude-managed-record";
 import type { ClaudeContinuationOptions } from "./claude-continuation-options";
 
 const TAIL_BYTES = 128 * 1024;
@@ -68,8 +76,10 @@ function readClaudeTranscriptTail(
 ): ClaudeTranscriptObservation {
   let fd: number | undefined;
   const missing = { usage: unavailable() };
+  const samplePath = () =>
+    sampleClaudeTranscriptPath(transcript, () => lstatSync(transcript, { bigint: true }));
   try {
-    const metadata = lstatSync(transcript);
+    const metadata = samplePath();
     if (!metadata.isFile() || metadata.isSymbolicLink()) return missing;
     // Searching farther back for identity must not change the context usage read budget.
     const key = `${nativeId}\0${transcript}${modelOnly ? "\0model" : ""}`;
@@ -77,10 +87,10 @@ function readClaudeTranscriptTail(
       metadata.dev,
       metadata.ino,
       metadata.size,
-      metadata.mtimeMs,
-      metadata.ctimeMs,
+      metadata.mtimeNs,
+      metadata.ctimeNs,
     ].join(":");
-    const bytes = Math.min(metadata.size, limit);
+    const bytes = Math.min(Number(metadata.size), limit);
     const cached = cachedReports.get(key);
     if (
       cached?.version === version &&
@@ -90,31 +100,40 @@ function readClaudeTranscriptTail(
           cached.observation.permissionMode !== undefined))
     )
       return copy(cached.observation);
-    fd = openSync(transcript, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    const before = fstatSync(fd);
+    const descriptor = openObservedClaudeTranscript(transcript);
+    fd = descriptor;
+    const sampleDescriptor = () => {
+      const stat = fstatSync(descriptor, { bigint: true });
+      observeClaudeTranscriptDescriptor(transcript, stat);
+      return stat;
+    };
+    const before = sampleDescriptor();
     if (!before.isFile() || before.ino !== metadata.ino || before.dev !== metadata.dev)
       return missing;
-    const start = Math.max(0, before.size - bytes);
-    const buffer = Buffer.allocUnsafe(before.size - start);
+    const size = Number(before.size);
+    const start = Math.max(0, size - bytes);
+    const buffer = Buffer.allocUnsafe(size - start);
+    const observe = observeClaudeTranscriptBytes(transcript, before, start);
     let filled = 0;
     while (filled < buffer.length) {
       const size = readSync(fd, buffer, filled, buffer.length - filled, start + filled);
       if (!size) break;
+      observe?.(start + filled, buffer.subarray(filled, filled + size));
       filled += size;
     }
-    const after = fstatSync(fd);
-    const current = lstatSync(transcript);
+    const after = sampleDescriptor();
+    const current = samplePath();
     if (
       !current.isFile() ||
       current.isSymbolicLink() ||
       current.ino !== before.ino ||
       current.dev !== before.dev ||
       after.size !== before.size ||
-      after.mtimeMs !== before.mtimeMs ||
-      after.ctimeMs !== before.ctimeMs ||
+      after.mtimeNs !== before.mtimeNs ||
+      after.ctimeNs !== before.ctimeNs ||
       current.size !== after.size ||
-      current.mtimeMs !== after.mtimeMs ||
-      current.ctimeMs !== after.ctimeMs ||
+      current.mtimeNs !== after.mtimeNs ||
+      current.ctimeNs !== after.ctimeNs ||
       filled !== buffer.length
     )
       return missing;
@@ -126,11 +145,11 @@ function readClaudeTranscriptTail(
         : observeClaudeTranscript(tail.subarray(first).toString("utf8"), nativeId);
     if (
       before.size === metadata.size &&
-      before.mtimeMs === metadata.mtimeMs &&
-      before.ctimeMs === metadata.ctimeMs &&
+      before.mtimeNs === metadata.mtimeNs &&
+      before.ctimeNs === metadata.ctimeNs &&
       after.size === before.size &&
-      after.mtimeMs === before.mtimeMs &&
-      after.ctimeMs === before.ctimeMs
+      after.mtimeNs === before.mtimeNs &&
+      after.ctimeNs === before.ctimeNs
     ) {
       if (cachedReports.size >= 256) cachedReports.delete(cachedReports.keys().next().value!);
       cachedReports.set(key, { version, bytes, observation });
@@ -285,8 +304,35 @@ export function claudeTurnTokens(usage: Record<string, unknown> | null): number 
   return Number.isSafeInteger(total) ? total : null;
 }
 
+export function claudeSavedHistoryIdentity(
+  store: BackendStore,
+  id: string,
+  record?: ClaudeRecord | null,
+) {
+  const indexed = store.sessions.get(id);
+  const indexedIdentity = indexed
+    ? [
+        indexed.agent,
+        indexed.workspace_id,
+        indexed.sidechain,
+        store.workspacePath(indexed.workspace_id),
+      ]
+    : null;
+  const identity: unknown[] = record
+    ? [
+        record.createdAt,
+        record.nativeId,
+        record.workspaceId,
+        record.workspace,
+        record.home,
+        record.fresh,
+      ]
+    : [];
+  return { indexedIdentity, identity };
+}
+
 export function bindClaudeSavedTranscriptReads(
-  verify: SessionReaders["verifiedClaudeReadSource"],
+  sessions: () => SessionReaders,
   retainedUsage: ClaudeContinuationOptions["retainedTerminalUsage"],
 ) {
   return {
@@ -298,24 +344,29 @@ export function bindClaudeSavedTranscriptReads(
       } = {},
     ) {
       try {
-        const source = options.source ?? verify(id);
-        const observation = readClaudeTranscriptObservation(
-          source.transcript,
-          source.nativeId,
-          options.searchEarlier,
-        );
-        const retained = retainedUsage?.(id, source, observation, () =>
-          readClaudeTranscriptObservation(source.transcript, source.nativeId, "terminal-usage"),
-        );
-        return retained ? { ...observation, usage: retained } : observation;
+        const read = (source: ReturnType<SessionReaders["verifiedClaudeReadSource"]>) => {
+          const observation = readClaudeTranscriptObservation(
+            source.transcript,
+            source.nativeId,
+            options.searchEarlier,
+          );
+          const retained = retainedUsage?.(id, source, observation, () =>
+            readClaudeTranscriptObservation(source.transcript, source.nativeId, "terminal-usage"),
+          );
+          return retained ? { ...observation, usage: retained } : observation;
+        };
+        return options.source
+          ? read(options.source)
+          : sessions().withVerifiedClaudeReadSource(id, read);
       } catch {
         return { usage: { available: false, state: "unavailable" as const }, model: undefined };
       }
     },
     model(id: string) {
       try {
-        const source = verify(id);
-        return readClaudeTranscriptModel(source.transcript, source.nativeId);
+        return sessions().withVerifiedClaudeReadSource(id, (source) =>
+          readClaudeTranscriptModel(source.transcript, source.nativeId),
+        );
       } catch {
         // A missing display observation does not fail the settings read.
         return undefined;

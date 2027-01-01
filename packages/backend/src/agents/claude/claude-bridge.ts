@@ -224,6 +224,7 @@ interface BridgeOptions {
   acquireTerminal?: AcquireClaudeTerminal;
   /** Pure verified history reads; never opens a CLI/SDK worker or changes terminal settings. */
   observation?(target: ClaudeBridgeTarget): ClaudeTranscriptObservation;
+  observeDisplay?(target: ClaudeBridgeTarget, read: () => Promise<void>): Promise<void>;
   /** Read only the native session's persisted last-wins permission-mode marker. */
   permission?(target: ClaudeBridgeTarget): ClaudeObservedPermissionMode | null;
   /**
@@ -1500,11 +1501,13 @@ export class ClaudeBridge {
     const row = this.#bindings.get(id);
     if (!row || live.executionLocation !== "terminal") return live;
     const lease = this.#connections.get(id);
-    await this.#terminalDisplay.observe(
-      live.status === "running" ? lease : undefined,
-      () => this.options.validate(row.target, false, row.bindingId),
-      () => this.#connections.get(id) === lease && this.#online(id),
-    );
+    const read = () =>
+      this.#terminalDisplay.observe(
+        live.status === "running" ? lease : undefined,
+        () => this.options.validate(row.target, false, row.bindingId),
+        () => this.#connections.get(id) === lease && this.#online(id),
+      );
+    await (this.options.observeDisplay?.(row.target, read) ?? read());
     return this.#terminalDisplay.live(this.#connections.get(id), live);
   }
 

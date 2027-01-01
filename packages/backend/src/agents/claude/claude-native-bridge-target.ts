@@ -20,7 +20,13 @@ export async function discoverClaudeNativeBridgeTarget(
     throw new Error("unverified-session-identity");
   const registeredWorkspace = canonicalize(store.workspacePath(indexed.workspace_id));
   if (!nativeId) {
-    const listing = await sessions.list("claude-code", registeredWorkspace);
+    const listing = await sessions.observeClaudeLookup(
+      id,
+      registeredWorkspace,
+      true,
+      () => sessions.list("claude-code", registeredWorkspace),
+      false,
+    );
     nativeId = listing.sessions.find(
       (candidate) =>
         store.sessions.id("claude-code", candidate.native_ref) === id && !candidate.sidechain,

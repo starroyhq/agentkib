@@ -9,6 +9,7 @@ import { REMOTE_ERROR_CODES, type ScopeStamp } from "@agentkib/runtime-protocol"
 import { claudeAssistantSnapshot } from "../../../packages/backend/src/agents/claude/claude-managed-io";
 import * as activity from "../../../packages/backend/src/local-runtime-activity";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
+import { bindHistoryDelivery } from "../../../packages/backend/src/sessions/history-delivery";
 import { ClaudeReconciliationState } from "../../../packages/backend/src/agents/claude/claude-reconciliation-state";
 import { snapshotHistoryFromPage } from "../../../packages/backend/src/session-snapshot-history";
 import {
@@ -62,6 +63,39 @@ afterEach(() => {
 });
 
 describe("session stream snapshot reads", () => {
+  it("does not publish a disproved history projection on a live stream poll", async () => {
+    vi.useFakeTimers();
+    const stale = bindHistoryDelivery({ ...snapshot(), items: [{ id: "stale" }] }, () => {
+      throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+    });
+    const fresh = { ...snapshot(), items: [{ id: "fresh" }] };
+    const read = vi.fn().mockResolvedValueOnce(snapshot()).mockResolvedValue(stale);
+    const { hub, notify } = createHub(read);
+    await hub.subscribe("session");
+    await vi.advanceTimersByTimeAsync(250);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(notify).not.toHaveBeenCalled();
+    read.mockResolvedValue(fresh);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(notify).toHaveBeenCalledOnce();
+    expect(notify.mock.calls[0]?.[0].payload.items).toEqual(fresh.items);
+  });
+
+  it("refuses a disproved initial snapshot before installing a stream source", async () => {
+    const stale = bindHistoryDelivery(snapshot(), () => {
+      throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+    });
+    const read = vi.fn().mockResolvedValueOnce(stale).mockResolvedValue(snapshot());
+    const { hub } = createHub(read);
+    await expect(hub.subscribe("session")).rejects.toThrow(
+      REMOTE_ERROR_CODES.transcriptCursorStale,
+    );
+    expect(hub.hasSubscribers("session")).toBe(false);
+    expect((await hub.subscribe("session")).events[0]?.payload).toMatchObject({
+      items: snapshot().items,
+    });
+  });
+
   it("bounds a hung read, traces its age, and ignores its late snapshot after recovery", async () => {
     vi.useFakeTimers();
     const trace = vi.spyOn(activity, "recordSessionSnapshotRead");

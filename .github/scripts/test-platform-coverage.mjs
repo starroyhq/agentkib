@@ -367,6 +367,31 @@ function run(command, args, cwd = root) {
   execFileSync(command, args, { cwd, stdio: "inherit", timeout: 8 * 60_000 });
 }
 
+export function runMacosVitestBatches(files, reportDirectory, runBatch) {
+  const batches = [
+    files.filter((_, index) => index % 2 === 0),
+    files.filter((_, index) => index % 2 === 1),
+  ];
+  const errors = [];
+  for (const [index, batch] of batches.entries()) {
+    if (!batch.length) continue;
+    const number = index + 1;
+    const reportFile = path.join(reportDirectory, `results-${number}.json`);
+    try {
+      runBatch(batch, reportFile, number);
+      const report = JSON.parse(readFileSync(reportFile, "utf8"));
+      for (const file of batch) {
+        const result = report.testResults.find((test) => test.name === path.join(desktop, file));
+        if (!result?.assertionResults.some((test) => test.status === "passed"))
+          throw new Error(file + ": no declared macOS tests executed");
+      }
+    } catch (error) {
+      errors.push(`macOS Vitest batch ${number}/${batches.length}: ${error.message}`);
+    }
+  }
+  if (errors.length) throw new Error(errors.join("\n"));
+}
+
 function runMacos() {
   if (process.platform !== "darwin") throw new Error("The macOS test job requires macOS");
   const files = Object.entries(readCoveragePolicy())
@@ -379,27 +404,27 @@ function runMacos() {
   const python = files.filter((file) => file.endsWith(".py"));
   if (!vitest.length) throw new Error("No macOS Vitest files declared");
   const reportDirectory = mkdtempSync(path.join(tmpdir(), "ak-macos-test-report-"));
-  const reportFile = path.join(reportDirectory, "results.json");
   try {
-    run(
-      process.execPath,
-      [
-        path.join(path.dirname(requireDesktop.resolve("vitest/package.json")), "vitest.mjs"),
-        "run",
-        "--maxWorkers=2",
-        "--reporter=default",
-        "--reporter=json",
-        "--outputFile.json=" + reportFile,
-        ...vitest,
-      ],
-      desktop,
+    const vitestEntry = path.join(
+      path.dirname(requireDesktop.resolve("vitest/package.json")),
+      "vitest.mjs",
     );
-    const report = JSON.parse(readFileSync(reportFile, "utf8"));
-    for (const file of vitest) {
-      const result = report.testResults.find((test) => test.name === path.join(desktop, file));
-      if (!result?.assertionResults.some((test) => test.status === "passed"))
-        throw new Error(file + ": no declared macOS tests executed");
-    }
+    runMacosVitestBatches(vitest, reportDirectory, (batch, reportFile, number) => {
+      console.log(`macOS Vitest batch ${number}/2 (${batch.length} files)`);
+      run(
+        process.execPath,
+        [
+          vitestEntry,
+          "run",
+          "--maxWorkers=2",
+          "--reporter=default",
+          "--reporter=json",
+          "--outputFile.json=" + reportFile,
+          ...batch,
+        ],
+        desktop,
+      );
+    });
   } finally {
     rmSync(reportDirectory, { recursive: true, force: true });
   }

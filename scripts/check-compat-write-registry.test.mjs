@@ -506,7 +506,7 @@ test("standalone witness execution rejects unrelated operations and read-only en
   );
 });
 
-test("blocks a new unmarked physical write and a synchronized marker and registry deletion", () => {
+test("blocks revived and unmarked writes and synchronized marker and registry deletion", () => {
   const fixture = prepareWriteWitnessWorktree();
   try {
     const { basis } = JSON.parse(
@@ -516,6 +516,34 @@ test("blocks a new unmarked physical write and a synchronized marker and registr
     const baseline = run();
     assert.equal(baseline.status, 0, baseline.stderr);
     assert.deepEqual(baseline.report.newDebt, []);
+    assert.deepEqual(
+      baseline.report.retiredWritePorts.map(({ id }) => id),
+      ["codex-owner-wait-delivering"],
+    );
+
+    const ownerWait = join(fixture, "packages/backend/src/agents/codex/owner-wait.ts");
+    const currentOwnerWait = readFileSync(ownerWait, "utf8");
+    const dispatchEntry =
+      "    const markBusinessDispatch = (targetSource: EffectSourceCheck | undefined) => {";
+    assert.equal(currentOwnerWait.split(dispatchEntry).length, 2);
+    const retiredWrite = `    const beforeDispatch = () =>
+      this.#withTable(false, (db) => db
+        .prepare("UPDATE codex_owner_wait SET delivering=1 WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0")
+        .run(request.sessionId, request.requestId, this.deps.bootId));
+${dispatchEntry}
+      if (worker) {
+        beforeDispatch();
+        return;
+      }`;
+    writeFileSync(ownerWait, currentOwnerWait.replace(dispatchEntry, retiredWrite));
+    const revived = run();
+    assert.equal(revived.status, 1, revived.stderr);
+    assert.deepEqual(revived.report.newDebt, []);
+    assert.match(
+      revived.stderr,
+      /retired write-port reappeared: agents\/codex\/owner-wait.ts#beforeDispatch/,
+    );
+    writeFileSync(ownerWait, currentOwnerWait);
 
     const path = join(fixture, "packages/backend/src/sessions/queue-evidence-commit.ts");
     const marker = "  const mark = database.prepare(";

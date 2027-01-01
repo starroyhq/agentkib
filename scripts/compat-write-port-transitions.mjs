@@ -201,6 +201,9 @@ export function publishedWriteBindingDrift(root, base, registry, registryPath) {
     const path = join(root, transitionPath);
     const next = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null;
     const active = new Set(next?.moves?.map((move) => JSON.stringify(move)));
+    const retired = new Set(next?.retirements?.map((entry) => JSON.stringify(entry)));
+    if ((previous.retirements ?? []).some((entry) => !retired.has(JSON.stringify(entry))))
+      errors.push("published write-port retirement disappeared or changed");
     if (
       previous.basis !== next?.basis ||
       previous.moves.some((move) => !active.has(JSON.stringify(move)))
@@ -225,15 +228,15 @@ export async function reconcileWriteTransitions({
   registryPath,
   verifyHandoff,
 }) {
-  if (!existsSync(join(root, transitionPath)))
-    return { errors: [], moved: [], explained: new Set(), bindings: new Set() };
+  const result = { errors: [], moved: [], retired: [], explained: new Set(), bindings: new Set() };
+  if (!existsSync(join(root, transitionPath))) return result;
   const manifest = JSON.parse(readFileSync(join(root, transitionPath), "utf8"));
-  const result = { errors: [], moved: [], explained: new Set(), bindings: new Set() };
   if (
     manifest?.schemaVersion !== 1 ||
     !revision.test(manifest.basis) ||
     !Array.isArray(manifest.moves) ||
-    !manifest.moves.length
+    (manifest.retirements !== undefined && !Array.isArray(manifest.retirements)) ||
+    (!manifest.moves.length && !manifest.retirements?.length)
   ) {
     result.errors.push("invalid write-port transition manifest");
     return result;
@@ -325,6 +328,50 @@ export async function reconcileWriteTransitions({
       result.explained.add(nextDebt);
       if (transition && move.id) result.bindings.add(move.id);
       result.moved.push({ from, to, id: move.id ?? null });
+    }
+    for (const retirement of manifest.retirements ?? []) {
+      if (
+        !validSite(retirement?.from) ||
+        !validSite(retirement?.replacement) ||
+        typeof retirement.id !== "string" ||
+        !retirement.id
+      ) {
+        result.errors.push("invalid write-port retirement site or replacement binding");
+        continue;
+      }
+      const from = memberKey(retirement.from);
+      const replacement = memberKey(retirement.replacement);
+      const label = `${retirement.from.file}#${retirement.from.owner}`;
+      if (sites.has(from)) {
+        result.errors.push(`retired write-port reappeared: ${label} ${retirement.from.expression}`);
+        continue;
+      }
+      const [before] = oldSites.get(from) ?? [];
+      const [baseSite] = liveBaseSites.get(from) ?? [];
+      const [after] = sites.get(replacement) ?? [];
+      const port = memberPorts.get(after);
+      if (
+        oldUsed.has(from) ||
+        oldSites.get(from)?.length !== 1 ||
+        liveBaseSites.get(from)?.length !== 1 ||
+        !oldDebt.has(before) ||
+        before.unresolved ||
+        baseSite.effectCall !== before.effectCall ||
+        sites.get(replacement)?.length !== 1 ||
+        oldSites.has(replacement) ||
+        port?.id !== retirement.id ||
+        before.source !== "sql" ||
+        after.source !== "sql" ||
+        before.operation !== after.operation ||
+        before.table !== after.table
+      ) {
+        result.errors.push(
+          `write-port retirement lacks a unique predecessor or verified replacement: ${label}`,
+        );
+        continue;
+      }
+      oldUsed.add(from);
+      result.retired.push({ from, replacement, id: port.id });
     }
   } catch (error) {
     result.errors.push(`write-port transition basis: ${error.message}`);

@@ -67,5 +67,24 @@
         "table": "lead_report_submit_gates"
       }
     }
+  ],
+  "retirements": [
+    {
+      "id": "codex-owner-wait-delivering",
+      "from": {
+        "file": "agents/codex/owner-wait.ts",
+        "owner": "beforeDispatch",
+        "expression": "UPDATE codex_owner_wait SET delivering = 1 WHERE session_id = ? AND request_id = ? AND boot_id = ? AND delivering = 0",
+        "operation": "UPDATE",
+        "table": "codex_owner_wait"
+      },
+      "replacement": {
+        "file": "agents/codex/owner-wait.ts",
+        "owner": "setDelivering",
+        "expression": "UPDATE codex_owner_wait SET delivering = ? WHERE session_id = ? AND request_id = ? AND boot_id = ? AND delivering = ?",
+        "operation": "UPDATE",
+        "table": "codex_owner_wait"
+      }
+    }
   ]
 }

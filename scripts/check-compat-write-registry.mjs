@@ -672,6 +672,7 @@ async function main() {
       rawNewDebt: raw.newDebt,
       rawChangedRegistrations: raw.changedRegistrations,
       movedWritePorts: transitions.moved,
+      retiredWritePorts: transitions.retired,
       verifiedMembers: members.size,
     })}`,
   );

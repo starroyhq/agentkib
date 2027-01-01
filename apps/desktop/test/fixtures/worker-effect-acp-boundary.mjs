@@ -149,8 +149,12 @@ function verifyPhysicalFrameSink(program, code) {
     if (code(callee) === "writer.write") {
       primitive++;
       const owner = ancestors.findLast((scope) => scope.type === "VariableDeclarator");
-      if (owner?.id?.name !== "write" || enclosingOwner(ancestors) !== "createAcpFrameWriter")
-        errors.push("physical write outside the ACP writer");
+      if (
+        owner?.id?.name !== "write" ||
+        enclosingOwner(ancestors) !== "createAcpFrameWriter" ||
+        code(node) !== "writer.write(input.bytes, input.acknowledge)"
+      )
+        errors.push("physical write outside the bound ACP writer");
     }
     if (code(callee) === "createEffectPort" && code(node.arguments[1]) === "write") portWriter++;
     if (code(callee) === "port.enter" && code(node.arguments[0]) === "ticket") {
@@ -182,6 +186,101 @@ function verifyPhysicalFrameSink(program, code) {
   if (primitive !== 1) errors.push(`ACP physical writes: ${primitive}`);
   if (restartWrite !== 1 || genericWrite !== 1 || portWriter !== 1)
     errors.push("ACP write branches or port binding");
+  return errors;
+}
+
+function importsExact(program, source, name) {
+  const imports = program.body.filter(
+    (node) =>
+      node.type === "ImportDeclaration" &&
+      node.source.value === source &&
+      node.specifiers.some(
+        ({ type, imported, local }) =>
+          type === "ImportSpecifier" && imported.name === name && local.name === name,
+      ),
+  );
+  let shadow = false;
+  let calls = 0;
+  walk(program, (node, ancestors) => {
+    if (node.type !== "Identifier" || node.name !== name) return;
+    const parent = ancestors.at(-1);
+    if (parent?.type === "ImportSpecifier" || parent?.type === "TSTypeQuery") return;
+    if (parent?.type === "CallExpression" && parent.callee === node) calls++;
+    else shadow = true;
+  });
+  return imports.length === 1 && calls === 1 && !shadow;
+}
+
+export function verifyAntigravityFrameHandoff(adapterSource, writerSource) {
+  if (typeof adapterSource !== "string" || typeof writerSource !== "string")
+    return ["missing ACP adapter or physical writer"];
+  const adapterProgram = parse(adapter, adapterSource);
+  const writerProgram = parse(frameWriter, writerSource);
+  const normalize = (source) => (node) =>
+    node ? source.slice(node.start, node.end).replace(/\s+/gu, " ").trim() : null;
+  const code = normalize(adapterSource);
+  const errors = verifyPhysicalFrameSink(writerProgram, normalize(writerSource));
+  let writerParameter = 0;
+  walk(writerProgram, (node, ancestors) => {
+    if (node.type !== "Identifier" || node.name !== "writer") return;
+    const parent = ancestors.at(-1);
+    if (
+      parent?.type === "FunctionDeclaration" &&
+      parent.id?.name === "createAcpFrameWriter" &&
+      parent.params[0] === node
+    ) {
+      writerParameter++;
+    } else if (parent?.type !== "MemberExpression" || parent.object !== node) {
+      errors.push("physical ACP writer is rebound outside its factory parameter");
+    }
+  });
+  if (writerParameter !== 1) errors.push("missing physical ACP writer parameter");
+  if (
+    !importsExact(adapterProgram, "../acp/frame-write", "createAcpFrameWriter") ||
+    !importsExact(writerProgram, "../../managed/effect-port", "createEffectPort") ||
+    !importsExact(writerProgram, "../../managed/effect-handoff", "consumeAcpRestartFrame")
+  )
+    errors.push("ACP handoff imports do not bind the registered writer and permit consumers");
+
+  let assignment = 0;
+  let delegate = 0;
+  walk(adapterProgram, (node, ancestors) => {
+    if (node.type !== "MemberExpression" || code(node) !== "this.#writeFrame") return;
+    const parent = ancestors.at(-1);
+    const method = ancestors.findLast((owner) => owner.type === "MethodDefinition");
+    const owner = ancestors.findLast((item) => item.type === "ClassDeclaration");
+    if (owner?.id?.name === "AntigravityAcp") {
+      if (
+        method?.kind === "constructor" &&
+        method.value.params[1]?.name === "writer" &&
+        parent?.type === "AssignmentExpression" &&
+        parent.left === node &&
+        parent.operator === "=" &&
+        code(parent.right) === "createAcpFrameWriter(writer)"
+      ) {
+        assignment++;
+        return;
+      }
+      if (
+        propertyName(method) === "write" &&
+        method?.key?.type === "PrivateIdentifier" &&
+        parent?.type === "CallExpression" &&
+        parent.callee === node &&
+        ancestors.at(-2)?.type === "AwaitExpression" &&
+        parent.arguments.length === 9 &&
+        ["frame", "remaining"].every((arg, index) => code(parent.arguments[index]) === arg) &&
+        ["authorize", "trace", "authority", "entered"].every(
+          (arg, index) => code(parent.arguments[index + 5]) === arg,
+        )
+      ) {
+        delegate++;
+        return;
+      }
+    }
+    errors.push("ACP adapter write delegate is used outside the bound constructor or write step");
+  });
+  if (assignment !== 1 || delegate !== 1)
+    errors.push("ACP adapter requires one private writer binding and one await of that binding");
   return errors;
 }
 

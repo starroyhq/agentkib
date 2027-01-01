@@ -22,7 +22,10 @@ import {
   validateCompatWriteRegistry,
 } from "./check-compat-write-registry.mjs";
 import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-write-ports.mjs";
-import { executeCompatWitnesses } from "./run-compat-write-witnesses.mjs";
+import {
+  executeCompatWitnesses,
+  executeRegisteredMemberBaselines,
+} from "./run-compat-write-witnesses.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const registry = JSON.parse(readFileSync(join(root, registryPath), "utf8"));
@@ -98,6 +101,18 @@ test("detects an unguarded AGY native approval reply in the named refusal assert
   assert.equal(refusal.directional, true);
   assert.match(refusal.detail, /^AssertionError: withhold-native-approval-reply:/);
   assert.equal(result.completed, true);
+});
+
+test("executes every positive, refusal and physical case of the evidenced write members", () => {
+  const ports = registry.writePorts.filter(({ members }) => members?.length);
+  const results = executeRegisteredMemberBaselines(registry);
+  assert.equal(
+    results.length,
+    ports.reduce((count, port) => count + (port.physicalWrite ? 3 : 2), 0),
+  );
+  const failed = results.filter(({ result }) => result !== "passed");
+  assert.deepEqual(failed, []);
+  assert.ok(results.every(({ names }) => names.length > 0));
 });
 
 test("detects a source marker removed from a real temporary copy", () => {
@@ -201,19 +216,32 @@ function copyToFixture(fixtureRoot, path) {
 
 function withCliFixture(files, verify) {
   const fixtureRoot = mkdtempSync(join(tmpdir(), "compat-write-registry-cli-"));
+  const physicalFiles = registry.writePorts
+    .filter((port) => files.includes(port.callPoint.file) && port.members)
+    .flatMap((port) => [
+      ...(port.physicalWitness ? [port.physicalWitness.file] : []),
+      ...port.members.flatMap((member) => [
+        `packages/backend/src/${member.file}`,
+        ...(member.guards ?? (member.guard ? [member.guard] : [])).map(
+          ({ file }) => `packages/backend/src/${file}`,
+        ),
+      ]),
+    ]);
   try {
     for (const file of [
       "scripts/check-compat-write-registry.mjs",
       "scripts/compat-write-registry-evidence.mjs",
+      "scripts/compat-write-port-transitions.mjs",
       "scripts/compat-write-witness-source.mjs",
       "scripts/scan-compat-write-ports.mjs",
       "scripts/scan-compat-sql-executions.mjs",
       "scripts/run-compat-write-witnesses.mjs",
       "apps/desktop/test/fixtures/transition-write-port-inventory.mjs",
       "apps/desktop/test/fixtures/transition-write-ports.mjs",
+      "apps/desktop/test/fixtures/worker-effect-acp-boundary.mjs",
       "apps/web/package.json",
       "package.json",
-      ...files,
+      ...new Set([...files, ...physicalFiles]),
     ])
       copyToFixture(fixtureRoot, file);
     for (const directory of ["node_modules", "apps/web/node_modules"])
@@ -246,6 +274,22 @@ function withCliFixture(files, verify) {
 }
 
 function freezeCliFixture(fixture, fixtureRegistry, reverse) {
+  const selected = fixtureRegistry.writePorts.flatMap(({ members }) => members ?? []);
+  reverse = [
+    ...reverse,
+    ...transitionWritePorts.filter(
+      (row) =>
+        !reverse.includes(row) &&
+        selected.some(
+          ({ file, owner, expression }) =>
+            row.file === file &&
+            row.owner === owner &&
+            (row.expression === expression ||
+              (file === "sessions/queue-evidence-commit.ts" &&
+                row.expression === "mark.run(requestId)")),
+        ),
+    ),
+  ];
   const registryFile = join(fixture, registryPath);
   mkdirSync(dirname(registryFile), { recursive: true });
   writeFileSync(registryFile, JSON.stringify(fixtureRegistry));
@@ -275,6 +319,88 @@ function freezeCliFixture(fixture, fixtureRegistry, reverse) {
     { cwd: fixture },
   );
 }
+
+test("reconciles a real moved SQL site only while its old write is absent and bindings stay identical", () => {
+  withCliFixture([], (fixture, run) => {
+    const backend = join(fixture, "packages/backend/src");
+    const oldFile = "old-receipt.ts";
+    const newFile = "replacement-receipt.ts";
+    const oldPath = join(backend, oldFile);
+    const newPath = join(backend, newFile);
+    const path = join(fixture, "docs/development/compat-write-port-transitions.json");
+    const source = `export function record(db, id, otherId) {
+      db.prepare("UPDATE lead_report_submit_attempts SET phase='dispatched' WHERE request_id=?").run(id);
+    }\n`;
+    const git = (...args) =>
+      execFileSync("git", args, { cwd: fixture, encoding: "utf8", stdio: "pipe" });
+    mkdirSync(backend, { recursive: true });
+    writeFileSync(oldPath, source);
+    freezeCliFixture(fixture, { schemaVersion: 1, writePorts: [] }, []);
+    git("init", "-q");
+    git("add", "packages", "docs", "apps/desktop/test/fixtures");
+    git(
+      "-c",
+      "user.name=Write-port fixture",
+      "-c",
+      "user.email=fixture@example.test",
+      "commit",
+      "-qm",
+      "baseline",
+    );
+    const base = git("rev-parse", "HEAD").trim();
+    const site = {
+      owner: "record",
+      operation: "UPDATE",
+      table: "lead_report_submit_attempts",
+      expression:
+        "UPDATE lead_report_submit_attempts SET phase = 'dispatched' WHERE request_id = ?",
+    };
+    const move = {
+      kind: "same-effect",
+      from: { file: oldFile, ...site },
+      to: { file: newFile, ...site },
+    };
+    const manifest = { schemaVersion: 1, basis: base, moves: [move] };
+    const present = (value) => writeFileSync(path, JSON.stringify(value));
+    const verify = () => run([], { COMPAT_WRITE_REGISTRY_BASE_SHA: base });
+    rmSync(oldPath);
+    writeFileSync(newPath, source);
+    present(manifest);
+    const migrated = verify();
+    assert.equal(migrated.status, 0, migrated.stderr);
+    assert.equal(migrated.report.movedWritePorts.length, 1);
+    assert.equal(migrated.report.rawNewDebt.length, 1);
+    assert.deepEqual(migrated.report.newDebt, []);
+
+    writeFileSync(oldPath, source);
+    assert.match(verify().stderr, /no unique retired predecessor/);
+    rmSync(oldPath);
+
+    writeFileSync(newPath, source.replace(".run(id)", ".run(otherId)"));
+    assert.match(verify().stderr, /different effects, binding or classification/);
+
+    const predicate = "request_id = ? AND phase = 'prepared'";
+    writeFileSync(newPath, source.replace("request_id=?", "request_id=? AND phase='prepared'"));
+    present({
+      ...manifest,
+      moves: [
+        {
+          ...move,
+          to: { ...move.to, expression: site.expression.replace("request_id = ?", predicate) },
+        },
+      ],
+    });
+    assert.match(verify().stderr, /different effects, binding or classification/);
+
+    writeFileSync(newPath, source);
+    present({ ...manifest, moves: [move, move] });
+    assert.match(verify().stderr, /no unique retired predecessor/);
+    present(manifest);
+    const restored = verify();
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.deepEqual(restored.report, migrated.report);
+  });
+});
 
 const refusalPortIds = ["antigravity-native-frame", "managed-command-dispatch"];
 
@@ -628,9 +754,10 @@ test("hard CLI refuses a debt-only G1 and unproven lifecycle changes to a real r
   const port = structuredClone(
     registry.writePorts.find((entry) => entry.id === "antigravity-native-frame"),
   );
+  delete port.members;
   port.classification = "legacy-registered";
   port.legacy = {
-    physicalWrite: port.callPoint,
+    physicalWrite: port.physicalWrite,
     hContract: {
       action: "send",
       writeSet: "one native frame",
@@ -656,18 +783,20 @@ test("hard CLI refuses a debt-only G1 and unproven lifecycle changes to a real r
   withCliFixture(
     [port.callPoint.file, port.allow.witness.file, port.withhold.witness.file],
     (fixture, run) => {
-      const backendFile = port.callPoint.file.replace("packages/backend/src/", "");
-      const reverse = transitionWritePorts.filter(
-        ({ file, owner }) => file === backendFile && owner === "write",
+      const registered = registry.writePorts.find(({ id }) => id === port.id).members;
+      const reverse = transitionWritePorts.filter(({ file, owner, expression }) =>
+        registered.some(
+          (site) => site.file === file && site.owner === owner && site.expression === expression,
+        ),
       );
-      assert.equal(reverse.length, 1);
+      assert.equal(reverse.length, 2);
       const isolatedRegistry = { schemaVersion: 1, writePorts: [port] };
       freezeCliFixture(fixture, isolatedRegistry, reverse);
 
       const advisory = run();
       assert.equal(advisory.status, 0, advisory.stderr);
       assert.deepEqual(advisory.report.phase, { current: "G1", green: false, next: "G2" });
-      assert.equal(advisory.report.classification.legacyRegistered, 1);
+      assert.equal(advisory.report.classification.legacyRegistered, 2);
       assert.doesNotMatch(advisory.stdout, /ports verified/);
       for (const [args, env] of [
         [["--hard"], {}],

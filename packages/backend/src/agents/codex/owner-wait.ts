@@ -705,6 +705,7 @@ export class CodexOwnerWait {
     if (result.status === "sent" || result.status === "refused") this.deps.report(entry, result);
   }
 
+  /* write-port: codex-owner-wait-unwritten */
   #settle(
     entry: OwnerWaitEntry,
     result: Record<string, unknown>,
@@ -784,6 +785,7 @@ export class CodexOwnerWait {
     queueReadFactsChanged(this.deps.dataDir, "queue", [sessionId]);
   }
 
+  /* write-port: codex-owner-wait-delivering */
   #setDelivering(entry: OwnerWaitEntry, delivering: boolean, source?: EffectSourceCheck): boolean {
     const { sessionId, requestId } = entry.request;
     return (

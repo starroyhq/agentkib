@@ -198,6 +198,11 @@ export function hasEligibleQueueWork(
   return work.some((item) => !held.has(item.id));
 }
 
+type PersonalSendQueueResult =
+  | { ack: Record<string, unknown>; appended: false }
+  | { ack: Record<string, unknown>; appended: true; itemId: string };
+
+/* write-port: personal-send-queue-append */
 export function enqueuePersonalSend(
   database: DatabaseSync,
   state: ClaudeHostState,
@@ -206,10 +211,7 @@ export function enqueuePersonalSend(
   policy: PersonalSendQueuePolicy,
   currentRuntimeBootId: string,
   queueKey?: string,
-):
-  | { ack: Record<string, unknown>; appended: false }
-  | { ack: Record<string, unknown>; appended: true; itemId: string }
-  | undefined {
+): PersonalSendQueueResult | undefined {
   const {
     sessionId,
     requestId,

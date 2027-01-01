@@ -86,6 +86,8 @@ import { CodexDesktopFollower } from "../../../packages/backend/src/agents/codex
 import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claude/claude-host-state";
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import * as codexFollowerLocks from "../../../packages/backend/src/agents/codex/codex-follower-operation-lock";
+import { CodexNativeAttachment } from "../../../packages/backend/src/agents/codex/codex-native-attachment";
+import * as codexEntryRefusal from "../../../packages/backend/src/orchestration/codex-worker-entry-refusal";
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { CodexModelTurns } from "../../../packages/backend/src/agents/codex/codex-model-turn-observation";
 import { CodexUsageLimits } from "../../../packages/backend/src/agents/codex/usage-limits";
@@ -507,6 +509,7 @@ describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
   });
 
   it.each([
+    "before attachment evidence",
     "before attachment commit",
     "after attachment commit",
     "before business commit",
@@ -522,6 +525,16 @@ describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
       const now = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(now);
       const expire = () => clock.mockReturnValue(now + 35_001);
+      if (window === "before attachment evidence") {
+        const mark = CodexNativeAttachment.prototype.dispatched;
+        vi.spyOn(CodexNativeAttachment.prototype, "dispatched").mockImplementation(function (
+          this: CodexNativeAttachment,
+          ...args
+        ) {
+          expire();
+          return mark.apply(this, args);
+        });
+      }
       const frames: Array<{ method: string; params: Record<string, unknown> }> = [];
       vi.mocked(CodexAppServerSession.start).mockImplementation(async (...args) => {
         const emulator = await start(...args);
@@ -630,9 +643,12 @@ describe("cold Codex Worker dispatch from an HTTP lead bridge", () => {
       const expected = accepted ? "accepted" : unknown ? "unknown" : "not-dispatched";
       const attachment = { requestId: result.requestId, step: "attachment" };
       const business = { requestId: result.requestId, step: "business" };
-      expect(attempts).toEqual(hasBusinessStep ? [attachment, business] : [attachment]);
+      const beforeEvidence = window === "before attachment evidence";
+      expect(attempts).toEqual(
+        beforeEvidence ? [] : hasBusinessStep ? [attachment, business] : [attachment],
+      );
       expect(commits).toEqual(
-        window === "before attachment commit"
+        beforeEvidence || window === "before attachment commit"
           ? []
           : hasBusinessStep && window !== "before business commit"
             ? [attachment, business]
@@ -973,6 +989,7 @@ describe("cold Codex Worker dispatch account preflight", () => {
     const before = service.registry.observeLead(leadId)!;
     const registration = vi.spyOn(service.registry, "rememberWorkerTask");
     const providerEntry = vi.spyOn(provider, "deferCodexSend");
+    const refusedEntry = vi.spyOn(codexEntryRefusal, "recordCodexWorkerEntryRefusal");
     const finished = Promise.withResolvers<Awaited<ReturnType<typeof service.call>>>();
     const call = service.call.bind(service);
     vi.spyOn(service, "call").mockImplementation(async (...args) => {
@@ -998,10 +1015,31 @@ describe("cold Codex Worker dispatch account preflight", () => {
       reason: "lead-unavailable",
       controlOutcome: "not-dispatched",
     });
-    expect(readControlReceipt(f.root, { requestId: result.requestId, deviceId })).toMatchObject({
+    const receipt = () => readControlReceipt(f.root, { requestId: result.requestId, deviceId });
+    const original = receipt();
+    expect(original).toMatchObject({
       status: "not-dispatched",
-      ack: { reason: "lead-unavailable" },
+      ack: {
+        reason: "lead-unavailable",
+        requestId: result.requestId,
+        sessionId: f.summary.id,
+      },
     });
+    expect(refusedEntry).toHaveBeenCalledTimes(1);
+    const [dataDir, request, workspaceId, reason] = refusedEntry.mock.calls[0]!;
+    expect(workspaceId).toBe(f.summary.workspace_id);
+    expect(
+      codexEntryRefusal.recordCodexWorkerEntryRefusal(dataDir, request, workspaceId, reason),
+    ).toEqual(original?.ack);
+    expect(() =>
+      codexEntryRefusal.recordCodexWorkerEntryRefusal(
+        dataDir,
+        { ...request, text: "Conflicting input" },
+        workspaceId,
+        reason,
+      ),
+    ).toThrow("request-id-reused-with-different-input");
+    expect(receipt()).toEqual(original);
     expect(resolved.filter((id) => id === result.requestId)).toHaveLength(1);
     expect(registration).not.toHaveBeenCalled();
     expect(providerEntry).not.toHaveBeenCalled();

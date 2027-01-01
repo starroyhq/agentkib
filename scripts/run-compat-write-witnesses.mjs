@@ -105,6 +105,17 @@ function productionMutation(directory, port, target, kind) {
           "if (false && dispatchedKey)\n        return recordAntigravityPromptTerminal(",
         ),
     };
+  if (port.id === "antigravity-native-frame" && target.kind === "physicalWrite")
+    return {
+      file: join(directory, target.file),
+      requiresAssertion: true,
+      replace: (source) =>
+        replaceOnce(
+          source,
+          "      writer.write(input.bytes, input.acknowledge);",
+          "      writer.write(input.bytes);\n      writer.write(input.bytes, input.acknowledge);",
+        ),
+    };
   if (port.id === "antigravity-native-frame")
     return {
       file: join(directory, target.file),
@@ -355,6 +366,28 @@ function validRefusalSource(directory, witness, target, plan) {
     return testWitness(source, witness, target, plan);
   } catch {
     return false;
+  }
+}
+
+/** Every newly evidenced write point keeps its named production cases in the G0/G1 CI gate. */
+export function executeRegisteredMemberBaselines(registry) {
+  const required = witnessPlans(
+    { writePorts: registry.writePorts.filter(({ members }) => members?.length) },
+    Infinity,
+  );
+  if (!required.length) return [];
+  const directory = prepareWorktree();
+  const reportFile = join(directory, ".compat-write-witness-vitest.json");
+  try {
+    return required.flatMap(({ port, target, witnesses }) =>
+      witnesses.map(([kind, witness]) => ({
+        id: port.id,
+        kind,
+        ...testCommand(directory, witness, reportFile),
+      })),
+    );
+  } finally {
+    removeWorktree(directory);
   }
 }
 

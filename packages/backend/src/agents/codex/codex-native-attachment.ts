@@ -232,6 +232,7 @@ export class CodexNativeAttachment {
     this.dispatched(evidence);
   }
 
+  /* write-port: codex-attachment-evidence */
   dispatched(evidence: Record<string, unknown>, source?: EffectSourceCheck) {
     dispatchManagedCommand(this.dataDir, this.requestId, source, (database) => {
       if (source) stageEffectPermission(database, source);

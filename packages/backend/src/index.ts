@@ -6,7 +6,7 @@ import { Context } from "./context";
 import { SessionReaders } from "./session-readers";
 import type { NativeHistoryWork } from "./native-history-work";
 import { SessionSubagentSnapshots } from "./session-subagent-snapshots";
-import { withSessionActivities } from "./session-activities";
+import { usesStreamSubagents, withSessionActivities } from "./session-activities";
 import {
   continueCursorNativeImport,
   CursorImportOutcomeUnknownError,
@@ -1469,7 +1469,7 @@ export class TypeScriptBackend {
             return carryHistoryDelivery(history, {
               live: withSessionActivities(
                 (await this.#claudeBridge?.displayLive(sessionId, live)) ?? live,
-                this.#usesStreamSubagents(live)
+                usesStreamSubagents(live)
                   ? subagents
                   : this.#currentActivitySubagents(sessionId, live),
               ),
@@ -3651,14 +3651,6 @@ export class TypeScriptBackend {
     writePreference(this.#dataDir!, key, params.preference);
     return this.#preferences();
   }
-  #usesStreamSubagents(live: Record<string, unknown>): boolean {
-    return (
-      live.executionMode === "claude-managed" ||
-      live.executionMode === "codex-managed" ||
-      live.executionMode === "codex-follower"
-    );
-  }
-
   #activityScope(
     sessionId: string,
     live: Record<string, unknown>,
@@ -3694,7 +3686,7 @@ export class TypeScriptBackend {
     return subagents;
   }
   #currentActivitySubagents(sessionId: string, live: Record<string, unknown>) {
-    if (this.#usesStreamSubagents(live)) return this.#childSnapshots.current(sessionId, live);
+    if (usesStreamSubagents(live)) return this.#childSnapshots.current(sessionId, live);
     const scope = this.#activityScope(sessionId, live);
     return scope ? this.#activitySnapshots.current(sessionId, scope) : undefined;
   }
@@ -3730,7 +3722,7 @@ export class TypeScriptBackend {
         state,
         this.#currentActivitySubagents(sessionId, state),
         type === "state" &&
-          (this.#usesStreamSubagents(state) ||
+          (usesStreamSubagents(state) ||
             state.executionMode === DSH_EXECUTION_MODE ||
             state.executionMode === DEVIN_EXECUTION_MODE),
       );

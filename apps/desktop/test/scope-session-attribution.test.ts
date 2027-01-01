@@ -2,6 +2,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { SESSION_COLLECTIONS } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, vi } from "vitest";
 import type { NativeSession } from "../../../packages/backend/src/session-store";
@@ -10,6 +11,7 @@ import {
   type SessionAffiliationIndex,
 } from "../../../packages/backend/src/sessions/session-affiliation-epoch";
 import { BackendStore } from "../../../packages/backend/src/store";
+import { migrateSharedSchema } from "../../../packages/backend/src/store-migrations";
 import type { WorkspaceInspection } from "../../../packages/backend/src/workspaces";
 
 const stores: BackendStore[] = [];
@@ -65,6 +67,13 @@ function readAffiliation<T>(store: BackendStore, read: (index: SessionAffiliatio
   } finally {
     database.exec("ROLLBACK");
   }
+}
+
+function persistedSessionEpoch(store: BackendStore, id: string) {
+  return store.sql.one(
+    "SELECT epoch FROM session_affiliation_epoch_v1 WHERE kind='session' AND subject_id=?",
+    id,
+  )?.epoch;
 }
 
 const inspection = (manifest_workspace_id: string | null): WorkspaceInspection => ({
@@ -140,6 +149,71 @@ it.each(["full", "targeted", "retained"] as const)(
   },
 );
 
+it.each([
+  ["workspace", "full"],
+  ["workspace", "targeted"],
+  ["workspace", "retained"],
+  ["collection", "full"],
+  ["collection", "targeted"],
+  ["collection", "retained"],
+] as const)(
+  "keeps the prepared rows and exact %s scope during a %s catalog replacement",
+  (area, mode) => {
+    const { store, sessions, attributionChanged } = fixture(true);
+    const workspace = area === "workspace" ? "first" : SESSION_COLLECTIONS.projectless;
+    const another = area === "workspace" ? SESSION_COLLECTIONS.projectless : "first";
+    const retained = mode === "retained" ? [native("metadata"), native("retained")] : [];
+    const unselected = mode === "targeted" ? [native("unselected")] : [];
+    const unaffected = native("unaffected");
+    const sibling = native("sibling");
+    const foreign = native("claude-session", "claude-code");
+    const prepared = native("prepared");
+    const removed = native("removed");
+    const id = (value: NativeSession) => sessions.id(value.agent, value.native_ref);
+    const observe = (values: readonly NativeSession[]) =>
+      readAffiliation(store, (index) => values.map((value) => index.session(id(value))));
+    const survivors = [prepared, unaffected, sibling, foreign, ...retained, ...unselected];
+
+    sessions.sync(workspace, "codex", [prepared, removed, ...retained, ...unselected]);
+    sessions.sync(another, "codex", [unaffected]);
+    sessions.sync("second", "codex", [sibling]);
+    sessions.sync("first", foreign.agent, [foreign]);
+    const before = observe(survivors);
+    const survivorEpochs = () => survivors.map((entry) => persistedSessionEpoch(store, id(entry)));
+    const survivingEpochs = survivorEpochs();
+    expect(survivingEpochs).toEqual(survivors.map(() => expect.any(String)));
+    const removedBefore = persistedSessionEpoch(store, id(removed));
+    attributionChanged.mockClear();
+    const keep =
+      mode === "retained"
+        ? { metadata: [id(retained[0]!)], sessions: [id(retained[1]!)] }
+        : undefined;
+    const restrict = mode === "targeted" ? [prepared.native_ref, removed.native_ref] : undefined;
+
+    sessions.sync(
+      workspace,
+      "codex",
+      [{ ...prepared, title: "refreshed" }],
+      true,
+      undefined,
+      keep,
+      restrict,
+    );
+
+    expect(sessions.get(id(prepared))?.title).toBe("refreshed");
+    expect(sessions.get(id(removed))).toBeNull();
+    expect(observe(survivors)).toEqual(before);
+    expect(survivorEpochs()).toEqual(survivingEpochs);
+    expect(observe([removed])![0]).toMatchObject({ kind: "absent", epoch: expect.any(String) });
+    expect(observe([removed])![0]?.epoch).not.toBe(removedBefore);
+    if (mode === "retained") {
+      expect(sessions.get(id(retained[0]!))?.availability).toBe("metadata-only");
+      expect(sessions.get(id(retained[1]!))?.availability).toBe("readable");
+    }
+    expect(attributionChanged).toHaveBeenCalledTimes(1);
+  },
+);
+
 it("versions an alias merge even when the batch carries no rows", () => {
   const { sessions, attributionChanged } = fixture();
   const session = native("alias", "open-claw");
@@ -209,6 +283,29 @@ it("does not version a replacement that was rolled back", () => {
   expect(attributionChanged).not.toHaveBeenCalled();
 });
 
+it("rolls back a catalog replacement and its tombstones when the collection UPSERT fails", () => {
+  const { store, sessions, attributionChanged } = fixture(true);
+  const workspace = SESSION_COLLECTIONS.projectless;
+  const current = native("existing");
+  const id = sessions.id(current.agent, current.native_ref);
+  sessions.sync(workspace, "codex", [current]);
+  const before = persistedSessionEpoch(store, id);
+  expect(before).toEqual(expect.any(String));
+  store.sql
+    .run(`CREATE TEMP TRIGGER reject_collection_replace BEFORE INSERT ON conversation_collection_sessions
+    WHEN NEW.title='reject'
+    BEGIN SELECT RAISE(ABORT, 'failed fixture collection insert'); END`);
+
+  expect(() => sessions.sync(workspace, "codex", [native("reject")])).toThrow(
+    "failed fixture collection insert",
+  );
+
+  expect(sessions.get(id)).toMatchObject({ title: current.title });
+  expect(persistedSessionEpoch(store, id)).toBe(before);
+  expect(persistedSessionEpoch(store, sessions.id("codex", "reject"))).toBeUndefined();
+  expect(attributionChanged).not.toHaveBeenCalled();
+});
+
 it("attests existing catalog rows at trusted startup and never repairs a lost installation", () => {
   const directory = mkdtempSync(path.join(tmpdir(), "ak-affiliation-bootstrap-"));
   const db = path.join(directory, "agentkib.db");
@@ -225,6 +322,17 @@ it("attests existing catalog rows at trusted startup and never repairs a lost in
     store.sessions.sync("first", "codex", [native("old-row")]);
     id = store.sessions.id("codex", "old-row");
     expect(readAffiliation(store, read)).toBeUndefined();
+    store.close();
+    store = new BackendStore(db, { readOnly: true });
+    expect(readAffiliation(store, read)).toBeUndefined();
+    expect(
+      store.sql.rows(
+        "SELECT name FROM sqlite_schema WHERE name LIKE 'session_affiliation_epoch_v1%'",
+      ),
+    ).toEqual([]);
+    expect(
+      store.sql.one("SELECT value FROM schema_meta WHERE key='session_affiliation_epoch_v1'"),
+    ).toBeUndefined();
     store.close();
     store = new BackendStore(db, { initializeSessionAffiliation: true });
     const initialized = readAffiliation(store, read);
@@ -304,6 +412,80 @@ it.each(["full", "targeted", "retained"] as const)(
     expect(after[1]?.epoch).not.toBe(before[1]?.epoch);
   },
 );
+
+it("installs the catalog affiliation baseline through the shared schema writer", () => {
+  const { store, sessions } = fixture();
+  const row = native("legacy");
+  sessions.sync("first", "codex", [row]);
+  const id = sessions.id(row.agent, row.native_ref);
+  const installed = () => readAffiliation(store, (index) => [index.epoch, index.session(id)]);
+  expect(installed()).toBeUndefined();
+
+  expect(() => migrateSharedSchema(store.sql.database, true)).not.toThrow();
+
+  const current = installed();
+  expect(current).toEqual([
+    expect.stringMatching(/^[a-f0-9]{32}$/),
+    { kind: "indexed", agent: "codex", workspaceId: "first", epoch: expect.any(String) },
+  ]);
+  expect(() => migrateSharedSchema(store.sql.database, true)).not.toThrow();
+  expect(installed()).toEqual(current);
+});
+
+it("rolls back all catalog affiliation objects and rows when startup cannot finish installation", () => {
+  const directory = mkdtempSync(path.join(tmpdir(), "ak-affiliation-init-rollback-"));
+  const database = path.join(directory, "agentkib.db");
+  let store: BackendStore | undefined;
+  try {
+    store = new BackendStore(database);
+    store.sql.run(
+      "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES ('first',?,?,'healthy',0)",
+      directory,
+      "Fixture workspace",
+    );
+    store.sessions.sync("first", "codex", [native("preserved")]);
+    const id = store.sessions.id("codex", "preserved");
+    const writeDatabase = store.sql.database;
+
+    const prepare = DatabaseSync.prototype.prepare;
+    const fail = vi
+      .spyOn(DatabaseSync.prototype, "prepare")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        if (
+          /INSERT INTO schema_meta\(key, value\)\s+SELECT \?, epoch FROM session_affiliation_epoch_v1/.test(
+            sql,
+          )
+        ) {
+          expect(this.isTransaction).toBe(true);
+          expect(
+            prepare.call(this, "SELECT count(*) AS n FROM session_affiliation_epoch_v1").get(),
+          ).toEqual({ n: 3 });
+          throw new Error("fixture marker unavailable");
+        }
+        return prepare.call(this, sql);
+      });
+    try {
+      expect(() => migrateSharedSchema(writeDatabase, true)).toThrow("fixture marker unavailable");
+    } finally {
+      fail.mockRestore();
+    }
+    store.close();
+    store = new BackendStore(database, { readOnly: true });
+    expect(
+      store.sql.rows(
+        "SELECT name FROM sqlite_schema WHERE name LIKE 'session_affiliation_epoch_v1%'",
+      ),
+    ).toEqual([]);
+    expect(
+      store.sql.one("SELECT value FROM schema_meta WHERE key='session_affiliation_epoch_v1'"),
+    ).toBeUndefined();
+    expect(readAffiliation(store, (index) => index.session(id))).toBeUndefined();
+    expect(store.sessions.get(id)?.title).toBe("preserved");
+  } finally {
+    store?.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 it("retires only the moved session across an alias merge and later return", () => {
   const { store, sessions } = fixture(true);

@@ -219,6 +219,21 @@ function resolver(nodeModules, modules) {
     return node;
   }
 
+  function frozenValue(node) {
+    node = unwrap(node);
+    const callee = unwrap(node?.callee);
+    const receiver = unwrap(callee?.object);
+    if (
+      node?.type === "CallExpression" &&
+      node.arguments.length === 1 &&
+      memberName(callee) === "freeze" &&
+      receiver?.type === "Identifier" &&
+      receiver.name === "Object" &&
+      !binding(receiver)
+    )
+      return node.arguments[0];
+  }
+
   function evaluate(node, parameters = new Map(), ancestors = new Set()) {
     node = unwrap(node);
     if (!node || ancestors.has(node) || ancestors.size > 64) return [unknown];
@@ -230,10 +245,24 @@ function resolver(nodeModules, modules) {
       case "Identifier": {
         const entry = binding(node);
         if (entry?.parameter) return parameters.get(entry.parameter) ?? [unknown];
-        if (entry?.iterate)
+        if (entry?.iterate) {
+          const module = nodeModules.get(node);
+          const location = { file: module.file, owner: lexicalOwner(node, module) };
+          if (affiliationInstaller(location)) {
+            const array = unwrap(frozenValue(definition(entry.iterate)));
+            if (array?.type !== "ArrayExpression") return [unknown];
+            const immutable = array.elements.every((item) => {
+              const node = unwrap(item);
+              const factory = definition(unwrap(node?.callee));
+              const result = factory?.type === "ArrowFunctionExpression" ? factory.body : undefined;
+              return Boolean(frozenValue(node) ?? frozenValue(result));
+            });
+            if (!immutable) return [unknown];
+          }
           return alternatives(
             value(entry.iterate).flatMap((array) => array?.elements?.flat() ?? [unknown]),
           );
+        }
         return value(entry?.value);
       }
       case "TemplateLiteral":
@@ -305,6 +334,8 @@ function resolver(nodeModules, modules) {
         );
       }
       case "CallExpression": {
+        const frozen = frozenValue(node);
+        if (frozen) return value(frozen);
         const callee = unwrap(node.callee);
         if (memberName(callee) === "join") {
           const separators = node.arguments.length ? value(node.arguments[0]) : [","];
@@ -375,30 +406,80 @@ function writeHead(tokens, index) {
   if (sqlName.test(table ?? "")) return { operation, table: identifier(table).toLowerCase() };
 }
 
-function sqlWrites(sql) {
+function affiliationInstaller({ file, owner }) {
+  return (
+    (file === "sessions/managed-affiliation-epoch.ts" &&
+      owner === "installManagedAffiliationEpochs") ||
+    (file === "sessions/session-affiliation-epoch.ts" &&
+      owner === "installSessionAffiliationEpochs")
+  );
+}
+
+function schemaWrite(tokens, start, location) {
+  if (!affiliationInstaller(location)) return;
+  const verb = tokens[start]?.toUpperCase();
+  if (verb !== "CREATE" && verb !== "ALTER" && verb !== "DROP") return;
+  let index = start + 1;
+  if (["TEMP", "TEMPORARY"].includes(tokens[index]?.toUpperCase())) index++;
+  const type = tokens[index++]?.toUpperCase();
+  if (!["TABLE", "TRIGGER", "INDEX", "VIEW"].includes(type)) return;
+  if (tokens[index]?.toUpperCase() === "IF")
+    index += tokens[index + 1]?.toUpperCase() === "NOT" ? 3 : 2;
+  const object = tokens[tokens[index + 1] === "." ? index + 2 : index];
+  if (object && sqlName.test(object))
+    return { operation: `${verb} ${type}`, table: identifier(object).toLowerCase() };
+}
+
+function statementEnd(tokens, start, trigger) {
+  let boundary = tokens.indexOf(";", start);
+  while (trigger && boundary >= 0) {
+    // A generated trigger is one schema object even when its action contains
+    // multiple statements. CASE END does not occur after a statement separator.
+    if (tokens[boundary + 1]?.toUpperCase() === "END") return boundary + 2;
+    boundary = tokens.indexOf(";", boundary + 1);
+  }
+  return boundary < 0 ? tokens.length : boundary;
+}
+
+function watchesSqlTable(table, { file, owner }) {
+  if (protectedTable.test(table) || table === "session_affiliation_epoch_v1") return true;
+  if (file === "session-store.ts" && owner === "replaceRows")
+    return table === "conversation_sessions" || table === "conversation_collection_sessions";
+  return (
+    file === "sessions/session-affiliation-epoch.ts" &&
+    owner === "installSessionAffiliationEpochs" &&
+    table === "schema_meta"
+  );
+}
+
+function sqlWrites(sql, location) {
   const tokens = (sql.match(sqlTokens) ?? []).filter(
     (token) => !token.startsWith("--") && !token.startsWith("/*"),
   );
   const writes = [];
   let cursor = 0;
   while (cursor < tokens.length) {
-    const boundary = tokens.indexOf(";", cursor);
-    const end = boundary < 0 ? tokens.length : boundary;
+    const schema = schemaWrite(tokens, cursor, location);
+    const end = statementEnd(tokens, cursor, schema?.operation === "CREATE TRIGGER");
     const statement = tokens.slice(cursor, end);
     const command = statement[0]?.toUpperCase();
-    let depth = 0;
-    for (const [index, token] of statement.entries()) {
-      if (token === "(") depth += 1;
-      if (token === ")") depth -= 1;
-      const prefix = token.toUpperCase();
-      const withWrite = command === "WITH" && !depth && writeHead(statement, index);
-      const triggerWrite =
-        command === "CREATE" && !depth && prefix === "BEGIN" && writeHead(statement, index + 1);
-      const head = (index === 0 && writeHead(statement, index)) || withWrite || triggerWrite;
-      if (!head) continue;
-      if (head.table === unknown || protectedTable.test(head.table))
-        writes.push({ ...head, expression: statement.join(" "), statement: writes.length + 1 });
-      break;
+    if (schema) {
+      writes.push({ ...schema, expression: statement.join(" "), statement: writes.length + 1 });
+    } else {
+      let depth = 0;
+      for (const [index, token] of statement.entries()) {
+        if (token === "(") depth += 1;
+        if (token === ")") depth -= 1;
+        const prefix = token.toUpperCase();
+        const withWrite = command === "WITH" && !depth && writeHead(statement, index);
+        const triggerWrite =
+          command === "CREATE" && !depth && prefix === "BEGIN" && writeHead(statement, index + 1);
+        const head = (index === 0 && writeHead(statement, index)) || withWrite || triggerWrite;
+        if (!head) continue;
+        if (head.table === unknown || watchesSqlTable(head.table, location))
+          writes.push({ ...head, expression: statement.join(" "), statement: writes.length + 1 });
+        break;
+      }
     }
     cursor = end + 1;
   }
@@ -790,7 +871,9 @@ export function scanSqlExecutions(sources) {
       if (!usages.escapes.size) return;
       const previews = evaluate(input).filter((preview) => typeof preview === "string");
       const writeExpressions = new Set(
-        previews.flatMap((preview) => sqlWrites(preview).map(({ expression }) => expression)),
+        previews.flatMap((preview) =>
+          sqlWrites(preview, coordinate(module, call)).map(({ expression }) => expression),
+        ),
       );
       // Once a prepare value escapes, an opaque string input is a possible
       // write regardless of the name used for the receiver.
@@ -819,10 +902,11 @@ export function scanSqlExecutions(sources) {
     for (const { call, candidate } of executions) {
       if (!candidate?.input) continue;
       const previews = evaluate(candidate.input).map(stringValue);
+      const location = coordinate(module, call);
       const matches = new Map();
       let unresolvedPreview = false;
       for (const preview of previews) {
-        const writes = sqlWrites(preview);
+        const writes = sqlWrites(preview, location);
         if (preview.includes(unknown)) {
           const accounted = writes.reduce(
             (count, { expression }) => count + expression.split(unknown).length - 1,
@@ -843,7 +927,6 @@ export function scanSqlExecutions(sources) {
         for (const node of [call, candidate.prepared].filter(Boolean))
           offsets.add(JSON.stringify([node.start, node.end]));
       }
-      const location = coordinate(module, call);
       const execution = sourceText(module, call.callee);
       for (const { expressions, ...match } of matches.values()) {
         const expression = [...expressions].sort().join(" | ");

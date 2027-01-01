@@ -2,6 +2,18 @@
 const permit = (anchor, file) => ({ anchor, ...(file && { file }) });
 const groups = [
   [
+    "agents/antigravity/antigravity-acp.ts",
+    "write",
+    "permit",
+    {
+      file: "agents/acp/frame-write.ts",
+      anchor: "consumeAcpRestartFrame(frame.transport, frame.ticket, authorize)",
+    },
+    [
+      'this.#writeFrame( frame, remaining, () => { const error = timeoutError(); onTimeout?.(); this.#poison(error); return error; }, () => onWrite?.(this.#input.position), () => observeD4Write(this.options.observeD4Write, "native-frame", value), authorize, trace, authority, entered, )',
+    ],
+  ],
+  [
     "agents/acp/frame-write.ts",
     "createAcpFrameWriter",
     "permit",

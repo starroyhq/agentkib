@@ -14,6 +14,7 @@ import { notifyManagedCommandResolution } from "../sessions/managed-command-reso
 import { commitReadDeliveryFacts } from "../sessions/read-delivery-write";
 
 /** Settle the original deferred send number when orchestration withheld Provider entry. */
+/* write-port: codex-worker-entry-refusal */
 export function recordCodexWorkerEntryRefusal(
   dataDir: string,
   value: Record<string, unknown>,

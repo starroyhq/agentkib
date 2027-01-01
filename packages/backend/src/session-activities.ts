@@ -193,3 +193,11 @@ export function withSessionActivities(
   // State patches merge into the previous live state, so omission cannot clear a lost source.
   return activities || clearMissing ? { ...state, activities: activities ?? [] } : state;
 }
+
+export function usesStreamSubagents(live: Record<string, unknown>): boolean {
+  return (
+    live.executionMode === "claude-managed" ||
+    live.executionMode === "codex-managed" ||
+    live.executionMode === "codex-follower"
+  );
+}

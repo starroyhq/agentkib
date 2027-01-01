@@ -4,7 +4,6 @@ const table = "session_affiliation_epoch_v1";
 const instance = "instance";
 const epochPattern = /^[a-f0-9]{32}$/;
 const randomEpoch = "lower(hex(randomblob(16)))";
-const sessionTables = ["conversation_sessions", "conversation_collection_sessions"] as const;
 
 function updateEpochs(kind: "session" | "workspace", subjects: string) {
   return `INSERT INTO ${table}(kind, subject_id, epoch)
@@ -13,39 +12,39 @@ function updateEpochs(kind: "session" | "workspace", subjects: string) {
   ON CONFLICT(kind, subject_id) DO UPDATE SET epoch=excluded.epoch;`;
 }
 
-function trigger(
+const eventSuffix = { INSERT: "insert", UPDATE: "update", DELETE: "delete" } as const;
+const triggerName = (source: string, event: keyof typeof eventSuffix) =>
+  `${table}_${source}_${eventSuffix[event]}`;
+const trigger = (
   source: string,
   event: "INSERT" | "UPDATE" | "DELETE",
   write: string,
-  changed?: string,
-) {
-  const name = `${table}_${source}_${event.toLowerCase()}`;
-  return {
-    name,
-    sql: `CREATE TRIGGER ${name} AFTER ${event} ON ${source}${changed ? `\nWHEN ${changed}` : ""}
+  changed: string,
+) =>
+  Object.freeze({
+    name: triggerName(source, event),
+    sql: `CREATE TRIGGER ${triggerName(source, event)} AFTER ${event} ON ${source}${changed ? `\nWHEN ${changed}` : ""}
 BEGIN
   ${write}
 END`,
-  };
-}
+  });
 
 const externalAlias = (row: "OLD" | "NEW") =>
   `NULLIF(NULLIF(${row}.manifest_workspace_id, ''), ${row}.id)`;
 const registrationChanged = "OLD.id IS NOT NEW.id OR OLD.canonical_path IS NOT NEW.canonical_path";
+const sessionChanged =
+  "OLD.id IS NOT NEW.id OR OLD.workspace_id IS NOT NEW.workspace_id OR OLD.agent IS NOT NEW.agent";
 
-function affectedRegistrations(rows: readonly ("OLD" | "NEW")[], directChange = "1") {
-  // A foreign alias can make an exact registration ambiguous without writing the target row.
-  return [
-    ...rows.map((row) => `SELECT ${row}.id AS subject_id WHERE ${directChange}`),
-    `SELECT id FROM workspaces WHERE id IN (${rows.map(externalAlias).join(", ")})`,
-  ].join(" UNION ");
-}
+// A foreign alias can make an exact registration ambiguous without writing the target row.
+const affectedRegistration = (row: "OLD" | "NEW") =>
+  `SELECT ${row}.id AS subject_id WHERE 1 UNION SELECT id FROM workspaces WHERE id IN (${externalAlias(row)})`;
+const affectedRegistrationUpdate = `SELECT OLD.id AS subject_id WHERE ${registrationChanged} UNION SELECT NEW.id AS subject_id WHERE ${registrationChanged} UNION SELECT id FROM workspaces WHERE id IN (${externalAlias("OLD")}, ${externalAlias("NEW")})`;
 
 const registrationsAt = (paths: string) =>
   `SELECT id AS subject_id FROM workspaces WHERE canonical_path IN (${paths})`;
 
-const schema = [
-  {
+const schema = Object.freeze([
+  Object.freeze({
     name: table,
     sql: `CREATE TABLE ${table} (
   kind TEXT NOT NULL CHECK (kind IN ('library', 'session', 'workspace')),
@@ -53,34 +52,62 @@ const schema = [
   epoch TEXT NOT NULL CHECK (length(epoch) = 32),
   PRIMARY KEY (kind, subject_id)
 ) STRICT`,
-  },
-  ...sessionTables.flatMap((source) => [
-    trigger(source, "INSERT", updateEpochs("session", "SELECT NEW.id AS subject_id")),
-    trigger(source, "DELETE", updateEpochs("session", "SELECT OLD.id AS subject_id")),
-    trigger(
-      source,
-      "UPDATE",
-      updateEpochs("session", "SELECT OLD.id AS subject_id UNION SELECT NEW.id"),
-      "OLD.id IS NOT NEW.id OR OLD.workspace_id IS NOT NEW.workspace_id OR OLD.agent IS NOT NEW.agent",
-    ),
-  ]),
-  trigger("workspaces", "INSERT", updateEpochs("workspace", affectedRegistrations(["NEW"]))),
-  trigger("workspaces", "DELETE", updateEpochs("workspace", affectedRegistrations(["OLD"]))),
+  }),
+  trigger(
+    "conversation_sessions",
+    "INSERT",
+    updateEpochs("session", "SELECT NEW.id AS subject_id"),
+    "",
+  ),
+  trigger(
+    "conversation_sessions",
+    "DELETE",
+    updateEpochs("session", "SELECT OLD.id AS subject_id"),
+    "",
+  ),
+  trigger(
+    "conversation_sessions",
+    "UPDATE",
+    updateEpochs("session", "SELECT OLD.id AS subject_id UNION SELECT NEW.id"),
+    sessionChanged,
+  ),
+  trigger(
+    "conversation_collection_sessions",
+    "INSERT",
+    updateEpochs("session", "SELECT NEW.id AS subject_id"),
+    "",
+  ),
+  trigger(
+    "conversation_collection_sessions",
+    "DELETE",
+    updateEpochs("session", "SELECT OLD.id AS subject_id"),
+    "",
+  ),
+  trigger(
+    "conversation_collection_sessions",
+    "UPDATE",
+    updateEpochs("session", "SELECT OLD.id AS subject_id UNION SELECT NEW.id"),
+    sessionChanged,
+  ),
+  trigger("workspaces", "INSERT", updateEpochs("workspace", affectedRegistration("NEW")), ""),
+  trigger("workspaces", "DELETE", updateEpochs("workspace", affectedRegistration("OLD")), ""),
   trigger(
     "workspaces",
     "UPDATE",
-    updateEpochs("workspace", affectedRegistrations(["OLD", "NEW"], registrationChanged)),
+    updateEpochs("workspace", affectedRegistrationUpdate),
     `${registrationChanged} OR ${externalAlias("OLD")} IS NOT ${externalAlias("NEW")}`,
   ),
   trigger(
     "excluded_workspaces",
     "INSERT",
     updateEpochs("workspace", registrationsAt("NEW.canonical_path")),
+    "",
   ),
   trigger(
     "excluded_workspaces",
     "DELETE",
     updateEpochs("workspace", registrationsAt("OLD.canonical_path")),
+    "",
   ),
   trigger(
     "excluded_workspaces",
@@ -88,14 +115,14 @@ const schema = [
     updateEpochs("workspace", registrationsAt("OLD.canonical_path, NEW.canonical_path")),
     "OLD.canonical_path IS NOT NEW.canonical_path",
   ),
-];
+]);
 
-const schemaNames = schema.map(({ name }) => name);
+const schemaNames = JSON.stringify(schema.map(({ name }) => name));
 
 function readSchema(database: DatabaseSync) {
   return database
-    .prepare(`SELECT name, sql FROM sqlite_schema WHERE name IN (${schemaNames.map(() => "?")})`)
-    .all(...schemaNames);
+    .prepare("SELECT name, sql FROM sqlite_schema WHERE name IN (SELECT value FROM json_each(?))")
+    .all(schemaNames);
 }
 
 function validEpoch(value: unknown): value is string {
@@ -108,13 +135,14 @@ function installationEpoch(database: DatabaseSync): unknown {
 
 /** First installation is part of the authoritative runtime's schema-15 write transaction. */
 // Compatibility: Establish the catalog affiliation baseline on trusted startup.
+/* write-port: catalog-affiliation-install */
 export function installSessionAffiliationEpochs(database: DatabaseSync): void {
   if (!database.isTransaction)
     throw new Error("session affiliation initialization requires a transaction");
   // The marker carries the same library epoch and detects a wholly missing installation.
   // State reads and ordinary opens cannot reconstruct a damaged generation timeline.
   if (installationEpoch(database) !== undefined || readSchema(database).length) return;
-  database.exec(schema.map(({ sql }) => sql).join(";\n"));
+  for (const statement of schema) database.exec(statement.sql);
   database.exec(`INSERT INTO ${table}(kind, subject_id, epoch)
     VALUES ('library', '${instance}', ${randomEpoch});
     INSERT INTO ${table}(kind, subject_id, epoch)

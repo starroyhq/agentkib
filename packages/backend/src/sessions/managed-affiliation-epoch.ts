@@ -24,60 +24,66 @@ const peers = (identity: string) =>
   `SELECT peer.id FROM managed_sessions AS peer WHERE ${nativeOwner("peer")} = ${identity}`;
 const affected = (row: "OLD" | "NEW") => `SELECT ${row}.id AS id UNION ${peers(nativeOwner(row))}`;
 const ownerMoved = `OLD.id IS NOT NEW.id OR ${nativeOwner("OLD")} IS NOT ${nativeOwner("NEW")}`;
+const identityChanged = (field: string) =>
+  `${jsonValue("OLD", field)} IS NOT ${jsonValue("NEW", field)}`;
+const typeChanged = (field: string) => `${jsonType("OLD", field)} IS NOT ${jsonType("NEW", field)}`;
 const recordMoved = [
   "OLD.id IS NOT NEW.id",
-  ...["id", "workspace_id", "workspace", "home", "created_at"].map(
-    (field) => `${jsonValue("OLD", field)} IS NOT ${jsonValue("NEW", field)}`,
-  ),
-  ...["released", "adopted"].map(
-    (field) => `${jsonType("OLD", field)} IS NOT ${jsonType("NEW", field)}`,
-  ),
+  identityChanged("id"),
+  identityChanged("workspace_id"),
+  identityChanged("workspace"),
+  identityChanged("home"),
+  identityChanged("created_at"),
+  typeChanged("released"),
+  typeChanged("adopted"),
   `${native("OLD")} IS NOT ${native("NEW")}`,
   `${archive("OLD")} IS NOT ${archive("NEW")}`,
 ].join("\n  OR ");
-const triggerName = (event: string) => `${table}_${event}`;
-const trigger = (event: string, operation: string, when = "") =>
-  `CREATE TRIGGER ${triggerName(event)}
-AFTER ${event.toUpperCase()} ON managed_sessions${when}
+const eventSuffix = { INSERT: "insert", UPDATE: "update", DELETE: "delete" } as const;
+const triggerName = (event: keyof typeof eventSuffix) => `${table}_${eventSuffix[event]}`;
+const trigger = (event: keyof typeof eventSuffix, operation: string, when: string) =>
+  Object.freeze({
+    name: triggerName(event),
+    sql: `CREATE TRIGGER ${triggerName(event)}
+AFTER ${event} ON managed_sessions${when}
 BEGIN
   ${operation}
-END`;
-const schema = new Map([
-  [
-    table,
-    `CREATE TABLE ${table} (
+END`,
+  });
+const schema = Object.freeze([
+  Object.freeze({
+    name: table,
+    sql: `CREATE TABLE ${table} (
   kind TEXT NOT NULL CHECK(kind IN ('ledger', 'session')),
   subject_id TEXT NOT NULL,
   epoch TEXT NOT NULL CHECK(length(epoch) = 32),
   PRIMARY KEY(kind, subject_id)
 ) STRICT`,
-  ],
-  [triggerName("insert"), trigger("insert", rows(affected("NEW")))],
+  }),
+  trigger("INSERT", rows(affected("NEW")), ""),
   // Deletion leaves a tombstone. Another row may stop competing with older, still-active owners.
-  [triggerName("delete"), trigger("delete", rows(affected("OLD")))],
-  [
-    triggerName("update"),
-    trigger(
-      "update",
-      rows(`SELECT OLD.id AS id UNION SELECT NEW.id
+  trigger("DELETE", rows(affected("OLD")), ""),
+  trigger(
+    "UPDATE",
+    rows(`SELECT OLD.id AS id UNION SELECT NEW.id
     UNION ${peers(nativeOwner("OLD"))} AND (${ownerMoved})
     UNION ${peers(nativeOwner("NEW"))} AND (${ownerMoved})`),
-      `\nWHEN ${recordMoved}`,
-    ),
-  ],
+    `\nWHEN ${recordMoved}`,
+  ),
 ]);
-const schemaKeys = [...schema.keys()];
+const schemaSql = new Map(schema.map(({ name, sql }) => [name, sql]));
+const schemaNames = JSON.stringify([...schemaSql.keys()]);
 
 function installedSchema(database: DatabaseSync) {
   return database
-    .prepare(`SELECT name, sql FROM sqlite_schema WHERE name IN (${schemaKeys.map(() => "?")})`)
-    .all(...schemaKeys);
+    .prepare("SELECT name, sql FROM sqlite_schema WHERE name IN (SELECT value FROM json_each(?))")
+    .all(schemaNames);
 }
 
 function matchesSchema(installed: ReturnType<typeof installedSchema>) {
   return (
-    installed.length === schema.size &&
-    installed.every(({ name, sql }) => typeof name === "string" && schema.get(name) === sql)
+    installed.length === schemaSql.size &&
+    installed.every(({ name, sql }) => typeof name === "string" && schemaSql.get(name) === sql)
   );
 }
 
@@ -93,11 +99,12 @@ function epoch(value: unknown): value is string {
 
 /** Install only from a trusted writable startup, once, under its ledger writer transaction. */
 // Compatibility: Establish the managed affiliation baseline on trusted startup.
+/* write-port: managed-affiliation-install */
 export function installManagedAffiliationEpochs(database: DatabaseSync): void {
   if (!database.isTransaction) throw new Error("managed-affiliation-write-required");
   const installed = installedSchema(database);
   if (installed.length === 0) {
-    database.exec([...schema.values()].join(";\n"));
+    for (const statement of schema) database.exec(statement.sql);
     database.exec(`INSERT INTO ${table} VALUES ('ledger', '', ${randomEpoch});
       INSERT INTO ${table} SELECT 'session', id, ${randomEpoch} FROM managed_sessions;`);
   } else if (!matchesSchema(installed) || !epoch(readEpoch(database, "ledger", ""))) {

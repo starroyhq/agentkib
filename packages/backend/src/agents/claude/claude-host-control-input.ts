@@ -202,6 +202,7 @@ function claudeWorkerQueueProof(
   return { workerReview };
 }
 
+/* write-port: claude-worker-queue-append */
 export function appendClaudeQueuedInput(
   value: Record<string, unknown>,
   host: ClaudeHostState,

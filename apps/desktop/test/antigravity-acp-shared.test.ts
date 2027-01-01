@@ -1397,6 +1397,57 @@ it("settles a repair in the context of its original write", async () => {
   expect(await f.client.nextEvent()).toMatchObject({ type: "response", id: next });
 });
 
+it("writes exactly one authorized ordinary and restart frame at the ACP handoff", async () => {
+  const f = peer();
+  await f.start("allowed", "held");
+  const start = f.frames.length;
+  let current = true;
+  const assertCurrent = () => {
+    if (!current) throw new Error("fixture authority expired at handoff");
+  };
+  const invalidate = () => {
+    current = false;
+  };
+
+  const prompt = await f.client.prompt("allowed", "authorized", undefined, assertCurrent);
+  f.reply(prompt, endTurn);
+  await f.client.nextEvent();
+
+  const allowed = f.client.bindSharedRestart(
+    issueDelegatedAcpRestart({}, "antigravity", assertCurrent),
+    "allowed",
+    cwd,
+    undefined,
+    () => {},
+    [],
+  );
+  const close = await allowed.close((deadline) => deadline());
+  f.reply(close);
+  await f.client.nextEvent();
+
+  const held = f.client.bindSharedRestart(
+    issueDelegatedAcpRestart({}, "antigravity", assertCurrent),
+    "held",
+    cwd,
+    undefined,
+    () => {},
+    [],
+  );
+  await expect
+    .soft(f.client.prompt("held", "withheld", invalidate, assertCurrent))
+    .rejects.toThrow("fixture authority expired at handoff");
+  current = true;
+  await expect.soft(held.close(invalidate)).rejects.toThrow("fixture authority expired at handoff");
+
+  expect(
+    f.frames.slice(start).map(({ method, params }) => [method, params]),
+    "acp-physical-frame-cardinality",
+  ).toEqual([
+    ["session/prompt", { sessionId: "allowed", prompt: [{ type: "text", text: "authorized" }] }],
+    ["session/close", { sessionId: "allowed" }],
+  ]);
+});
+
 it("consumes only an issued frame for the fixed ACP port and the next acknowledged step", async () => {
   const frames: string[] = [];
   const writer = new Writable({

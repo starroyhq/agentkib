@@ -666,6 +666,7 @@ export class ClaudeHostStateStore {
    * Queues a report for a lead, sent as its own turn once the lead is idle, on behalf of the
    * device that made it a lead. Reports not yet picked up are sent as one message.
    */
+  /* write-port: claude-host-report-queue */
   addReport(
     sessionId: string,
     deviceId: string,

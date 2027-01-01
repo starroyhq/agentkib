@@ -59,6 +59,7 @@ export function testWitness(source, witness, callPoint, plan) {
   });
   if (tests.length !== 1) return false;
   if (plan) return refusalMatches(tests[0], witness, callPoint, plan);
+  if (witness.caseName !== undefined && !literalCaseTitle(tests[0], witness)) return false;
 
   const entryRoot = witness.entry.split(".", 1)[0];
   let localEntry = false;
@@ -155,6 +156,21 @@ function objectField(node, key) {
     if ((property.key.name ?? property.key.value) === key)
       return property.kind === "init" ? property.value : undefined;
   }
+}
+
+function literalCaseTitle(test, witness) {
+  if (test.callee.callee?.property?.name !== "each") return false;
+  const table = unwrap(test.callee.arguments[0]);
+  if (table?.type !== "ArrayExpression" || !witness.anchor.includes("%s")) return false;
+  const titles = table.elements.flatMap((element) => {
+    const row = unwrap(element);
+    const fields = row?.type === "ArrayExpression" ? row.elements.map(unwrap) : [row];
+    if (fields.some((field) => field?.type !== "Literal")) return [];
+    let index = 0;
+    const title = witness.anchor.replaceAll("%s", () => String(fields[index++]?.value));
+    return index === fields.length ? [title] : [];
+  });
+  return titles.filter((title) => title === witness.caseName).length === 1;
 }
 
 function selectedCase(test, witness, plan) {

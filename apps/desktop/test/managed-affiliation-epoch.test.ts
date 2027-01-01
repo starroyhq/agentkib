@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import {
   deleteManagedSessionRecord,
   initializeManagedAffiliationEpochs,
@@ -58,7 +58,7 @@ it("backfills an old ledger at trusted startup and never during proof reads", ()
         .all(),
     );
   expect(baselineTables()).toEqual([]);
-  ready();
+  initializeManagedAffiliationEpochs(data);
   const first = read();
   expect(first).toMatchObject({ kind: "managed", nativeId: record.native_id });
   expect(read("never-indexed")).toEqual({
@@ -80,6 +80,50 @@ it("backfills an old ledger at trusted startup and never during proof reads", ()
   } finally {
     raw.close();
   }
+});
+
+it("rolls back all managed affiliation objects and rows when startup cannot finish installation", () => {
+  const { data, record, read } = fixture();
+  const exec = DatabaseSync.prototype.exec;
+  const fail = vi
+    .spyOn(DatabaseSync.prototype, "exec")
+    .mockImplementation(function (this: DatabaseSync, sql) {
+      if (
+        sql === "COMMIT" &&
+        this.prepare(
+          "SELECT name FROM sqlite_schema WHERE name='managed_affiliation_epoch_v1'",
+        ).get()
+      ) {
+        expect(this.isTransaction).toBe(true);
+        expect(
+          this.prepare(
+            "SELECT kind, subject_id FROM managed_affiliation_epoch_v1 ORDER BY kind",
+          ).all(),
+        ).toEqual([
+          { kind: "ledger", subject_id: "" },
+          { kind: "session", subject_id: record.id },
+        ]);
+        throw new Error("fixture managed startup interrupted");
+      }
+      exec.call(this, sql);
+    });
+  try {
+    expect(() => initializeManagedAffiliationEpochs(data)).toThrow(
+      "fixture managed startup interrupted",
+    );
+  } finally {
+    fail.mockRestore();
+  }
+  expect(read()).toBeUndefined();
+  expect(
+    withManagedLedgerReader(data, (db) =>
+      db
+        .prepare("SELECT name FROM sqlite_schema WHERE name LIKE 'managed_affiliation_epoch_v1%'")
+        .all(),
+    ),
+  ).toEqual([]);
+  initializeManagedAffiliationEpochs(data);
+  expect(read()).toMatchObject({ kind: "managed", nativeId: record.native_id });
 });
 
 it("keeps the original binding on an ordinary snapshot, casing, and unrelated records", () => {

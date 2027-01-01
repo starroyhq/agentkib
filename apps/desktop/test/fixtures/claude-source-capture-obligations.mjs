@@ -18,11 +18,32 @@ const L = "session-log-reader.ts";
 const J = "jsonl.ts";
 const P = "session-paging.ts";
 const BR = "agents/claude/claude-bridge.ts";
+const BRF = "agents/claude/claude-bridge-files.ts";
 const N = "agents/claude/claude-native-bridge-target.ts";
 const D = "agents/claude/claude-terminal-display.ts";
 const SP = "agents/claude/session-provider.ts";
 
-export const claudeSourceCaptureFiles = [I, R, M, H, X, T, E, O, C, B, S, L, J, P, BR, N, D, SP];
+export const claudeSourceCaptureFiles = [
+  I,
+  R,
+  M,
+  H,
+  X,
+  T,
+  E,
+  O,
+  C,
+  B,
+  S,
+  L,
+  J,
+  P,
+  BR,
+  BRF,
+  N,
+  D,
+  SP,
+];
 export const readClaudeSourceCaptureFile = (file) => readFileSync(new URL(file, backend), "utf8");
 
 // A route declaration cannot remove an entire origin or forwarding stage
@@ -899,9 +920,17 @@ const exclusions = [
         "lstatSync(file)",
         'readFileSync(file,"utf8")',
       ),
-      ...at("removeDiscovery", 'readFileSync(file,"utf8")'),
       ...at("readLegacyBindings", "lstatSync(legacyDataDir)", "lstatSync(root)"),
       ...at("listen", "lstatSync(socket)"),
+    ],
+  ],
+  [
+    BRF,
+    "private bridge metadata files and directory checks independent of transcript sampling",
+    [
+      ...at("privatePath", "lstatSync(current)", "lstatSync(value)"),
+      ...at("readPrivateBridgeJson", "lstatSync(file)", 'readFileSync(file,"utf8")'),
+      ...at("removeBridgeDiscovery", 'readFileSync(file,"utf8")'),
     ],
   ],
   [

@@ -452,3 +452,77 @@ test("separates the executed binding and delegated writes from prepare-only stat
     0,
   );
 });
+
+const managedAffiliation = "sessions/managed-affiliation-epoch.ts";
+const catalogAffiliation = "sessions/session-affiliation-epoch.ts";
+const sessionStore = "session-store.ts";
+
+test("independently resolves each affiliation DDL, initialization write and fixed schema query", (t) => {
+  const directory = temporaryBackend(t, [managedAffiliation, catalogAffiliation]);
+  const rows = physicalRows(directory);
+  assert.equal(rows.length, 23);
+  assert.equal(rows.filter(({ operation }) => operation === "CREATE TABLE").length, 2);
+  assert.equal(rows.filter(({ operation }) => operation === "CREATE TRIGGER").length, 15);
+  assert.equal(rows.filter(({ table }) => table === "schema_meta").length, 1);
+  assert.ok(
+    rows.every(({ confidence, unresolved }) => confidence === "confirmed-write" && !unresolved),
+  );
+  assert.ok(rows.every(({ owner }) => owner !== "readSchema" && owner !== "installedSchema"));
+
+  mutate(
+    directory,
+    catalogAffiliation,
+    "${write}\nEND`",
+    "${write}\nDELETE FROM managed_commands WHERE request_id='unexpected';\nEND`",
+  );
+  const changed = physicalRows(directory);
+  const changedTriggers = changed.filter(
+    ({ file, operation }) => file === catalogAffiliation && operation === "CREATE TRIGGER",
+  );
+  assert.equal(changedTriggers.length, 12);
+  assert.ok(
+    changedTriggers.every(({ expression }) => expression.includes("DELETE FROM managed_commands")),
+  );
+  assert.equal(changed.length, rows.length);
+});
+
+test("treats an unfrozen schema definition as an unresolved protected execution", (t) => {
+  const directory = temporaryBackend(t, [managedAffiliation, catalogAffiliation]);
+  mutate(directory, catalogAffiliation, "const schema = Object.freeze([", "const schema = ([");
+  const rows = physicalRows(directory).filter(({ file }) => file === catalogAffiliation);
+  assert.equal(rows.filter(({ operation }) => /^CREATE/.test(operation)).length, 0);
+  assert.equal(
+    rows.filter(({ unresolved, expression }) => unresolved && expression === "statement.sql")
+      .length,
+    1,
+  );
+});
+
+test("scopes catalog replacement to its two tables and exposes each predicate alternative", (t) => {
+  const directory = temporaryBackend(t, [sessionStore]);
+  const deletes = () => physicalRows(directory).filter(({ owner }) => owner === "replaceRows");
+  const original = deletes();
+  assert.deepEqual(original.map(({ table }) => table).sort(), [
+    "conversation_collection_sessions",
+    "conversation_sessions",
+  ]);
+  for (const { expression, confidence } of original) {
+    assert.equal(confidence, "confirmed-write");
+    for (const predicate of [
+      "workspace_id = ? AND agent = ? AND id NOT IN",
+      "workspace_id = ? AND agent = ? AND id IN",
+      "NOT IN ( SELECT value FROM json_each ( ? ) ) AND id NOT IN",
+    ])
+      assert.ok(expression.includes(predicate), expression);
+  }
+  mutate(
+    directory,
+    sessionStore,
+    "${scope} AND id NOT IN (SELECT value FROM json_each(?))",
+    "${scope} AND id IN (SELECT value FROM json_each(?))",
+  );
+  assert.equal(deletes().length, 2);
+  assert.ok(
+    deletes().every(({ expression }) => original.every((row) => row.expression !== expression)),
+  );
+});

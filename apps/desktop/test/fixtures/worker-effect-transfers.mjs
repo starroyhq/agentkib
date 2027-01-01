@@ -904,6 +904,24 @@ export const workerEffectTransferRoutes = {
         ),
       ),
       call(
+        "agents/acp/write-authority.ts",
+        "acpWriteSource",
+        "includesEffectSource",
+        slot(0, "source"),
+        slot(1, "action.source"),
+      ),
+      after(
+        call(
+          "agents/acp/write-authority.ts",
+          "acpWriteSource",
+          "combineEffectSources",
+          slot([0, "test"], "bound"),
+          slot([0, "alternate"], "action.source"),
+          slot(1, "original"),
+          slot(2, "source"),
+        ),
+      ),
+      call(
         frameWriter,
         "writeAcpFrame",
         "seal",

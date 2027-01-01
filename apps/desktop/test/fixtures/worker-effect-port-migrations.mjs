@@ -50,12 +50,13 @@ export const workerEffectPortMigrations = [
     "ACP delegates carry the original operation source through native preparation.",
     [],
     [
+      ["acpWriteSource", "call", "includesEffectSource", null, ["source", "action.source"], null],
       [
         "acpWriteSource",
         "call",
         "combineEffectSources",
         null,
-        ["action.source", "original", "source"],
+        ["bound ? undefined : action.source", "original", "source"],
         null,
       ],
     ],

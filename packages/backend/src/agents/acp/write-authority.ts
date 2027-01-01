@@ -1,6 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  combineEffectSources,
+  includesEffectSource,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 
 type Purpose = "send" | "stop" | "approve";
 type Authority = { purpose: Purpose; source: EffectSourceCheck; finished: boolean };
@@ -49,5 +53,6 @@ export function acpWriteSource(
     if (action.finished || (required && !source))
       throw new Error(REMOTE_ERROR_CODES.leadUnavailable);
   };
-  return combineEffectSources(action.source, original, source);
+  const bound = source && includesEffectSource(source, action.source);
+  return combineEffectSources(bound ? undefined : action.source, original, source);
 }

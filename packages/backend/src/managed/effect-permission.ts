@@ -4,6 +4,15 @@ export type EffectClock = Readonly<{ wall: number; monotonic: number }>;
 export type EffectSourceCheck = (clock?: EffectClock) => void;
 
 const preparations = new WeakMap<EffectSourceCheck, () => void>();
+const dependencies = new WeakMap<EffectSourceCheck, readonly EffectSourceCheck[]>();
+
+/** Verify that this exact source was forwarded, even when additional checks were composed. */
+export function includesEffectSource(check: EffectSourceCheck, source: EffectSourceCheck): boolean {
+  return (
+    check === source ||
+    !!dependencies.get(check)?.some((entry) => includesEffectSource(entry, source))
+  );
+}
 
 /** Separate the (possibly slow) route check from the time and continuity check. */
 export function withEffectPreparation(
@@ -14,6 +23,7 @@ export function withEffectPreparation(
     if (!clock) prepare();
     source?.(clock);
   };
+  if (source) dependencies.set(check, [source]);
   const underlying = source && preparations.get(source);
   preparations.set(
     check,
@@ -81,6 +91,7 @@ export function combineEffectSources(
     for (const source of sources) source(observed);
   };
   preparations.set(verify, prepare);
+  dependencies.set(verify, sources);
   return verify;
 }
 

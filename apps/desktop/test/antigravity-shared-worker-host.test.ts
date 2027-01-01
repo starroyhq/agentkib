@@ -3376,7 +3376,7 @@ it("registers both Workers before their first prompt and closes or restarts only
         turnId: running.turnId,
       },
       false,
-      { delegated: true },
+      { delegated: true, beforeWorkerDispatch: authorize },
     ),
   ).toMatchObject({ accepted: true });
   await vi.waitFor(
@@ -6215,7 +6215,7 @@ it("records the pending approval that blocks a shared send before the native wri
         text: "private fixture prompt",
       },
       false,
-      { delegated: true },
+      { delegated: true, beforeWorkerDispatch: vi.fn() },
     ),
   ).resolves.toMatchObject({
     accepted: false,
@@ -15914,11 +15914,11 @@ it.each([
   expect(r.accepted).toBe(shape === "normal");
   if (shape !== "normal") {
     expect(first).not.toContain("session/prompt");
-    const request = worker.control.mock.calls[0]![0];
+    const [request, , , beforeWorkerDispatch] = worker.control.mock.calls[0]!;
     const mark = f.writes.length;
-    expect(await f.web.managedControl(request, false, { delegated: true })).toMatchObject({
-      accepted: false,
-    });
+    expect(
+      await f.web.managedControl(request, false, { delegated: true, beforeWorkerDispatch }),
+    ).toMatchObject({ accepted: false });
     expect(f.writes).toHaveLength(mark);
   }
   if (shape.match(/^pause-/)) {

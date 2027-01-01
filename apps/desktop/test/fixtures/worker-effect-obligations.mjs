@@ -40,7 +40,8 @@ export const workerEffectTransferObligations = {
   ],
   OrdinaryAcpFrame: [
     "Worker or report or drain / L/R/report / ACP control / shared ACP adapter / final-frame",
-    "acpWriteSource(0 1) writeFrame(0 5 7 8) seal(0,bytes 1) enter(0) assertEffectSources(0)",
+    "acpWriteSource(0 1) writeFrame(0 5 7 8) includesEffectSource(0 1) " +
+      "combineEffectSources(0,test 0,alternate 1 2) seal(0,bytes 1) enter(0) assertEffectSources(0)",
   ],
   AcpPromptScope: [
     "Worker or report or drain / L/R/report / send / AGY or Devin / bound-source",
@@ -235,7 +236,7 @@ const trackedCalls = new Map([
   ["sessions/serial-session-queue.ts", ["captureDshQueuedEffect", "observeControlClaim"]],
   ["sessions/serial-provider-dispatch.ts", ["dispatch", "control", "runWithAcpWriteAuthority"]],
   ["sessions/acp-dispatch-routing.ts", ["runWithAcpWriteAuthority", "requireAcpSource"]],
-  ["agents/acp/write-authority.ts", ["combineEffectSources"]],
+  ["agents/acp/write-authority.ts", ["combineEffectSources", "includesEffectSource"]],
   ["agents/claude/claude-host-transaction.ts", ["observeDshQueuePauseWrite"]],
   ["agents/codex/codex-app-server.ts", ["write", "onResult"]],
   ["agents/codex/codex-account-model-access.ts", ["request"]],

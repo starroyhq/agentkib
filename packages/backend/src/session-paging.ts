@@ -88,8 +88,8 @@ type PageGeneration = {
   scope: string;
   version: number;
   windows: Set<RetainedWindow>;
-  readers: Set<PageDependency>;
-  retained: number;
+  dependencies: Set<PageDependency>;
+  stopWatching?: () => void;
 };
 type PageDependency = {
   read: ClaudeLogRead;
@@ -97,6 +97,7 @@ type PageDependency = {
   bytesCurrent: () => boolean;
   windows: Set<RetainedWindow>;
   holders: number;
+  reading: boolean;
   snapshot?: Snapshot;
   versionRejected?: true;
 };
@@ -106,7 +107,7 @@ type CursorRecord = {
   state: State;
   size: number;
   pins: number;
-  page?: PageGeneration;
+  dependency?: PageDependency;
   release?: () => void;
 };
 type ObservePageWindow = (
@@ -378,6 +379,7 @@ export const UNRETAINED_CURSOR = "history-v1-unretained";
 /** Snapshot-bound reverse pages remain replayable without loading the whole native transcript. */
 export class SessionPaging {
   #states = new Map<string, CursorRecord>();
+  #retiredCursors = new Set<CursorRecord>();
   #cursorBytes = 0;
   #cursorAccess = 0;
   #pageBytes = 0;
@@ -396,9 +398,7 @@ export class SessionPaging {
    */
   #expireLater(): void {
     if (this.#expiry || !this.#states.size) return;
-    const idle = [...this.#states.values()].filter((record) => !record.pins);
-    if (!idle.length) return;
-    const oldest = Math.min(...idle.map((record) => record.created));
+    const oldest = Math.min(...[...this.#states.values()].map((record) => record.created));
     this.#expiry = setTimeout(
       () => {
         this.#expiry = undefined;
@@ -445,32 +445,44 @@ export class SessionPaging {
     imageScope = file,
     imageScanBudget?: { remainingBytes: number },
   ): ConversationEventPage {
-    const fd = openHistory(file);
+    const generation = this.#generation;
+    const input = this.#pinCursor(cursor);
     try {
-      const page = this.#readPage(
-        file,
-        cursor,
-        limit,
-        format,
-        context,
-        retain,
-        imageScope,
-        imageScanBudget,
-      );
-      let next = page.next();
-      while (!next.done) {
-        const block = next.value;
-        next = page.next(
-          !block
-            ? EMPTY_BLOCK
-            : "stat" in block
-              ? fstatSync(fd, { bigint: true })
-              : readExact(fd, block.count, block.position),
+      const fd = openHistory(file);
+      let candidate: PageCandidate;
+      try {
+        const page = this.#readPage(
+          file,
+          cursor,
+          limit,
+          format,
+          context,
+          retain,
+          imageScope,
+          imageScanBudget,
+          false,
+          undefined,
+          input,
         );
+        let next = page.next();
+        while (!next.done) {
+          const block = next.value;
+          next = page.next(
+            !block
+              ? EMPTY_BLOCK
+              : "stat" in block
+                ? fstatSync(fd, { bigint: true })
+                : readExact(fd, block.count, block.position),
+          );
+        }
+        candidate = next.value;
+      } finally {
+        closeSync(fd);
       }
-      return this.#publishPage(next.value);
+      this.#assertCursorCurrent(generation, cursor, input);
+      return this.#publishPage(candidate);
     } finally {
-      closeSync(fd);
+      if (input) this.#unpinCursor(cursor, input);
     }
   }
 
@@ -489,9 +501,7 @@ export class SessionPaging {
     const read = claudeNativeId
       ? this.claudeBlocks.begin(imageScope, file, cursor === null)
       : undefined;
-    const input = cursor === null ? undefined : this.#activeCursor(cursor);
-    const pinned = read && input && cursor !== null ? input : undefined;
-    if (pinned) this.#pinCursor(cursor!, pinned);
+    const input = this.#pinCursor(cursor);
     let dependency: PageDependency | undefined;
     let delivery: PageDelivery | undefined;
     try {
@@ -525,7 +535,7 @@ export class SessionPaging {
             throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
         }
         if (read) dependency = this.#capturePageDependency(read, fd.bytesCurrent);
-        if (cursor !== null && input && input.page !== dependency?.page)
+        if (input && input.dependency?.page !== dependency?.page)
           throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
         const verify = async () => {
           if (!read) return;
@@ -603,7 +613,7 @@ export class SessionPaging {
     } finally {
       delivery?.releaseShared?.();
       if (dependency) this.#releasePageReader(dependency);
-      if (pinned) this.#unpinCursor(cursor!, pinned);
+      if (input) this.#unpinCursor(cursor, input);
       read?.release();
     }
   }
@@ -723,7 +733,7 @@ export class SessionPaging {
   #evictCachedPage(key: string): void {
     const owner = this.#livePages.get(key)?.dependency;
     this.#livePages.delete(key);
-    if (owner) this.#releaseRetainedPage(owner);
+    if (owner) this.#releasePageEvidence(owner);
   }
 
   async #readTranscriptPage(
@@ -808,9 +818,8 @@ export class SessionPaging {
     if (cursor !== null) {
       if (!cursor.startsWith("history-v1-") || Buffer.byteLength(cursor) > 64)
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorInvalid);
-      const cached = input ?? this.#activeCursor(cursor);
-      if (!cached) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
-      state = clone(cached.state);
+      if (!input) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+      state = clone(input.state);
       if (Boolean(state.context.codexManagedMessageIds) !== Boolean(context.codexManagedMessageIds))
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorInvalid);
       if (claudeBlockSource && state.claudeBlockSource?.scope !== claudeBlockSource.scope)
@@ -1025,18 +1034,26 @@ export class SessionPaging {
     const scope = read.scope;
     let page = this.#pageGenerations.get(scope);
     if (!page || page.version !== read.pageVersion) {
-      if (page) this.#dropPageGeneration(page);
-      page = {
+      if (page) this.#retirePageGeneration(page);
+      const current: PageGeneration = {
         scope,
         version: read.pageVersion,
         windows: new Set(),
-        readers: new Set(),
-        retained: 0,
+        dependencies: new Set(),
       };
-      this.#pageGenerations.set(scope, page);
+      current.stopWatching = read.onPageInvalidated(() => this.#retirePageGeneration(current));
+      this.#pageGenerations.set(scope, current);
+      page = current;
     }
-    const dependency = { read, page, bytesCurrent, windows: new Set<RetainedWindow>(), holders: 1 };
-    page.readers.add(dependency);
+    const dependency = {
+      read,
+      page,
+      bytesCurrent,
+      windows: new Set<RetainedWindow>(),
+      holders: 1,
+      reading: true,
+    };
+    page.dependencies.add(dependency);
     return dependency;
   }
 
@@ -1057,11 +1074,10 @@ export class SessionPaging {
     input: CursorRecord | undefined,
   ): () => void {
     return () => {
+      this.#assertCursorCurrent(generation, cursor, input);
       if (
-        generation !== this.#generation ||
         !this.#pageDependencyCurrent(consumer) ||
         !this.#pageDependencyCurrent(producer) ||
-        (read && input && this.#activeCursor(cursor!) !== input) ||
         (read && (!proof || !read.usable(proof)))
       )
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
@@ -1124,12 +1140,16 @@ export class SessionPaging {
   }
 
   #invalidatePageGeneration(dependency: PageDependency, invalidateBytes: () => void): void {
-    const { read, page } = dependency;
-    if (!read.invalidatePages()) return;
-    invalidateBytes();
-    for (const [key, record] of this.#states) if (record.page === page) this.#forgetCursor(key);
+    if (dependency.read.invalidatePages()) invalidateBytes();
+  }
+
+  #retirePageGeneration(page: PageGeneration): void {
+    for (const [key, record] of this.#states)
+      if (record.dependency?.page === page) this.#forgetCursor(key);
     for (const [key, cached] of this.#livePages)
       if (cached.dependency?.page === page) this.#evictCachedPage(key);
+    for (const [key, flight] of this.#liveReads)
+      if (flight.dependency?.page === page) this.#liveReads.delete(key);
     this.#dropPageGeneration(page);
   }
 
@@ -1139,10 +1159,10 @@ export class SessionPaging {
       candidate.length === snapshot.length &&
       candidate.modified === snapshot.modified &&
       candidate.changed === snapshot.changed;
-    for (const dependency of page.readers)
+    for (const dependency of page.dependencies)
       if (matches(dependency.snapshot)) dependency.versionRejected = true;
-    for (const [key, { state, page: owner }] of this.#states)
-      if (owner === page && matches(state.snapshot)) this.#forgetCursor(key);
+    for (const [key, { state, dependency }] of this.#states)
+      if (dependency?.page === page && matches(state.snapshot)) this.#forgetCursor(key);
     for (const [key, { dependency }] of this.#livePages)
       if (dependency?.page === page && matches(dependency.snapshot)) {
         dependency.versionRejected = true;
@@ -1151,19 +1171,13 @@ export class SessionPaging {
   }
 
   #releasePageReader(dependency: PageDependency): void {
-    dependency.page.readers.delete(dependency);
+    dependency.reading = false;
     this.#releasePageEvidence(dependency);
   }
 
   #retainPageEvidence(dependency: PageDependency): () => void {
     dependency.holders++;
-    dependency.page.retained++;
-    return () => this.#releaseRetainedPage(dependency);
-  }
-
-  #releaseRetainedPage(dependency: PageDependency): void {
-    dependency.page.retained--;
-    this.#releasePageEvidence(dependency);
+    return () => this.#releasePageEvidence(dependency);
   }
 
   #releasePageEvidence(dependency: PageDependency): void {
@@ -1172,64 +1186,98 @@ export class SessionPaging {
     for (const window of dependency.windows)
       if (!--window.holders && page.windows.delete(window)) this.#pageBytes -= window.bytes.length;
     dependency.windows.clear();
-    if (!page.readers.size && !page.retained) this.#dropPageGeneration(page);
+    page.dependencies.delete(dependency);
+    if (!page.dependencies.size) this.#dropPageGeneration(page);
   }
 
   #dropPageGeneration(page: PageGeneration): void {
-    if (this.#pageGenerations.get(page.scope) !== page) return;
-    this.#pageGenerations.delete(page.scope);
+    page.stopWatching?.();
+    if (this.#pageGenerations.get(page.scope) === page) this.#pageGenerations.delete(page.scope);
   }
 
-  #activeCursor(key: string) {
+  #activeCursor(key: string | null) {
+    if (key === null) return;
     const record = this.#states.get(key);
     if (record && performance.now() - record.created < TTL) return record;
+    if (record) this.#forgetCursor(key);
   }
 
-  #pinCursor(key: string, record: CursorRecord): void {
-    if (this.#states.get(key) !== record) return;
+  #assertCursorCurrent(generation: number, cursor: string | null, input?: CursorRecord): void {
+    if (generation !== this.#generation || (input && this.#activeCursor(cursor) !== input))
+      throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+  }
+
+  #pinCursor(key: string | null): CursorRecord | undefined {
+    const record = this.#activeCursor(key);
+    if (!record) return;
     record.pins++;
     record.lastUsed = ++this.#cursorAccess;
+    return record;
   }
 
-  #unpinCursor(key: string, record: CursorRecord): void {
-    if (--record.pins || this.#states.get(key) !== record) return;
-    if (!this.#activeCursor(key)) this.#forgetCursor(key);
-    this.#expireLater();
+  #unpinCursor(key: string | null, record: CursorRecord): void {
+    if (--record.pins) return;
+    if (this.#retiredCursors.delete(record)) this.#releaseCursor(record);
+    else this.#activeCursor(key);
   }
 
   #pruneCursors(now: number): void {
     for (const [key, record] of this.#states)
-      if (!record.pins && now - record.created >= TTL) this.#forgetCursor(key);
+      if (now - record.created >= TTL) this.#forgetCursor(key);
   }
 
   #forgetCursor(key: string): void {
     const record = this.#states.get(key);
     if (!record) return;
-    record.release?.();
     this.#states.delete(key);
-    this.#cursorBytes -= record.size;
+    if (record.pins) this.#retiredCursors.add(record);
+    else this.#releaseCursor(record);
   }
 
-  #reservePageBytes(bytes: number, foreground: boolean, cursor?: "claude" | "generic"): void {
-    this.#pruneCursors(performance.now());
-    const fitsCursor = () =>
-      this.#cursorBytes + bytes <= MAX_CACHE_BYTES && this.#states.size < MAX_STATES;
-    const fits = () =>
-      this.#cursorBytes + this.#pageBytes + bytes <= MAX_CACHE_BYTES && (!cursor || fitsCursor());
-    if (cursor === "generic") {
-      for (const [key, record] of this.#states) {
-        if (fitsCursor()) break;
-        if (!record.pins) this.#forgetCursor(key);
+  #releaseCursor(record: CursorRecord): void {
+    this.#cursorBytes -= record.size;
+    record.release?.();
+  }
+
+  #evictableCursorBytes(idle: CursorRecord[]): number {
+    let bytes = 0;
+    const dependencies = new Map<PageDependency, number>();
+    const windows = new Map<RetainedWindow, number>();
+    for (const { size, dependency } of idle) {
+      bytes += size;
+      if (dependency) dependencies.set(dependency, (dependencies.get(dependency) ?? 0) + 1);
+    }
+    // A shared window is freed only when every retaining dependency leaves.
+    for (const [dependency, releases] of dependencies) {
+      if (releases !== dependency.holders) continue;
+      for (const window of dependency.windows) {
+        const remaining = (windows.get(window) ?? window.holders) - 1;
+        if (remaining) windows.set(window, remaining);
+        else bytes += window.bytes.length;
       }
     }
+    return bytes;
+  }
+
+  #reservePageBytes(bytes: number, foreground: boolean, cursor = false): void {
+    this.#pruneCursors(performance.now());
+    const fits = (freedBytes = 0, freedStates = 0) =>
+      this.#cursorBytes + this.#pageBytes + bytes - freedBytes <= MAX_CACHE_BYTES &&
+      (!cursor || this.#states.size + this.#retiredCursors.size - freedStates < MAX_STATES);
     for (const [key, { dependency }] of this.#livePages) {
       if (fits()) break;
-      if (dependency && !dependency.page.readers.size) this.#evictCachedPage(key);
+      if (dependency && !dependency.reading) this.#evictCachedPage(key);
     }
-    if (foreground && cursor !== "generic") {
-      for (const [key, record] of [...this.#states].sort((a, b) => a[1].lastUsed - b[1].lastUsed)) {
+    if (foreground && !fits()) {
+      const candidates = [...this.#states].filter(([, record]) => !record.pins);
+      if (
+        !fits(this.#evictableCursorBytes(candidates.map(([, record]) => record)), candidates.length)
+      )
+        throw new TranscriptCacheLimitError();
+      candidates.sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+      for (const [key] of candidates) {
         if (fits()) break;
-        if (!record.pins) this.#forgetCursor(key);
+        this.#forgetCursor(key);
       }
     }
     if (!fits()) throw new TranscriptCacheLimitError();
@@ -1242,7 +1290,7 @@ export class SessionPaging {
   ): ConversationEventPage {
     if (!cursor) return page;
     const { state, size } = cursor;
-    this.#reservePageBytes(size, true, dependency ? "claude" : "generic");
+    this.#reservePageBytes(size, true, true);
     const next = `history-v1-${randomUUID()}`;
     const releaseSource = dependency?.read.retainCursor();
     const releaseEvidence = dependency && this.#retainPageEvidence(dependency);
@@ -1252,7 +1300,7 @@ export class SessionPaging {
       state,
       size,
       pins: 0,
-      page: dependency?.page,
+      dependency,
       release:
         dependency &&
         (() => {

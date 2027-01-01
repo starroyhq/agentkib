@@ -21,6 +21,7 @@ import {
 import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const io = vi.hoisted(() => ({
@@ -99,7 +100,7 @@ import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/clau
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
-import { UNRETAINED_CURSOR } from "../../../packages/backend/src/session-paging";
+import { SessionPaging, UNRETAINED_CURSOR } from "../../../packages/backend/src/session-paging";
 import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -528,7 +529,7 @@ function historyCapacityFixture(extraTailBytes = 0, compact = false) {
   const sessions = new SessionReaders(
     store.sessions,
     commands,
-    { HOME: root, CLAUDE_CONFIG_DIR: config },
+    { HOME: root, CLAUDE_CONFIG_DIR: config, CODEX_HOME: path.join(root, ".codex") },
     { profiles: () => [] } as unknown as CursorBridge,
   );
   cleanups.push(
@@ -556,7 +557,64 @@ function historyCapacityFixture(extraTailBytes = 0, compact = false) {
     appendFileSync(otherFile, progress(4096) + nativeEntry(otherId, index, text));
     return readOtherPage(false);
   };
-  return { file, read, entry, readOther, appendOther };
+  return { file, read, entry, readOther, readOtherPage, appendOther, root, workspace, sessions };
+}
+
+function registerCodexHistory(
+  { root, workspace, sessions }: ReturnType<typeof historyCapacityFixture>,
+  compact = false,
+) {
+  const home = path.join(root, ".codex");
+  const native = "0199a3b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
+  const transcript = path.join(home, "sessions", `rollout-${native}.jsonl`);
+  mkdirSync(path.dirname(transcript), { recursive: true });
+  const line = (record: object) => JSON.stringify(record) + "\n";
+  const fill = (bytes: number) =>
+    line({
+      type: "progress",
+      data: "p".repeat(bytes - line({ type: "progress", data: "" }).length),
+    });
+  const meta = line({
+    type: "session_meta",
+    payload: { id: native, cwd: workspace, source: "cli" },
+  });
+  const message = (text: string) =>
+    line({
+      timestamp: "2026-10-01T00:00:00.000Z",
+      type: "event_msg",
+      payload: { type: "user_message", message: text },
+    });
+  const latest = message("Codex newest");
+  const gap = compact
+    ? fill(8192)
+    : fill(16384) + fill(4 * 1024 * 1024 - 24 * 1024 - 8192 - 1 - latest.length);
+  writeFileSync(transcript, meta + message("Codex original") + gap + latest);
+  const db = new DatabaseSync(path.join(home, "state_5.sqlite"));
+  try {
+    db.exec(
+      "CREATE TABLE threads(id TEXT PRIMARY KEY,rollout_path TEXT,cwd TEXT,title TEXT,source TEXT,archived INTEGER)",
+    );
+    db.prepare("INSERT INTO threads VALUES(?,?,?,?,?,0)").run(
+      native,
+      transcript,
+      workspace,
+      "Rollout",
+      "cli",
+    );
+  } finally {
+    db.close();
+  }
+  const read = (cursor: string | null = null, retain = true) =>
+    sessions.eventsForNative(
+      "codex",
+      native,
+      workspace,
+      cursor,
+      compact ? 1 : 5,
+      undefined,
+      retain,
+    );
+  return { read, transcript };
 }
 
 async function retainFirstPages(
@@ -649,6 +707,153 @@ it("R11 capacity refuses background reservation without evicting a frontend tick
   await expectTicketsUsable();
 });
 
+it.each(["append evidence", "source replacement"] as const)(
+  "R12 capacity first unrelated background read succeeds after %s",
+  async (cause) => {
+    const { file, entry, read, readOther } = historyCapacityFixture(512);
+    const tickets = await retainFirstPages(read, 19);
+    if (cause === "append evidence") {
+      const offset = readFileSync(file).indexOf("Newest row");
+      expect(offset).toBeGreaterThan(0);
+      const fd = openSync(file, "r+");
+      try {
+        writeSync(fd, Buffer.from("Edited row"), 0, 10, offset);
+      } finally {
+        closeSync(fd);
+      }
+      appendFileSync(file, entry(3, "Added row"));
+      await expect(read(null, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+    } else {
+      renameSync(file, `${file}.moved`);
+      writeFileSync(file, entry(1, "Replacement opening") + entry(2, "Replacement newest"));
+      await expect(read(tickets[0]!, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+    }
+
+    // An unrelated session can use the released bytes before any more old tickets are presented.
+    await expect(readOther(false)).resolves.toMatchObject({
+      events: [{ content: "Other newest" }],
+      next_cursor: UNRETAINED_CURSOR,
+    });
+    for (const cursor of tickets)
+      await expect(read(cursor, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+  },
+);
+
+it.each([0, 18, 19])("R12 capacity Codex foreground with %i idle Claude tickets", async (count) => {
+  const source = historyCapacityFixture(512);
+  const codex = registerCodexHistory(source);
+  const tickets = await retainFirstPages(source.read, count);
+
+  const first = await codex.read();
+  expect(first).toMatchObject({
+    events: [{ content: "Codex newest" }],
+    next_cursor: expect.any(String),
+  });
+  await expect(codex.read(first.next_cursor)).resolves.toMatchObject({
+    events: [{ content: "Codex original" }],
+  });
+  if (count) {
+    await expect(source.read(tickets.at(-1)!, false)).resolves.toMatchObject({
+      events: [{ content: "Opening row" }],
+    });
+    const oldest = source.read(tickets[0]!, false);
+    if (count === 19) await expect(oldest).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+    else await expect(oldest).resolves.toMatchObject({ events: [{ content: "Opening row" }] });
+  }
+});
+
+it("R12 capacity Claude can reclaim the least recently used Codex ticket", async () => {
+  const source = historyCapacityFixture(0, true);
+  const codex = registerCodexHistory(source, true);
+  const tickets: string[] = [];
+  for (let index = 0; index < 32; index++) {
+    const result = await codex.read();
+    expect(result).toMatchObject({
+      events: [{ content: "Codex newest" }],
+      next_cursor: expect.any(String),
+    });
+    tickets.push(result.next_cursor!);
+  }
+  const firstTicket = tickets[0]!;
+  await expect(codex.read(firstTicket, false)).resolves.toMatchObject({
+    events: [{ content: "Codex original" }],
+  });
+  await expect(source.read(null, true, 1)).resolves.toMatchObject({
+    events: [{ content: "Newest row" }],
+    next_cursor: expect.any(String),
+  });
+  await expect(codex.read(tickets[1]!, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+  await expect(codex.read(firstTicket, false)).resolves.toMatchObject({
+    events: [{ content: "Codex original" }],
+  });
+});
+
+it("R12 capacity protects a Codex input during another session's asynchronous foreground read", async () => {
+  const source = historyCapacityFixture(0, true);
+  const codex = registerCodexHistory(source, true);
+  const first = await codex.read();
+  expect(first.next_cursor).toEqual(expect.any(String));
+  const tickets = await retainFirstPages(source.read, 31, 1);
+  appendFileSync(codex.transcript, JSON.stringify({ type: "progress", data: "appended" }) + "\n");
+
+  const reached = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  const request = new AsyncLocalStorage<boolean>();
+  io.pageProbe = {
+    file: codex.transcript,
+    afterRead() {},
+    beforeRead() {
+      if (!request.getStore()) return;
+      reached.resolve();
+      return released.promise;
+    },
+  };
+  const pending = request.run(true, () => codex.read(first.next_cursor, false));
+  try {
+    await Promise.race([
+      reached.promise,
+      pending.then(() => {
+        throw new Error("Codex continuation never entered the native read");
+      }),
+    ]);
+    await expect(source.read(null, true, 1)).resolves.toMatchObject({
+      events: [{ content: "Newest row" }],
+      next_cursor: expect.any(String),
+    });
+    await expect(source.read(tickets[0]!, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+    released.resolve();
+    await expect(pending).resolves.toMatchObject({ events: [{ content: "Codex original" }] });
+  } finally {
+    released.resolve();
+    await pending.catch(() => {});
+    io.pageProbe = undefined;
+  }
+});
+
+it("R12 capacity protects the synchronous input against reentrant cursor issuance", () => {
+  const { transcript } = registerCodexHistory(historyCapacityFixture(), true);
+  const paging = new SessionPaging();
+  cleanups.push(() => paging.clear());
+  const read = (cursor: string | null = null, retain = true) =>
+    paging.read(transcript, cursor, 1, "codex", {}, retain);
+  const oldest = read().next_cursor;
+  expect(oldest).toEqual(expect.any(String));
+  for (let index = 1; index < 32; index++) expect(read().next_cursor).toEqual(expect.any(String));
+
+  let issued = 0;
+  io.syncProbe = (file) => {
+    if (file !== transcript) return;
+    io.syncProbe = undefined;
+    for (; issued < 32; issued++) expect(read().next_cursor).toEqual(expect.any(String));
+  };
+  try {
+    expect(read(oldest, false).events).toMatchObject([{ content: "Codex original" }]);
+    expect(issued).toBe(32);
+  } finally {
+    io.syncProbe = undefined;
+  }
+});
+
 it("R11 capacity releases obsolete tail windows as a growing background page is replaced", async () => {
   const { read, readOther, appendOther } = historyCapacityFixture(1024);
   const tickets = await retainFirstPages(read, 19);
@@ -675,10 +880,11 @@ it("R11 capacity releases obsolete tail windows as a growing background page is 
     });
 });
 
-it("R11 capacity protects input tickets in flight and recovers after the oldest reader releases", async () => {
-  const { file, read, entry, tickets } = await fullCursorSlots();
-  appendFileSync(file, entry(3, "Appended row"));
-
+function pauseCursorReads(
+  file: string,
+  read: ReturnType<typeof historyCapacityFixture>["read"],
+  tickets: string[],
+) {
   const readers = new AsyncLocalStorage<number>();
   const gates = tickets.map(() => ({
     reached: Promise.withResolvers<void>(),
@@ -706,19 +912,32 @@ it("R11 capacity protects input tickets in flight and recovers after the oldest 
       ),
     ),
   );
+  const reached = Promise.all(
+    gates.map((gate, index) =>
+      Promise.race([
+        gate.reached.promise,
+        pending[index]!.then((result) => {
+          throw new Error(`Input ticket ${index + 1} finished before it reached the read gate`, {
+            cause: result,
+          });
+        }),
+      ]),
+    ),
+  );
+  const resumeAll = async () => {
+    for (const gate of gates) gate.release.resolve();
+    await Promise.all(pending);
+    io.pageProbe = undefined;
+  };
+  return { gates, pending, reached, resumeAll };
+}
+
+it("R11 capacity protects input tickets in flight and recovers after the oldest reader releases", async () => {
+  const { file, read, entry, tickets } = await fullCursorSlots();
+  appendFileSync(file, entry(3, "Appended row"));
+  const { gates, pending, reached, resumeAll } = pauseCursorReads(file, read, tickets);
   try {
-    await Promise.all(
-      gates.map((gate, index) =>
-        Promise.race([
-          gate.reached.promise,
-          pending[index]!.then((result) => {
-            throw new Error(`Input ticket ${index + 1} finished before it reached the read gate`, {
-              cause: result,
-            });
-          }),
-        ]),
-      ),
-    );
+    await reached;
     await expect(read(null, true, 1)).rejects.toThrow("TRANSCRIPT_SCAN_STATE_LIMIT");
 
     gates[0]!.release.resolve();
@@ -741,11 +960,67 @@ it("R11 capacity protects input tickets in flight and recovers after the oldest 
         },
       });
   } finally {
-    for (const gate of gates) gate.release.resolve();
-    await Promise.all(pending);
-    io.pageProbe = undefined;
+    await resumeAll();
   }
 });
+
+it.each(["page invalidation", "reader clear"] as const)(
+  "R12 capacity retains retired tickets until the last input reader releases (%s)",
+  async (cause) => {
+    const { file, read, entry, tickets, readOther, readOtherPage, sessions } =
+      await fullCursorSlots();
+    appendFileSync(file, entry(3, "Appended row"));
+
+    // Two borrowers share the oldest record. It must stay charged after either one leaves.
+    const { gates, pending, reached, resumeAll } = pauseCursorReads(file, read, [
+      tickets[0]!,
+      ...tickets,
+    ]);
+    try {
+      await reached;
+      if (cause === "reader clear") sessions.close();
+      else {
+        const offset = readFileSync(file).indexOf("Newest row");
+        expect(offset).toBeGreaterThan(0);
+        const fd = openSync(file, "r+");
+        try {
+          writeSync(fd, Buffer.from("Edited row"), 0, 10, offset);
+        } finally {
+          closeSync(fd);
+        }
+        appendFileSync(file, entry(4, "Additional row"));
+        await expect(read(null, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+      }
+      await expect(read(tickets[0]!, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+      await expect(readOther(true)).rejects.toThrow("TRANSCRIPT_SCAN_STATE_LIMIT");
+      gates[0]!.release.resolve();
+      expect(await pending[0]).toEqual({
+        error: expect.objectContaining({ message: "TRANSCRIPT_CURSOR_STALE" }),
+      });
+      await expect(readOtherPage(true)).rejects.toThrow("TRANSCRIPT_SCAN_STATE_LIMIT");
+      gates[1]!.release.resolve();
+      expect(await pending[1]).toEqual({
+        error: expect.objectContaining({ message: "TRANSCRIPT_CURSOR_STALE" }),
+      });
+      const replacement = await read(null, true, 1);
+      expect(replacement).toMatchObject({
+        events: [{ content: cause === "reader clear" ? "Appended row" : "Additional row" }],
+        next_cursor: expect.any(String),
+      });
+
+      await resumeAll();
+      for (const result of await Promise.all(pending))
+        expect(result).toEqual({
+          error: expect.objectContaining({ message: "TRANSCRIPT_CURSOR_STALE" }),
+        });
+      await expect(read(replacement.next_cursor, false)).resolves.toMatchObject({
+        events: expect.arrayContaining([expect.objectContaining({ content: "Opening row" })]),
+      });
+    } finally {
+      await resumeAll();
+    }
+  },
+);
 
 const directoryReadCases = (["catalog", "unmanaged"] as const).flatMap((entry) =>
   [0, 70, 100].map((prefixKiB) => ({ entry, prefixKiB })),

@@ -27,6 +27,7 @@ type Lineage = {
   observed?: BigIntStats;
   versionConflictThrough: number;
   pageVersion: number;
+  pageInvalidations?: Set<() => void>;
   opening?: ClaudeOpeningRecord;
   proof?: ClaudeLogProof;
   cursors: number;
@@ -65,8 +66,16 @@ function pathLost(error: unknown): boolean {
 }
 
 function retire(slot: Slot, lineage: Lineage): void {
-  if (lineage.observed) invalidateSessionLogVersion(lineage.file, lineage.observed);
+  if (slot.lineage !== lineage) return;
   slot.lineage = undefined;
+  if (lineage.observed) invalidateSessionLogVersion(lineage.file, lineage.observed);
+  notifyPageInvalidations(lineage);
+}
+
+function notifyPageInvalidations(lineage: Lineage): void {
+  const listeners = lineage.pageInvalidations;
+  lineage.pageInvalidations = undefined;
+  listeners?.forEach((listener) => listener());
 }
 
 function breaksContinuity(previous: BigIntStats | undefined, stat: BigIntStats): boolean {
@@ -273,11 +282,19 @@ export class ClaudeLogRead implements SessionLogObserver {
     return this.current() && this.#pageVersion === this.#lineage.pageVersion;
   }
 
+  onPageInvalidated(listener: () => void): () => void {
+    if (!this.pagesCurrent()) throw staleClaudeLog();
+    const listeners = (this.#lineage.pageInvalidations ??= new Set());
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
+
   /** A disproved page prefix invalidates derived pages, while the opening witness survives. */
   invalidatePages(): boolean {
     if (!this.pagesCurrent()) return false;
     this.#lineage.pageVersion++;
     if (this.#lineage.observed) invalidateSessionLogVersion(this.file, this.#lineage.observed);
+    notifyPageInvalidations(this.#lineage);
     return true;
   }
 
@@ -299,8 +316,7 @@ export class ClaudeLogContinuity {
   #slots = new Map<string, Slot>();
 
   clear(): void {
-    for (const { lineage } of this.#slots.values())
-      if (lineage?.observed) invalidateSessionLogVersion(lineage.file, lineage.observed);
+    for (const slot of this.#slots.values()) if (slot.lineage) retire(slot, slot.lineage);
     this.#slots.clear();
   }
 
@@ -398,9 +414,9 @@ export class ClaudeLogContinuity {
 
   #trim(keep: string): void {
     if (this.#slots.size <= MAX_SOURCES) return;
-    for (const [key, { readers, lineage }] of this.#slots) {
-      if (key === keep || readers || lineage?.cursors) continue;
-      if (lineage?.observed) invalidateSessionLogVersion(lineage.file, lineage.observed);
+    for (const [key, slot] of this.#slots) {
+      if (key === keep || slot.readers || slot.lineage?.cursors) continue;
+      if (slot.lineage) retire(slot, slot.lineage);
       this.#slots.delete(key);
       if (this.#slots.size <= MAX_SOURCES) return;
     }

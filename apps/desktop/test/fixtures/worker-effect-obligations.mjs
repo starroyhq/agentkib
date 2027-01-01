@@ -63,18 +63,24 @@ export const workerEffectTransferObligations = {
     "accepted ordinary report / R / idle report delivery / DSH / original report source",
     "captureDshQueuedReportEffect(0 1 2 3 4) queuedLeadReportOrigin(0 1 2 3) " +
       "dshQueuedReportVerdict(0 1 2 3 4) captureQueuedWorkerEffect(0 1 2) captureQueuedWorkerEffect(0 1 2) " +
+      "combineEffectSources(0 1,argument,callee 1,argument,0,callee 1,argument,0,0 1,argument,1,body) " +
       "withEffectPreparation(1,test 1,consequent,callee 1,consequent,0 1,alternate) mapEffectRejection(0) combineEffectSources(0 1 2)",
   ],
   RCodexNativeQueue: [
     "accepted Worker queue item / R / native queue add and start / Codex / original attempt continuity",
     "captureCodexQueueWorkerEffect(0 1 2 3) readQueuedWorkerTaskOwner(0 1 2) captureQueuedWorkerEffect(0 1 2) " +
       "withEffectPreparation(1,callee 1,0 1,1) send(4) combineEffectSources(1) " +
-      "mapEffectRejection(0,callee 0,0 0,1)",
+      "mapEffectRejection(0,callee 0,0 0,1) dispatchCodexHostQueue(0 1 2) " +
+      "guardedSession(initializer,request,body) requestCodexModelWrite(0 1 2 7) " +
+      "request(receiver 0 1,threadId 1,clientUserMessageId) request(receiver 0 1,threadId 1,queuedSubmissionId) " +
+      "request(receiver 0 1,threadId) request(receiver 0 1,threadId 1,queuedSubmissionId)",
   ],
   LStopCodexSource: [
     "delegated Worker stop / L / interrupt / Codex App Server and follower / native handoff",
     "runWithCodexWorkerStop(0 1 2) codexWorkerStopControlSource(0) codexWorkerStopWriteSource(0 1 2) " +
-      "codexWorkerStopWriteSource(0 1 2) includesEffectSource(0 1) combineEffectSources(0 1)",
+      "codexWorkerStopWriteSource(0 1 2) includesEffectSource(0 1) " +
+      "key(initializer,test initializer,consequent initializer,alternate,test initializer,alternate,consequent initializer,alternate,alternate) " +
+      "combineEffectSources(0 1)",
   ],
   ReportWithdrawal: [
     "Lead transfer / report / queue-delete / non-ACP-verification host / transaction",

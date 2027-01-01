@@ -662,10 +662,35 @@ it.each([
     routes: ["RCodexNativeQueue"],
   },
   {
+    file: "agents/codex/codex-host-queue.ts",
+    original: 'args[0] === "thread/queue/add" || args[0] === "thread/queue/start"',
+    changed: 'args[0] === "thread/queue/add"',
+    routes: ["RCodexNativeQueue"],
+  },
+  {
+    file: "agents/codex/codex-host-queue-native.ts",
+    original: 'session.request("thread/queue/delete", { threadId, queuedSubmissionId })',
+    changed: 'session.request("thread/queue/start", { threadId, queuedSubmissionId })',
+    routes: ["RCodexNativeQueue"],
+  },
+  {
     file: "agents/codex/session-provider.ts",
     original: "runWithCodexWorkerStop(request.turnId, beforeControlDispatch, apply)",
     changed: "runWithCodexWorkerStop(request.turnId, undefined, apply)",
     routes: ["LStopCodexSource"],
+  },
+  {
+    file: "agents/codex/worker-stop-authority.ts",
+    original:
+      'method === "turn/interrupt"\n      ? "turnId"\n      : method === "thread-follower-interrupt-turn"',
+    changed: 'method === "thread-follower-interrupt-turn"',
+    routes: ["LStopCodexSource"],
+  },
+  {
+    file: "sessions/serial-queue-reservation.ts",
+    original: "...Array.from(new Set(origin.routing.sourceLaneIds), (lane) =>",
+    changed: "...Array.from(new Set<string>(), (lane) =>",
+    routes: ["RDshOrdinaryReport"],
   },
   {
     file: "sessions/dsh-queued-effect.ts",
@@ -718,7 +743,7 @@ it.each([
     routes: ["LRestartAgyResume"],
   },
 ])(
-  "rejects a changed ACP restart binding in $file for $routes",
+  "rejects a changed production binding in $file for $routes",
   ({ file, original, changed, routes }) => {
     const source = readBackendTransitionFile(file);
     expect(source).toContain(original);
@@ -736,7 +761,10 @@ it.each([
   "LRestartAgyClose",
   "LRestartAgyResume",
   "LRestartAgyRestore",
-] as const)("rejects removing the independent ACP obligation %s", (id) => {
+  "RCodexNativeQueue",
+  "LStopCodexSource",
+  "RDshOrdinaryReport",
+] as const)("rejects removing the independent transfer obligation %s", (id) => {
   const routes = { ...workerEffectTransferRoutes };
   delete (routes as Partial<typeof routes>)[id];
   expect(auditWorkerEffectTransfers({ routes }).missingRoutes).toEqual([id]);
@@ -811,17 +839,21 @@ it("rejects loss of a whole transfer obligation even with unchanged production c
   expect(result.extraRoutes).toEqual([]);
 });
 
-it("rejects loss of a required argument slot even with unchanged production calls", () => {
-  const original = workerEffectTransferRoutes.RWaitFinalRead;
-  const method = "ownerWaitBindingReason";
-  const steps = original.steps.map((step) =>
-    step.method === method ? { ...step, slots: step.slots.slice(0, -1) } : step,
-  );
-  expect(steps).not.toEqual(original.steps);
+it.each([
+  ["RWaitFinalRead", "ownerWaitBindingReason"],
+  ["RCodexNativeQueue", "guardedSession"],
+  ["LStopCodexSource", "key"],
+  ["RDshOrdinaryReport", "combineEffectSources"],
+] as const)("rejects loss of a required %s slot in %s with unchanged production", (id, method) => {
+  const original = workerEffectTransferRoutes[id];
+  const index = original.steps.findIndex((step) => step.method === method);
+  expect(index).toBeGreaterThanOrEqual(0);
+  const step = original.steps[index]!;
+  const steps = original.steps.with(index, { ...step, slots: step.slots.slice(0, -1) });
   const result = auditWorkerEffectTransfers({
-    routes: { ...workerEffectTransferRoutes, RWaitFinalRead: { ...original, steps } },
+    routes: { ...workerEffectTransferRoutes, [id]: { ...original, steps } },
   });
-  expect(result.routeDrift).toMatchObject([{ id: "RWaitFinalRead" }]);
+  expect(result.routeDrift).toMatchObject([{ id }]);
 });
 
 it.each([

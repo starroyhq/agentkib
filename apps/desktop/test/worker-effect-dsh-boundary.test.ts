@@ -133,6 +133,12 @@ describe("DSH effect boundary", () => {
     },
     {
       file: "sessions/serial-queue-reservation.ts",
+      expression: "...Array.from(new Set(origin.routing.sourceLaneIds), (lane) =>",
+      replacement: "...Array.from(new Set<string>(), (lane) =>",
+      id: "join-ordinary-report-source-lanes",
+    },
+    {
+      file: "sessions/serial-queue-reservation.ts",
       expression: "return item.workerReportIds?.length ||",
       replacement: "return",
       id: "hold-marked-report-without-origin",
@@ -212,6 +218,7 @@ describe("DSH effect boundary", () => {
     const removed = new Set([
       "provider-delegated",
       "compose-ordinary-report-drain",
+      "join-ordinary-report-source-lanes",
       "poll-ticket",
       "idle-ticket",
     ]);

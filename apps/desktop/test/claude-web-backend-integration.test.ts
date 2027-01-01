@@ -77,6 +77,7 @@ import * as claudeRunnerSpawn from "../../../packages/backend/src/agents/claude/
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { CatalogCheckoutWork } from "../../../packages/backend/src/catalog-checkout-work";
 import { Commands } from "../../../packages/backend/src/commands";
+import * as effectPort from "../../../packages/backend/src/managed/effect-port";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 import { openReadDeliveryService } from "../../../packages/backend/src/sessions/read-delivery-service";
 import { LeadResumeGuards } from "../../../packages/backend/src/orchestration/lead-resume-guard";
@@ -7991,6 +7992,9 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         "paused",
         "paused and resumed",
         "after",
+        "source removed before admission",
+        "source removed after final report read",
+        "source removed after handoff",
         "followup unconfirmed",
         "report proof lost before prepare",
         "legacy report marker without origin",
@@ -8018,9 +8022,25 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             deviceId: "agentkib-local-owner",
             ...input,
           });
-        expect(await local("lead-assign-workers", { workers: [worker] })).toMatchObject({
-          lead: { sessionId: lead, paused: false },
-        });
+        const checksSourceRemoval = change.startsWith("source removed ");
+        const assignment = checksSourceRemoval
+          ? vi.spyOn(OrchestrationService.prototype, "assignWorkers")
+          : undefined;
+        let orchestration: OrchestrationService | undefined;
+        try {
+          expect(await local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+            lead: { sessionId: lead, paused: false },
+          });
+          orchestration = assignment?.mock.contexts.at(-1);
+        } finally {
+          assignment?.mockRestore();
+        }
+        let removedSource = false;
+        const removeSource = () => {
+          expect(orchestration).toBeInstanceOf(OrchestrationService);
+          orchestration!.removeWorker(lead, worker);
+          removedSource = true;
+        };
         await awaitTurnResult(worker, async () => {
           const result = JSON.parse(
             await callLeadTool({ socketPath, token }, DSH_BRIDGE_PATHS.leadCall, {
@@ -8115,6 +8135,54 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           attachments: { admitPromptContent: async (parts: unknown[]) => parts },
           workspaceRegistry: { archivedSessionIds: [] },
         };
+        const authorizeAcrossSourceRemoval = async <T>(authorize: () => Promise<T>) => {
+          const atFinalRead = change === "source removed after final report read";
+          let enteringGrant = false;
+          const createPort = effectPort.createEffectPort;
+          const portSpy = vi.spyOn(effectPort, "createEffectPort").mockImplementation((...args) => {
+            const port = createPort(...args);
+            let grant: effectPort.EffectTicket | undefined;
+            return {
+              ...port,
+              seal(input, checks) {
+                const ticket = port.seal(input, checks);
+                if (input === '{"authorized":true}') grant = ticket;
+                return ticket;
+              },
+              enter(ticket) {
+                if (ticket !== grant) return port.enter(ticket);
+                enteringGrant = true;
+                try {
+                  return port.enter(ticket);
+                } finally {
+                  enteringGrant = false;
+                }
+              },
+            };
+          });
+          const readReport = LeadRegistry.prototype.readReportLead;
+          const reportSpy = vi
+            .spyOn(LeadRegistry.prototype, "readReportLead")
+            .mockImplementation(function (this: LeadRegistry, database, sessionId) {
+              const snapshot = readReport.call(this, database, sessionId);
+              // Compare a preparation snapshot with the snapshot taken after the positive
+              // response is sealed, before the response consumes the captured sources.
+              if (
+                enteringGrant === atFinalRead &&
+                !removedSource &&
+                sessionId === lead &&
+                snapshot?.lanes.some((lane) => lane.id === row.lane)
+              )
+                removeSource();
+              return snapshot;
+            });
+          try {
+            return await authorize();
+          } finally {
+            reportSpy.mockRestore();
+            portSpy.mockRestore();
+          }
+        };
         const take = async (command: Awaited<ReturnType<typeof pollCommands>>[number]) => {
           expect(command.source).toMatchObject({ requestId: row.origin, messageId: row.itemId });
           const permit = { token, commandId: command.commandId, permit: command.permit };
@@ -8125,11 +8193,21 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             resolveAgent: async () => agent,
             readContent: async (parts: unknown[]) => parts,
             authorize: async () => {
-              granted = (await post(DSH_BRIDGE_PATHS.idleAdmission, permit)).authorized === true;
+              const requestAdmission = () => post(DSH_BRIDGE_PATHS.idleAdmission, permit);
+              const reply =
+                change === "source removed before admission" ||
+                change === "source removed after final report read"
+                  ? await authorizeAcrossSourceRemoval(requestAdmission)
+                  : await requestAdmission();
+              granted = reply.authorized === true;
               if (granted && change === "after") await pause();
               return granted;
             },
           });
+          if (change === "source removed after handoff") {
+            expect(messages).toHaveLength(1);
+            removeSource();
+          }
           expect((await post(DSH_BRIDGE_PATHS.idleAdmission, permit)).authorized).toBe(false);
           await post(DSH_BRIDGE_PATHS.result, {
             token,
@@ -8261,10 +8339,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         if (change === "paused and resumed") await resume();
         const granted = beforePoll ? false : await take(commands[0]);
         const response = await pending;
-        const allowed = change === "steady" || change === "after";
+        const allowed =
+          change === "steady" || change === "after" || change === "source removed after handoff";
         const unknown = change === "followup unconfirmed";
-        expect(granted).toBe(allowed || unknown);
+        if (checksSourceRemoval) {
+          expect(removedSource).toBe(true);
+          const current = new LeadRegistry(data, "observe").get(lead);
+          expect(current).toMatchObject({ paused: false });
+          expect(current?.lanes.some((lane) => lane.id === row.lane)).toBe(false);
+        }
         expect(messages).toHaveLength(allowed || unknown ? 1 : 0);
+        expect(granted).toBe(allowed || unknown);
         expect(response).toMatchObject({
           accepted: allowed,
           controlOutcome: allowed ? "accepted" : unknown ? "unknown" : "not-dispatched",
@@ -8292,6 +8377,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             sessionId: lead,
             controlOutcome: "not-dispatched",
           });
+          if (checksSourceRemoval) return;
           if (change === "paused" || change === "paused before poll") {
             expect((await getSchedule())?.next).toBeNull();
             await resume();

@@ -550,6 +550,9 @@ const claudeManaged = "agents/claude/claude-managed-read.ts";
 const claudeRunner = "agents/claude/claude-managed-runner.ts";
 const claudeSignal = "agents/claude/claude-managed-stop.ts";
 const codex = "agents/codex/session-provider.ts";
+const codexHostQueue = "agents/codex/codex-host-queue.ts";
+const codexNativeQueue = "agents/codex/codex-host-queue-native.ts";
+const codexStopAuthority = "agents/codex/worker-stop-authority.ts";
 const attachment = "agents/codex/codex-native-attachment.ts";
 const wait = "agents/codex/owner-wait.ts";
 const waitAffiliation = "agents/codex/owner-wait-affiliation.ts";
@@ -1162,6 +1165,19 @@ export const workerEffectTransferRoutes = {
       call(
         "sessions/serial-queue-reservation.ts",
         "captureDshQueuedReportEffect",
+        "combineEffectSources",
+        slot(0, 'captureQueuedWorkerEffect(dataDir, scope.sessionId, "")'),
+        slot([1, "argument", "callee"], "Array.from"),
+        slot([1, "argument", 0, "callee"], "Set"),
+        slot([1, "argument", 0, 0], "origin.routing.sourceLaneIds"),
+        slot(
+          [1, "argument", 1, "body"],
+          "captureQueuedWorkerEffect(dataDir, scope.sessionId, lane)",
+        ),
+      ),
+      call(
+        "sessions/serial-queue-reservation.ts",
+        "captureDshQueuedReportEffect",
         "withEffectPreparation",
         slot([1, "test"], "continuity"),
         slot([1, "consequent", "callee"], "mapEffectRejection"),
@@ -1233,12 +1249,83 @@ export const workerEffectTransferRoutes = {
       ),
       call(codex, "dispatchHostQueue", "combineEffectSources", slot(1, "beforeStart")),
       call(
-        "agents/codex/codex-host-queue.ts",
+        codexHostQueue,
         "dispatch",
         "mapEffectRejection",
         slot([0, "callee"], "combineEffectSources"),
         slot([0, 0], "assertHandoff"),
         slot([0, 1], "checkNativeSettings"),
+      ),
+      call(
+        codexHostQueue,
+        "dispatch",
+        "dispatchCodexHostQueue",
+        slot(0, "guardedSession"),
+        slot(1, "nativeId"),
+        slot(2, "requestId"),
+      ),
+      binding(
+        codexHostQueue,
+        "dispatch",
+        "guardedSession",
+        slot(
+          ["initializer", "request", "body"],
+          '{ if (args[0] === "thread/queue/start") await flush(); ' +
+            'if (args[0] === "thread/queue/add" || args[0] === "thread/queue/start") ' +
+            "return requestTurn(...args); return session.request(...args); }",
+        ),
+      ),
+      call(
+        codexHostQueue,
+        "requestTurn",
+        "requestCodexModelWrite",
+        slot(0, "session"),
+        slot(1, "method"),
+        slot(2, "params"),
+        slot(7, "handoff"),
+      ),
+      closed(
+        call(
+          codexNativeQueue,
+          "dispatchCodexHostQueue",
+          "request",
+          slot("receiver", "session"),
+          slot(0, '"thread/queue/add"'),
+          slot([1, "threadId"], "threadId"),
+          slot([1, "clientUserMessageId"], "requestId"),
+        ),
+      ),
+      closed(
+        call(
+          codexNativeQueue,
+          "dispatchCodexHostQueue",
+          "request",
+          slot("receiver", "session"),
+          slot(0, '"thread/queue/start"'),
+          slot([1, "threadId"], "threadId"),
+          slot([1, "queuedSubmissionId"], "queuedSubmissionId"),
+        ),
+      ),
+      closed(
+        call(
+          codexNativeQueue,
+          "proofOfTurn",
+          "request",
+          slot("receiver", "session"),
+          slot(0, '"thread/read"'),
+          slot([1, "threadId"], "threadId"),
+        ),
+      ),
+      closed(
+        call(
+          codexNativeQueue,
+          "withdraw",
+          "request",
+          slot("receiver", "session"),
+          slot(0, '"thread/queue/delete"'),
+          slot([1, "threadId"], "threadId"),
+          slot([1, "queuedSubmissionId"], "queuedSubmissionId"),
+        ),
       ),
     ],
   ),
@@ -1281,14 +1368,24 @@ export const workerEffectTransferRoutes = {
         slot(2, "beforeWrite"),
       ),
       call(
-        "agents/codex/worker-stop-authority.ts",
+        codexStopAuthority,
         "codexWorkerStopWriteSource",
         "includesEffectSource",
         slot(0, "source"),
         slot(1, "action.source"),
       ),
+      binding(
+        codexStopAuthority,
+        "codexWorkerStopWriteSource",
+        "key",
+        slot(["initializer", "test"], 'method === "turn/interrupt"'),
+        slot(["initializer", "consequent"], '"turnId"'),
+        slot(["initializer", "alternate", "test"], 'method === "thread-follower-interrupt-turn"'),
+        slot(["initializer", "alternate", "consequent"], '"expectedTurnId"'),
+        slot(["initializer", "alternate", "alternate"], "undefined"),
+      ),
       call(
-        "agents/codex/worker-stop-authority.ts",
+        codexStopAuthority,
         "codexWorkerStopWriteSource",
         "combineEffectSources",
         slot(0, "source"),

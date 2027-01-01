@@ -240,6 +240,12 @@ export const dshEffectSlots = [
     "captureDshQueuedReportEffect",
     "captureQueuedWorkerEffect(dataDir, scope.sessionId, lane)",
   ),
+  checks(
+    "join-ordinary-report-source-lanes",
+    "sessions/serial-queue-reservation.ts",
+    "captureDshQueuedReportEffect",
+    'continuity = kind === "send" && combineEffectSources( captureQueuedWorkerEffect(dataDir, scope.sessionId, ""), ...Array.from(new Set(origin.routing.sourceLaneIds), (lane) => captureQueuedWorkerEffect(dataDir, scope.sessionId, lane)) )',
+  ),
   call(
     "keep-ordinary-report-continuity",
     "sessions/serial-queue-reservation.ts",
@@ -391,7 +397,7 @@ export const dshEffectSlots = [
 const requiredPaths = [
   "worker-provider provider-host-queue provider-delegated provider-missing-source missing-provider-origin provider-host-forward backend-host-forward backend-host-queue queue-delegated queue-route queue-authority delegated-control require-source bound-target delegated-source command-admission",
   "report-provider report-host-queue report-native report-missing report-source queue-append queue-item report-withdrawal-commit report-update-commit",
-  "capture-ordinary-report keep-report-in-transaction return-report-with-reservation schedule-report-reservation dsh-captured-report-required compose-ordinary-report-drain observe-ordinary-report-refusal match-ordinary-report-custody hold-marked-report-without-origin ordinary-report-authorization match-ordinary-report-lead match-ordinary-report-lanes keep-ordinary-report-continuity",
+  "capture-ordinary-report keep-report-in-transaction return-report-with-reservation schedule-report-reservation dsh-captured-report-required compose-ordinary-report-drain observe-ordinary-report-refusal match-ordinary-report-custody hold-marked-report-without-origin ordinary-report-authorization match-ordinary-report-lead match-ordinary-report-lanes join-ordinary-report-source-lanes keep-ordinary-report-continuity",
   "capture-drain forward-drain backend-schedule-forward schedule-provider drain-source drain-control bind-drain",
   "control-command control-next-command register-command original-waiter original-waiter-bind poll poll-prepare poll-original-waiters poll-ticket poll-physical",
   "idle-offer idle-forward idle-checks idle-ticket idle-physical idle-denial",

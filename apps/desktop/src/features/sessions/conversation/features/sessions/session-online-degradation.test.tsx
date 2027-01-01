@@ -59,6 +59,7 @@ const live = (sessionId = "first", revision = 1): Live => ({
 async function mountDesktopConversation(
   sessionIds: readonly string[] = ["first", "second"],
   accessOverrides: Partial<Access> = {},
+  agent: "claude-code" | "antigravity" = "claude-code",
 ) {
   const streams = new Map<string, SessionStreamHandlers>();
   const closeStream = vi.fn<(id: string) => void>();
@@ -82,7 +83,7 @@ async function mountDesktopConversation(
                 indexEnabled: true,
                 sessions: sessionIds.map((sessionId) => ({
                   id: sessionId,
-                  agent: "claude-code",
+                  agent,
                   workspace_id: "workspace",
                   availability: "readable",
                   archived: false,
@@ -191,6 +192,60 @@ async function mountDesktopConversation(
     bannerText,
   };
 }
+
+it("renders the selected desktop session's ACP plan and replaces it on live updates", async () => {
+  const host = await mountDesktopConversation(["first", "second"], {}, "antigravity");
+  await host.openFirstOnline();
+  const turnId = "acp-turn";
+  const plan: NonNullable<Live["planProgress"]> = {
+    turnId,
+    currentStepId: "testing",
+    steps: [
+      { id: "prepare", text: "Check the workspace", status: "completed" },
+      { id: "testing", text: "Run targeted tests", status: "in_progress" },
+      { id: "report", text: "Summarize results", status: "pending" },
+    ],
+  };
+  host.emit(1, "state", {
+    status: "running",
+    executionMode: "acp-managed",
+    turnId,
+    revision: 2,
+    planProgress: plan,
+  });
+
+  expect(screen.getAllByRole("listitem").map((row) => row.firstElementChild?.textContent)).toEqual(
+    plan.steps.map((step) => step.text),
+  );
+  expect(screen.getByText("Run targeted tests").closest("li")).toHaveAttribute(
+    "aria-current",
+    "step",
+  );
+
+  const completed = { id: "report", text: "Verification finished", status: "completed" } as const;
+  host.emit(2, "state", {
+    revision: 3,
+    planProgress: { turnId, currentStepId: null, steps: [completed] },
+  });
+  expect(screen.queryByText("Run targeted tests")).toBeNull();
+  expect(screen.getByText(completed.text)).toBeVisible();
+  host.emit(3, "state", { revision: 4, status: "idle", turnId: null });
+  expect(screen.getByText(completed.text)).toBeVisible();
+
+  host.emit(4, "state", { revision: 5, status: "running", turnId: "next-turn" });
+  expect(screen.queryByText(completed.text)).toBeNull();
+  host.emit(5, "state", { revision: 6, planProgress: { ...plan, turnId: "next-turn" } });
+  expect(screen.getByText("Run targeted tests")).toBeVisible();
+  host.emit(6, "state", { revision: 7, planProgress: null });
+  expect(screen.queryByText("Run targeted tests")).toBeNull();
+
+  host.emit(7, "state", { revision: 8, planProgress: { ...plan, turnId: "next-turn" } });
+  expect(screen.getByText("Run targeted tests")).toBeVisible();
+  await act(async () => {
+    await host.controller().choose("second");
+  });
+  expect(screen.queryByText("Run targeted tests")).toBeNull();
+});
 
 describe("session online sustained-evidence degradation (desktop)", () => {
   it("keeps online true with zero banner flash on a 9ms fast-fail followed by 500ms retry recovery", async () => {

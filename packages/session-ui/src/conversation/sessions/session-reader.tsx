@@ -42,6 +42,7 @@ import { SessionActivitySidebar } from "../../session-activity-sidebar";
 import { extractProjectAgentFailure } from "../../project-agent-reasons";
 import { sessionComposerSurface } from "../../session-composer-access";
 import { SessionDetail, type SessionDetailProps } from "../../session-detail";
+import { SessionPlanProgressPanel } from "../../session-plan-progress";
 import { CompactionLiveBanner } from "../../compaction-live-banner";
 import {
   createCompactionAttributionEpisode,
@@ -1334,6 +1335,9 @@ function SessionReaderContent({
                 }
                 hasSeparateBanner={!!banner}
               />
+              {kind === "desktop" && online && (
+                <SessionPlanProgressPanel key={selected} live={selectedLive} locale={locale} />
+              )}
               {sendOutcome?.send && !outcomeInThread && (
                 <p
                   role="status"

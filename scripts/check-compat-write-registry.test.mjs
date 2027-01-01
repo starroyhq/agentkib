@@ -508,11 +508,11 @@ test("standalone witness execution rejects unrelated operations and read-only en
 
 test("blocks a new unmarked physical write and a synchronized marker and registry deletion", () => {
   const fixture = prepareWriteWitnessWorktree();
-  const { basis } = JSON.parse(
-    readFileSync(join(fixture, "docs/development/compat-write-port-transitions.json"), "utf8"),
-  );
-  const run = () => runCli(fixture, [], { COMPAT_WRITE_REGISTRY_BASE_SHA: basis });
   try {
+    const { basis } = JSON.parse(
+      readFileSync(join(fixture, "docs/development/compat-write-port-transitions.json"), "utf8"),
+    );
+    const run = () => runCli(fixture, [], { COMPAT_WRITE_REGISTRY_BASE_SHA: basis });
     const baseline = run();
     assert.equal(baseline.status, 0, baseline.stderr);
     assert.deepEqual(baseline.report.newDebt, []);

@@ -289,6 +289,7 @@ export function prepareWriteWitnessWorktree() {
     for (const relative of [
       "node_modules",
       "apps/desktop/node_modules",
+      "apps/web/node_modules",
       "packages/backend/node_modules",
       "packages/runtime-protocol/node_modules",
     ])

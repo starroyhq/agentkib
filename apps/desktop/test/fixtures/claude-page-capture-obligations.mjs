@@ -179,6 +179,13 @@ const requiredWitnessSlots = [
   ["release reader state after handoff", "readTranscript", "call", "finally"],
   ["unpin the original ticket after handoff", "readTranscript", "call", "finally"],
   ["bind the descriptor's original physical observer", "acquire", "call", undefined, log],
+  [
+    "preserve the original page observer without a fingerprint callback",
+    "acquire",
+    "binding",
+    undefined,
+    log,
+  ],
   ["opening evidence arrives before direct page comparison", "acquire", "call", undefined, log],
   ["compare exactly the bytes read from the direct descriptor", "acquire", "call", undefined, log],
   ["ordinary physical bytes go to the bound page observer", "acquire", "call", undefined, log],
@@ -1076,6 +1083,20 @@ const logPorts = [
     "observer?.capturePageByteObserver?.()",
   ),
   site(
+    "preserve the original page observer without a fingerprint callback",
+    log,
+    "acquire",
+    `observePhysical =
+      observeRead && observePageBytes
+        ? (position: number, bytes: Buffer) => {
+            observePageBytes(position, bytes);
+            observeRead(position, bytes);
+          }
+        : (observePageBytes ?? observeRead)`,
+    undefined,
+    "binding",
+  ),
+  site(
     "ordinary physical bytes go to the bound page observer",
     log,
     "acquire",
@@ -1607,6 +1628,10 @@ const mustPrecede = [
     "fingerprint retention sees the same physical bytes",
   ],
   [
+    "preserve the original page observer without a fingerprint callback",
+    "descriptor block receives its physical observer",
+  ],
+  [
     "append probes go to the bound page observer",
     "changed append bytes notify the original source observer",
   ],
@@ -1689,6 +1714,12 @@ function collect(file, source) {
           "update"));
     const binding =
       node.type === "VariableDeclarator" && pageBindings.get(method)?.has(node.id.name);
+    const physicalObserverBinding =
+      file === log &&
+      method === "acquire" &&
+      node.type === "VariableDeclarator" &&
+      node.id.name === "observePhysical" &&
+      ancestors.some((parent) => parent.type === "Property" && nameOf(parent.key) === "read");
     const consequent = node.type === "IfStatement" && node.consequent;
     const guardedCall = consequent && property(unwrap(consequent.expression)?.callee);
     const assignment = node.type === "AssignmentExpression" && property(node.left);
@@ -1746,6 +1777,7 @@ function collect(file, source) {
     const special =
       epochSlot ||
       (logGuard && "guard") ||
+      (physicalObserverBinding && "binding") ||
       (file === log &&
         method === "acquire" &&
         node.type === "VariableDeclarator" &&

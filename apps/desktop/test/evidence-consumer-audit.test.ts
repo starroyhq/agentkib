@@ -307,6 +307,11 @@ it.each([
 
 it.each([
   [
+    "preserve the original page observer without a fingerprint callback",
+    ": (observePageBytes ?? observeRead);",
+    ": observeRead;",
+  ],
+  [
     "only actual bytes reach the physical observer",
     "observeRead?.(position + start, bytes.subarray(start, filled))",
     "observeRead?.(position + start, bytes.subarray(0, filled))",
@@ -340,6 +345,18 @@ it.each([
       path === file ? source.replace(original, changed) : readClaudePageCaptureFile(path),
   });
   expect(result.missing).toContainEqual(expect.objectContaining({ stage, file }));
+});
+
+it("rejects deletion of the ordinary physical observer registration", () => {
+  const file = "session-log-reader.ts";
+  const stage = "preserve the original page observer without a fingerprint callback";
+  const expected = claudePageCaptureRegistrations.filter((slot) => slot.stage !== stage);
+  expect(expected).toHaveLength(claudePageCaptureRegistrations.length - 1);
+  const result = auditClaudePageCapture({ expected });
+  expect(result.missingRegistrations).toEqual([[stage, "acquire", "binding", undefined, file]]);
+  expect(result.additional).toContainEqual(
+    expect.objectContaining({ file, method: "acquire", kind: "binding" }),
+  );
 });
 
 it("still scans a publication module when all its registrations are removed", () => {

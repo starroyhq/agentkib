@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import { CodexFollowerConnection } from "../../../packages/backend/src/agents/codex/codex-follower-connection";
+import { EffectNotEntered } from "../../../packages/backend/src/managed/effect-port";
 import type { CodexFollowerState } from "../../../packages/backend/src/agents/codex/codex-follower-state";
 import { FixtureSocket, encodeFixtureFollowerFrame } from "./fixtures/codex-follower-wire";
 
@@ -231,6 +232,10 @@ describe("resident native Codex follower stream", () => {
         ]) as CodexFollowerConnection;
         vi.spyOn(CodexFollowerConnection, "connectInstalled").mockResolvedValue(connection);
         bridge = await CodexFollowerBridge.connect(endpoint, threadId);
+        await expect(connection.request("thread-follower-start-turn", {}, "owner")).rejects.toThrow(
+          "lead-unavailable",
+        );
+        expect(frames.some(({ method }) => method === "thread-follower-start-turn")).toBe(false);
         const start = Date.now();
         const clock = vi.spyOn(Date, "now").mockReturnValue(start + 34_990);
         const recorded = vi.fn(() => clock.mockReturnValue(start + (expired ? 35_001 : 35_000)));
@@ -255,6 +260,22 @@ describe("resident native Codex follower stream", () => {
       }
     },
   );
+
+  it("keeps a handoff error after socket.write distinct from a refusal", async () => {
+    const f = await fixture(false, 14);
+    const write = f.socket.write.bind(f.socket);
+    vi.spyOn(f.socket, "write").mockImplementationOnce((bytes) => {
+      write(bytes, () => {});
+      throw new EffectNotEntered(new Error("lead-unavailable"));
+    });
+
+    await expect(f.bridge.mutate("thread-follower-start-turn", {}, 1, () => {})).rejects.toThrow(
+      "control-outcome-unconfirmed",
+    );
+    expect(
+      f.requests().filter((frame) => frame.method === "thread-follower-start-turn"),
+    ).toHaveLength(1);
+  });
 
   it.each([
     ["confirmed", false],

@@ -61,6 +61,7 @@ import {
 import { DshSessionProvider } from "../../../packages/backend/src/agents/dsh/session-provider";
 import {
   DshHostQueue,
+  dshLeadReports,
   routeDshHostQueue,
 } from "../../../packages/backend/src/agents/dsh/dsh-host-queue";
 import { SerialSessionQueue } from "../../../packages/backend/src/sessions/serial-session-queue";
@@ -1210,7 +1211,9 @@ describe("DeepSeek Harness host queue dispatch", () => {
     if (direct) {
       pending = f.bridge.request({ ...input, operation: "send" });
     } else {
-      expect(await host.request({ ...input, operation: "queue-add" })).toMatchObject({
+      expect(
+        await host.request({ ...input, operation: "queue-add" }, { kind: "person" }),
+      ).toMatchObject({
         accepted: true,
       });
       const [scheduled] = await queue.scheduleList();
@@ -1641,11 +1644,17 @@ describe("DeepSeek Harness host queue dispatch", () => {
     };
     const beforeSend = queue.list(sessionId).data;
     await expect(
-      routedQueue.request({ ...queuedSend, runtimeBootId: queue.bootId, allowQueue: true }),
+      routedQueue.request(
+        { ...queuedSend, runtimeBootId: queue.bootId, allowQueue: true },
+        { kind: "person" },
+      ),
     ).resolves.toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
     expect(queue.list(sessionId).data).toEqual(beforeSend);
     expect(f.dsh.prompts).toEqual([]);
-    const queued = await routedQueue.request({ ...queuedSend, allowQueue: true });
+    const queued = await routedQueue.request(
+      { ...queuedSend, allowQueue: true },
+      { kind: "person" },
+    );
     expect(queued).toMatchObject({
       accepted: true,
       completed: false,
@@ -1654,7 +1663,7 @@ describe("DeepSeek Harness host queue dispatch", () => {
       queuedSubmission: { status: "pending", clientUserMessageId: queuedSend.requestId },
     });
     const beforeReplay = queue.list(sessionId).data;
-    await expect(routedQueue.request(queuedSend)).resolves.toEqual(queued);
+    await expect(routedQueue.request(queuedSend, { kind: "person" })).resolves.toEqual(queued);
     expect(queue.list(sessionId).data).toEqual(beforeReplay);
     expect(beforeReplay.map(({ text }) => text)).toEqual(["queued safely", queuedSend.text]);
     expect(followup).not.toHaveBeenCalled();
@@ -1680,10 +1689,12 @@ describe("DeepSeek Harness host queue dispatch", () => {
       expectedRevision: scope().revision,
       text: "send directly without an opt-in",
     };
-    const direct = await routedQueue.request(directSend);
+    const direct = await routedQueue.request(directSend, { kind: "person" });
     expect(direct).toMatchObject({ accepted: true, controlOutcome: "accepted" });
     expect(direct).not.toHaveProperty("queuedSubmission");
-    await expect(routedQueue.request({ ...directSend, allowQueue: true })).resolves.toEqual(direct);
+    await expect(
+      routedQueue.request({ ...directSend, allowQueue: true }, { kind: "person" }),
+    ).resolves.toEqual(direct);
     expect(queue.list(sessionId).data).toEqual(waiting);
     expect(f.dsh.prompts.map(({ requestId }) => requestId)).toEqual([directSend.requestId]);
   });
@@ -1718,17 +1729,20 @@ describe("DeepSeek Harness host queue dispatch", () => {
       );
       const routedQueue = new DshHostQueue(queue, f.bridge);
       const control = (operation: string, text: string, extra: Record<string, unknown> = {}) =>
-        routedQueue.request({
-          operation,
-          sessionId,
-          requestId: randomUUID(),
-          deviceId: "device-1",
-          runtimeBootId: live().runtimeBootId,
-          expectedRevision: live().revision,
-          experimentalEnabled: true,
-          text,
-          ...extra,
-        });
+        routedQueue.request(
+          {
+            operation,
+            sessionId,
+            requestId: randomUUID(),
+            deviceId: "device-1",
+            runtimeBootId: live().runtimeBootId,
+            expectedRevision: live().revision,
+            experimentalEnabled: true,
+            text,
+            ...extra,
+          },
+          { kind: "person" },
+        );
       expect(f.bridge.supportsIdlePrompt(sessionId)).toBe(true);
       await expect(control("queue-add", "Already waiting")).resolves.toMatchObject({
         accepted: true,
@@ -1813,6 +1827,186 @@ describe("DeepSeek Harness host queue dispatch", () => {
 });
 
 describe("DeepSeek Harness bridge", () => {
+  it.each([
+    ["delegated", "continuous"],
+    ["delegated", "expired during packing"],
+    ["delegated", "missing at ingress"],
+    ["report", "continuous"],
+    ["report", "expired during packing"],
+    ["report", "missing at ingress"],
+  ] as const)(
+    "keeps the DSH batch bound to each original command admission (%s, %s)",
+    async (origin, source) => {
+      const fixtureHost = await fixture({ dshVersion: "0.2.2-rc.5" });
+      const runtimeId = fixtureHost.plugin.runtimeId;
+      fixtureHost.plugin.close();
+      const discovery = JSON.parse(
+        readFileSync(
+          path.join(fixtureHost.agentkibHome, "dsh-bridge", "discovery-v1.json"),
+          "utf8",
+        ),
+      );
+      const { token } = await post(discovery.socketPath, DSH_BRIDGE_PATHS.register, {
+        key: discovery.key,
+        protocol: DSH_BRIDGE_PROTOCOL,
+        pluginVersion: DSH_BRIDGE_PLUGIN_VERSION,
+        dshVersion: "0.2.2-rc.5",
+        runtimeId,
+        pid: process.pid,
+        services: {
+          sessionController: true,
+          sessionQuery: true,
+          approvals: true,
+          questions: true,
+          historyImport: true,
+        },
+      });
+      const nativeId = "session-a";
+      const sessionId = "ak-session-a";
+      await post(discovery.socketPath, DSH_BRIDGE_PATHS.report, {
+        token,
+        sessions: [
+          {
+            sessionId: nativeId,
+            cwd: fixtureHost.workspace,
+            title: "DSH Worker",
+            updatedAt: Date.now(),
+            running: false,
+            live: true,
+            blank: false,
+            parentSessionId: null,
+            origin: null,
+          },
+        ],
+        states: [
+          {
+            sessionId: nativeId,
+            status: "idle",
+            live: true,
+            turn: null,
+            cursor: -1,
+            queue: [],
+            streamText: "",
+            streamTruncated: false,
+            pending: 0,
+          },
+        ],
+      });
+
+      const live = fixtureHost.bridge.live(sessionId, true);
+      const requestId = randomUUID();
+      const deviceId = "device-1";
+      const request = {
+        operation: "send",
+        sessionId,
+        deviceId,
+        requestId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: live.revision,
+        experimentalEnabled: true,
+        text: "Only deliver the still-authorized DSH command",
+      };
+      const provider = new DshSessionProvider(fixtureHost.bridge);
+      let current = true;
+      const data = fixtureHost.bridge.options.dataDir;
+      const dispatch =
+        origin === "report"
+          ? dshLeadReports(
+              () => data,
+              () => provider,
+            ).send(
+              sessionId,
+              deviceId,
+              request.text,
+              source === "missing at ingress" ? undefined : () => current,
+              undefined,
+              { requestId },
+            )
+          : provider.orchestrationRequest(
+              request,
+              true,
+              source === "missing at ingress"
+                ? undefined
+                : () => {
+                    if (!current) throw new Error("lead-unavailable");
+                  },
+            );
+      let settled = false;
+      const reply = dispatch
+        .then(
+          (value) => ({ value }),
+          (error: unknown) => ({ error }),
+        )
+        .finally(() => {
+          settled = true;
+        });
+      await vi.waitFor(() => {
+        const pending = readPendingManagedCommands(data, sessionId);
+        if (source === "missing at ingress") expect(settled || pending.length > 0).toBe(true);
+        else expect(pending).toMatchObject([{ requestId, phase: "prepared" }]);
+      });
+      const other = fixtureHost.bridge.historyImportContext(fixtureHost.workspace);
+      let packed = 0;
+      const stringify = JSON.stringify;
+      const observe = vi.spyOn(JSON, "stringify").mockImplementation((value, ...args) => {
+        const body = Reflect.apply(stringify, JSON, [value, ...args]);
+        const commands = (value as { commands?: Array<{ requestId?: string }> } | null)?.commands;
+        if (commands?.some((command) => command.requestId === requestId)) {
+          expect(commands).toContainEqual(
+            expect.objectContaining({ type: "history-import-context" }),
+          );
+          packed++;
+          if (source === "expired during packing") current = false;
+        }
+        return body;
+      });
+      let response;
+      try {
+        response = await post(discovery.socketPath, DSH_BRIDGE_PATHS.poll, { token });
+      } finally {
+        observe.mockRestore();
+      }
+      const commands = response.commands as Array<{
+        type: string;
+        commandId: string;
+        requestId?: string;
+      }>;
+      const accepted = source === "continuous";
+      expect.soft(packed).toBe(source === "missing at ingress" ? 0 : 1);
+      expect
+        .soft(commands.map(({ type }) => type).sort())
+        .toEqual(accepted ? ["history-import-context", "prompt"] : ["history-import-context"]);
+      for (const command of commands)
+        await post(discovery.socketPath, DSH_BRIDGE_PATHS.result, {
+          token,
+          commandId: command.commandId,
+          ok: true,
+          value: command.type === "prompt" ? { ok: true } : { workspaceId: "dsh-workspace" },
+        });
+      await expect(other).resolves.toEqual({ runtimeId, workspaceId: "dsh-workspace" });
+      if (origin === "report")
+        await expect(reply).resolves.toMatchObject(
+          accepted
+            ? { value: false }
+            : {
+                error: {
+                  message:
+                    source === "missing at ingress"
+                      ? "permission-denied"
+                      : "report-authorization-changed",
+                },
+              },
+        );
+      else
+        await expect(reply).resolves.toMatchObject({
+          value: { requestId, accepted, controlOutcome: accepted ? "accepted" : "not-dispatched" },
+        });
+      const receipt = readControlReceipt(data, { requestId, deviceId });
+      if (source === "missing at ingress") expect(receipt.found).toBe(false);
+      else expect(receipt).toMatchObject({ status: accepted ? "accepted" : "not-dispatched" });
+    },
+  );
+
   it("keeps other commands in a poll when a native import fails its final admission", async () => {
     const f = await fixture({ dshVersion: "0.2.2-rc.5" });
     const runtimeId = f.plugin.runtimeId;

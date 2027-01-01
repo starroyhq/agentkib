@@ -767,6 +767,7 @@ export class DevinManagedRunner {
     optionId: string,
     expectedRevision: number,
     beforeDispatch?: () => void,
+    source?: EffectSourceCheck,
   ) {
     if (expectedRevision !== this.#revision) throw new Error("stale-or-disabled-control");
     const approval = this.#approvals.get(requestId);
@@ -775,7 +776,23 @@ export class DevinManagedRunner {
       throw new Error("approval-unavailable");
     if (!approval.availableDecisions.includes(optionId))
       throw new Error("approval-option-unavailable");
-    await acp.respondPermission(approval.id, optionId, beforeDispatch);
+    const originalApproval = () => {
+      if (
+        this.#acp !== acp ||
+        this.#turnId !== turnId ||
+        this.#revision !== expectedRevision ||
+        this.#approvals.get(requestId) !== approval
+      )
+        throw new AcpUndispatchedError("approval-not-waiting");
+    };
+    await acp.respondPermission(
+      approval.id,
+      optionId,
+      beforeDispatch,
+      this.#acpSession ?? undefined,
+      undefined,
+      source && combineEffectSources(source, originalApproval),
+    );
     this.#approvals.delete(requestId);
     this.#revision++;
     this.#publishState();

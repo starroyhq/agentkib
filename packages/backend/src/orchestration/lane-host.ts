@@ -193,7 +193,7 @@ export type LaneHost = {
   /** `send`, `steer`, `queue-add`, `stop`, `approve` and `answer` on a lane's session. */
   control(
     value: Record<string, unknown>,
-    intent?: "desktop-owner-handoff" | "codex-worker-turn",
+    intent?: "desktop-owner-handoff" | "codex-worker-turn" | "person-stop",
     interaction?: Record<string, unknown>,
     beforeDispatch?: () => void,
     codexFollowerSelection?: CodexFollowerControlSelection,

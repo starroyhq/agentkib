@@ -1,7 +1,10 @@
+import { acpWriteSource } from "../acp/write-authority";
+import { bindSharedRestartActions } from "./acp-restart-actions";
 import { promptProgress } from "./acp-prompt-progress";
 import {
   acpRestartWrite,
   acknowledgeAcpRestartClose,
+  acknowledgeAcpRestartResume,
   bindAcpRestart,
   sealAcpRestartFrame,
   type AcpWriteRoute,
@@ -12,7 +15,7 @@ import { combineEffectSources, type EffectSourceCheck } from "../../managed/effe
 import { AcpControlNotWritten, AcpUndispatchedError } from "../acp/prompt-dispatch";
 import {
   AcpFrameNotWritten,
-  writeAcpFrame,
+  createAcpFrameWriter,
   type AcpRequestTrace,
   type AcpStopHandoff,
 } from "../acp/frame-write";
@@ -183,6 +186,7 @@ type PendingRequest = {
   expiresAt: number;
   trace?: AcpRequestTrace;
   restartClose?: BoundAcpRestart;
+  restartResume?: BoundAcpRestart;
   toolProgress?: Map<string, { rank: number; output: number }>;
 };
 
@@ -213,6 +217,7 @@ export class AntigravityAcp {
   #process?: AcpProcessLifecycle;
   readonly #input: AcpFrameInput;
   readonly #writer: Writable;
+  readonly #writeFrame: ReturnType<typeof createAcpFrameWriter>;
   readonly #restartPort = {};
   constructor(
     reader: Readable,
@@ -220,6 +225,7 @@ export class AntigravityAcp {
     readonly options: AcpTransportOptions = {},
   ) {
     this.#writer = writer;
+    this.#writeFrame = createAcpFrameWriter(writer);
     if (
       !(options.timeout === undefined || (Number.isFinite(options.timeout) && options.timeout > 0))
     )
@@ -391,43 +397,23 @@ export class AntigravityAcp {
     cwd: string,
     mcpServers: AcpMcpServer[] | undefined,
     originalTarget: EffectSourceCheck,
+    settings: readonly (readonly [string, string])[],
   ) {
     const shared = this.#shared;
     if (!shared) throw new AcpUndispatchedError("session-unavailable");
-    let generation = shared.generation(value);
     const servers = structuredClone(mcpServers);
-    const binding = bindAcpRestart(
+    return bindSharedRestartActions({
       grant,
-      this.#restartPort,
-      "antigravity",
-      value,
-      combineEffectSources(originalTarget, () => {
-        if (shared.generation(value) !== generation)
-          throw new AcpUndispatchedError("session-unavailable");
-      }),
-    );
-    return Object.freeze({
-      close: (prepare: (deadline: () => void) => void) =>
-        this.#closeSession(
-          {
-            binding,
-            step: "agy-close",
-            entered: () => {
-              generation = shared.generation(value);
-            },
-          },
-          value,
-          prepare,
-        ),
-      resume: (prepare: () => void) =>
-        this.#attach(
-          { binding, step: "agy-resume" },
-          "session/resume",
-          value,
-          cwd,
-          servers,
-          prepare,
-        ),
+      port: this.#restartPort,
+      sessionId: value,
+      settings,
+      originalTarget,
+      generation: () => shared.generation(value),
+      close: (route, prepare) => this.#closeSession(route, value, prepare),
+      resume: (route, prepare) =>
+        this.#attach(route, "session/resume", value, cwd, servers, prepare),
+      configure: (route, id, option, prepare) =>
+        this.#setConfigOption(route, value, id, option, prepare),
     });
   }
 
@@ -586,7 +572,11 @@ export class AntigravityAcp {
     }, value);
   }
   /** Sets one of the session's own options (`configOptions`), such as its mode or model. */
-  setConfigOption(
+  setConfigOption(value: string, configId: string, option: string, beforeDispatch?: () => void) {
+    return this.#setConfigOption("ordinary", value, configId, option, beforeDispatch);
+  }
+  #setConfigOption(
+    route: AcpWriteRoute,
     value: string,
     configId: string,
     option: string,
@@ -596,7 +586,7 @@ export class AntigravityAcp {
       this.#ready();
       this.#checkWritableSession(value);
       return this.#request(
-        "ordinary",
+        route,
         "session/set_config_option",
         { sessionId: value, configId, value: option },
         value,
@@ -1055,6 +1045,8 @@ export class AntigravityAcp {
         }
       } else if (pending.method === "session/load" || pending.method === "session/resume") {
         this.#shared?.setPhase(session, error ? "closed" : "attached");
+        if (!error && pending.restartResume)
+          acknowledgeAcpRestartResume(pending.restartResume, this.#restartPort);
       }
     }
     if (!error) {
@@ -1264,6 +1256,7 @@ export class AntigravityAcp {
       generation: session === null ? 0 : (this.#shared?.generation(session) ?? 0),
       expiresAt: method === "session/prompt" ? this.#promptDeadline() : this.#operationDeadline,
       restartClose: restart?.step === "agy-close" ? restart.binding : undefined,
+      restartResume: restart?.step === "agy-resume" ? restart.binding : undefined,
     });
     const install = () => {
       this.#nextId++;
@@ -1374,7 +1367,8 @@ export class AntigravityAcp {
     entered?: () => void,
   ): Promise<void> {
     const restart = acpRestartWrite(route);
-    let frame: Parameters<typeof writeAcpFrame>[1];
+    const authority = acpWriteSource(value, source);
+    let frame: Parameters<ReturnType<typeof createAcpFrameWriter>>[0];
     let remaining: number;
     let authorize: EffectSourceCheck;
     try {
@@ -1430,8 +1424,7 @@ export class AntigravityAcp {
       throw error;
     }
     try {
-      await writeAcpFrame(
-        this.#writer,
+      await this.#writeFrame(
         frame,
         remaining,
         () => {
@@ -1444,14 +1437,14 @@ export class AntigravityAcp {
         () => observeD4Write(this.options.observeD4Write, "native-frame", value),
         authorize,
         trace,
-        source,
+        authority,
         entered,
       );
       this.#check();
     } catch (error) {
       if (error instanceof AcpFrameNotWritten) {
         trace?.("not-written");
-        throw source || restart ? new AcpControlNotWritten(error.failure) : error.failure;
+        throw authority || restart ? new AcpControlNotWritten(error.failure) : error.failure;
       }
       this.#poison(error as Error);
       throw error;

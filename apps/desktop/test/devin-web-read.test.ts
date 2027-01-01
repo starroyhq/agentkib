@@ -3926,8 +3926,8 @@ describe.runIf(process.platform !== "win32")("an assigned Devin Worker", () => {
       f.root,
       "fixture-boot",
       {
-        control: (value, _intent, _interaction, beforeWorkerDispatch) =>
-          terminalLead
+        control: (value, intent, _interaction, beforeWorkerDispatch) =>
+          terminalLead && intent !== "person-stop"
             ? f.web.managedControl(
                 value,
                 false,

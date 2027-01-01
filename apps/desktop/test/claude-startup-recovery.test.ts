@@ -188,13 +188,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))("Claude startup
       let cleaning = false;
       const cleanupGate = new Promise<void>((resolve) => (finishCleanup = resolve));
       const terminate = MacOwnedProcessTree.prototype.terminate;
-      vi.spyOn(MacOwnedProcessTree.prototype, "terminate").mockImplementation(
-        async function (this: MacOwnedProcessTree, child) {
-          cleaning = true;
-          await cleanupGate;
-          return terminate.call(this, child);
-        },
-      );
+      vi.spyOn(MacOwnedProcessTree.prototype, "terminate").mockImplementation(async function (
+        this: MacOwnedProcessTree,
+        ...args
+      ) {
+        cleaning = true;
+        await cleanupGate;
+        return terminate.apply(this, args);
+      });
       let release!: () => void;
       let observed!: () => void;
       const gate = new Promise<void>((resolve) => (release = resolve));
@@ -325,13 +326,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))("Claude startup
       });
       let cleaning = false;
       const terminate = MacOwnedProcessTree.prototype.terminate;
-      vi.spyOn(MacOwnedProcessTree.prototype, "terminate").mockImplementation(
-        async function (this: MacOwnedProcessTree, child) {
-          cleaning = true;
-          await gate;
-          return terminate.call(this, child);
-        },
-      );
+      vi.spyOn(MacOwnedProcessTree.prototype, "terminate").mockImplementation(async function (
+        this: MacOwnedProcessTree,
+        ...args
+      ) {
+        cleaning = true;
+        await gate;
+        return terminate.apply(this, args);
+      });
       const pending = send(owner, sessionId);
       try {
         await expect.poll(() => cleaning).toBe(true);
@@ -645,13 +647,14 @@ done
     async () => {
       const f = fixture({ beforeInitialize: [{ __exit: true }], silentInitialize: true });
       const terminate = MacOwnedProcessTree.prototype.terminate;
-      vi.spyOn(MacOwnedProcessTree.prototype, "terminate").mockImplementation(
-        async function (this: MacOwnedProcessTree, child) {
-          // Force the root-exit ordering without weakening the real tree capture assertion.
-          if (child.exitCode === null && child.signalCode === null) await once(child, "close");
-          return terminate.call(this, child);
-        },
-      );
+      vi.spyOn(MacOwnedProcessTree.prototype, "terminate").mockImplementation(async function (
+        this: MacOwnedProcessTree,
+        ...args
+      ) {
+        // Force the root-exit ordering without weakening the real tree capture assertion.
+        if (args[0].exitCode === null && args[0].signalCode === null) await once(args[0], "close");
+        return terminate.apply(this, args);
+      });
       await expect(f.runner.send(f.executable, "synthetic draft", randomUUID(), 0)).rejects.toThrow(
         "owned root exited before frozen capture",
       );

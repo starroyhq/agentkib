@@ -466,33 +466,35 @@ export class AntigravityManagedRunner {
     if (!this.#shared || this.#closed) throw new AcpUndispatchedError("session-unavailable");
     const previousTurn = this.#reportableTurn;
     const partialReply = this.#streamText || null;
-    let configuration;
     try {
-      configuration = await this.#shared.restart(verify, grant);
+      await this.#shared.restart(
+        verify,
+        grant,
+        antigravitySettingsInOrder(this.#expectedSettings ?? {}),
+        async (configuration, configure) => {
+          if (previousTurn && previousTurn === this.#reportableTurn) {
+            this.#reportableTurn = undefined;
+            void previousTurn.accepted.then((accepted) => {
+              if (accepted)
+                this.observeTurn?.ended(
+                  previousTurn.requestId,
+                  "cancelled",
+                  performance.now() - previousTurn.startedAt,
+                  partialReply,
+                  Date.now(),
+                );
+            });
+          }
+          this.#discardActivity();
+          await this.#restoreSharedSettings(configuration, configure);
+        },
+      );
     } catch (error) {
       if (!this.#shared.transportOpen) this.#fail(new Error("control-outcome-unconfirmed"));
       throw error;
     } finally {
       if (delegatedAcpRestartEntered(grant)) this.clearObservedHistory();
     }
-    if (previousTurn && previousTurn === this.#reportableTurn) {
-      this.#reportableTurn = undefined;
-      void previousTurn.accepted.then((accepted) => {
-        if (accepted)
-          this.observeTurn?.ended(
-            previousTurn.requestId,
-            "cancelled",
-            performance.now() - previousTurn.startedAt,
-            partialReply,
-            Date.now(),
-          );
-      });
-    }
-    this.#discardActivity();
-    const shared = this.#shared;
-    await this.#restoreSharedSettings(configuration, (id, value) =>
-      shared.setConfigOption(id, value, verify),
-    );
     this.#onIdle?.();
     this.#turnId = null;
     this.#completedTurn = null;

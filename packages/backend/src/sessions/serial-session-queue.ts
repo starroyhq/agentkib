@@ -1,3 +1,4 @@
+import { stageEffectPermission } from "../managed/managed-write-epoch";
 import {
   controlRequest,
   refusal,
@@ -851,6 +852,7 @@ export class SerialSessionQueue {
           if (item.status !== "pending" || access.protectedUpload)
             return refusal(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
           beforeQueueWithdrawal(database, item);
+          stageEffectPermission(database, () => beforeQueueWithdrawal(database, item));
         }
         if (request.operation === "queue-update" && access.protectedUpload)
           return refusal(REMOTE_ERROR_CODES.queueAttachmentsEditUnsupported);
@@ -883,6 +885,7 @@ export class SerialSessionQueue {
               : origin.routing;
         }
         authorizeSerialQueueEdit(database, target, state, item, request);
+        if (report) stageEffectPermission(database, () => report?.beforeDispatch());
         if (request.operation === "queue-delete" && access.protectedUpload) {
           const proof = withdrawQueuedUploads(
             database,
@@ -1292,7 +1295,7 @@ export class SerialSessionQueue {
     let result: State;
     let adapterReturned = false;
     let sendRequest = queuedSendRequest(request, permit.item.input);
-    let dshEffect: ReturnType<typeof captureDshQueuedEffect> | undefined;
+    let nativeEffect: ReturnType<typeof captureDshQueuedEffect> | undefined;
     try {
       if (!codex && permit.item.dispatchedAt !== undefined)
         throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
@@ -1309,8 +1312,8 @@ export class SerialSessionQueue {
           sendRequest,
         );
       }
-      if (mode === executionModes["deepseek-harness"])
-        dshEffect = captureDshQueuedEffect(
+      if (!codex)
+        nativeEffect = captureDshQueuedEffect(
           this,
           scope,
           permit,
@@ -1328,7 +1331,7 @@ export class SerialSessionQueue {
             request.restrictNativePolicy !== false ||
               queueEditIsCrossDevice(permit.item.editedByDeviceId, request.deviceId),
             permit.item,
-            dshEffect?.check ?? assertCurrent,
+            nativeEffect?.check ?? assertCurrent,
             attachment,
           ),
         codex ? undefined : verifyBeforeMark,
@@ -1359,7 +1362,7 @@ export class SerialSessionQueue {
               reason: scheduleRejectionReason(error instanceof Error ? error.message : error),
             };
     } finally {
-      dshEffect?.release();
+      nativeEffect?.release();
       if (codex) {
         this.#codexDispatches.delete(permit.item.requestId);
         if (this.#codexStarts.delete(permit.item.requestId))
@@ -1491,10 +1494,7 @@ export class SerialSessionQueue {
       reason === busy
     )
       return refusal(REMOTE_ERROR_CODES.workerBusy);
-    return {
-      ...result,
-      schedulePaused,
-      scheduleNative: dispatchedAt !== undefined && result.controlOutcome !== "unknown",
-    };
+    const marked = dispatchedAt !== undefined && result.controlOutcome !== "unknown";
+    return { ...result, schedulePaused, scheduleNative: result.scheduleNative ?? marked };
   }
 }

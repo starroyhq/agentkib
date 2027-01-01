@@ -13,6 +13,7 @@ import {
 const adapter = "agents/antigravity/antigravity-acp.ts";
 const frameWriter = "agents/acp/frame-write.ts";
 const root = "orchestration-service.ts";
+const restartActions = "agents/antigravity/acp-restart-actions.ts";
 const lifecycle = "agents/antigravity/acp-process-lifecycle.ts";
 const readProviderDeclarations = () =>
   readFileSync(
@@ -23,12 +24,13 @@ const readProviderDeclarations = () =>
 const expectedProviderRoutes = [
   "antigravity:agy-close",
   "antigravity:agy-resume",
+  "antigravity:agy-restore",
   "claude-code:existing-managed-restart",
   "codex:existing-managed-restart",
   "devin:devin-cancel",
 ];
 const restartSteps = {
-  antigravity: ["agy-close", "agy-resume"],
+  antigravity: ["agy-close", "agy-resume", "agy-restore"],
   "claude-code": ["existing-managed-restart"],
   codex: ["existing-managed-restart"],
   devin: ["devin-cancel"],
@@ -46,7 +48,7 @@ const owners = new Map([
   [
     "bindAcpRestart",
     [
-      [adapter, "bindSharedRestart"],
+      [restartActions, "bindSharedRestartActions"],
       [adapter, "cancelForRestart"],
     ],
   ],
@@ -56,8 +58,10 @@ const owners = new Map([
   ],
   ["sealAcpRestartFrame", [[adapter, "write"]]],
   ["acknowledgeAcpRestartClose", [[adapter, "event"]]],
-  ["consumeAcpRestartFrame", [[frameWriter, "writeAcpFrame"]]],
-  ["writeAcpFrame", [[adapter, "write"]]],
+  ["acknowledgeAcpRestartResume", [[adapter, "event"]]],
+  ["consumeAcpRestartFrame", [[frameWriter, "createAcpFrameWriter"]]],
+  ["createAcpFrameWriter", [[adapter, "constructor"]]],
+  ["bindSharedRestartActions", [[adapter, "bindSharedRestart"]]],
   ["spawnVerifiedAcp", [[adapter, "spawn"]]],
 ]);
 const requiredCounts = new Map([
@@ -68,7 +72,9 @@ const requiredCounts = new Map([
   ["acpRestartWrite", 5],
   ["acknowledgeAcpRestartClose", 1],
   ["consumeAcpRestartFrame", 1],
-  ["writeAcpFrame", 1],
+  ["acknowledgeAcpRestartResume", 1],
+  ["createAcpFrameWriter", 1],
+  ["bindSharedRestartActions", 1],
   ["spawnVerifiedAcp", 1],
 ]);
 const narrowedSpawnObserver =
@@ -121,7 +127,9 @@ function providerRestartRoutes(source) {
 function verifyPhysicalFrameSink(program, code) {
   const errors = [];
   let primitive = 0;
-  const calls = [];
+  let restartWrite = 0;
+  let genericWrite = 0;
+  let portWriter = 0;
   walk(program, (node, ancestors) => {
     const parent = ancestors.at(-1);
     if (
@@ -130,7 +138,9 @@ function verifyPhysicalFrameSink(program, code) {
       !(
         (parent?.type === "VariableDeclarator" && parent.id === node) ||
         (parent?.type === "MemberExpression" && parent.property === node) ||
-        (parent?.type === "CallExpression" && parent.callee === node)
+        (parent?.type === "CallExpression" &&
+          (parent.callee === node ||
+            (code(unwrap(parent.callee)) === "createEffectPort" && parent.arguments[1] === node)))
       )
     )
       errors.push("raw ACP writer callback escape");
@@ -138,44 +148,40 @@ function verifyPhysicalFrameSink(program, code) {
     const callee = unwrap(node.callee);
     if (code(callee) === "writer.write") {
       primitive++;
-      const owner = ancestors.findLast((parent) => parent.type === "VariableDeclarator");
-      if (owner?.id?.name !== "write" || enclosingOwner(ancestors) !== "writeAcpFrame")
+      const owner = ancestors.findLast((scope) => scope.type === "VariableDeclarator");
+      if (owner?.id?.name !== "write" || enclosingOwner(ancestors) !== "createAcpFrameWriter")
         errors.push("physical write outside the ACP writer");
     }
+    if (code(callee) === "createEffectPort" && code(node.arguments[1]) === "write") portWriter++;
+    if (code(callee) === "port.enter" && code(node.arguments[0]) === "ticket") {
+      const guard = ancestors.findLast((scope) => scope.type === "IfStatement");
+      const steps = guard?.consequent?.body ?? [];
+      if (
+        code(guard?.test) !== "Buffer.isBuffer(frame)" ||
+        code(steps[0]?.expression?.right?.callee) !== "port.seal" ||
+        code(steps[0]?.expression?.left) !== "ticket" ||
+        !code(steps[0])?.includes("source ? [source, authorize] : [authorize]")
+      )
+        errors.push("ordinary ACP frame escapes its sealed port");
+      genericWrite++;
+    }
     if (code(callee) !== "write") return;
-    calls.push(code(node));
-    const guard = ancestors.findLast((parent) => parent.type === "IfStatement");
-    if (code(guard?.test) !== "Buffer.isBuffer(frame)") {
-      errors.push("unaccounted ACP write branch");
-      return;
-    }
-    if (code(node) === "write(frame)") {
-      if (
-        !ancestors.some(
-          (parent) =>
-            parent.type === "CallExpression" &&
-            code(parent.callee) === "deliverEffect" &&
-            parent.arguments[1] === ancestors.at(-1),
-        )
-      )
-        errors.push("legacy frame write without its original handoff");
-    } else {
-      const statements = guard.alternate?.body ?? [];
-      const prefix = statements.slice(0, 2).map(code);
-      if (
-        code(node) !== "write(encoded)" ||
-        code(statements[2]) !== "write(encoded);" ||
-        statements[2]?.expression !== node ||
-        prefix[0] !==
-          "const encoded = consumeAcpRestartFrame(frame.transport, frame.ticket, authorize);" ||
-        prefix[1] !== "restartEntered = true;"
-      )
-        errors.push("restart write does not immediately follow its frame consumption");
-    }
+    restartWrite++;
+    const guard = ancestors.findLast((scope) => scope.type === "IfStatement");
+    const statements = guard?.alternate?.body ?? [];
+    if (
+      code(guard?.test) !== "Buffer.isBuffer(frame)" ||
+      code(statements[0]) !==
+        "const encoded = consumeAcpRestartFrame(frame.transport, frame.ticket, authorize);" ||
+      code(statements[1]) !== "restartEntered = true;" ||
+      code(node) !== "write({ bytes: encoded, acknowledge, entered }, true)" ||
+      statements[2]?.expression !== node
+    )
+      errors.push("restart write does not immediately follow its frame consumption");
   });
   if (primitive !== 1) errors.push(`ACP physical writes: ${primitive}`);
-  if (JSON.stringify(calls.sort()) !== JSON.stringify(["write(encoded)", "write(frame)"]))
-    errors.push(`ACP write branches: ${calls.join(", ")}`);
+  if (restartWrite !== 1 || genericWrite !== 1 || portWriter !== 1)
+    errors.push("ACP write branches or port binding");
   return errors;
 }
 

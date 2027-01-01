@@ -1,3 +1,5 @@
+import { workerEffectPortMigrations } from "./worker-effect-port-migrations.mjs";
+
 // Pin files, owners, concrete arguments, callback placement and retirement
 // branches. Review affected routes and regenerate the rows when these facts change.
 const groups = [
@@ -2302,8 +2304,7 @@ export const originalWorkerEffectPorts = groups.flatMap(([file, ports]) =>
   ports.map((port) => [file, ...port]),
 );
 
-export const workerEffectPorts = [
-  ...originalWorkerEffectPorts,
+export const pilotWorkerEffectPorts = [
   [
     "agents/acp/frame-write.ts",
     "writeAcpFrame",
@@ -2341,3 +2342,27 @@ export const workerEffectPorts = [
     null,
   ],
 ];
+
+const priorWorkerEffectPorts = [...originalWorkerEffectPorts, ...pilotWorkerEffectPorts];
+
+export function migrateWorkerEffectPorts(migrations = workerEffectPortMigrations) {
+  const previous = Map.groupBy(priorWorkerEffectPorts, ([file]) => file);
+  const retired = new Set();
+  const additions = [];
+  for (const [file, boundary, from, to] of migrations) {
+    if (!boundary || !to.length) throw new Error(`Missing replacement effect boundary: ${file}`);
+    for (const [index, owner, effect, method] of from) {
+      const old = previous.get(file)?.[index];
+      if (!old || old[1] !== owner || old[2] !== effect || old[3] !== method || retired.has(old))
+        throw new Error(`Invalid or repeated effect migration: ${file}#${owner}:${method}`);
+      retired.add(old);
+    }
+    additions.push(...to.map((row) => [file, ...row]));
+  }
+  return {
+    retired,
+    expected: [...priorWorkerEffectPorts.filter((row) => !retired.has(row)), ...additions],
+  };
+}
+
+export const workerEffectPorts = migrateWorkerEffectPorts().expected;

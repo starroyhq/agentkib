@@ -17,21 +17,43 @@ export const workerEffectPrimitives = new Set([
   "consumeAcpRestartFrame",
   "deliverEffect",
   "enterWorkerProvider",
+  "enterDelegatedWorker",
   "stageEffectPermission",
   "stageEffectEpochChanges",
 ]);
 // The signing matrix names each supported origin, admission, action, target
 // and physical stage independently of the AST transfer selectors. The slots
 // are ordered parts of that path and must still exist if a selector is removed.
-const codexPipe = "requestCodexModelWrite(7) request(4 5) write(0 1) deliverEffect(0)";
+const nativePipe = "seal(receiver 0 1) enter(receiver 0) assertEffectSources(0)";
+const codexPipe = "requestCodexModelWrite(7) request(4 5) write(0 1) " + nativePipe;
 const acpRestartIngress =
   "issueDelegatedAcpRestart(0 1 2) restart(receiver 3) restartWorker(receiver 4) restartWorker(3)";
 const acpRestartFrame =
-  "sealAcpRestartFrame(0 1 2 3 4 5) writeAcpFrame(0 1 6) consumeAcpRestartFrame(0 1 2) assertEffectSources(0)";
+  "sealAcpRestartFrame(0 1 2 3 4 5) writeFrame(0 5) consumeAcpRestartFrame(0 1 2) assertEffectSources(0)";
 const agyRestartTarget =
   "matchesDelegatedAcpRestart(0 1 2) restartSharedAntigravityWorker(1 2 4) restartShared(1) " +
-  "restart(receiver 0 1) bindSharedRestart(receiver 0 1 2 3 4) bindAcpRestart(0 1 2 3)";
+  "restart(receiver 0 1) bindSharedRestart(receiver 0 1 2 3 4 5) bindSharedRestartActions(0,grant 0,port 0,sessionId 0,settings) bindAcpRestart(0 1 2 3 5)";
 export const workerEffectTransferObligations = {
+  LDelegatedEntry: [
+    "Worker root / L / delegated control / delegated Provider / provider-entry",
+    "enterDelegatedWorker(0 1) enterDelegatedWorker(0 1) enterWorkerProvider(0,left 0,operator 1)",
+  ],
+  OrdinaryAcpFrame: [
+    "Worker or report or drain / L/R/report / ACP control / shared ACP adapter / final-frame",
+    "acpWriteSource(0 1) writeFrame(0 5 7 8) seal(0,bytes 1) enter(0) assertEffectSources(0)",
+  ],
+  AcpPromptScope: [
+    "Worker or report or drain / L/R/report / send / AGY or Devin / bound-source",
+    "requireAcpSource(0) runWithAcpWriteAuthority(0 1) runWithAcpWriteAuthority(0 1)",
+  ],
+  AcpDecisionScope: [
+    "Worker approval or stop / L / ACP decision / AGY or Devin / bound-source",
+    "acpDispatchGuard(0 1,callee 1,0) runWithAcpWriteAuthority(0 1 2)",
+  ],
+  ReportWithdrawal: [
+    "Lead transfer / report / queue-delete / non-ACP-verification host / transaction",
+    "mayWithdraw(0) control(0,operation 0,queuedSubmissionId 1,left 1,right,beforeQueueWithdrawal)",
+  ],
   LStopAcpWire: [
     "terminal or personal / L or person / stop / ACP ordinary / cancel-wire",
     "write(0 1 6 7) write(0 1 2)",
@@ -49,7 +71,7 @@ export const workerEffectTransferObligations = {
     acpRestartIngress +
       " " +
       agyRestartTarget +
-      " close(receiver 0) closeSession(0,binding 0,step 1) request(0,alternate 0,consequent,entered 1 3) write(0) " +
+      " close(receiver 0) closeSession(0 1) close(0,binding 0,step) request(0,alternate 0,consequent,entered 1 3) write(0) " +
       acpRestartFrame,
   ],
   LRestartAgyResume: [
@@ -58,7 +80,16 @@ export const workerEffectTransferObligations = {
       " " +
       agyRestartTarget +
       " acknowledgeAcpRestartClose(0 1) close(receiver 0) resume(receiver 0) " +
-      "attach(0,binding 0,step 1 2 3 4) request(0,alternate 0,consequent,entered 1 3) write(0) " +
+      "attach(0 1 2 3 4) resume(0,binding 0,step) request(0,alternate 0,consequent,entered 1 3) write(0) " +
+      acpRestartFrame,
+  ],
+  LRestartAgyRestore: [
+    "MCP / L / restart / AGY shared slot / restore-wire",
+    acpRestartIngress +
+      " " +
+      agyRestartTarget +
+      " acknowledgeAcpRestartResume(0 1) configure(receiver 0 1 2) configure(0,binding 0,step 1 2) " +
+      "setConfigOption(0 1 2 3) request(0 1 2,sessionId 2,configId 2,value) write(0) " +
       acpRestartFrame,
   ],
   LRestartIngress: [
@@ -76,17 +107,17 @@ export const workerEffectTransferObligations = {
   ],
   LRestartProvider: [
     "MCP / L / restart / Codex managed / provider-entry",
-    "restart(receiver 2) restartWorker(receiver 0 3) enterWorkerProvider(0 1) restartWorker(0 2)",
+    "restart(receiver 2) restartWorker(receiver 0 3) enterDelegatedWorker(0 1) restartWorker(0 2)",
   ],
   LRestartClaudeProvider: [
     "terminal / L / restart / Claude managed / provider-entry",
-    "restartWorker(receiver 0 1 2) enterWorkerProvider(0 1) restartWorker(receiver 0 1 2)",
+    "restartWorker(receiver 0 1 2) enterDelegatedWorker(0 1) restartWorker(receiver 0 1 2)",
   ],
   LRestartClaudeSignal: [
     "terminal / L / restart / Claude managed / process-signal",
     "reserveClaudeRestartHandoff(0) dispatch(receiver 0) restartForDelegation(0 1 2) " +
       "stopActiveProcess(1) terminate(0) retireIfInactive(2) shutdown(0) terminate(0) " +
-      "terminateWorker(0) deliverEffect(0 1 2)",
+      "terminateWorker(0) issueProcessStop(0) seal(0,captured 1) enter(0) assertEffectSources(0)",
   ],
   LRestartInterrupt: [
     "MCP / L / restart / Codex managed / interrupt-wire",
@@ -94,14 +125,14 @@ export const workerEffectTransferObligations = {
   ],
   LRestartReattach: [
     "MCP / L / restart / Codex managed / reattach-wire",
-    "resume(initializer,source) connectCodexForControl(1 4) effectSource(right) " +
+    "resume(initializer,source) connectCodexForControl(1 4) effectSource(right,0) " +
       "attachManagedRunner(6,effectSource) " +
       codexPipe,
   ],
   RWaitSource: [
     "accepted owner wait / R / send / Codex cold / drain-admission",
     "captureQueuedWorkerEffect(0 1 2) deliver(receiver 0 1,source 1,markBusinessDispatch) " +
-      "deliverOwnerWait(0 1) combineEffectSources(0) codexControl(2,ownerWaitDispatch 2,callerWait) " +
+      "deliverOwnerWait(0 1) prepareOwnerWaitTarget(0) codexControl(2,ownerWaitDispatch 2,callerWait) " +
       "effectSource(initializer,1) connectCodexForControl(9)",
   ],
   RWaitAttachCommit: [
@@ -112,7 +143,7 @@ export const workerEffectTransferObligations = {
   RWaitAttachWire: ["accepted owner wait / R / send / Codex cold / attachment-wire", codexPipe],
   RWaitFinalRead: [
     "accepted owner wait / R / send / Codex cold / handoff-preparation",
-    "withEffectPreparation(1,callee) combineEffectSources(1,callee) managedRecordInWorkspace(2) " +
+    "withEffectPreparation(1,callee) combineEffectSources(0 1,callee) managedRecordInWorkspace(2) " +
       "ownerWaitBindingReason(0 1)",
   ],
   RWaitBusinessCommit: [
@@ -132,7 +163,8 @@ export const workerEffectTransferObligations = {
   ],
   LStopFollowerWire: [
     "terminal / L / stop / Codex follower / wire",
-    "codexFollowerControl(6) mutate(4) mutate(4) request(receiver 2 5,left 5,right,0) write(2) deliverEffect(0)",
+    "codexFollowerControl(6) mutate(4) mutate(4) request(receiver 2 5,callee 5,0) write(2) " +
+      "seal(receiver 0,bytes 1) enter(receiver 0) assertEffectSources(0)",
   ],
   PersonalStopRoute: ["person / independent / stop / Worker / wire", "control(receiver 3 4)"],
   NativeUnprotectedModelWrite: [
@@ -146,6 +178,7 @@ export const workerEffectTransferObligations = {
 };
 
 const trackedCalls = new Map([
+  ["message-lead-reports.ts", ["control"]],
   [
     "orchestration-service.ts",
     [
@@ -166,12 +199,15 @@ const trackedCalls = new Map([
   ["agents/claude/claude-bridge-connection.ts", ["capture", "combineEffectSources"]],
   ["agents/claude/claude-bridge-input-receipts.ts", ["dispatch", "writeClaudePoll"]],
   ["agents/claude/claude-managed-read.ts", ["stop"]],
-  ["agents/claude/claude-managed-stop.ts", ["claudeInputWrite", "terminate"]],
+  ["agents/claude/claude-managed-stop.ts", ["claudeInputWrite", "terminate", "issueProcessStop"]],
   ["agents/claude/claude-managed-runner.ts", ["terminate"]],
   ["agents/claude/claude-runner-spawn.ts", ["handoff", "kill"]],
   ["agents/claude/claude-runner-supervisor.ts", ["handoff", "terminateAndConfirm", "send"]],
-  ["mac-owned-process-tree.ts", ["handoff", "kill", "freeze", "signal"]],
-  ["native-process.ts", ["handoff", "terminate"]],
+  [
+    "mac-owned-process-tree.ts",
+    ["handoff", "kill", "freeze", "signal", "signalProcess", "bindProcessStop"],
+  ],
+  ["native-process.ts", ["handoff", "terminate", "terminateJob", "bindProcessStop"]],
   [
     "agents/dsh/dsh-bridge.ts",
     [
@@ -181,6 +217,7 @@ const trackedCalls = new Map([
       "capture",
       "captureCommand",
       "command",
+      "waitForDshCommand",
     ],
   ],
   ["agents/dsh/dsh-control-continuity.ts", ["invalidate", "capture"]],
@@ -196,7 +233,9 @@ const trackedCalls = new Map([
     ],
   ],
   ["sessions/serial-session-queue.ts", ["captureDshQueuedEffect", "observeControlClaim"]],
-  ["sessions/serial-provider-dispatch.ts", ["dispatch", "control"]],
+  ["sessions/serial-provider-dispatch.ts", ["dispatch", "control", "runWithAcpWriteAuthority"]],
+  ["sessions/acp-dispatch-routing.ts", ["runWithAcpWriteAuthority", "requireAcpSource"]],
+  ["agents/acp/write-authority.ts", ["combineEffectSources"]],
   ["agents/claude/claude-host-transaction.ts", ["observeDshQueuePauseWrite"]],
   ["agents/codex/codex-app-server.ts", ["write", "onResult"]],
   ["agents/codex/codex-account-model-access.ts", ["request"]],
@@ -228,7 +267,7 @@ const trackedCalls = new Map([
     ["settle", "captureQueuedWorkerEffect", "setDelivering", "deliver"],
   ],
   ["agents/antigravity/antigravity-managed-runner.ts", ["cancel"]],
-  ["agents/antigravity/antigravity-acp.ts", ["write"]],
+  ["agents/antigravity/antigravity-acp.ts", ["write", "acpWriteSource"]],
   ["agents/antigravity/shared-process.ts", ["cancel"]],
   ["agents/devin/devin-managed-runner.ts", ["cancel"]],
   ["agents/devin/session-provider.ts", ["stop"]],
@@ -238,16 +277,32 @@ const trackedCalls = new Map([
     "orchestration/codex-worker-entry-refusal.ts",
     ["finishControlReceiptInTransaction", "commitReadDeliveryFacts"],
   ],
-  ["web-read.ts", ["dispatchSerialProvider", "dispatchAcpDecision"]],
+  ["web-read.ts", ["dispatchSerialProvider", "dispatchAcpDecision", "runAcpDecision"]],
   [
     "index.ts",
-    ["delegatedWorkerControlOptions", "auditApprovalDecision", "cancelDeferredCodexSend"],
+    [
+      "delegatedWorkerControlOptions",
+      "auditApprovalDecision",
+      "cancelDeferredCodexSend",
+      "nativeWorker",
+      "orchestrationRequest",
+    ],
   ],
   ["managed-ledger.ts", ["dispatchManagedCommandInTransaction", "verifyAuthority"]],
   [
     "agents/antigravity/session-control-executor.ts",
     ["dispatchManagedCommand", "commitAcpDispatch", "stop"],
   ],
+]);
+const effectPortOwners = new Set([
+  "agents/acp/frame-write.ts",
+  "agents/claude/claude-bridge-input-receipts.ts",
+  "agents/claude/claude-send-trace.ts",
+  "agents/codex/codex-app-server.ts",
+  "agents/codex/codex-follower-connection.ts",
+  "agents/dsh/dsh-command-delivery.ts",
+  "agents/dsh/dsh-idle-admission.ts",
+  "native-process.ts",
 ]);
 const trackedBindings = new Map([
   ["orchestration-service.ts", ["beforeDispatch", "source"]],
@@ -271,6 +326,7 @@ const trackedReturns = new Map([
 ]);
 const nativeWriters = new Set(["stdin", "writer", "socket", "#socket"]);
 const scopedCallOwners = new Map([
+  ["message-lead-reports.ts#control", ["checkTransferredReport"]],
   ["agents/claude/claude-managed-read.ts#stop", ["controlImpl"]],
   [
     "agents/claude/claude-managed-runner.ts#terminate",
@@ -469,6 +525,7 @@ export function findWorkerEffectPorts(file, source) {
       !producer &&
       !forward &&
       !workerEffectPrimitives.has(method) &&
+      !(effectPortOwners.has(file) && ["createEffectPort", "seal", "enter"].includes(method)) &&
       !(trackedCalls.get(file)?.includes(method) && (!owners || owners.includes(owner())))
     )
       return;

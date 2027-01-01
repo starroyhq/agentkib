@@ -23,7 +23,7 @@ import {
 
 import { nativeAcpPermission } from "../../../packages/backend/src/agents/acp/permission-request";
 
-import { writeAcpFrame } from "../../../packages/backend/src/agents/acp/frame-write";
+import { createAcpFrameWriter } from "../../../packages/backend/src/agents/acp/frame-write";
 import {
   acknowledgeAcpRestartClose,
   bindAcpRestart,
@@ -1405,6 +1405,7 @@ it("consumes only an issued frame for the fixed ACP port and the next acknowledg
       done();
     },
   });
+  const writeAcpFrame = createAcpFrameWriter(writer);
   const port = {};
   const otherPort = {};
   const request = {};
@@ -1413,7 +1414,6 @@ it("consumes only an issued frame for the fixed ACP port and the next acknowledg
   const target = bindAcpRestart(grant, port, "antigravity", "original", current);
   const send = (transport: object, ticket: AcpRestartFrame) =>
     writeAcpFrame(
-      writer,
       { transport, ticket },
       1000,
       () => new Error("expired"),

@@ -47,6 +47,8 @@ import {
   OrchestrationService,
   type WorkerRestartRequest,
 } from "../../../packages/backend/src/orchestration-service";
+import { LeadRegistry } from "../../../packages/backend/src/orchestration-registry";
+import { LEAD_DEFAULTS } from "../../../packages/backend/src/orchestration/lead-scope";
 import type { Commands } from "../../../packages/backend/src/commands";
 import * as sessionLog from "../../../packages/backend/src/session-log-reader";
 import type { SessionReaders } from "../../../packages/backend/src/session-readers";
@@ -1311,14 +1313,18 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const transcript = path.join(f.root, "home", ".claude", `${nativeId}.jsonl`);
       const runner = f.runner(nativeId);
       const restart = runner.restartForDelegation.bind(runner);
-      vi.spyOn(runner, "restartForDelegation").mockImplementationOnce((revision, dispatch) =>
-        restart(revision, () => {
-          dispatch();
-          appendFileSync(
-            transcript,
-            `${JSON.stringify({ sessionId: nativeId, uuid: randomUUID(), ...row })}\n`,
-          );
-        }),
+      vi.spyOn(runner, "restartForDelegation").mockImplementationOnce((revision, dispatch, stop) =>
+        restart(
+          revision,
+          () => {
+            dispatch();
+            appendFileSync(
+              transcript,
+              `${JSON.stringify({ sessionId: nativeId, uuid: randomUUID(), ...row })}\n`,
+            );
+          },
+          stop,
+        ),
       );
       return transcript;
     }
@@ -1974,6 +1980,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
         const expectedNativeIds = [turnId];
         if (withReport) {
+          new LeadRegistry(f.root, owner.bootId).create({
+            sessionId: id,
+            deviceId: "desktop-local",
+            scope: { ...LEAD_DEFAULTS, workspaceIds: ["workspace"], policies: [] },
+            createdAt: new Date().toISOString(),
+            paused: false,
+            reason: null,
+          });
           const reportId = randomUUID();
           owner.queueReport(id, "desktop-local", "Synthetic Worker report", reportId);
           const { sessions } = (await owner.request({

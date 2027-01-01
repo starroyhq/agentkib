@@ -9,6 +9,7 @@ import {
   codexWriterBusy,
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 
+import { EffectNotEntered } from "../../../packages/backend/src/managed/effect-port";
 import { LeadCallerAbandonedError } from "../../../packages/backend/src/orchestration/lead-caller-abandoned";
 
 const { spawn, tree } = vi.hoisted(() => ({
@@ -220,6 +221,21 @@ describe("Codex app-server dispatch cleanup", () => {
     });
     expect(() => f.session.respond(65, reply)).toThrow("control-outcome-unconfirmed");
     expect(f.frames).toEqual([{ id: 65, result: reply }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not classify a report from inside stdin.write as a prewrite lock refusal", async () => {
+    const f = await fixture();
+    const write = f.child.stdin.write;
+    vi.spyOn(f.child.stdin, "write").mockImplementationOnce(function (...args) {
+      Reflect.apply(write, this, args);
+      throw new EffectNotEntered(Object.assign(new Error("database is locked"), { errcode: 5 }));
+    });
+
+    await expect(f.session.request("turn/start", {})).rejects.toThrow(
+      "control-outcome-unconfirmed",
+    );
+    expect(f.frames).toMatchObject([{ method: "turn/start" }]);
     expect(vi.getTimerCount()).toBe(0);
   });
 

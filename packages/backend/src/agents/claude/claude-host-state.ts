@@ -839,11 +839,20 @@ export class ClaudeHostStateStore {
   }
 
   claim(sessionId: string, itemId: string, deviceId: string) {
+    return this.claimWith(sessionId, itemId, deviceId, (item) => item);
+  }
+
+  claimWith<T>(
+    sessionId: string,
+    itemId: string,
+    deviceId: string,
+    capture: (item: ClaudeHostWork, database: DatabaseSync) => T,
+  ): T {
     if (sessionId.startsWith(serialQueuePrefix)) throw new Error("invalid-schedule-request");
     return this.#update(sessionId, (state, database) => {
       const item = this.#scheduledClaim(database, sessionId, state, itemId, deviceId);
       item.status = "claimed";
-      return structuredClone(item);
+      return capture(structuredClone(item), database);
     });
   }
 

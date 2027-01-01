@@ -27,7 +27,16 @@ import {
 } from "./fixtures/transition-write-port-inventory.mjs";
 import { auditWorkerEffectPorts } from "./fixtures/worker-effect-obligations.mjs";
 import { auditAcpRestartBoundary } from "./fixtures/worker-effect-acp-boundary.mjs";
-import { originalWorkerEffectPorts, workerEffectPorts } from "./fixtures/worker-effect-ports.mjs";
+import { auditClaudePhysicalBoundary } from "./fixtures/worker-effect-claude-boundary.mjs";
+import { auditCodexWriteBoundary } from "./fixtures/worker-effect-codex-boundary.mjs";
+import { auditDshEffectBoundary } from "./fixtures/worker-effect-dsh-boundary.mjs";
+import { auditWorkerEffectPortOwners } from "./fixtures/worker-effect-port-boundary.mjs";
+import { workerEffectPortMigrations } from "./fixtures/worker-effect-port-migrations.mjs";
+import {
+  migrateWorkerEffectPorts,
+  originalWorkerEffectPorts,
+  workerEffectPorts,
+} from "./fixtures/worker-effect-ports.mjs";
 import {
   auditSharedWorkerEffects,
   auditWorkerEffectTransfers,
@@ -35,6 +44,7 @@ import {
 } from "./fixtures/worker-effect-transfers.mjs";
 import {
   independentPhysicalPortOwners,
+  licensedPhysicalPortOwners,
   workerEffectAnchors,
   workerEffectPhases,
   workerEffectTitlePattern,
@@ -85,6 +95,23 @@ it("matches observed Worker effect ports with their concrete declarations in bot
   expect(inventory.stale).toEqual([]);
 });
 
+it("requires each retired R19 slot to have an audited replacement", () => {
+  const migrated = migrateWorkerEffectPorts();
+  expect(migrated.retired.size).toBeGreaterThan(0);
+  expect(() =>
+    migrateWorkerEffectPorts([...workerEffectPortMigrations, workerEffectPortMigrations[0]]),
+  ).toThrow("Invalid or repeated effect migration");
+
+  const expected = migrateWorkerEffectPorts(workerEffectPortMigrations.slice(1)).expected;
+  const missingMigration = auditWorkerEffectPorts({ expected });
+  expect(missingMigration.stale).toContainEqual(
+    expect.objectContaining({ file: "agents/acp/frame-write.ts", method: "deliverEffect" }),
+  );
+  expect(missingMigration.unregistered).toContainEqual(
+    expect.objectContaining({ file: "agents/acp/frame-write.ts", method: "enter" }),
+  );
+});
+
 it("classifies each shared primitive call by its supported permission sources", () => {
   const inventory = auditWorkerEffectPorts();
   const routes = auditSharedWorkerEffects(inventory.actual);
@@ -121,12 +148,29 @@ it("closes ACP restart declarations, issuance, process ownership and the physica
   });
 });
 
+it("requires the registered Claude, Codex, DSH and common sealed port boundaries", () => {
+  expect(auditClaudePhysicalBoundary()).toMatchObject({
+    missing: [],
+    duplicate: [],
+    unexpected: [],
+    invalidRegistry: [],
+  });
+  expect(auditCodexWriteBoundary().errors).toEqual([]);
+  expect(auditDshEffectBoundary()).toEqual({
+    undeclaredRoutes: [],
+    missingRoutes: [],
+    misplaced: [],
+    missingOwners: [],
+  });
+  expect(auditWorkerEffectPortOwners()).toEqual({ extra: [], missing: [], incomplete: [] });
+});
+
 it.each([
   {
     file: "orchestration-service.ts",
     original: "issueDelegatedAcpRestart(request, acpHost, source)",
     changed: "issueDelegatedAcpRestart(request, acpHost, undefined)",
-    routes: ["LRestartDevinCancel", "LRestartAgyClose", "LRestartAgyResume"],
+    routes: ["LRestartDevinCancel", "LRestartAgyClose", "LRestartAgyResume", "LRestartAgyRestore"],
   },
   {
     file: "agents/devin/devin-managed-runner.ts",
@@ -135,7 +179,7 @@ it.each([
     routes: ["LRestartDevinCancel"],
   },
   {
-    file: "agents/antigravity/antigravity-acp.ts",
+    file: "agents/antigravity/acp-restart-actions.ts",
     original: 'step: "agy-close",',
     changed: 'step: "agy-resume",',
     routes: ["LRestartAgyClose"],
@@ -146,7 +190,7 @@ it.each([
       'await this.#write(\n      route,\n      { jsonrpc: "2.0", id: request, method, params },',
     changed:
       'await this.#write(\n      "ordinary",\n      { jsonrpc: "2.0", id: request, method, params },',
-    routes: ["LRestartAgyClose", "LRestartAgyResume"],
+    routes: ["LRestartAgyClose", "LRestartAgyResume", "LRestartAgyRestore"],
   },
   {
     file: "agents/antigravity/antigravity-acp.ts",
@@ -168,14 +212,16 @@ it.each([
   },
 );
 
-it.each(["LRestartDevinCancel", "LRestartAgyClose", "LRestartAgyResume"] as const)(
-  "rejects removing the independent ACP obligation %s",
-  (id) => {
-    const routes = { ...workerEffectTransferRoutes };
-    delete (routes as Partial<typeof routes>)[id];
-    expect(auditWorkerEffectTransfers({ routes }).missingRoutes).toEqual([id]);
-  },
-);
+it.each([
+  "LRestartDevinCancel",
+  "LRestartAgyClose",
+  "LRestartAgyResume",
+  "LRestartAgyRestore",
+] as const)("rejects removing the independent ACP obligation %s", (id) => {
+  const routes = { ...workerEffectTransferRoutes };
+  delete (routes as Partial<typeof routes>)[id];
+  expect(auditWorkerEffectTransfers({ routes }).missingRoutes).toEqual([id]);
+});
 
 it.each([
   {
@@ -205,8 +251,8 @@ it.each([
   },
   {
     file: "agents/acp/frame-write.ts",
-    original: "write(encoded);",
-    changed: "nextTick(); write(encoded);",
+    original: "write({ bytes: encoded, acknowledge, entered }, true);",
+    changed: "nextTick(); write({ bytes: encoded, acknowledge, entered }, true);",
     message: "restart write does not immediately follow its frame consumption",
   },
 ])("rejects an ACP capability boundary change in $file", ({ file, original, changed, message }) => {
@@ -523,31 +569,33 @@ it.each([
   {
     file: "agents/dsh/dsh-command-delivery.ts",
     label: "duplicates a physical handoff",
-    original: "() => response.end(body)",
-    changed: "() => { response.end(body); response.end(body); }",
+    original: "response.end(body);",
+    changed: "response.end(body); response.end(body);",
     port: "end",
     extra: true,
   },
   {
     file: "agents/dsh/dsh-idle-admission.ts",
     label: "keeps the same final call while dropping the pause dependency",
-    original: "[this.dependencies.target, this.dependencies.drain, valid]",
-    changed: "[this.dependencies.target, valid]",
+    original: "[this.dependencies.target, this.dependencies.drain, waiter, valid]",
+    changed: "[this.dependencies.target, waiter, valid]",
     port: "checks",
   },
   {
     file: "agents/dsh/dsh-command-delivery.ts",
     label: "accepts a physical write as an already-evaluated argument",
-    original: "() => response.end(body)",
-    changed: "response.end(body)",
-    port: "end",
+    original:
+      "port.enter(port.seal({ body, offers: batch }, [assertPoll, ...checks, assertWaiters]));",
+    changed: "response.end(body);",
+    port: "enter",
+    missing: true,
   },
   {
     file: "agents/dsh/dsh-command-delivery.ts",
     label: "waits inside the synchronous handoff callback",
-    original: "() => response.end(body)",
-    changed: "async () => { await wait(); response.end(body); }",
-    port: "deliverEffect",
+    original: "({ body, offers }) => {",
+    changed: "async ({ body, offers }) => { await wait();",
+    port: "createEffectPort",
   },
 ])(
   "detects static effect drift when a route $label",
@@ -604,14 +652,18 @@ it("declares the required call sites for each apply phase independently of the r
 });
 
 it("classifies raw physical ports by a registered handoff or independent owner", () => {
-  const independent = new Set<string>();
+  const expected = new Set([
+    ...independentPhysicalPortOwners.keys(),
+    ...licensedPhysicalPortOwners,
+  ]);
+  const found = new Set<string>();
   for (const [file, owner, effect, , , , handoff] of workerEffectPorts) {
     if (effect !== "write" || handoff) continue;
     const key = `${file}#${owner}`;
-    expect(independentPhysicalPortOwners.has(key), key).toBe(true);
-    independent.add(key);
+    expect(expected.has(key), key).toBe(true);
+    found.add(key);
   }
-  expect(independent).toEqual(new Set(independentPhysicalPortOwners.keys()));
+  expect(found).toEqual(expected);
 });
 
 it("collects every named evidence anchor across the desktop and filesystem projects", async () => {

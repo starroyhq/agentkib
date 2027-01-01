@@ -1,10 +1,7 @@
 import type { Writable } from "node:stream";
 import { consumeAcpRestartFrame, type AcpRestartFrame } from "../../managed/effect-handoff";
-import {
-  deliverEffect,
-  EffectDelivery,
-  type EffectSourceCheck,
-} from "../../managed/effect-permission";
+import { createEffectPort, EffectNotEntered, type EffectTicket } from "../../managed/effect-port";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 
 export type AcpRequestTrace = (
   result: "not-written" | "possibly-written" | "acknowledged" | "unconfirmed",
@@ -18,52 +15,71 @@ export class AcpFrameNotWritten extends Error {
   }
 }
 
-export function writeAcpFrame(
-  writer: Writable,
-  frame: Buffer | { transport: object; ticket: AcpRestartFrame },
-  remaining: number,
-  expire: () => Error,
-  prepare: () => void,
-  delivered: () => void,
-  authorize: EffectSourceCheck,
-  trace?: AcpRequestTrace,
-  source?: EffectSourceCheck,
-  entered?: () => void,
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(expire()), Math.max(0, remaining));
-    prepare();
-    const delivery = new EffectDelivery();
-    let restartEntered = false;
-    const write = (bytes: Buffer) => {
-      let returned = false;
-      try {
-        writer.write(bytes, (error) => {
-          clearTimeout(timer);
-          if (error) reject(error);
-          else {
-            delivered();
-            resolve();
-          }
-        });
-        returned = true;
-      } finally {
-        if (returned || restartEntered) entered?.();
-      }
-    };
+type NativeFrame = {
+  bytes: Buffer;
+  acknowledge(error?: Error | null): void;
+  entered?(): void;
+};
+
+export function createAcpFrameWriter(writer: Writable) {
+  const write = (input: NativeFrame, restart = false) => {
+    let returned = false;
     try {
-      if (Buffer.isBuffer(frame)) {
-        deliverEffect(source ? [source, authorize] : [authorize], () => write(frame), [delivery]);
-      } else {
-        const encoded = consumeAcpRestartFrame(frame.transport, frame.ticket, authorize);
-        restartEntered = true;
-        write(encoded);
-      }
-    } catch (error) {
-      clearTimeout(timer);
-      reject(delivery.pending && !restartEntered ? new AcpFrameNotWritten(error) : error);
+      writer.write(input.bytes, input.acknowledge);
+      returned = true;
     } finally {
-      if (!delivery.pending || restartEntered) trace?.("possibly-written");
+      if (returned || restart) input.entered?.();
     }
-  });
+  };
+  const port = createEffectPort<NativeFrame, void>(
+    (input: NativeFrame) => ({ ...input, bytes: Buffer.from(input.bytes) }),
+    write,
+  );
+
+  return function writeAcpFrame(
+    frame: Buffer | { transport: object; ticket: AcpRestartFrame },
+    remaining: number,
+    expire: () => Error,
+    prepare: () => void,
+    delivered: () => void,
+    authorize: EffectSourceCheck,
+    trace?: AcpRequestTrace,
+    source?: EffectSourceCheck,
+    entered?: () => void,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(expire()), Math.max(0, remaining));
+      let ticket: EffectTicket | undefined;
+      let restartEntered = false;
+      const acknowledge = (error?: Error | null) => {
+        clearTimeout(timer);
+        if (error) reject(error);
+        else {
+          delivered();
+          resolve();
+        }
+      };
+      const possiblyWritten = () => restartEntered || (!!ticket && port.entered(ticket));
+      try {
+        prepare();
+        if (Buffer.isBuffer(frame)) {
+          ticket = port.seal(
+            { bytes: frame, acknowledge, entered },
+            source ? [source, authorize] : [authorize],
+          );
+          port.enter(ticket);
+        } else {
+          const encoded = consumeAcpRestartFrame(frame.transport, frame.ticket, authorize);
+          restartEntered = true;
+          write({ bytes: encoded, acknowledge, entered }, true);
+        }
+      } catch (error) {
+        clearTimeout(timer);
+        const failure = error instanceof EffectNotEntered ? error.failure : error;
+        reject(possiblyWritten() ? error : new AcpFrameNotWritten(failure));
+      } finally {
+        if (possiblyWritten()) trace?.("possibly-written");
+      }
+    });
+  };
 }

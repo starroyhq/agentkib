@@ -376,11 +376,10 @@ export class CodexFollowerBridge {
           state.assertMutationAllowed(method, params, expectedRevision);
           onDispatch();
         },
-        beforeWrite &&
-          combineEffectSources(beforeWrite, () => {
-            if (this.selectedState !== state || state.revision !== expectedRevision)
-              throw new LeadCallerAbandonedError();
-          }),
+        combineEffectSources(beforeWrite, () => {
+          if (this.selectedState !== state || state.revision !== expectedRevision)
+            throw new LeadCallerAbandonedError();
+        }),
         () => {
           dispatched = true;
           this.#markMutationDispatched(state);

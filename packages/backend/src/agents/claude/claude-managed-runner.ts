@@ -5,6 +5,7 @@ import { mkdirSync, chmodSync } from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
 import { MacOwnedProcessTree, type MacOwnedIdentity } from "../../mac-owned-process-tree";
+import { bindProcessStop, processStopEntered } from "../../native-process";
 import { acquirePortableFileLease } from "../../managed-session-lock";
 import { truncateUtf8 } from "../../session-events";
 import { claudeToolDetail, claudeToolResult, compactClaudeInput } from "../../conversation-tools";
@@ -113,6 +114,7 @@ import {
 import type { ClaudeProcessTree, SupervisedClaudeChild } from "./claude-runner-supervisor";
 import {
   interruptClaudeManagedTurn,
+  requireClaudeRetirement,
   stopClaudeManagedTurn,
   type ClaudeStopHandoff,
 } from "./claude-managed-stop";
@@ -1871,6 +1873,7 @@ type RunnerLease = { release: () => void };
 /** Persistent Claude CLI stream-json process with an owned-process-tree fence. */
 export class ClaudeManagedRunnerProcess {
   readonly state: ClaudeRunnerState;
+  #stdin?: ReturnType<typeof sendTrace.bindClaudeStdin>;
   #child?: SupervisedClaudeChild;
   #tree?: ClaudeProcessTree;
   #steeringCleanupPending = false;
@@ -2365,7 +2368,6 @@ export class ClaudeManagedRunnerProcess {
       !this.state.durableJobs()
     );
   }
-
   retireIfInactive(
     preservePendingWakes = false,
     revalidate?: () => void,
@@ -2638,14 +2640,18 @@ export class ClaudeManagedRunnerProcess {
   }
 
   /** Retire the owned process without losing work that exists only in its memory. */
-  async restartForDelegation(revision: number, dispatch: () => void, handoff?: ClaudeStopHandoff) {
-    if (!this.#restartReady()) throw new Error("worker-restart-not-ready");
+  async restartForDelegation(
+    revision: number,
+    dispatch: () => void,
+    stop: ClaudeStopHandoff | "cleanup",
+  ) {
+    if (!stop || !this.#restartReady()) throw new Error("worker-restart-not-ready");
     if (revision !== this.state.revision) throw new Error("stale-Claude-revision");
     if (this.state.waitingForSteering) throw new Error("worker-restart-native-input-pending");
+    const handoff = stop === "cleanup" ? undefined : stop;
     if (this.state.status === "idle") {
       dispatch();
-      await this.retireIfInactive(false, undefined, handoff);
-      return;
+      return requireClaudeRetirement(await this.retireIfInactive(false, undefined, handoff));
     }
     // An accepted steer can still be waiting in the CLI's input queue until the turn ends.
     if (this.#steeringIds.size > 0) throw new Error("worker-restart-native-input-pending");
@@ -2695,7 +2701,7 @@ export class ClaudeManagedRunnerProcess {
   }
 
   async shutdown(handoff?: ClaudeStopHandoff): Promise<void> {
-    if (!this.#child) return;
+    if (!this.#child) return handoff && requireClaudeRetirement(false);
     await this.#terminate(handoff);
     this.state.subagentObservation.unavailable();
     this.state.workerEnded();
@@ -2782,6 +2788,7 @@ export class ClaudeManagedRunnerProcess {
       throw error;
     }
     this.#child = child;
+    this.#stdin = child.stdin ? sendTrace.bindClaudeStdin(child.stdin) : undefined;
     this.#subagentEpoch = randomUUID();
     this.#blockEvidence.reset();
     try {
@@ -3445,8 +3452,9 @@ export class ClaudeManagedRunnerProcess {
     input: JsonObject | (() => JsonObject),
     beforeWrite?: (() => void) | sendTrace.ClaudeInputWrite,
   ): Promise<void> {
-    const child = this.#child;
-    if (!child?.stdin || this.#closed) throw new Error("Claude worker unavailable");
+    const child = this.#child,
+      stdin = this.#stdin;
+    if (!child || !stdin || this.#closed) throw new Error("Claude worker unavailable");
     if (++this.#writeCount > 32) {
       this.#writeCount--;
       throw new Error("Claude stdin queue unavailable");
@@ -3485,13 +3493,11 @@ export class ClaudeManagedRunnerProcess {
           this.#observedPermissionMode,
         );
       const pending = submitsUserMessage ? this.#pendingDispatch : undefined;
-      const write =
-        pending ?? (typeof beforeWrite === "function" ? { prepare: beforeWrite } : beforeWrite);
-      write?.prepare?.();
+      const write = sendTrace.prepareClaudeInput(pending ?? beforeWrite, submitsUserMessage);
       if (pending) this.#pendingDispatch = undefined;
       if (firstTurn) this.#firstTurnId = String(frame.uuid);
-      const current = () => child === this.#child && !this.#closed;
-      await sendTrace.writeClaudeStdin(child.stdin!, data, submitsUserMessage, write, current);
+      const current = () => child === this.#child && stdin === this.#stdin && !this.#closed;
+      await sendTrace.writeClaudeStdin(stdin, data, submitsUserMessage, write, current);
       if (submitsUserMessage) this.#wroteUserMessage = true;
       if (pending) {
         // Use the submitted native UUID. Once Claude writes or replays the message, it
@@ -3669,7 +3675,7 @@ export class ClaudeManagedRunnerProcess {
   }
   async #terminate(handoff?: ClaudeStopHandoff): Promise<void> {
     // Failure cleanup and host shutdown can arrive together for the same owned process tree.
-    if (this.#terminating) return this.#terminating;
+    if (this.#terminating) return handoff ? requireClaudeRetirement(false) : this.#terminating;
     const terminating = this.#terminateWorker(handoff);
     this.#terminating = terminating;
     try {
@@ -3680,7 +3686,7 @@ export class ClaudeManagedRunnerProcess {
   }
   /** Call only after the owned tree has been proved exited. */
   dropExitedWorker(): void {
-    this.#child = undefined;
+    this.#child = this.#stdin = undefined;
     this.#tree = undefined;
     this.#fragments = [];
     this.#bufferLength = 0;
@@ -3694,7 +3700,7 @@ export class ClaudeManagedRunnerProcess {
     if (!handoff) this.#steeringDeadline.clear();
     const child = this.#child;
     const tree = this.#tree;
-    if (!child) return;
+    if (!child) return handoff && requireClaudeRetirement(false);
     if (!tree)
       throw new Error(
         `Claude process cleanup unconfirmed: ${this.#cleanupError ?? "missing owned tree"}`,
@@ -3711,18 +3717,12 @@ export class ClaudeManagedRunnerProcess {
     };
     if (!handoff) start();
     try {
+      const owned = () => this.#child === child && this.#tree === tree;
       await tree.terminate(
         child,
-        handoff &&
-          ((write) =>
-            handoff(() => {
-              try {
-                write();
-              } finally {
-                start();
-              }
-            })),
+        handoff ? bindProcessStop(handoff, tree, owned, start) : "cleanup",
       );
+      if (handoff && !processStopEntered(handoff)) requireClaudeRetirement(false);
       const mac = tree instanceof MacOwnedProcessTree;
       if (mac && !this.#cleanupError) this.options.onWriterTree?.(null, this.#subagentEpoch);
       this.#startupCleanupKind = mac ? "mac-owned-process-tree" : undefined;

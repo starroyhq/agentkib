@@ -1,5 +1,9 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
-import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
+import {
+  CodexAppServerError,
+  CodexAppServerWriteNotEntered,
+  type CodexAppServerSession,
+} from "./codex-app-server";
 import { isCodexAccountModelRejection } from "./codex-account-model-access";
 import { readManagedQueue } from "./codex-quit-work";
 import type { CodexOccupancyPage } from "./codex-turn-occupancy";
@@ -18,7 +22,7 @@ type HistoryObserver = () => (page: CodexOccupancyPage) => void;
 
 export type CodexHostQueueOutcome =
   | { outcome: "accepted"; turnId: string; turn: Record<string, unknown> }
-  | { outcome: "not-dispatched"; reason?: string }
+  | { outcome: "not-dispatched"; reason?: string; inputNotEntered?: true }
   | { outcome: "unknown" };
 
 type CodexHostQueueRecovery = CodexHostQueueOutcome | { outcome: "retired-unconfirmed" };
@@ -149,6 +153,8 @@ export async function dispatchCodexHostQueue(
       },
     );
   } catch (error) {
+    if (error instanceof CodexAppServerWriteNotEntered)
+      return { outcome: "not-dispatched", reason: error.message, inputNotEntered: true };
     if (!addDispatched) throw error;
     if (explicitlyRejected(error)) return { outcome: "not-dispatched" };
     return reconcileCodexHostQueue(session, threadId, requestId, undefined, beginHistory);
@@ -192,11 +198,17 @@ export async function dispatchCodexHostQueue(
       startDispatched && error instanceof CodexAppServerError && error.code === -32600;
     if (invalidRequest && error.message === `queued submission not found: ${queuedSubmissionId}`)
       return proofOfTurn<never>(session, threadId, requestId, undefined, beginHistory);
-    if (!startDispatched || explicitlyRejected(error)) {
+    if (
+      !startDispatched ||
+      error instanceof CodexAppServerWriteNotEntered ||
+      explicitlyRejected(error)
+    ) {
       const reason =
-        invalidRequest && error.message === "thread already has an active or pending turn"
-          ? REMOTE_ERROR_CODES.workerBusy
-          : guardReason;
+        error instanceof CodexAppServerWriteNotEntered
+          ? error.message
+          : invalidRequest && error.message === "thread already has an active or pending turn"
+            ? REMOTE_ERROR_CODES.workerBusy
+            : guardReason;
       return withdraw(
         session,
         threadId,

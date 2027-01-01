@@ -5494,6 +5494,142 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     }
 
     it.each([
+      ["worker", "continuous"],
+      ["worker", "paused after mark"],
+      ["worker", "pause and resume after mark"],
+      ["report", "continuous"],
+      ["report", "paused after mark"],
+      ["report", "pause and resume after mark"],
+    ] as const)("checks retained Claude %s input at physical stdin (%s)", async (kind, change) => {
+      const text = `Independently retained Claude ${kind} input`;
+      const terminal = kind === "worker" ? await terminalSession() : undefined;
+      const lead = terminal?.sessionId ?? (await createReportLead());
+      const target = terminal ? await create() : lead;
+      const boot = (await live(target)).runtimeBootId;
+      const registry = new LeadRegistry(data, boot);
+      const observe = vi.spyOn(OrchestrationService.prototype, "overview");
+      if (terminal) {
+        const source = await connectTerminal(lead, terminal.nativeId);
+        await source.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+        expect(await source.local("lead-assign-workers", { workers: [target] })).toMatchObject({
+          lead: { paused: false },
+        });
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const gate = createServer((_, response) => {
+          entered.resolve();
+          void release.promise.then(() => response.writeHead(204, { Connection: "close" }).end());
+        });
+        try {
+          await new Promise<void>((resolve) => gate.listen(0, "127.0.0.1", resolve));
+          writeFileSync(modeFile, `commentary-tools:${(gate.address() as { port: number }).port}`);
+          expect((await send(target, "Existing worker turn")).status).toBe(200);
+          await entered.promise;
+          const submitted = await source.postRaw("/v1/lead-call", {
+            name: "worker_send",
+            input: { worker: "worker-1", mode: "queue", text },
+          });
+          const queued = JSON.parse(submitted.body.text);
+          expect(queued).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+          expect(
+            readControlReceipt(data, {
+              requestId: queued.requestId,
+              deviceId: "agentkib-local-owner",
+            }),
+          ).toMatchObject({ operation: "queue-add", status: "accepted" });
+        } finally {
+          writeFileSync(modeFile, "ordinary");
+          release.resolve();
+          gate.close();
+        }
+        await idle(target);
+        await source.local("lead-status");
+      } else {
+        new ClaudeHostStateStore(data, boot).addReport(
+          target,
+          registry.get(lead)!.deviceId,
+          text,
+          randomUUID(),
+        );
+        await rpc("claude.managed", {
+          operation: "lead-status",
+          sessionId: lead,
+          deviceId: registry.get(lead)!.deviceId,
+        });
+      }
+      const orchestration = observe.mock.contexts.at(-1);
+      observe.mockRestore();
+      expect(orchestration).toBeDefined();
+      const list = await rpc("claude.managed", { operation: "schedule-list", sessionId: target });
+      const scheduled = list.sessions.find(
+        (entry: { sessionId: string }) => entry.sessionId === target,
+      );
+      expect(scheduled?.next).toMatchObject({
+        itemId: expect.any(String),
+        requestId: expect.any(String),
+        deviceId: expect.any(String),
+      });
+      const request = {
+        sessionId: target,
+        itemId: scheduled.next.itemId,
+        requestId: scheduled.next.requestId,
+        deviceId: scheduled.next.deviceId,
+        runtimeBootId: scheduled.runtimeBootId,
+        expectedRevision: scheduled.revision,
+      };
+      const permit = await rpc("claude.managed", { ...request, operation: "schedule-prepare" });
+      expect(permit).toMatchObject({ accepted: true, permitId: expect.any(String) });
+      const commit = afterDispatchCommit(() => {
+        if (change === "continuous") return;
+        expect(orchestration!.pause(lead).paused).toBe(true);
+        if (change === "pause and resume after mark")
+          expect(orchestration!.resume(lead, registry.get(lead)!.deviceId).paused).toBe(false);
+      });
+      const before = nativeUserInputs();
+      try {
+        const result = await rpc("claude.managed", {
+          ...request,
+          operation: "schedule-dispatch",
+          permitId: permit.permitId,
+          expectedRevision: permit.expectedRevision,
+        });
+        const expected = change === "continuous" ? "accepted" : "not-dispatched";
+        expect(commit.commits()).toBe(1);
+        expect
+          .soft(
+            readControlReceipt(data, { requestId: request.requestId, deviceId: request.deviceId }),
+          )
+          .toMatchObject({ operation: "send", sessionId: target, status: expected });
+        expect.soft(result).toMatchObject({ controlOutcome: expected });
+        if (change === "continuous")
+          await expect.poll(nativeUserInputs).toEqual([...before, expect.stringContaining(text)]);
+        else {
+          if (result.controlOutcome === "accepted")
+            await expect.poll(nativeUserInputs).toEqual([...before, expect.stringContaining(text)]);
+          expect(nativeUserInputs()).toEqual(before);
+          expect(
+            await rpc("claude.managed", {
+              ...request,
+              operation: "schedule-recover",
+              permitId: permit.permitId,
+            }),
+          ).toMatchObject({ status: "not-dispatched" });
+          expect(
+            new ClaudeHostStateStore(data, scheduled.runtimeBootId).read(target).work,
+          ).toContainEqual(
+            expect.objectContaining({
+              id: request.itemId,
+              status: "pending",
+              input: expect.stringContaining(text),
+            }),
+          );
+        }
+      } finally {
+        commit.restore();
+      }
+    });
+
+    it.each([
       { boundary: "35,000 ms after commit", age: 35_000, accepted: true },
       { boundary: "35,001 ms after commit", age: 35_001, accepted: false },
       { boundary: "paused after commit", pause: "stay", accepted: false },
@@ -5674,11 +5810,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       ["running", "expires after first signal"],
       ["idle", "valid"],
       ["idle", "expires before first signal"],
+      ["idle", "durable job arrives after commit"],
+      ["idle", "durable job and lease expiry after commit"],
+      ["running", "native confirmation lost after signal"],
     ] as const)(
       "checks delegated Claude restart at the first process signal (%s, %s)",
       async (status, timing) => {
         const expiresBefore = timing === "expires before first signal";
         const expiresAfter = timing === "expires after first signal";
+        const durableJob = timing.startsWith("durable job");
+        const loseProof = timing === "native confirmation lost after signal";
+        const notDispatched = expiresBefore || durableJob;
         const start = Date.now();
         const clock = vi.spyOn(Date, "now").mockReturnValue(start);
         const nativeSpawn = claudeRunnerSpawn.spawnClaudeRunner;
@@ -5702,6 +5844,20 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           expect(child?.exitCode).toBeNull();
           expect(child?.signalCode).toBeNull();
 
+          const workerNativeId = child?.spawnargs
+            .find((arg) => arg.startsWith("--session-id=") || arg.startsWith("--resume="))
+            ?.split("=")[1];
+          expect(workerNativeId).toBeTypeOf("string");
+
+          const terminate = MacOwnedProcessTree.prototype.terminate;
+          const lostProof = loseProof
+            ? vi
+                .spyOn(MacOwnedProcessTree.prototype, "terminate")
+                .mockImplementationOnce(async function (this: MacOwnedProcessTree, ...args) {
+                  await terminate.apply(this, args);
+                  throw new Error("lost native signal confirmation");
+                })
+            : undefined;
           const signals: NodeJS.Signals[] = [];
           const sendSignal = process.kill.bind(process);
           const kill = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
@@ -5715,6 +5871,19 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           const commit = afterDispatchCommit(() => {
             if (timing === "at lease boundary") clock.mockReturnValue(start + 35_000);
             if (expiresBefore) clock.mockReturnValue(start + 35_001);
+            if (durableJob) {
+              const directory = join(workspace, ".claude");
+              mkdirSync(directory, { recursive: true });
+              writeFileSync(
+                join(directory, "scheduled_tasks.json"),
+                JSON.stringify({
+                  tasks: [{ createdBySessionId: workerNativeId, createdAt: start }],
+                }),
+              );
+              clock.mockReturnValue(
+                start + (timing === "durable job and lease expiry after commit" ? 35_001 : 6_000),
+              );
+            }
           });
           try {
             const result = await source.postRaw("/v1/lead-call", {
@@ -5722,15 +5891,16 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               input: { worker: "worker-1" },
             });
             const parsed = JSON.parse(result.body.text);
-            const outcome = expiresBefore ? "not-dispatched" : "accepted";
+            const outcome = notDispatched ? "not-dispatched" : loseProof ? "unknown" : "accepted";
             expect(result.status).toBe(200);
             expect.soft(commit.commits()).toBe(1);
-            expect.soft(signals).toEqual(expiresBefore ? [] : ["SIGSTOP", "SIGKILL"]);
+            expect.soft(signals).toEqual(notDispatched ? [] : ["SIGSTOP", "SIGKILL"]);
             expect.soft(parsed).toMatchObject({
               requestId: expect.any(String),
-              accepted: !expiresBefore,
+              accepted: outcome === "accepted",
               controlOutcome: outcome,
               ...(expiresBefore && { reason: "lead-unavailable" }),
+              ...(durableJob && { reason: "worker-restart-not-ready" }),
             });
             expect
               .soft(
@@ -5740,13 +5910,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
                 }),
               )
               .toMatchObject({ sessionId: worker, operation: "worker-restart", status: outcome });
-            expect(await live(worker)).toMatchObject({ status: expiresBefore ? status : "idle" });
-            if (expiresBefore) {
+            if (!loseProof)
+              expect.soft(await live(worker)).toMatchObject({
+                status: notDispatched ? status : "idle",
+              });
+            if (notDispatched) {
               expect(child?.exitCode).toBeNull();
               expect(child?.signalCode).toBeNull();
             }
           } finally {
             commit.restore();
+            lostProof?.mockRestore();
             kill.mockRestore();
           }
         } finally {
@@ -6363,15 +6537,14 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               : { questions: [{ requestId: request }] },
           );
           const entered = Promise.withResolvers<void>();
-          const control = DshBridge.prototype.request;
-          const native = vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
-            this: DshBridge,
-            ...args
-          ) {
-            const pending = control.apply(this, args);
-            if (args[0].sessionId === worker && args[0].operation === "answer") entered.resolve();
-            return pending;
-          });
+          const control = DshBridge.prototype.delegatedRequest;
+          const native = vi
+            .spyOn(DshBridge.prototype, "delegatedRequest")
+            .mockImplementation(function (this: DshBridge, ...args) {
+              const pending = control.apply(this, args);
+              if (args[0].sessionId === worker && args[0].operation === "answer") entered.resolve();
+              return pending;
+            });
           let orchestration: OrchestrationService | undefined;
           if (mode === "paused after packing") {
             const overview = OrchestrationService.prototype.overview;
@@ -6542,15 +6715,15 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
 
     function observeDshWorkerCall(worker: string, operation: "steer" | "send" | "stop") {
       const entered = Promise.withResolvers<DshBridge>();
-      const request = DshBridge.prototype.request;
-      const observer = vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
-        this: DshBridge,
-        ...args
-      ) {
-        const result = request.apply(this, args);
-        if (args[0].sessionId === worker && args[0].operation === operation) entered.resolve(this);
-        return result;
-      });
+      const request = DshBridge.prototype.delegatedRequest;
+      const observer = vi
+        .spyOn(DshBridge.prototype, "delegatedRequest")
+        .mockImplementation(function (this: DshBridge, ...args) {
+          const result = request.apply(this, args);
+          if (args[0].sessionId === worker && args[0].operation === operation)
+            entered.resolve(this);
+          return result;
+        });
       const originalRequestId = () => {
         const requests = withManagedLedgerReader(data, (database) =>
           database
@@ -7143,19 +7316,18 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             expect(orchestration).toBeInstanceOf(OrchestrationService);
           }
           const entered = Promise.withResolvers<DshBridge>();
-          const original = DshBridge.prototype.request;
-          const native = vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
-            this: DshBridge,
-            ...args
-          ) {
-            const pending = original.apply(this, args);
-            if (
-              args[0].sessionId === worker &&
-              args[0].operation === (queued ? "queue-add" : "send")
-            )
-              entered.resolve(this);
-            return pending;
-          });
+          const original = DshBridge.prototype.delegatedRequest;
+          const native = vi
+            .spyOn(DshBridge.prototype, "delegatedRequest")
+            .mockImplementation(function (this: DshBridge, ...args) {
+              const pending = original.apply(this, args);
+              if (
+                args[0].sessionId === worker &&
+                args[0].operation === (queued ? "queue-add" : "send")
+              )
+                entered.resolve(this);
+              return pending;
+            });
           const text = "Deliver this DSH prompt only for a live Lead";
           const pending = terminal.postRaw("/v1/lead-call", {
             name: "worker_send",
@@ -7523,13 +7695,12 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
             }
             return result;
           });
-          const native = DshBridge.prototype.request;
-          const bridge = vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
-            this: DshBridge,
-            ...args
-          ) {
-            return native.apply(this, args);
-          });
+          const native = DshBridge.prototype.delegatedRequest;
+          const bridge = vi
+            .spyOn(DshBridge.prototype, "delegatedRequest")
+            .mockImplementation(function (this: DshBridge, ...args) {
+              return native.apply(this, args);
+            });
           try {
             const response = await terminal.postRaw("/v1/lead-call", {
               name: "worker_send",
@@ -8446,7 +8617,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           };
           const pending =
             changed === "delegation"
-              ? provider.native(fields, beforeDecisionDispatch)
+              ? provider.nativeWorker(fields, beforeDecisionDispatch)
               : rpc("claude.managed", fields);
           try {
             await Promise.race([

@@ -39,12 +39,13 @@ import { traceClaudeBridgeDelivery } from "./claude-control-trace";
 import { ClaudeUndispatchedError } from "./claude-runner-errors";
 import { canWriteClaudeWorkerTask } from "./claude-worker-delegation";
 import type { admitControlReceipt } from "../../sessions/control-receipts";
-import {
-  deliverEffect,
-  EffectDelivery,
-  type EffectClock,
-  type EffectSourceCheck,
-} from "../../managed/effect-permission";
+import type { EffectClock, EffectSourceCheck } from "../../managed/effect-permission";
+import { createEffectPort, EffectNotEntered } from "../../managed/effect-port";
+
+const commandOffers = new WeakMap<
+  PendingBridgeCommand,
+  { entered: boolean; source?: EffectSourceCheck }
+>();
 
 export type PendingBridgeCommand = {
   command: ClaudeBridgeCommand;
@@ -52,24 +53,24 @@ export type PendingBridgeCommand = {
   deviceId: string;
   receipt: Pick<ReturnType<typeof admitControlReceipt>, "dispatch" | "finish">;
   readonly delivered: boolean;
-  delivery: EffectDelivery;
   workerTask?: boolean;
-  beforeDispatch?: EffectSourceCheck;
+  readonly beforeDispatch?: EffectSourceCheck;
   resolve(value: Record<string, unknown>): void;
   timer: ReturnType<typeof setTimeout>;
 };
 
 export function pendingClaudeBridgeCommand(
-  command: Omit<PendingBridgeCommand, "delivery" | "delivered">,
+  command: Omit<PendingBridgeCommand, "delivered">,
 ): PendingBridgeCommand {
-  const delivery = new EffectDelivery();
-  return {
+  const offer = { entered: false, source: command.beforeDispatch };
+  const pending = {
     ...command,
-    delivery,
     get delivered() {
-      return !delivery.pending;
+      return offer.entered;
     },
   };
+  commandOffers.set(pending, offer);
+  return pending;
 }
 
 export function claudeBridgeTranscriptValidator(
@@ -105,36 +106,48 @@ export function canOfferClaudeBridgeCommand(
   );
 }
 
+type PollWrite =
+  | { commands: "empty"; value: object; handedOff(): void }
+  | { commands: "pending"; pending: PendingBridgeCommand; value: object; handedOff(): void };
+
 function writeClaudePoll(
   response: ServerResponse,
-  value: object,
+  output: PollWrite,
   current: (clock?: EffectClock) => boolean,
-  source?: EffectSourceCheck,
-  handedOff?: () => void,
-  delivery = new EffectDelivery(),
 ): void {
-  const body = JSON.stringify(value);
+  const pending = output.commands === "pending" ? output.pending : undefined;
+  const offer = pending && commandOffers.get(pending);
+  if (output.commands !== "empty" && (!offer || offer.entered))
+    throw new ClaudeUndispatchedError("not-dispatched");
+  const body = JSON.stringify({ ...output.value, commands: pending ? [pending.command] : [] });
   if (response.destroyed || response.writableEnded)
     throw new ClaudeUndispatchedError("not-dispatched");
   response.statusCode = 200;
   response.setHeader("content-type", "application/json");
   response.setHeader("cache-control", "no-store");
   const target = (clock?: EffectClock) => {
-    if (response.destroyed || response.writableEnded)
+    if (response.destroyed || response.writableEnded || offer?.entered)
       throw new ClaudeUndispatchedError("not-dispatched");
     if (!current(clock)) throw new ClaudeUndispatchedError("bridge-lease-expired");
   };
-  deliverEffect(
-    source ? [source, target] : [target],
-    () => {
+  const port = createEffectPort(
+    (body: string) => body,
+    (body) => {
+      if (offer) offer.entered = true;
       try {
         response.end(body);
       } finally {
-        handedOff?.();
+        output.handedOff();
       }
     },
-    [delivery],
   );
+  const source = offer?.source;
+  const ticket = port.seal(body, source ? [source, target] : [target]);
+  try {
+    port.enter(ticket);
+  } catch (error) {
+    throw error instanceof EffectNotEntered ? error.failure : error;
+  }
 }
 
 export function replyClaudeBridgePoll(
@@ -146,9 +159,11 @@ export function replyClaudeBridgePoll(
   const send = (value: object) => {
     let entered = false;
     try {
-      writeClaudePoll(response, value, current, undefined, () => {
-        entered = true;
-      });
+      writeClaudePoll(
+        response,
+        { commands: "empty", value, handedOff: () => (entered = true) },
+        current,
+      );
     } catch (error) {
       if (entered || !(error instanceof ClaudeUndispatchedError)) throw error;
       undoOffer?.();
@@ -173,18 +188,20 @@ export function offerClaudeBridgeCommand(
   withheld: () => Record<string, unknown>,
 ): boolean {
   try {
-    const source = pending.beforeDispatch;
+    const source = commandOffers.get(pending)?.source;
     pending.receipt.dispatch(source);
     writeClaudePoll(
       response,
-      { commands: [pending.command], ...offered },
-      (clock) => connection.pending === pending && !pending.delivered && current(clock),
-      source,
-      () => {
-        traceClaudeBridgeDelivery(pending, "offered");
-        connection.workerStarts.remember(pending.command);
+      {
+        commands: "pending",
+        pending,
+        value: offered,
+        handedOff() {
+          traceClaudeBridgeDelivery(pending, "offered");
+          connection.workerStarts.remember(pending.command);
+        },
       },
-      pending.delivery,
+      (clock) => connection.pending === pending && !pending.delivered && current(clock),
     );
     return true;
   } catch (error) {

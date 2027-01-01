@@ -230,3 +230,13 @@ export async function enterWorkerProvider<T>(
     throw error;
   }
 }
+
+export function enterDelegatedWorker<T>(source: EffectSourceCheck | undefined, dispatch: () => T) {
+  return enterWorkerProvider(
+    source ??
+      (() => {
+        throw new LeadCallerAbandonedError();
+      }),
+    dispatch,
+  );
+}

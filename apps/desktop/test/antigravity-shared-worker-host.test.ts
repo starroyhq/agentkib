@@ -319,6 +319,7 @@ function fixture(
   const binding = (sessionId: string) =>
     readManagedBinding(data, { hostId, sessionId, provider: "antigravity" });
   const writes: Frame[] = [];
+  const writeObservers = new Set<(frame: Frame) => void>();
   const commitsAtPrompt: string[] = [];
   const confirmed = new Set<string>();
   const promptReplies = new Map<string, Frame[]>();
@@ -457,6 +458,7 @@ function fixture(
             const frame = parseAcpJson(chunk) as Frame;
             const { id, method, params } = frame;
             writes.push(frame);
+            for (const observe of writeObservers) observe(frame);
             if (!method) return done();
             switch (method) {
               case "initialize":
@@ -1103,6 +1105,12 @@ function fixture(
     binding,
     readers,
     writes,
+    observeWrite(observe: (frame: Frame) => void) {
+      writeObservers.add(observe);
+      return () => {
+        writeObservers.delete(observe);
+      };
+    },
     publish,
     commitsAtPrompt,
     launches: () => launches,
@@ -1158,8 +1166,11 @@ async function admissionFleet(f: ReturnType<typeof fixture>, counts: number[]) {
           ? Promise.resolve({ executionSide: "agentkib" })
           : role(id, who, snapshot, purpose),
       workerRecovery: { antigravity: (...args) => provider.recheckAssignedWorker(...args) },
-      control: (value, _intent, _interaction, beforeWorkerDispatch) =>
-        f.web.managedControl(value, false, { delegated: true, beforeWorkerDispatch }),
+      control: (value, intent, _interaction, beforeWorkerDispatch) =>
+        f.web.managedControl(value, false, {
+          delegated: intent !== "person-stop",
+          beforeWorkerDispatch,
+        }),
     },
     isLead,
   );
@@ -6664,10 +6675,16 @@ async function assignedWorker(
   });
   let traceId: string | undefined;
   const control = vi.fn<OrchestrationService["lanes"]["control"]>(
-    (request, _intent, _interaction, beforeWorkerDispatch) => {
+    (request, intent, _interaction, beforeWorkerDispatch) => {
       beforeControl?.();
       return phase.run("control", () =>
-        web.managedControl(request, false, delegatedWorkerControlOptions(beforeWorkerDispatch)),
+        web.managedControl(
+          request,
+          false,
+          intent === "person-stop"
+            ? undefined
+            : delegatedWorkerControlOptions(beforeWorkerDispatch),
+        ),
       );
     },
   );
@@ -18145,6 +18162,10 @@ it.each(acpWorkerStopCases)(
       nativeId: f.nativeId(sessionId),
       deviceId,
       service,
+      observeCancel: (observe) =>
+        f.observeWrite((frame) => {
+          if (frame.method === "session/cancel") observe(frame.params as { sessionId: string });
+        }),
       live: () => f.live(sessionId),
     });
   },

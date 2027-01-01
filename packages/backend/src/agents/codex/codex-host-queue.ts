@@ -6,7 +6,11 @@ import { managedControlSchema } from "../../sessions/control-admission";
 import { readManagedRecord } from "../../managed-ledger";
 import { SCHEDULE_DISPATCH_REFUSED } from "../../schedule-rejection";
 import { managedRecordSchema } from "./managed-session-catalog";
-import { CodexAppServerError, type CodexAppServerSession } from "./codex-app-server";
+import {
+  CodexAppServerError,
+  CodexAppServerWriteNotEntered,
+  type CodexAppServerSession,
+} from "./codex-app-server";
 import { isCodexAccountModelRejection, requestCodexModelWrite } from "./codex-account-model-access";
 import type { ManagedRecord } from "./managed-records";
 import { persistIdleCodexRetirement } from "./idle-retirement";
@@ -415,6 +419,7 @@ export class CodexHostQueue {
     input,
     hasNativeQueue,
     guard,
+    assertHandoff,
     consumeModelPermission,
     recheckModel,
     attempt,
@@ -438,6 +443,7 @@ export class CodexHostQueue {
     input: unknown;
     hasNativeQueue: boolean;
     guard: () => void;
+    assertHandoff: EffectSourceCheck;
     consumeModelPermission: (step: string) => void;
     recheckModel: () => Promise<void>;
     attempt: ReturnType<CodexUsageLimits["hostQueueAttempt"]>;
@@ -458,6 +464,15 @@ export class CodexHostQueue {
     let dispatched = false;
     let turnDispatched = false;
     const checkNativeSettings = () => nativeSettings.recheck();
+    const handoff = () => {
+      try {
+        assertHandoff();
+        checkNativeSettings();
+      } catch (error) {
+        if (error instanceof Error) throw new CodexAppServerWriteNotEntered(error);
+        throw error;
+      }
+    };
     const begin = () => {
       attempt.beforeWrite();
       // A queued draft becomes account activity once this dispatch owns a native write.
@@ -496,6 +511,7 @@ export class CodexHostQueue {
         onModelRejection,
         timeout,
         opensTurn ? observeTurnReply : undefined,
+        handoff,
       );
     };
     if (!hasNativeQueue) {
@@ -519,6 +535,16 @@ export class CodexHostQueue {
         );
       } catch (error) {
         if (turnDispatched) discardTurn();
+        if (error instanceof CodexAppServerWriteNotEntered) {
+          state.settleTurnDispatch(requestId);
+          attempt.refused();
+          return {
+            accepted: false,
+            controlOutcome: "not-dispatched",
+            reason: error.message,
+            scheduleNative: false,
+          };
+        }
         if (
           dispatched &&
           !isCodexAccountModelRejection(error) &&
@@ -544,6 +570,7 @@ export class CodexHostQueue {
         checkNativeSettings();
         consumeModelPermission("thread/settings/update");
       },
+      handoff,
       onModelRejection,
       {
         current: nativeSettings.nativeSettings,
@@ -590,6 +617,8 @@ export class CodexHostQueue {
     if (result.outcome === "accepted") return started(result.turnId, result.turn);
     if (turnDispatched) discardTurn();
     if (result.outcome === "not-dispatched") {
+      if (this.#nativeAddAttempts.get(session) === requestId)
+        this.#nativeAddAttempts.delete(session);
       if (dispatched) state.settleTurnDispatch(requestId);
       attempt.refused();
       if (result.reason === REMOTE_ERROR_CODES.workerBusy) this.waitForIdle(id, generation);
@@ -597,6 +626,8 @@ export class CodexHostQueue {
     return {
       accepted: false,
       controlOutcome: result.outcome,
+      ...(result.outcome === "not-dispatched" &&
+        result.inputNotEntered && { scheduleNative: false }),
       reason:
         result.outcome === "unknown"
           ? "control-outcome-unconfirmed"

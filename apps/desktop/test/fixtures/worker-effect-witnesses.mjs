@@ -59,6 +59,17 @@ export const workerEffectWitnesses = [
     "darwin",
   ),
   ...cases(
+    "session-baseline/antigravity.test.ts",
+    "LRestartAgyRestore",
+    "restore-wire",
+    "checks shared AGY restart at each physical handoff (%s)",
+    [
+      ["restore original settings after resume", "allow"],
+      ["pause before restoring settings", "withhold"],
+    ],
+    "darwin",
+  ),
+  ...cases(
     follower,
     "RWaitDrain",
     "attachment-and-business",
@@ -487,7 +498,8 @@ const codexAttachment = "agents/codex/codex-native-attachment.ts";
 const codexStdin = [
   [codexModelWrite, "requestCodexModelWrite", "request", "session", [4, "source"]],
   [codexAppServer, "request", "write", "this", [1, "beforeWrite"]],
-  [codexAppServer, "write", "write", "stdin"],
+  [codexAppServer, "write", "enter", "this.#frames", [0, "ticket"]],
+  [codexAppServer, "<module>", "write", "this.#child.stdin!"],
 ];
 
 const followerDecision = [
@@ -498,7 +510,7 @@ const followerDecision = [
   [worker, "delegatedWorkerControlOptions", "return"],
   ["web-read.ts", "managedControl", "control", "this.#codex"],
   ["agents/codex/session-provider.ts", "codexControl", "codexFollowerSelectionSource"],
-  ["agents/codex/codex-follower-connection.ts", "write", "write", "this.#socket"],
+  ["agents/codex/codex-follower-connection.ts", "<module>", "write", "this.#socket"],
 ];
 
 const dshColdDelivery = [
@@ -511,9 +523,9 @@ const dshIdleDelivery = [
   ["sessions/serial-provider-dispatch.ts", "dispatchSerialProvider", "dispatch", "providers.dsh"],
   ["agents/dsh/dsh-host-queue.ts", "dispatch", "dispatchIdlePrompt", "this.bridge"],
   [dshBridge, "control", "DshIdleAdmission"],
-  [dshIdle, "authorize", "admit", "this"],
-  [dshIdle, "authorize", "deliverEffect"],
-  [dshIdle, "offerDshIdleAdmission", "admit"],
+  [dshIdle, "authorize", "assertEffectSources", null, [0, "checks"]],
+  [dshIdle, "authorize", "enter", "port"],
+  [dshIdle, "authorize", "end", "response"],
 ];
 
 export const workerEffectPhases = {
@@ -541,7 +553,7 @@ export const workerEffectPhases = {
     [
       "index.ts",
       "restart",
-      "enterWorkerProvider",
+      "enterDelegatedWorker",
       null,
       [1, "() => claude.restartWorker(request, verify, source)"],
     ],
@@ -556,9 +568,9 @@ export const workerEffectPhases = {
     [
       "agents/claude/claude-managed-stop.ts",
       "reserveClaudeRestartHandoff",
-      "deliverEffect",
+      "issueProcessStop",
       null,
-      [0, "[source]"],
+      [0, "source"],
     ],
   ],
   LStopFollowerOriginal: [
@@ -571,7 +583,7 @@ export const workerEffectPhases = {
       null,
       [0, "codexFollowerSelection"],
     ],
-    ["agents/codex/codex-follower-connection.ts", "write", "write", "this.#socket"],
+    ["agents/codex/codex-follower-connection.ts", "<module>", "write", "this.#socket"],
   ],
   LStopFirst: [
     ["orchestration-service.ts", "call", "stop", "this"],
@@ -664,7 +676,7 @@ export const workerEffectPhases = {
   ],
   LStopCodexFollower: [
     ["agents/codex/session-provider.ts", "codexFollowerControl", "mutate", "follower.bridge"],
-    ["agents/codex/codex-follower-connection.ts", "write", "write", "this.#socket"],
+    ["agents/codex/codex-follower-connection.ts", "<module>", "write", "this.#socket"],
   ],
   LStopDsh: [
     [dshBridge, "control", "captureCommand"],
@@ -679,25 +691,26 @@ export const workerEffectPhases = {
     ["agents/claude/claude-managed-stop.ts", "stopClaudeManagedTurn", "claudeInputWrite"],
   ],
   LStopClaudeSignal: [
-    ["agents/claude/claude-managed-stop.ts", "stopClaudeManagedTurn", "deliverEffect"],
+    ["agents/claude/claude-managed-stop.ts", "stopClaudeManagedTurn", "issueProcessStop"],
     ["agents/claude/claude-managed-runner.ts", "terminateWorker", "terminate", "tree"],
-    ["mac-owned-process-tree.ts", "terminate", "freeze", "this", "beforeFirstSignal"],
-    ["mac-owned-process-tree.ts", "freeze", "signal", null, "handoff"],
-    ["mac-owned-process-tree.ts", "signal", "kill", "process"],
-    ["agents/claude/claude-runner-spawn.ts", "terminate", "kill", "process"],
+    ["mac-owned-process-tree.ts", "terminate", "freeze", "this"],
+    ["mac-owned-process-tree.ts", "signal", "signalProcess"],
+    ["mac-owned-process-tree.ts", "<module>", "kill", "process"],
+    ["agents/claude/claude-runner-spawn.ts", "terminate", "kill", "process", [0, "-target"]],
     ["agents/claude/claude-runner-supervisor.ts", "terminate", "terminateAndConfirm", "job"],
-    ["native-process.ts", "terminateAndConfirm", "terminate", "api"],
+    ["native-process.ts", "terminateAndConfirm", "terminateJob"],
+    ["native-process.ts", "createNativeProcessStopPort", "enter", "port", [0, "ticket"]],
   ],
   LStopAgy: [
     ["agents/antigravity/session-control-executor.ts", "executeControl", "stop", "record.runner"],
     ["agents/antigravity/shared-process.ts", "cancel", "cancel", "connection.client"],
     ["agents/antigravity/antigravity-acp.ts", "cancel", "write", "this", "source"],
-    ["agents/acp/frame-write.ts", "writeAcpFrame", "write", "writer"],
+    ["agents/acp/frame-write.ts", "createAcpFrameWriter", "write", "writer"],
   ],
   LStopDevin: [
     ["agents/devin/session-provider.ts", "executeControl", "stop", "record.runner"],
     ["agents/antigravity/antigravity-acp.ts", "cancel", "write", "this", "source"],
-    ["agents/acp/frame-write.ts", "writeAcpFrame", "write", "writer"],
+    ["agents/acp/frame-write.ts", "createAcpFrameWriter", "write", "writer"],
   ],
   L1a: [
     [worker, "workerEffectSource", "withEffectPreparation"],
@@ -705,7 +718,7 @@ export const workerEffectPhases = {
     ["orchestration-turn-sources.ts", "rememberWorkerTask", "applyManagedEffect"],
   ],
   L1b: [[managedWrite, "tracked", "assertEffectSources"]],
-  L1c: [["index.ts", "deferCodexSend", "enterWorkerProvider"]],
+  L1c: [["index.ts", "deferCodexSend", "enterDelegatedWorker"]],
   LReviewCreate: [
     ["orchestration-service.ts", "call", "tool", "this.#reviews"],
     ["worker-review/ledger.ts", "create", "stageEffectPermission"],
@@ -739,7 +752,7 @@ export const workerEffectPhases = {
     ["agents/antigravity/session-control-executor.ts", "executeControl", "commitAcpDispatch"],
     ["managed-ledger.ts", "dispatchManagedCommand", "verifyAuthority"],
     ["managed-ledger.ts", "dispatchManagedCommand", "dispatchManagedCommandInTransaction"],
-    ["agents/acp/frame-write.ts", "writeAcpFrame", "write", "writer"],
+    ["agents/acp/frame-write.ts", "createAcpFrameWriter", "write", "writer"],
   ],
 };
 
@@ -771,4 +784,15 @@ export const independentPhysicalPortOwners = new Map([
   ["remote-gateways.ts#hermesRpc", "Hermes RPC transport"],
   ["remote-tls.ts#listenRemoteAgent", "close the remote RPC listener socket"],
   ["remote-tls.ts#writeFrame", "remote RPC request or response frame"],
+]);
+
+// These ports have a private writer and independent structural checks in the host audits.
+export const licensedPhysicalPortOwners = new Set([
+  "agents/acp/frame-write.ts#createAcpFrameWriter",
+  "agents/claude/claude-bridge-input-receipts.ts#writeClaudePoll",
+  "agents/claude/claude-send-trace.ts#bindClaudeStdin",
+  "agents/codex/codex-app-server.ts#<module>",
+  "agents/codex/codex-follower-connection.ts#<module>",
+  "agents/dsh/dsh-command-delivery.ts#offerDshCommands",
+  "agents/dsh/dsh-idle-admission.ts#authorize",
 ]);

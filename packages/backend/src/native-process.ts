@@ -1,5 +1,125 @@
+import { createEffectPort, EffectNotEntered } from "./managed/effect-port";
+import { withEffectPreparation, type EffectSourceCheck } from "./managed/effect-permission";
 import { setTimeout as delay } from "node:timers/promises";
 import { nativeBindings } from "./native-files";
+
+declare const processStopGrant: unique symbol;
+declare const processStopTarget: unique symbol;
+export type ProcessStopPermit = { readonly [processStopGrant]: true };
+type BoundProcessStop = { readonly [processStopTarget]: true };
+export type NativeProcessStop = "cleanup" | BoundProcessStop;
+
+type ProcessAction = {
+  check: EffectSourceCheck;
+  bound: boolean;
+  entered: boolean;
+  refused: boolean;
+};
+const processActions = new WeakMap<ProcessStopPermit, ProcessAction>();
+const processTargets = new WeakMap<
+  BoundProcessStop,
+  {
+    action: ProcessAction;
+    owner: object;
+    target: EffectSourceCheck;
+    started(): void;
+  }
+>();
+const refuseStop = () => new Error("not-dispatched");
+
+/** The source is fixed before selection reaches the owned process adapter. */
+export function issueProcessStop(
+  source: EffectSourceCheck,
+  prepare?: () => void,
+): ProcessStopPermit {
+  if (typeof source !== "function") throw refuseStop();
+  const permit = Object.freeze({}) as ProcessStopPermit;
+  processActions.set(permit, {
+    check: prepare ? withEffectPreparation(prepare, source) : source,
+    bound: false,
+    entered: false,
+    refused: false,
+  });
+  return permit;
+}
+
+export function bindProcessStop(
+  permit: ProcessStopPermit,
+  owner: object,
+  ownsProcess: () => boolean,
+  started: () => void,
+): BoundProcessStop {
+  const action = processActions.get(permit);
+  if (!action || action.bound) throw refuseStop();
+  const handle = Object.freeze({}) as BoundProcessStop;
+  action.bound = true;
+  processTargets.set(handle, {
+    action,
+    owner,
+    target: () => {
+      if (!ownsProcess()) throw new Error("owned process changed");
+    },
+    started,
+  });
+  return handle;
+}
+
+export function processStopEntered(permit: ProcessStopPermit): boolean {
+  return processActions.get(permit)?.entered === true;
+}
+
+export function processStopRefused(permit: ProcessStopPermit): boolean {
+  return processActions.get(permit)?.refused === true;
+}
+
+export function nativeProcessStopEntered(stop: NativeProcessStop): boolean {
+  return stop !== "cleanup" && processTargets.get(stop)?.action.entered === true;
+}
+
+/** A physical process writer binds this capability once, never passing its write function upward. */
+export function createNativeProcessStopPort<Input, Result>(
+  copy: (input: Input) => Input,
+  write: (input: Input) => Result,
+) {
+  type Capture = NonNullable<ReturnType<typeof processTargets.get>>;
+  const port = createEffectPort(
+    (step: { input: Input; captured: Capture | undefined }) => ({
+      input: copy(step.input),
+      captured: step.captured,
+    }),
+    ({ input, captured }) => {
+      if (captured) captured.action.entered = true;
+      try {
+        return write(input);
+      } finally {
+        captured?.started();
+      }
+    },
+  );
+  return (
+    stop: NativeProcessStop,
+    owner: object,
+    input: Input,
+    owned: EffectSourceCheck,
+  ): Result => {
+    const captured = stop === "cleanup" ? undefined : processTargets.get(stop);
+    if (stop !== "cleanup" && captured?.owner !== owner) throw refuseStop();
+    const available = () => {
+      if (captured?.action.entered || captured?.action.refused) throw refuseStop();
+    };
+    const ticket = port.seal(
+      { input, captured },
+      captured ? [captured.action.check, captured.target, owned, available] : [owned],
+    );
+    try {
+      return port.enter(ticket);
+    } catch (error) {
+      if (!(error instanceof EffectNotEntered)) throw error;
+      if (captured && !captured.action.entered) captured.action.refused = true;
+      throw error.failure;
+    }
+  };
+}
 
 export interface NativeProcessTree {
   terminate(): void;
@@ -7,7 +127,8 @@ export interface NativeProcessTree {
 }
 
 export interface WindowsProcessTree extends NativeProcessTree {
-  terminateAndConfirm(handoff?: (write: () => void) => void): Promise<void>;
+  terminateAndConfirm(): Promise<void>;
+  terminateWorkerAndConfirm(stop: BoundProcessStop, owner: object): Promise<void>;
 }
 
 function bindings() {
@@ -102,6 +223,39 @@ export function windowsProcessTree(pid: number): WindowsProcessTree {
   }
   let closed = false;
   let exited = false;
+  const terminateJob = createNativeProcessStopPort(
+    (exitCode: number) => exitCode,
+    (exitCode) => (api.terminate(job, exitCode) ? undefined : api.error()),
+  );
+  async function terminateAndConfirm(
+    stop: NativeProcessStop,
+    owner: object,
+    close: () => void,
+  ): Promise<void> {
+    if (exited) return;
+    if (closed) throw new Error("Cannot confirm exit of a closed command job");
+    // A caller using this as proof must place the process in the job before it can
+    // start descendants. Termination alone cannot prove existing members have exited.
+    const terminateError = terminateJob(stop, owner, 1, () => {
+      if (closed || exited) throw refuseStop();
+    });
+    const accounting = Buffer.alloc(api.accountingSize);
+    const deadline = performance.now() + 2000;
+    while (!closed) {
+      if (!api.query(job, 1, accounting, accounting.length, null))
+        throw new Error(`Cannot inspect command job (${api.error()})`);
+      if (accounting.readUInt32LE(api.activeProcessesOffset) === 0) {
+        exited = true;
+        close();
+        return;
+      }
+      if (terminateError !== undefined)
+        throw new Error(`Cannot terminate command job (${terminateError})`);
+      if (performance.now() >= deadline) break;
+      await delay(20);
+    }
+    if (!exited) throw new Error("Command job exit unconfirmed");
+  }
   return {
     terminate() {
       if (!closed && !api.terminate(job, 1)) {
@@ -109,33 +263,11 @@ export function windowsProcessTree(pid: number): WindowsProcessTree {
         this.close();
       }
     },
-    async terminateAndConfirm(handoff) {
-      if (exited) return;
-      if (closed) throw new Error("Cannot confirm exit of a closed command job");
-      // A caller using this as proof must place the process in the job before it can
-      // start descendants. Termination alone cannot prove existing members have exited.
-      let terminateError: number | undefined;
-      const terminate = () => {
-        terminateError = api.terminate(job, 1) ? undefined : api.error();
-      };
-      if (handoff) handoff(terminate);
-      else terminate();
-      const accounting = Buffer.alloc(api.accountingSize);
-      const deadline = performance.now() + 2000;
-      while (!closed) {
-        if (!api.query(job, 1, accounting, accounting.length, null))
-          throw new Error(`Cannot inspect command job (${api.error()})`);
-        if (accounting.readUInt32LE(api.activeProcessesOffset) === 0) {
-          exited = true;
-          this.close();
-          return;
-        }
-        if (terminateError !== undefined)
-          throw new Error(`Cannot terminate command job (${terminateError})`);
-        if (performance.now() >= deadline) break;
-        await delay(20);
-      }
-      if (!exited) throw new Error("Command job exit unconfirmed");
+    async terminateAndConfirm() {
+      return terminateAndConfirm("cleanup", this, () => this.close());
+    },
+    async terminateWorkerAndConfirm(stop, owner) {
+      return terminateAndConfirm(stop, owner, () => this.close());
     },
     close() {
       if (!closed) {

@@ -1,10 +1,6 @@
 import type { ServerResponse } from "node:http";
-import {
-  assertEffectSources,
-  deliverEffect,
-  EffectDelivery,
-  type EffectSourceCheck,
-} from "../../managed/effect-permission";
+import { assertEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import { createEffectPort, type EffectChecks } from "../../managed/effect-port";
 import { z } from "zod";
 import type {
   DshBridgeCommand,
@@ -22,7 +18,7 @@ export type DshIdleDispatch = {
 export class DshIdleAdmission {
   #revoked = false;
   #authorizing = false;
-  #delivery = new EffectDelivery();
+  #issued = false;
 
   constructor(
     readonly deviceId: string,
@@ -32,7 +28,7 @@ export class DshIdleAdmission {
   ) {}
 
   get issued(): boolean {
-    return !this.#delivery.pending;
+    return this.#issued;
   }
 
   revoke() {
@@ -40,9 +36,18 @@ export class DshIdleAdmission {
     return this.command.permit;
   }
 
-  authorize(permit: DshIdlePromptPermit, waiter?: EffectSourceCheck, offer?: () => void): boolean {
+  authorize(
+    permit: DshIdlePromptPermit,
+    response: {
+      readonly destroyed: boolean;
+      readonly writableEnded: boolean;
+      end(body: string): void;
+    },
+    waiter: EffectSourceCheck,
+  ): boolean {
     const expected = this.command.permit;
     if (
+      typeof waiter !== "function" ||
       this.#authorizing ||
       this.#revoked ||
       this.issued ||
@@ -52,19 +57,29 @@ export class DshIdleAdmission {
     )
       return false;
     const valid: EffectSourceCheck = (clock) => {
-      if (this.#revoked || !clock || clock.wall >= expected.expiresAt)
+      if (
+        this.#revoked ||
+        !clock ||
+        clock.wall >= expected.expiresAt ||
+        response.destroyed ||
+        response.writableEnded
+      )
         throw new Error("not-dispatched");
     };
     this.#authorizing = true;
-    const checks = [this.dependencies.target, this.dependencies.drain, valid];
-    if (waiter) checks.push(waiter);
+    const checks: EffectChecks = [this.dependencies.target, this.dependencies.drain, waiter, valid];
     try {
       assertEffectSources(checks);
       this.admit();
-      return deliverEffect(checks, () => {
-        offer?.();
-        return true;
-      }, [this.#delivery]);
+      const port = createEffectPort(
+        (body: string) => body,
+        (body) => {
+          this.#issued = true;
+          response.end(body);
+        },
+      );
+      port.enter(port.seal('{"authorized":true}', checks));
+      return true;
     } catch (error) {
       if (this.issued) throw error;
       this.#revoked = true;
@@ -77,17 +92,20 @@ export class DshIdleAdmission {
 
 export function offerDshIdleAdmission(
   response: ServerResponse,
-  admit: (offer: () => void, open: EffectSourceCheck) => boolean,
+  permit: DshIdlePromptPermit,
+  admission: DshIdleAdmission | undefined,
+  waiter: EffectSourceCheck,
 ) {
-  const open = () => {
-    if (response.destroyed || response.writableEnded) throw new Error("not-dispatched");
-  };
   if (response.destroyed || response.writableEnded) return;
   response.statusCode = 200;
   response.setHeader("content-type", "application/json");
   response.setHeader("cache-control", "no-store");
-  if (!admit(() => response.end('{"authorized":true}'), open))
-    if (!response.destroyed && !response.writableEnded) response.end('{"authorized":false}');
+  if (
+    !admission?.authorize(permit, response, waiter) &&
+    !response.destroyed &&
+    !response.writableEnded
+  )
+    response.end('{"authorized":false}');
 }
 
 const idlePromptSourceSchema = z.strictObject({

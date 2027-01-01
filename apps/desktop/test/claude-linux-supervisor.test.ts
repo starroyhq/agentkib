@@ -39,12 +39,12 @@ it.skipIf(process.platform !== "linux")(
       expect(pid).toBeGreaterThan(1);
       expect(existsSync(`/proc/${pid}`)).toBe(true);
       expect(child.ownedProcessTree!.exitObservation?.()).toBe("pending");
-      await child.ownedProcessTree!.terminate();
+      await child.ownedProcessTree!.cleanup();
       expect(existsSync(`/proc/${pid}`)).toBe(false);
       expect(child.ownedProcessTree!.exitObservation?.()).toBe("exited");
     } finally {
       output.close();
-      await child.ownedProcessTree?.terminate();
+      await child.ownedProcessTree?.cleanup();
       rmSync(directory, { recursive: true, force: true });
     }
   },
@@ -72,7 +72,7 @@ it.skipIf(process.platform !== "linux")(
         queueMicrotask(() => callback(error));
         return false;
       });
-      const cleanup = child.ownedProcessTree!.terminate();
+      const cleanup = child.ownedProcessTree!.cleanup();
       child.stdin!.end("exit\n");
       await cleanup;
       expect(send).toHaveBeenCalledTimes(1);

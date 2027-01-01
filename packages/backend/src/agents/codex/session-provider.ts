@@ -1,8 +1,8 @@
+import { captureQueuedCodexAffiliation, prepareOwnerWaitTarget } from "./owner-wait-affiliation";
 import { readProtectedCapability } from "../../sessions/read-delivery-capability";
 import { CodexNativePolicyReader } from "./codex-native-policy-read";
 import {
   codexCanSetNextTurn,
-  codexOwnerWaitAvailable,
   isDesktopUnavailable,
   projectCodexCapability,
   usesResidentCredentials,
@@ -127,6 +127,7 @@ import { codexAccountBlock, runningCodexSessions, sameCodexHome } from "./codex-
 import { CODEX_PINNED_SECTION, CodexSessions } from "./codex-sessions";
 import {
   CodexAppServerError,
+  CodexAppServerWriteNotEntered,
   CodexAppServerReader,
   CodexAppServerSession,
   codexThreadMissing,
@@ -331,6 +332,7 @@ import {
   CodexOwnerWait,
   isLocalCodexSender,
   classifyOwnerWaitDelivery,
+  retainUnwrittenOwnerWait,
   isOwnerWaitHeld,
   OWNER_WAIT_REASON,
   ownerWaitBindingReason,
@@ -734,6 +736,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         host.runOperation(() => this.#deliverOwnerWait(entry, beforeDispatch)),
       canDeliver: ({ worker }) =>
         worker ? (host.checkDeferredCodexSend?.(worker) ?? "revoked") : "ready",
+      captureAffiliation: (entry) =>
+        captureQueuedCodexAffiliation(host.dataDir, host.store.readDeliveryIndex, entry),
       changed: (sessionId) =>
         host.publishConversationEvent?.(sessionId, "invalidate", {
           domains: ["queue", "ownership", "receipts"],
@@ -856,10 +860,8 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     const selected = { ...(runner.state.record as ManagedRecord) };
     const nativeSettings = runner.nativeModelSettings.current();
     const settings = stableJson(managedTurnSettings(selected, cwd));
-    const guard = () => {
-      blocked();
+    const assertTarget = () => {
       const current = readCodexHostQueueRecord(this.host.dataDir, id);
-      recheckTurnPosition();
       if (
         !current ||
         current.native_id !== nativeId ||
@@ -870,7 +872,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         runner.leaseReleased ||
         this.#assertManagedHome(current) !== home ||
         pathIdentity(this.#managedCwd(current)) !== pathIdentity(cwd) ||
-        managedSessionHasUnknownCommands(this.host.dataDir, id) ||
         (this.host.controlSessions.get(id)?.count ?? 0) > 1
       )
         throw new Error("stale-or-disabled-control");
@@ -878,6 +879,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         throw new Error("stale-or-disabled-control");
       if (restricted && current.adopted) requireFullAccessForNativePolicy(current.policy_id);
       runner.credentials.assertCurrent();
+    };
+    const guard = () => {
+      blocked();
+      recheckTurnPosition();
+      assertTarget();
+      if (managedSessionHasUnknownCommands(this.host.dataDir, id))
+        throw new Error("stale-or-disabled-control");
     };
     const payload = request.input?.at(-1);
     if (isObject(payload) && payload.type === "codexResourceRefs") {
@@ -914,6 +922,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       input,
       hasNativeQueue: hostQueueMode(runner) === "native-atomic",
       guard,
+      assertHandoff: () => {
+        assertTarget();
+        blocked();
+        if (this.#managedRunners.get(id) !== runner || runner.retiring || runner.leaseReleased)
+          throw new Error("stale-or-disabled-control");
+      },
       consumeModelPermission: permit.consume,
       recheckModel: permit.recheck,
       attempt: this.#usageLimits.hostQueueAttempt(request, restricted, beforeAdd),
@@ -978,8 +992,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     report?: LeadReportDispatch,
     beforeControlDispatch?: () => void,
     codexFollowerSelection?: CodexFollowerControlSelection,
+    delegated = false,
   ) {
     return this.host.runOperation(async () => {
+      if (delegated && !beforeControlDispatch) throw new LeadCallerAbandonedError();
       const enqueue = () =>
         this.#assertHostQueueEnqueue(String(value.sessionId), restrictNativePolicy);
       const queued = this.#hostQueue.control(value, false, enqueue, report, beforeControlDispatch);
@@ -3794,7 +3810,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     report?: LeadReportDispatch,
     workerAuth?: { startupProbe?: CodexAccountStartupProbe; recheck: () => void },
     attachment = resume?.attachment,
-    effectSource = resume?.source,
+    effectSource = combineEffectSources(resume?.source, report && (() => report.beforeDispatch())),
   ) {
     const lease = await this.#coldQueueReads.acquireWriterLease(this.host.dataDir, source.id);
     const release = lease.release;
@@ -4058,9 +4074,12 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     } = {},
   ) {
     if (report && desktopOwnerHandoff) throw new Error("incompatible-report-control-options");
+    if (ownerWaitDispatch?.kind === "worker" && !ownerWaitDispatch.source)
+      throw new LeadCallerAbandonedError(REMOTE_ERROR_CODES.workerNotAssigned);
     const effectSource = combineEffectSources(
       workerRestart?.source,
       ownerWaitDispatch?.source,
+      report && withEffectPreparation(() => report.beforeDispatch()),
       beforeWorkerDispatch ?? beforeDecisionDispatch ?? callerWait?.assertSource,
       callerWait?.assertSource ? undefined : callerWait?.assertWaiting,
     );
@@ -5238,11 +5257,23 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       }
       if (quitResume && attachment.hasWritePrefix)
         return attachment.pendingReceipt(request, this.host.runtimeBootId);
-      if (error instanceof LeadCallerAbandonedError && !restartInterrupted) {
+      const readBusy = ownerWaitDispatch && error instanceof CodexAppServerWriteNotEntered;
+      const refusedBeforeWrite =
+        error instanceof LeadCallerAbandonedError
+          ? error.reason
+          : readBusy
+            ? REMOTE_ERROR_CODES.operationBusy
+            : undefined;
+      if (refusedBeforeWrite && !restartInterrupted) {
         runner.state.settleTurnDispatch(request.requestId);
-        if (ownerWaitDispatch && resumedControlState && isOwnerWaitHeld(error.reason))
+        if (
+          ownerWaitDispatch &&
+          resumedControlState &&
+          (readBusy || isOwnerWaitHeld(refusedBeforeWrite))
+        )
           await this.#closeManagedRunner(request.sessionId, runner);
-        return refuse(error.reason);
+        const receipt = refuse(refusedBeforeWrite);
+        return readBusy ? retainUnwrittenOwnerWait(receipt) : receipt;
       }
       if (attachment.unresolved(request.sessionId, false, !!workerRestart)) {
         if (!workerRestart || this.#managedRunners.get(request.sessionId) === runner) {
@@ -6702,7 +6733,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
 
   async live(sessionId: string, enabled: boolean) {
     const live = await this.#managedLive(sessionId, enabled);
-    return this.#projectOwnerWait(
+    return this.#ownerWait.project(
       sessionId,
       this.#usageLimits.projectLive(sessionId, live),
       enabled,
@@ -6798,7 +6829,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
               (nativeId) => this.#externalTurns.endedTurns(nativeId),
             )
           : await this.#managedLive(sessionId, controls, intent ?? "read");
-      return this.#projectOwnerWait(
+      return this.#ownerWait.project(
         sessionId,
         this.#usageLimits.projectLive(
           sessionId,
@@ -7156,43 +7187,6 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     }
   }
 
-  #projectOwnerWait(sessionId: string, live: Record<string, unknown>, controls: boolean) {
-    const entry = this.#ownerWait.read(sessionId);
-    if (entry) {
-      const paused = this.#ownerWait.paused(entry);
-      const canResume =
-        controls &&
-        paused &&
-        !entry.delivering &&
-        (live.reason === null || codexOwnerWaitAvailable(live, controls));
-      return {
-        ...live,
-        sendEnabled: canResume,
-        ownerWaitAvailable: canResume,
-        ownerWait: {
-          requestId: entry.request.requestId,
-          status: paused ? "paused" : "waiting-for-owner",
-          source: entry.worker ? "worker" : "user",
-          ...(!entry.worker &&
-            entry.delivering &&
-            entry.bootId !== this.host.runtimeBootId && {
-              dismissible: true,
-            }),
-          ...(entry.worker && { laneId: entry.worker.laneId }),
-        },
-      };
-    }
-    if (codexOwnerWaitAvailable(live, controls))
-      return {
-        ...live,
-        ownerWaitAvailable: true,
-        // A follower may hold a different revision than the inactive session. The current
-        // send path will either verify that follower or verify the inactive record.
-        sendEnabled: true,
-      };
-    return live;
-  }
-
   async #deliverOwnerWait(entry: OwnerWaitEntry, dispatch: OwnerWaitDispatch) {
     const refused = (reason: string) => ({ status: "refused" as const, reason });
     try {
@@ -7223,19 +7217,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         (await this.#externalTurns.endedTurns(entry.nativeId, Date.now(), transcript)).some(
           (turn) => Date.parse(turn.startedAt ?? turn.endedAt ?? "") >= entry.acceptedAt,
         );
-      const source =
-        dispatch.source &&
-        combineEffectSources(
-          dispatch.source,
-          withEffectPreparation(() => {
-            const latest = managedRecordInWorkspace(this.host.dataDir, this.host.store, record.id);
-            if (
-              !latest ||
-              ownerWaitBindingReason(entry, latest, (value) => this.#assertManagedHome(value))
-            )
-              throw new LeadCallerAbandonedError(REMOTE_ERROR_CODES.workerNotAssigned);
-          }),
+      const source = prepareOwnerWaitTarget(dispatch.source, () => {
+        const latest = managedRecordInWorkspace(this.host.dataDir, this.host.store, record.id);
+        return (
+          !!latest &&
+          !ownerWaitBindingReason(entry, latest, (value) => this.#assertManagedHome(value))
         );
+      });
       const attempt = {
         ...entry.request,
         requestId: randomUUID(),

@@ -15,6 +15,10 @@ export class FixtureSocket extends EventEmitter {
   readonly sent: JsonRecord[] = [];
   onFrame: (value: JsonRecord) => void = () => {};
 
+  get writable(): boolean {
+    return !this.destroyed;
+  }
+
   write(bytes: Buffer, done: (error?: Error) => void) {
     const value = JSON.parse(bytes.subarray(4).toString("utf8")) as JsonRecord;
     this.sent.push(value);

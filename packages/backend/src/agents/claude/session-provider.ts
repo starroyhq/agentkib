@@ -550,8 +550,21 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   }
 
   /** Worker and compatibility callers use the native result, independent of the person's bookkeeping. */
-  native(value: Record<string, unknown>, beforeDispatch?: () => void): Promise<unknown> {
-    if (beforeDispatch) value = claudeWorkerDispatchInput(value, beforeDispatch);
+  nativeWorker(
+    value: Record<string, unknown>,
+    source: EffectSourceCheck | undefined,
+  ): Promise<unknown> {
+    if (!source)
+      return Promise.resolve({
+        accepted: false,
+        requestId: value.requestId,
+        controlOutcome: "not-dispatched",
+        reason: REMOTE_ERROR_CODES.leadUnavailable,
+      });
+    return this.native(claudeWorkerDispatchInput(value, source));
+  }
+
+  native(value: Record<string, unknown>): Promise<unknown> {
     const route = this.#route(value);
     return route
       ? route.run(value)

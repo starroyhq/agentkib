@@ -8,6 +8,8 @@ import {
   finishManagedCommand,
   openManagedLedger,
 } from "../../../packages/backend/src/managed-ledger";
+import { delegatedAcpRestartHost } from "../../../packages/backend/src/managed/effect-handoff";
+import { withInternalLeadCallerWait } from "../../../packages/backend/src/orchestration/caller-wait";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import {
   pendingWorkerRestartLeases,
@@ -92,7 +94,9 @@ async function assign(service: OrchestrationService) {
 }
 
 async function restart(service: OrchestrationService, name = "worker-1") {
-  const result = await service.call(owner.sessionId, "worker_restart", { worker: name });
+  const result = await withInternalLeadCallerWait((callerWait) =>
+    service.call(owner.sessionId, "worker_restart", { worker: name }, { callerWait }),
+  );
   return JSON.parse(result.text);
 }
 
@@ -105,6 +109,9 @@ describe("Project Agent Worker restart", () => {
       await assign(service);
       const reply = await restart(service);
       expect(reply).toMatchObject({ accepted: true, requestId: expect.any(String) });
+      expect(f.restart.mock.calls[0]?.[3]).toEqual(
+        delegatedAcpRestartHost(agent) ? expect.any(Object) : undefined,
+      );
       expect(f.restart.mock.calls[0]?.[0]).toEqual({
         ...owner,
         sessionId: worker,
@@ -129,6 +136,22 @@ describe("Project Agent Worker restart", () => {
         expect.stringMatching(/^[a-f0-9-]{36}$/),
         { count: 1, since: now, sourceLaneIds: [service.status(owner.sessionId)!.lanes[0]!.id] },
       );
+    },
+  );
+
+  it.each(["devin", "antigravity"])(
+    "refuses %s restart without the original Lead waiter",
+    async (agent) => {
+      const f = fixture(agent);
+      const service = f.open();
+      await assign(service);
+      const reply = await service.call(owner.sessionId, "worker_restart", { worker: "worker-1" });
+      expect(JSON.parse(reply.text)).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "lead-unavailable",
+      });
+      expect(f.restart).not.toHaveBeenCalled();
     },
   );
 

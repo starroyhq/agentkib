@@ -192,7 +192,7 @@ describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", ()
     const root = shell("/bin/sleep 0.2 & exec /bin/sleep 30");
     const tree = MacOwnedProcessTree.attach(root);
     await until(() => childrenOf(root.pid!).some((child) => child.state.startsWith("Z")));
-    await tree.terminate(root);
+    await tree.terminate(root, "cleanup");
     expect(root.signalCode).toBe("SIGKILL");
   });
 
@@ -202,7 +202,9 @@ describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", ()
     const closed = once(root, "close");
     root.kill("SIGKILL");
     await closed;
-    await expect(tree.terminate(root)).rejects.toThrow("owned root exited before frozen capture");
+    await expect(tree.terminate(root, "cleanup")).rejects.toThrow(
+      "owned root exited before frozen capture",
+    );
     expect(tree.exitEvidence()).toBeUndefined();
     expect(macOwnedExitConfirmed(undefined)).toBe(false);
   });
@@ -245,7 +247,7 @@ describe.skipIf(process.platform !== "darwin")("owned process tree on macOS", ()
     });
     const live = childrenOf(root.pid!).filter((child) => !child.state.startsWith("Z"));
     expect(live).toHaveLength(1);
-    await tree.terminate(root);
+    await tree.terminate(root, "cleanup");
     expect(root.signalCode).toBe("SIGKILL");
     await until(() => !running(live[0]!.pid));
     const evidence = tree.exitEvidence();

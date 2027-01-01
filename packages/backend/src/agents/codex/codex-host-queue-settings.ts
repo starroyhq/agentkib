@@ -1,6 +1,7 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { requestCodexModelWrite } from "./codex-account-model-access";
-import type { CodexAppServerSession } from "./codex-app-server";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { CodexAppServerWriteNotEntered, type CodexAppServerSession } from "./codex-app-server";
 import { managedWritableRootsMatch } from "./codex-native-policy";
 import { nativeModelSettings } from "./codex-model-settings";
 import { managedTurnSettings, verifyManagedPolicy } from "./managed-policy";
@@ -79,6 +80,7 @@ export async function ensureCodexHostQueueSettings(
   record: ManagedRecord,
   cwd: string,
   beforeWrite: () => void,
+  source: EffectSourceCheck,
   onModelRejection?: (step: string) => void,
   observation?: { current: unknown; confirm: () => void },
 ): Promise<boolean> {
@@ -156,6 +158,8 @@ export async function ensureCodexHostQueueSettings(
       },
       onModelRejection,
       CONFIRMATION_MS,
+      undefined,
+      source,
     ).then(
       (response) => {
         if (!isObject(response) || Object.keys(response).length !== 0) return stop();
@@ -169,7 +173,8 @@ export async function ensureCodexHostQueueSettings(
       },
     );
     if ((await completed) && confirmed) return true;
-    if (!sent && failure !== undefined) throw failure;
+    if (failure instanceof CodexAppServerWriteNotEntered || (!sent && failure !== undefined))
+      throw failure;
     throw unconfirmed();
   } finally {
     clearTimeout(timer);

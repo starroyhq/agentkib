@@ -69,7 +69,11 @@ import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
 import { currentTask, trackRuntimeOperation } from "./task-executor";
 import { sessionIdentity } from "./session-store";
-import { dispatchAcpSend, dispatchAcpDecision } from "./sessions/acp-dispatch-routing";
+import {
+  dispatchAcpSend,
+  dispatchAcpDecision,
+  runAcpDecision,
+} from "./sessions/acp-dispatch-routing";
 import { enterWorkerProvider } from "./orchestration/worker-effect";
 import {
   admitAcpSend,
@@ -859,7 +863,9 @@ export class WebReadRequests {
                     )
                   : this.#devin.control(direct, check, restrictNativePolicy),
               guard,
-              delegated ? beforeWorkerDispatch : undefined,
+              purpose === "personal"
+                ? "personal"
+                : { source: report?.beforeDispatch ?? beforeWorkerDispatch },
               acp === this.#antigravity ? antigravityWorkerDispatch : undefined,
               options.beforeProviderEntry,
             ),
@@ -867,13 +873,11 @@ export class WebReadRequests {
       }
       if (provider === this.#antigravity) {
         const guard = dispatchAcpDecision(operation, delegated, authority, beforeWorkerDispatch);
-        return observeSettings(
-          withQueueStop(() =>
-            enter(() => this.#antigravity.control(value, guard, restrictNativePolicy)),
-          ),
-        );
+        // oxfmt-ignore
+        const apply = () => runAcpDecision(operation, guard, () => this.#antigravity.control(value, guard, restrictNativePolicy));
+        return observeSettings(withQueueStop(() => enter(apply)));
       }
-      if (value.operation === "settings" && "updateSettings" in provider)
+      if (operation === "settings" && "updateSettings" in provider)
         return observeSettings(provider.updateSettings(value));
       if (provider === this.#codex)
         return withQueueStop(() =>
@@ -884,13 +888,15 @@ export class WebReadRequests {
               report,
               beforeWorkerDispatch,
               options.codexFollowerSelection,
+              delegated,
             ),
           ),
         );
-      if (provider === this.#devin && authority) {
-        if (operation !== "stop") return observeSettings(this.#devin.control(value, authority));
+      if (provider === this.#devin && (authority || delegated)) {
         const guard = dispatchAcpDecision(operation, delegated, authority, beforeWorkerDispatch);
-        return observeSettings(enter(() => this.#devin.control(value, guard)));
+        return observeSettings(
+          enter(() => runAcpDecision(operation, guard, () => this.#devin.control(value, guard))),
+        );
       }
       return observeSettings(withQueueStop(() => provider.control(value)));
     });
@@ -915,7 +921,6 @@ export class WebReadRequests {
     );
   }
 
-  /** A short-lived subscription must be recorded even between retirement timer ticks. */
   observeSession(sessionId: string): void {
     this.#codex.observeSession(sessionId);
   }

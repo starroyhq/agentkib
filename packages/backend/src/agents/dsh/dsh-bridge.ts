@@ -1,5 +1,4 @@
 import {
-  EffectDelivery,
   combineEffectSources,
   sampleEffectClock,
   withEffectPreparation,
@@ -15,6 +14,8 @@ import { DshControlContinuity, selectDshController } from "./dsh-control-continu
 import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import {
   offerDshCommands,
+  waitForDshCommand,
+  type DshCommandAdmission,
   type DshCommandResult,
   type DshCommandWaiter,
 } from "./dsh-command-delivery";
@@ -545,6 +546,10 @@ function presetPresentation(option: DshPermissions["options"][number]): {
 }
 
 type Command = DshBridgeCommand;
+type DshControlRoute =
+  | { kind: "person"; queueSend?: DshPersonalSendQueue }
+  | { kind: "delegated"; source: EffectSourceCheck | undefined }
+  | ({ kind: "drain" } & DshIdleDispatch);
 type CommandWaiter = DshCommandWaiter;
 const commandIssued = (waiter: CommandWaiter) => waiter.idle?.issued ?? waiter.delivered;
 type Runtime = {
@@ -2036,13 +2041,15 @@ export class DshBridge {
     });
   }
 
-  async #command(
+  #command(runtime: Runtime, command: Command, timeoutMs?: number, beforeOffer?: () => void) {
+    return this.#runCommand(runtime, command, { kind: "direct", beforeOffer }, timeoutMs);
+  }
+
+  async #runCommand(
     runtime: Runtime,
     command: Command,
+    admission: DshCommandAdmission,
     timeoutMs = this.options.commandTimeoutMs ?? 12_000,
-    beforeOffer?: () => void,
-    idle?: DshIdleAdmission,
-    source?: EffectSourceCheck,
   ): Promise<DshCommandResult> {
     if (runtime.managed && command.type !== "quit-queues") {
       this.#managedTouched = Date.now();
@@ -2053,35 +2060,9 @@ export class DshBridge {
       this.#quitAdmission.blocks(command.type, runtime.managed)
     )
       return { ok: false, error: "not-dispatched" };
-    return new Promise((resolve) => {
-      const waiter: CommandWaiter = {
-        command,
-        delivery: new EffectDelivery(),
-        get delivered() {
-          return !this.delivery.pending;
-        },
-        beforeOffer,
-        idle,
-        source,
-        settle: (result) => {
-          runtime.commands.delete(command.commandId);
-          resolve(result);
-        },
-        timer: setTimeout(() => {
-          const index = runtime.queue.indexOf(command);
-          if (index >= 0) runtime.queue.splice(index, 1);
-          waiter.settle({
-            ok: false,
-            error: commandIssued(waiter) ? "unknown" : "not-dispatched",
-            outcome: "timeout",
-          });
-        }, timeoutMs),
-      };
-      waiter.timer.unref();
-      runtime.commands.set(command.commandId, waiter);
-      runtime.queue.push(command);
-      runtime.waiting?.();
-    });
+    const result = waitForDshCommand(runtime, command, timeoutMs, admission);
+    runtime.waiting?.();
+    return result;
   }
   #quitWorkTarget(id: string) {
     const nativeId = this.#ids.get(id);
@@ -2637,7 +2618,7 @@ export class DshBridge {
   }
 
   readonly #sessionControl = this.#sessionOperation(({ value, id, nativeId }) =>
-    this.#control(value, id, nativeId),
+    this.#control(value, id, nativeId, { kind: "person" }),
   );
 
   replayQueueSubmission(request: Record<string, unknown>) {
@@ -2654,7 +2635,12 @@ export class DshBridge {
   ) {
     const { id, nativeId } = this.#sessionScope(value);
     if (value.operation !== "send") throw new Error("invalid-scheduled-operation");
-    return this.#control(value, id, nativeId, { mark: beforeDispatch, effect, source });
+    return this.#control(value, id, nativeId, {
+      kind: "drain",
+      mark: beforeDispatch,
+      effect,
+      source,
+    });
   }
 
   queueIdentity(id: string) {
@@ -2789,15 +2775,19 @@ export class DshBridge {
     ["compact", this.#sessionControl],
   ]);
 
+  delegatedRequest(value: Record<string, unknown>, source: EffectSourceCheck | undefined) {
+    const { id, nativeId } = this.#sessionScope(value);
+    return this.#control(value, id, nativeId, { kind: "delegated", source });
+  }
+
   async request(
     value: Record<string, unknown>,
     queueSend?: DshPersonalSendQueue,
-    beforeControlDispatch?: EffectSourceCheck,
   ): Promise<unknown> {
     const { operation } = value;
-    if (beforeControlDispatch || (queueSend && operation === "send")) {
+    if (queueSend && operation === "send") {
       const { id, nativeId } = this.#sessionScope(value);
-      return this.#control(value, id, nativeId, undefined, queueSend, beforeControlDispatch);
+      return this.#control(value, id, nativeId, { kind: "person", queueSend });
     }
     const handler =
       typeof operation === "string" ? this.sessionOperations.get(operation) : undefined;
@@ -4021,11 +4011,19 @@ export class DshBridge {
     value: Record<string, unknown>,
     id: string,
     nativeId: string,
-    idleDispatch?: DshIdleDispatch,
-    queueSend?: DshPersonalSendQueue,
-    beforeControlDispatch?: EffectSourceCheck,
+    route: DshControlRoute,
   ): Promise<Record<string, unknown>> {
+    const requestId = uuid.parse(value.requestId);
+    if (
+      (route.kind === "delegated" && typeof route.source !== "function") ||
+      (route.kind === "drain" &&
+        (typeof route.effect !== "function" || typeof route.mark !== "function"))
+    )
+      return this.#result(id, requestId, "not-dispatched", "permission-denied");
+    const idleDispatch = route.kind === "drain" ? route : undefined;
     const idleSource = idleDispatch?.source;
+    const queueSend = route.kind === "person" ? route.queueSend : undefined;
+    const beforeControlDispatch = route.kind === "delegated" ? route.source : undefined;
     const allowed = new Set([
       "operation",
       "sessionId",
@@ -4059,7 +4057,6 @@ export class DshBridge {
     ]);
     if (Object.keys(value).some((key) => !allowed.has(key)))
       throw new Error("invalid-managed-control");
-    const requestId = uuid.parse(value.requestId);
     const deviceId = z
       .string()
       .min(1)
@@ -4486,14 +4483,12 @@ export class DshBridge {
           : undefined;
       if (command.type === "idle-prompt" && !idle) throw new Error("dsh-idle-prompt-unavailable");
       const source = combineEffectSources(target, beforeControlDispatch, idleDispatch?.effect);
-      let result = await this.#command(
-        runtime,
-        command,
-        undefined,
-        idle ? undefined : () => receipt.dispatch(source),
-        idle,
-        source,
-      );
+      const beforeOffer = idle ? undefined : () => receipt.dispatch(source);
+      const admission: DshCommandAdmission =
+        route.kind === "person" && !source
+          ? { kind: "direct", beforeOffer }
+          : { kind: "bound", source: source!, beforeOffer, idle };
+      let result = await this.#runCommand(runtime, command, admission);
       if (idle) result = idlePromptReply(idle.issued, result.ok ? result.value : null);
       // A command a person typed ran once DSH matched it; its answer is in the session's
       // history, as in DSH's own window. One AgentKib runs for its own control must succeed.
@@ -4517,7 +4512,10 @@ export class DshBridge {
       // The preset is set; a model change refused now leaves it, and the settings read again.
       let partial = false;
       if (result.ok && !refused && then) {
-        const second = await this.#command(runtime, then);
+        const second = await this.#runCommand(runtime, then, {
+          ...admission,
+          beforeOffer: undefined,
+        });
         if (second.ok || second.error === "unknown") result = second;
         else partial = true;
       }
@@ -4920,26 +4918,21 @@ export class DshBridge {
           const { token, commandId, permit } = idleAdmissionSchema.parse(value);
           const runtime = this.#runtimeFor(token);
           const waiter = runtime.commands.get(commandId);
-          offerDshIdleAdmission(
-            response,
-            (offer, open) =>
-              waiter?.idle?.authorize(
-                permit,
-                () => {
-                  open();
-                  if (!waiter.delivered || runtime.commands.get(commandId) !== waiter)
-                    throw new Error("not-dispatched");
-                },
-                offer,
-              ) === true,
-          );
+          offerDshIdleAdmission(response, permit, waiter?.idle, () => {
+            if (
+              this.#runtimes.get(token) !== runtime ||
+              !waiter?.delivered ||
+              runtime.commands.get(commandId) !== waiter
+            )
+              throw new Error("not-dispatched");
+          });
           return;
         }
         case DSH_BRIDGE_PATHS.result: {
           const result = resultSchema.parse(value);
           const runtime = this.#runtimeFor(result.token);
           const waiter = runtime.commands.get(result.commandId);
-          if (waiter) {
+          if (waiter?.delivered) {
             clearTimeout(waiter.timer);
             waiter.settle(
               result.ok

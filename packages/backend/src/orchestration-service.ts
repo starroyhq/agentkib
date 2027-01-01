@@ -3132,7 +3132,7 @@ export class OrchestrationService {
     const { raw, result } = await workerControl(this.registry.dataDir, request, () =>
       source
         ? this.lanes.control(request, undefined, undefined, source, selection)
-        : this.lanes.control(request),
+        : this.lanes.control(request, "person-stop"),
     );
     recordWorkerControl(
       this.registry,

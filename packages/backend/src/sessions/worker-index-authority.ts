@@ -31,8 +31,10 @@ export function captureWorkerIndexAuthority(
   file: string,
   identity: Identity,
   read: (sample: (index: SessionAffiliationIndex) => string | undefined) => string | undefined,
+  verifyInstallation = false,
 ): () => boolean {
-  const value = read((index) => affiliation(index, identity));
+  const sample = (index: SessionAffiliationIndex) => affiliation(index, identity);
+  const value = read(sample);
   if (!value) return () => false;
   const path = pathIdentity(file);
   const key = JSON.stringify([identity.sessionId, identity.workspaceId]);
@@ -46,6 +48,9 @@ export function captureWorkerIndexAuthority(
     owners.set(key, new WeakRef(watch));
   }
   const current = watch.epoch.capture();
+  // Confirm the original sample once the watch exists. A publication reentered
+  // while obtaining the first sample must not install a current witness.
+  if (verifyInstallation && read(sample) !== value) return () => false;
   return () => watch.value === value && current();
 }
 

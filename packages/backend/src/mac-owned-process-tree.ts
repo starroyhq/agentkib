@@ -1,4 +1,9 @@
 import { execFileSync, type ChildProcess } from "node:child_process";
+import {
+  createNativeProcessStopPort,
+  nativeProcessStopEntered,
+  type NativeProcessStop,
+} from "./native-process";
 import { nativeBindings } from "./native-files";
 
 type Identity = { pid: number; seconds: bigint; micros: bigint };
@@ -360,21 +365,30 @@ function children(pid: number): number[] {
   }
 }
 
-function signal(
-  identity: Identity,
-  name: NodeJS.Signals,
-  handoff?: (send: () => void) => void,
-): void {
-  if (!alive(identity)) return;
-  const send = () => {
+const signalProcess = createNativeProcessStopPort(
+  (target: { identity: Identity; name: NodeJS.Signals }) => ({
+    ...target,
+    identity: { ...target.identity },
+  }),
+  ({ identity, name }) => {
     try {
       process.kill(identity.pid, name);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
-  };
-  if (handoff) handoff(send);
-  else send();
+  },
+);
+
+function signal(
+  identity: Identity,
+  name: NodeJS.Signals,
+  stop: NativeProcessStop = "cleanup",
+  owner = identity as object,
+): void {
+  if (!alive(identity)) return;
+  signalProcess(stop, owner, { identity, name }, () => {
+    if (!alive(identity)) throw new Error("owned process identity changed");
+  });
 }
 
 /** Captures descendants by kernel birth identity and confirms termination, including detached children. */
@@ -444,44 +458,38 @@ export class MacOwnedProcessTree {
     }
   }
 
-  async terminate(child: ChildProcess, handoff?: (send: () => void) => void): Promise<void> {
+  async terminate(child: ChildProcess, stop: NativeProcessStop): Promise<void> {
     let failure: unknown;
-    let entered = false;
     let refused = false;
-    const beforeFirstSignal =
-      handoff &&
-      ((send: () => void) => {
-        if (entered) return send();
-        try {
-          handoff(() => {
-            entered = true;
-            send();
-          });
-        } catch (error) {
-          refused = !entered;
-          throw error;
-        }
-      });
+    const send = (identity: Identity, name: NodeJS.Signals) => {
+      const first = stop !== "cleanup" && !nativeProcessStopEntered(stop);
+      try {
+        signal(identity, name, first ? stop : "cleanup", this);
+      } catch (error) {
+        refused = first && !nativeProcessStopEntered(stop);
+        throw error;
+      }
+    };
     const recordFailure = (error: unknown) => {
       if (refused) throw error;
       failure ??= error;
     };
     if (!this.#exitEvidence) {
       try {
-        this.#freeze(beforeFirstSignal);
+        this.#freeze(send);
       } catch (error) {
         recordFailure(error);
       }
       for (const identity of this.#known.values()) {
         if (identity.pid === this.#root.pid) continue;
         try {
-          signal(identity, "SIGKILL", beforeFirstSignal);
+          send(identity, "SIGKILL");
         } catch (error) {
           recordFailure(error);
         }
       }
       try {
-        signal(this.#root, "SIGKILL", beforeFirstSignal);
+        send(this.#root, "SIGKILL");
       } catch (error) {
         recordFailure(error);
       }
@@ -500,7 +508,7 @@ export class MacOwnedProcessTree {
     return this.#exitEvidence;
   }
 
-  #freeze(handoff?: (send: () => void) => void): void {
+  #freeze(send: (identity: Identity, name: NodeJS.Signals) => void): void {
     if (!alive(this.#root)) throw new Error("owned root exited before frozen capture");
     const queue = [
       this.#root,
@@ -513,7 +521,7 @@ export class MacOwnedProcessTree {
       const parent = queue[offset]!;
       if (frozen.has(parent.pid)) continue;
       if (!alive(parent)) throw new Error("owned parent exited before frozen capture");
-      signal(parent, "SIGSTOP", handoff);
+      send(parent, "SIGSTOP");
       const localDeadline = Math.min(deadline, Date.now() + 300);
       for (;;) {
         const current = info(parent.pid);

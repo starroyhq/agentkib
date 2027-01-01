@@ -1,7 +1,7 @@
 import { assertEffectSources, type EffectSourceCheck } from "./effect-permission";
 
 type RestartHost = "devin" | "antigravity";
-export type AcpRestartStep = "devin-cancel" | "agy-close" | "agy-resume";
+export type AcpRestartStep = "devin-cancel" | "agy-close" | "agy-resume" | "agy-restore";
 
 declare const restartGrant: unique symbol;
 declare const restartTarget: unique symbol;
@@ -32,6 +32,7 @@ const methods: Record<AcpRestartStep, string> = {
   "devin-cancel": "session/cancel",
   "agy-close": "session/close",
   "agy-resume": "session/resume",
+  "agy-restore": "session/set_config_option",
 };
 type Action = {
   host: RestartHost;
@@ -40,6 +41,7 @@ type Action = {
   target?: Target;
   entered: number;
   closeAcknowledged: boolean;
+  resumeAcknowledged?: true;
   closed: boolean;
 };
 type Target = {
@@ -47,13 +49,14 @@ type Target = {
   transport: object;
   sessionId: string;
   originalTarget: EffectSourceCheck;
+  settings: Map<string, string>;
   frame?: AcpRestartFrame;
 };
 const grants = new WeakMap<DelegatedAcpRestart, Action>();
 const targets = new WeakMap<BoundAcpRestart, Target>();
 const frames = new WeakMap<
   AcpRestartFrame,
-  { target: Target; step: AcpRestartStep; encoded: Buffer }
+  { target: Target; step: AcpRestartStep; encoded: Buffer; setting?: string }
 >();
 const issued = new WeakSet<object>();
 const refuse = () => new Error("not-dispatched");
@@ -92,12 +95,13 @@ export function bindAcpRestart(
   host: RestartHost,
   sessionId: string,
   originalTarget: EffectSourceCheck,
+  settings: readonly (readonly [string, string])[] = [],
 ): BoundAcpRestart {
   const action = grants.get(grant);
   if (!action || action.closed || action.target || action.host !== host || !sessionId)
     throw refuse();
   const binding = Object.freeze({}) as BoundAcpRestart;
-  const target = { action, transport, sessionId, originalTarget };
+  const target = { action, transport, sessionId, originalTarget, settings: new Map(settings) };
   action.target = target;
   targets.set(binding, target);
   return binding;
@@ -105,12 +109,12 @@ export function bindAcpRestart(
 
 function checkStep(target: Target, step: AcpRestartStep) {
   const { action } = target;
-  if (
-    action.closed ||
-    steps[action.host][action.entered] !== step ||
-    (step === "agy-resume" && !action.closeAcknowledged)
-  )
-    throw refuse();
+  const allowed =
+    step === "agy-restore"
+      ? action.resumeAcknowledged === true
+      : steps[action.host][action.entered] === step &&
+        (step !== "agy-resume" || action.closeAcknowledged);
+  if (action.closed || !allowed) throw refuse();
 }
 
 /** Only the native adapter sees the immutable encoded payload and issues its single step. */
@@ -132,9 +136,19 @@ export function sealAcpRestartFrame(
   )
     throw refuse();
   checkStep(target, step);
+  let setting: string | undefined;
+  if (step === "agy-restore") {
+    const option = JSON.parse(encoded).params as { configId: string; value: string };
+    if (
+      !target.settings.has(option.configId) ||
+      target.settings.get(option.configId) !== option.value
+    )
+      throw refuse();
+    setting = option.configId;
+  }
   const frame = Object.freeze({}) as AcpRestartFrame;
   target.frame = frame;
-  frames.set(frame, { target, step, encoded: Buffer.from(encoded) });
+  frames.set(frame, { target, step, encoded: Buffer.from(encoded), setting });
   return frame;
 }
 
@@ -147,12 +161,13 @@ export function consumeAcpRestartFrame(
   const sealed = frames.get(frame);
   if (!sealed || sealed.target.transport !== transport || sealed.target.frame !== frame)
     throw refuse();
-  const { target, step, encoded } = sealed;
+  const { target, step, encoded, setting } = sealed;
   checkStep(target, step);
   assertEffectSources([target.action.source, target.originalTarget, authorize]);
   checkStep(target, step);
   target.frame = undefined;
   frames.delete(frame);
+  if (setting !== undefined) target.settings.delete(setting);
   target.action.entered++;
   return encoded;
 }
@@ -168,6 +183,19 @@ export function acknowledgeAcpRestartClose(binding: BoundAcpRestart, transport: 
   )
     throw refuse();
   target.action.closeAcknowledged = true;
+}
+
+export function acknowledgeAcpRestartResume(binding: BoundAcpRestart, transport: object): void {
+  const target = targets.get(binding);
+  if (
+    !target ||
+    target.transport !== transport ||
+    !target.action.closeAcknowledged ||
+    target.action.entered !== 2 ||
+    target.action.resumeAcknowledged
+  )
+    throw refuse();
+  target.action.resumeAcknowledged = true;
 }
 
 export function delegatedAcpRestartEntered(grant: DelegatedAcpRestart): boolean {

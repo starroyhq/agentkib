@@ -640,6 +640,20 @@ async function next(owner: ClaudeManagedReadOwner, id: string) {
   };
   return list.sessions[0]!;
 }
+function registerScheduleReportLead(
+  owner: ClaudeManagedReadOwner,
+  sessionId: string,
+  deviceId: string,
+) {
+  new LeadRegistry(owner.dataDir, owner.bootId).create({
+    sessionId,
+    deviceId,
+    scope: { ...LEAD_DEFAULTS, workspaceIds: ["workspace"], policies: [] },
+    createdAt: new Date().toISOString(),
+    paused: false,
+    reason: null,
+  });
+}
 async function prepare(owner: ClaudeManagedReadOwner, id: string) {
   const selected = await next(owner, id);
   expect(selected.next).not.toBeNull();
@@ -1895,12 +1909,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         vi.spyOn(
           macOwnedProcesses.MacOwnedProcessTree.prototype,
           "terminate",
-        ).mockImplementationOnce(
-          async function (this: macOwnedProcesses.MacOwnedProcessTree, child) {
-            await terminate.call(this, child);
-            throw new Error("fixture late reap");
-          },
-        );
+        ).mockImplementationOnce(async function (
+          this: macOwnedProcesses.MacOwnedProcessTree,
+          ...args
+        ) {
+          await terminate.apply(this, args);
+          throw new Error("fixture late reap");
+        });
         await expect(
           control(f.owner, f.id, "send", { requestId: turnId, text: "Native completed input" }),
         ).resolves.toMatchObject({ accepted: true });
@@ -2151,12 +2166,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         vi.spyOn(
           macOwnedProcesses.MacOwnedProcessTree.prototype,
           "terminate",
-        ).mockImplementationOnce(
-          async function (this: macOwnedProcesses.MacOwnedProcessTree, child) {
-            await terminate.call(this, child);
-            throw new Error("fixture late reap of unfinished turn");
-          },
-        );
+        ).mockImplementationOnce(async function (
+          this: macOwnedProcesses.MacOwnedProcessTree,
+          ...args
+        ) {
+          await terminate.apply(this, args);
+          throw new Error("fixture late reap of unfinished turn");
+        });
         const exitProof = vi
           .spyOn(macOwnedProcesses, "macOwnedExitConfirmed")
           .mockReturnValue(false);
@@ -7777,6 +7793,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
       const { sessionId } = await create(f.owner);
       const host = new ClaudeHostStateStore(f.root, f.owner.bootId);
+      registerScheduleReportLead(f.owner, sessionId, "browser-device-a");
       host.addReport(sessionId, "browser-device-a", "Synthetic Worker result", randomUUID());
       const pending = host.read(sessionId).work[0]!;
       host.pause(sessionId, "scheduled-outcome-unknown");
@@ -7816,6 +7833,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       });
       await done.promise;
       const deviceId = "browser-device-a";
+      registerScheduleReportLead(f.owner, sessionId, deviceId);
       f.owner.queueReport(sessionId, deviceId, "One report", randomUUID());
       const captured = deferred<ClaudeManagedRunnerProcess>();
       const nativePrepare = ClaudeManagedRunnerProcess.prototype.prepare;
@@ -7940,6 +7958,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           goal: "Recovered goal objective",
         }[kind];
         const reportId = randomUUID();
+        if (kind === "report") registerScheduleReportLead(f.owner, sessionId, deviceId);
         if (kind === "report" && timing === "persisted before restart")
           f.owner.queueReport(sessionId, deviceId, text, reportId);
         if (kind === "queue") await control(f.owner, sessionId, "queue-add", { deviceId, text });

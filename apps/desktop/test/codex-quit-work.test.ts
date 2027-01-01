@@ -1947,6 +1947,27 @@ describe("Codex quit continuation through the backend runtime", () => {
           methods: ["thread/resume", "turn/start"],
           marks: ["attachment", "business"],
         },
+        { pause: "remove and readd assigned workspace", methods: [], marks: [] },
+        {
+          pause: "remove workspace during final read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "register unrelated workspace",
+          methods: ["thread/resume", "turn/start"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "locked final target read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "locked final wait read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
       ] as const)(
         "uses its own permission to drain an accepted Worker owner wait ($pause)",
         async ({ pause, methods, marks }) => {
@@ -1954,10 +1975,15 @@ describe("Codex quit continuation through the backend runtime", () => {
           const text = "Send the accepted owner-wait input";
           const resume = pause.startsWith("pause and resume");
           const changedTarget = pause === "target changed during final read";
+          const locked = pause.startsWith("locked final");
+          const removeWorkspaceAtWrite = pause === "remove workspace during final read";
+          const roundTrip = pause === "remove and readd assigned workspace";
+          const unrelated = pause === "register unrelated workspace";
           const finalRead =
-            pause === "pause and resume during final wait read"
+            pause === "pause and resume during final wait read" ||
+            pause === "locked final wait read"
               ? "SELECT entry, boot_id, delivering FROM codex_owner_wait WHERE session_id=?"
-              : pause.includes("final")
+              : pause.includes("final") && !removeWorkspaceAtWrite
                 ? "SELECT record FROM managed_sessions WHERE id=?"
                 : undefined;
           const frames: { method: string; params: Body; paused: boolean | undefined }[] = [];
@@ -2064,7 +2090,52 @@ describe("Codex quit continuation through the backend runtime", () => {
               }
             },
           );
+          const addWorkspace = (id: string, path: string) =>
+            host.runtime.rpc<{ id: string }>(RUNTIME_METHODS.addWorkspace, {
+              path,
+              _plan: { id, path, stored_path: path, sources: [] },
+              _inspection: { summary: null, error: null, assets: [] },
+            });
+          const registered = () => {
+            const database = new DatabaseSync(join(f.data, "agentkib.db"), { readOnly: true });
+            try {
+              return database
+                .prepare("SELECT canonical_path FROM workspaces WHERE id=?")
+                .get("workspace");
+            } finally {
+              database.close();
+            }
+          };
           let observedFinalRead = false;
+          const workspacePath = BackendStore.prototype.workspacePath;
+          vi.spyOn(BackendStore.prototype, "workspacePath").mockImplementation(function (
+            this: BackendStore,
+            id: string,
+          ) {
+            const value = workspacePath.call(this, id);
+            if (
+              tracking &&
+              businessCommitted &&
+              !observedFinalRead &&
+              removeWorkspaceAtWrite &&
+              !checkingAssignment &&
+              id === "workspace"
+            ) {
+              observedFinalRead = true;
+              expect(nativeWrites(frames).map(({ method }) => method)).toEqual(["thread/resume"]);
+              expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 1 });
+              expect(
+                host.runtime.backend.handle({
+                  jsonrpc: "2.0",
+                  id: randomUUID(),
+                  method: RUNTIME_METHODS.excludeWorkspace,
+                  params: { id: "workspace" },
+                }),
+              ).toMatchObject({ result: null });
+              expect(registered()).toBeUndefined();
+            }
+            return value;
+          });
           let changedTargetRead: StatementSync | undefined;
           const get = StatementSync.prototype.get;
           vi.spyOn(StatementSync.prototype, "get").mockImplementation(function (
@@ -2097,6 +2168,11 @@ describe("Codex quit continuation through the backend runtime", () => {
                 observedFinalRead = true;
                 expect(nativeWrites(frames).map(({ method }) => method)).toEqual(["thread/resume"]);
                 expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 1 });
+                if (locked)
+                  throw Object.assign(new Error("database is locked"), {
+                    code: "ERR_SQLITE_ERROR",
+                    errcode: 5,
+                  });
                 if (changedTarget) changedTargetRead = statement;
                 else pauseLead();
               }
@@ -2140,13 +2216,32 @@ describe("Codex quit continuation through the backend runtime", () => {
               );
               expect(lead()?.paused).toBe(true);
             }
+            if (roundTrip) {
+              await host.runtime.rpc(RUNTIME_METHODS.excludeWorkspace, { id: "workspace" });
+              expect(registered()).toBeUndefined();
+              expect(await addWorkspace("workspace", f.workspace)).toMatchObject({
+                id: "workspace",
+              });
+              expect(registered()).toMatchObject({ canonical_path: f.workspace });
+            }
+            if (unrelated)
+              expect(await addWorkspace("another-workspace", f.home)).toMatchObject({
+                id: "another-workspace",
+              });
           } finally {
             releaseAccount.resolve();
           }
-          const attemptId = await attemptReceipt.promise;
-          expect(observedFinalRead).toBe(Boolean(finalRead));
+          let attemptId: string;
+          if (locked) {
+            await expect
+              .poll(() => observedFinalRead && wait()?.delivering !== 1, { timeout: 6_000 })
+              .toBe(true);
+            attemptId = String(evidenceWrites.find(({ kind }) => kind === "business")?.requestId);
+            expect(attemptId).not.toBe("undefined");
+          } else attemptId = await attemptReceipt.promise;
+          expect(observedFinalRead).toBe(Boolean(finalRead) || removeWorkspaceAtWrite);
           expect(nativeWrites(frames).map(({ method }) => method)).toEqual(methods);
-          const delivered = pause === "never" || pause === "native input";
+          const delivered = pause === "never" || pause === "native input" || unrelated;
           if (delivered) {
             await expect.poll(wait).toBeUndefined();
             expect(receipt(attemptId)).toMatchObject({ status: "accepted" });
@@ -2157,9 +2252,11 @@ describe("Codex quit continuation through the backend runtime", () => {
             expect(receipt(attemptId)).toMatchObject({
               status: "not-dispatched",
               ack: {
-                reason: changedTarget
-                  ? REMOTE_ERROR_CODES.workerNotAssigned
-                  : REMOTE_ERROR_CODES.delegationPaused,
+                reason: locked
+                  ? REMOTE_ERROR_CODES.operationBusy
+                  : changedTarget || roundTrip || removeWorkspaceAtWrite
+                    ? REMOTE_ERROR_CODES.workerNotAssigned
+                    : REMOTE_ERROR_CODES.delegationPaused,
               },
             });
           }
@@ -2184,10 +2281,24 @@ describe("Codex quit continuation through the backend runtime", () => {
           );
           expect(evidenceWrites).toEqual(marks.map((kind) => ({ kind, requestId: attemptId })));
           expect(pauseCount).toBe(
-            pause === "never" || pause === "account read" || changedTarget ? 0 : 1,
+            pause === "never" ||
+              pause === "account read" ||
+              changedTarget ||
+              locked ||
+              roundTrip ||
+              unrelated ||
+              removeWorkspaceAtWrite
+              ? 0
+              : 1,
           );
 
-          if (resume || changedTarget) {
+          if (removeWorkspaceAtWrite) {
+            await expect
+              .poll(() => receipt(original.requestId)?.status, { timeout: 9_000 })
+              .toBe("not-dispatched");
+            expect(nativeWrites(frames).map(({ method }) => method)).toEqual(["thread/resume"]);
+          }
+          if (resume || changedTarget || roundTrip || locked) {
             frames.length = 0;
             await expect
               .poll(() => receipt(original.requestId)?.ack?.status, { timeout: 9_000 })

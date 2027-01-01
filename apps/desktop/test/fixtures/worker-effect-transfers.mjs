@@ -15,10 +15,26 @@ import {
 // One physical transaction or transport can serve several permission regimes.
 // Keep the regimes explicit even where the AST has just one consumer.
 const sharedCalls = [
-  ["agents/acp/frame-write.ts", "writeAcpFrame", "deliverEffect", "wire", "ACP", "L/R/person"],
+  [
+    "sessions/serial-session-queue.ts",
+    "control",
+    "stageEffectPermission",
+    "root-commit",
+    "serial report update and withdrawal",
+    "report",
+    2,
+  ],
+  [
+    "orchestration/worker-effect.ts",
+    "enterDelegatedWorker",
+    "enterWorkerProvider",
+    "provider-entry",
+    "explicit delegated control",
+    "L",
+  ],
   [
     "agents/acp/frame-write.ts",
-    "writeAcpFrame",
+    "createAcpFrameWriter",
     "consumeAcpRestartFrame",
     "restart-wire",
     "ACP restart",
@@ -33,20 +49,12 @@ const sharedCalls = [
     "L",
   ],
   [
-    "agents/claude/claude-managed-stop.ts",
-    "reserveClaudeRestartHandoff",
-    "deliverEffect",
-    "signal",
-    "Claude restart",
-    "L",
-  ],
-  [
-    "agents/claude/claude-bridge-input-receipts.ts",
-    "writeClaudePoll",
-    "deliverEffect",
-    "offer",
-    "Claude terminal",
-    "L/person/system",
+    "managed/effect-port.ts",
+    "enter",
+    "assertEffectSources",
+    "physical-write",
+    "host transport",
+    "L/R/person/system/read/report",
   ],
   [
     "agents/claude/claude-bridge-reports.ts",
@@ -63,38 +71,6 @@ const sharedCalls = [
     "first-change",
     "Claude terminal report batch",
     "L/report",
-  ],
-  [
-    "agents/claude/claude-managed-stop.ts",
-    "stopClaudeManagedTurn",
-    "deliverEffect",
-    "signal",
-    "Claude managed",
-    "L/person",
-  ],
-  [
-    "agents/claude/claude-send-trace.ts",
-    "writeClaudeStdin",
-    "deliverEffect",
-    "wire",
-    "Claude managed",
-    "L/R/person/report",
-  ],
-  [
-    "agents/codex/codex-app-server.ts",
-    "write",
-    "deliverEffect",
-    "wire",
-    "Codex App Server",
-    "L/R/person/system/read",
-  ],
-  [
-    "agents/codex/codex-follower-connection.ts",
-    "write",
-    "deliverEffect",
-    "wire",
-    "Codex follower",
-    "L/person/system/read",
   ],
   [
     "agents/codex/codex-native-attachment.ts",
@@ -121,14 +97,6 @@ const sharedCalls = [
     "L/person/settlement",
   ],
   [
-    "agents/dsh/dsh-command-delivery.ts",
-    "offerDshCommands",
-    "deliverEffect",
-    "offer",
-    "DSH command batch",
-    "L/R/person/system/read",
-  ],
-  [
     "agents/dsh/dsh-idle-admission.ts",
     "authorize",
     "assertEffectSources",
@@ -137,17 +105,9 @@ const sharedCalls = [
     "R/person",
   ],
   [
-    "agents/dsh/dsh-idle-admission.ts",
-    "authorize",
-    "deliverEffect",
-    "offer",
-    "DSH idle permit",
-    "R/person",
-  ],
-  [
     "index.ts",
     "deferCodexSend",
-    "enterWorkerProvider",
+    "enterDelegatedWorker",
     "provider-entry",
     "Codex queued admission",
     "L",
@@ -155,7 +115,7 @@ const sharedCalls = [
   [
     "index.ts",
     "control",
-    "enterWorkerProvider",
+    "enterDelegatedWorker",
     "provider-entry",
     "Codex/Claude/DSH Worker",
     "L/person",
@@ -163,7 +123,7 @@ const sharedCalls = [
   [
     "index.ts",
     "restart",
-    "enterWorkerProvider",
+    "enterDelegatedWorker",
     "provider-entry",
     "Worker restart providers",
     "L",
@@ -592,6 +552,9 @@ const claudeSignal = "agents/claude/claude-managed-stop.ts";
 const codex = "agents/codex/session-provider.ts";
 const attachment = "agents/codex/codex-native-attachment.ts";
 const wait = "agents/codex/owner-wait.ts";
+const waitAffiliation = "agents/codex/owner-wait-affiliation.ts";
+const effectPort = "managed/effect-port.ts";
+const processPort = "native-process.ts";
 const native = "agents/codex/codex-app-server.ts";
 const socket = "agents/codex/codex-follower-connection.ts";
 const modelWrite = "agents/codex/codex-account-model-access.ts";
@@ -650,7 +613,16 @@ const rootCommit = [
 const appServer = [
   call(modelWrite, "requestCodexModelWrite", "request", slot(4, "source"), slot(5, "onResult")),
   call(native, "request", "write", slot(0, "frame"), slot(1, "beforeWrite")),
-  call(native, "write", "deliverEffect", slot(0, "beforeWrite ? [beforeWrite] : []")),
+  call(
+    native,
+    "write",
+    "seal",
+    slot("receiver", "this.#frames"),
+    slot(0, "frame"),
+    slot(1, "beforeWrite ? [beforeWrite, this.#assertWritable] : [this.#assertWritable]"),
+  ),
+  after(call(native, "write", "enter", slot("receiver", "this.#frames"), slot(0, "ticket"))),
+  call(effectPort, "enter", "assertEffectSources", slot(0, "step.checks")),
 ];
 const attachmentMark = [
   call(codex, "connectCodexForControl", "dispatched", slot(1, "effectSource")),
@@ -694,11 +666,20 @@ const followWire = [
     "request",
     slot("receiver", "this.connection"),
     slot(2, "state.ownerClientId"),
-    slot([5, "left"], "beforeWrite"),
-    slot([5, "right", 0], "beforeWrite"),
+    slot([5, "callee"], "combineEffectSources"),
+    slot([5, 0], "beforeWrite"),
   ),
   call(socket, "request", "write", slot(2, "beforeWrite")),
-  call(socket, "write", "deliverEffect", slot(0, "beforeWrite ? [beforeWrite] : []")),
+  call(
+    socket,
+    "write",
+    "seal",
+    slot("receiver", "this.#frames"),
+    slot([0, "bytes"], "frame"),
+    slot(1, "beforeWrite ? [beforeWrite, this.#assertWritable] : [this.#assertWritable]"),
+  ),
+  after(call(socket, "write", "enter", slot("receiver", "this.#frames"), slot(0, "ticket"))),
+  call(effectPort, "enter", "assertEffectSources", slot(0, "step.checks")),
 ];
 const originalWait = [
   closed(
@@ -707,8 +688,8 @@ const originalWait = [
       "tick",
       "captureQueuedWorkerEffect",
       slot(0, "this.deps.dataDir"),
-      slot(1, "entry.worker.leadId"),
-      slot(2, "entry.worker.laneId"),
+      slot(1, "worker.leadId"),
+      slot(2, "worker.laneId"),
     ),
   ),
   after(
@@ -723,7 +704,7 @@ const originalWait = [
     ),
   ),
   call(codex, "deliver", "deliverOwnerWait", slot(0, "entry"), slot(1, "beforeDispatch")),
-  call(codex, "deliverOwnerWait", "combineEffectSources", slot(0, "dispatch.source")),
+  call(codex, "deliverOwnerWait", "prepareOwnerWaitTarget", slot(0, "dispatch.source")),
   call(
     codex,
     "deliverOwnerWait",
@@ -749,6 +730,7 @@ const devinProvider = "agents/devin/session-provider.ts";
 const devinRunner = "agents/devin/devin-managed-runner.ts";
 const frameWriter = "agents/acp/frame-write.ts";
 const handoff = "managed/effect-handoff.ts";
+const agyActions = "agents/antigravity/acp-restart-actions.ts";
 
 const acpRestartIngress = [
   closed(
@@ -810,16 +792,27 @@ const agySharedRestart = [
       slot(2, "reference.workspace"),
       slot(3, "reference.mcpServers"),
       slot(4, "originalTarget"),
+      slot(5, "settings"),
     ),
   ),
   call(
     acp,
     "bindSharedRestart",
+    "bindSharedRestartActions",
+    slot([0, "grant"], "grant"),
+    slot([0, "port"], "this.#restartPort"),
+    slot([0, "sessionId"], "value"),
+    slot([0, "settings"], "settings"),
+  ),
+  call(
+    agyActions,
+    "bindSharedRestartActions",
     "bindAcpRestart",
-    slot(0, "grant"),
-    slot(1, "this.#restartPort"),
+    slot(0, "target.grant"),
+    slot(1, "target.port"),
     slot(2, '"antigravity"'),
-    slot(3, "value"),
+    slot(3, "target.sessionId"),
+    slot(5, "target.settings"),
   ),
 ];
 const acpLicensedFrame = [
@@ -834,16 +827,7 @@ const acpLicensedFrame = [
     slot(4, "String(message.method)"),
     slot(5, "subject"),
   ),
-  after(
-    call(
-      acp,
-      "write",
-      "writeAcpFrame",
-      slot(0, "this.#writer"),
-      slot(1, "frame"),
-      slot(6, "authorize"),
-    ),
-  ),
+  after(call(acp, "write", "writeFrame", slot(0, "frame"), slot(5, "authorize"))),
   closed(
     call(
       frameWriter,
@@ -864,6 +848,148 @@ const acpLicensedFrame = [
 const acpRestartRequest = call(acp, "request", "write", slot(0, "route"));
 
 export const workerEffectTransferRoutes = {
+  LDelegatedEntry: evidence(
+    "Worker root",
+    "L",
+    "delegated control",
+    "delegated Provider",
+    "provider-entry",
+    "Original explicit caller; no fallback when source is absent",
+    [
+      call(
+        "index.ts",
+        "deferCodexSend",
+        "enterDelegatedWorker",
+        slot(0, "args[3]?.beforeWorkerDispatch"),
+        slot(
+          1,
+          "() => (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args)",
+        ),
+      ),
+      call(
+        "index.ts",
+        "enter",
+        "enterDelegatedWorker",
+        slot(0, "beforeDispatch"),
+        slot(1, "invoke"),
+      ),
+      call(
+        worker,
+        "enterDelegatedWorker",
+        "enterWorkerProvider",
+        slot([0, "left"], "source"),
+        slot([0, "operator"], "??"),
+        slot(1, "dispatch"),
+      ),
+    ],
+  ),
+  OrdinaryAcpFrame: evidence(
+    "Worker or report or drain",
+    "L/R/report",
+    "ACP control",
+    "shared ACP adapter",
+    "final-frame",
+    "Scope bound before preparation is checked again with the same payload at physical write",
+    [
+      call(acp, "write", "acpWriteSource", slot(0, "value"), slot(1, "source")),
+      after(
+        call(
+          acp,
+          "write",
+          "writeFrame",
+          slot(0, "frame"),
+          slot(5, "authorize"),
+          slot(7, "authority"),
+          slot(8, "entered"),
+        ),
+      ),
+      call(
+        frameWriter,
+        "writeAcpFrame",
+        "seal",
+        slot([0, "bytes"], "frame"),
+        slot(1, "source ? [source, authorize] : [authorize]"),
+      ),
+      after(call(frameWriter, "writeAcpFrame", "enter", slot(0, "ticket"))),
+      call(effectPort, "enter", "assertEffectSources", slot(0, "step.checks")),
+    ],
+  ),
+  AcpPromptScope: evidence(
+    "Worker or report or drain",
+    "L/R/report",
+    "send",
+    "AGY or Devin",
+    "bound-source",
+    "Direct and scheduled sends keep the authority first selected at their own roots",
+    [
+      call(
+        "sessions/acp-dispatch-routing.ts",
+        "dispatchAcpSend",
+        "requireAcpSource",
+        slot(0, "authority?.source"),
+      ),
+      call(
+        "sessions/acp-dispatch-routing.ts",
+        "dispatch",
+        "runWithAcpWriteAuthority",
+        slot(0, '"send"'),
+        slot(1, "source"),
+      ),
+      call(
+        "sessions/serial-provider-dispatch.ts",
+        "dispatchSerialProvider",
+        "runWithAcpWriteAuthority",
+        slot(0, '"send"'),
+        slot(1, "drain"),
+      ),
+    ],
+  ),
+  AcpDecisionScope: evidence(
+    "Worker approval or stop",
+    "L",
+    "ACP decision",
+    "AGY or Devin",
+    "bound-source",
+    "The decision guard requires the original source before assigning the scoped authority",
+    [
+      call(
+        "sessions/acp-dispatch-routing.ts",
+        "dispatchAcpDecision",
+        "acpDispatchGuard",
+        slot(0, "prepare"),
+        slot([1, "callee"], "requireAcpSource"),
+        slot([1, 0], "source"),
+      ),
+      call(
+        "sessions/acp-dispatch-routing.ts",
+        "runAcpDecision",
+        "runWithAcpWriteAuthority",
+        slot(0, "operation"),
+        slot(1, "guard.effectSource"),
+        slot(2, "run"),
+      ),
+    ],
+  ),
+  ReportWithdrawal: evidence(
+    "Lead transfer",
+    "report",
+    "queue-delete",
+    "non-ACP-verification host",
+    "transaction",
+    "The original report's withdrawal guard is rechecked inside the existing queue transaction",
+    [
+      call("message-lead-reports.ts", "assertWithdrawal", "mayWithdraw", slot(0, "database")),
+      call(
+        "message-lead-reports.ts",
+        "checkTransferredReport",
+        "control",
+        slot([0, "operation"], '"queue-delete"'),
+        slot([0, "queuedSubmissionId"], "row.id"),
+        slot([1, "left"], "mayWithdraw"),
+        slot([1, "right", "beforeQueueWithdrawal"], "assertWithdrawal"),
+      ),
+    ],
+  ),
   LStopAcpWire: evidence(
     "terminal or personal",
     "L or person",
@@ -957,13 +1083,13 @@ export const workerEffectTransferRoutes = {
       ...acpRestartIngress,
       ...agySharedRestart,
       call(sharedProcess, "restart", "close", slot("receiver", "restart"), slot(0, "verify")),
+      call(acp, "close", "closeSession", slot(0, "route"), slot(1, "value")),
       call(
-        acp,
+        agyActions,
         "close",
-        "closeSession",
+        "close",
         slot([0, "binding"], "binding"),
         slot([0, "step"], '"agy-close"'),
-        slot(1, "value"),
       ),
       call(
         acp,
@@ -1005,12 +1131,18 @@ export const workerEffectTransferRoutes = {
         acp,
         "resume",
         "attach",
-        slot([0, "binding"], "binding"),
-        slot([0, "step"], '"agy-resume"'),
+        slot(0, "route"),
         slot(1, '"session/resume"'),
         slot(2, "value"),
         slot(3, "cwd"),
         slot(4, "servers", "structuredClone(mcpServers)"),
+      ),
+      call(
+        agyActions,
+        "resume",
+        "resume",
+        slot([0, "binding"], "binding"),
+        slot([0, "step"], '"agy-resume"'),
       ),
       call(
         acp,
@@ -1020,6 +1152,66 @@ export const workerEffectTransferRoutes = {
         slot([0, "consequent", "entered"], '() => { this.#shared?.setPhase(value, "attaching"); }'),
         slot(1, "method"),
         slot(3, "value"),
+      ),
+      acpRestartRequest,
+      ...acpLicensedFrame,
+    ],
+  ),
+  LRestartAgyRestore: evidence(
+    "MCP",
+    "L",
+    "restart",
+    "AGY shared slot",
+    "restore-wire",
+    "same binding after original resume acknowledgement and captured settings",
+    [
+      ...acpRestartIngress,
+      ...agySharedRestart,
+      closed(
+        call(
+          acp,
+          "event",
+          "acknowledgeAcpRestartResume",
+          slot(0, "pending.restartResume"),
+          slot(1, "this.#restartPort"),
+        ),
+      ),
+      call(
+        sharedProcess,
+        "restart",
+        "configure",
+        slot("receiver", "restart"),
+        slot(0, "id"),
+        slot(1, "value"),
+        slot(2, "verify"),
+      ),
+      call(
+        agyActions,
+        "configure",
+        "configure",
+        slot([0, "binding"], "binding"),
+        slot([0, "step"], '"agy-restore"'),
+        slot(1, "id"),
+        slot(2, "value"),
+      ),
+      call(
+        acp,
+        "configure",
+        "setConfigOption",
+        slot(0, "route"),
+        slot(1, "value"),
+        slot(2, "id"),
+        slot(3, "option"),
+      ),
+      call(
+        acp,
+        "setConfigOption",
+        "request",
+        slot(0, "route"),
+        slot(1, '"session/set_config_option"'),
+        slot([2, "sessionId"], "value"),
+        slot([2, "configId"], "configId"),
+        slot([2, "value"], "option"),
       ),
       acpRestartRequest,
       ...acpLicensedFrame,
@@ -1089,7 +1281,7 @@ export const workerEffectTransferRoutes = {
       call(
         "index.ts",
         "restart",
-        "enterWorkerProvider",
+        "enterDelegatedWorker",
         slot(0, "source"),
         slot(
           1,
@@ -1125,7 +1317,7 @@ export const workerEffectTransferRoutes = {
       call(
         "index.ts",
         "restart",
-        "enterWorkerProvider",
+        "enterDelegatedWorker",
         slot(0, "source"),
         slot(1, "() => claude.restartWorker(request, verify, source)"),
       ),
@@ -1164,14 +1356,16 @@ export const workerEffectTransferRoutes = {
       call(claudeRunner, "retireIfInactive", "shutdown", slot(0, "handoff")),
       call(claudeRunner, "shutdown", "terminate", slot(0, "handoff")),
       call(claudeRunner, "terminate", "terminateWorker", slot(0, "handoff")),
+      call(claudeSignal, "reserveClaudeRestartHandoff", "issueProcessStop", slot(0, "source")),
       call(
-        claudeSignal,
-        "handoff",
-        "deliverEffect",
-        slot(0, "[source]"),
-        slot(1, "write"),
-        slot(2, "[delivery]"),
+        processPort,
+        "createNativeProcessStopPort",
+        "seal",
+        slot([0, "captured"], "captured"),
+        slot(1, "captured ? [captured.action.check, captured.target, owned, available] : [owned]"),
       ),
+      call(processPort, "createNativeProcessStopPort", "enter", slot(0, "ticket")),
+      call(effectPort, "enter", "assertEffectSources", slot(0, "step.checks")),
     ],
   ),
   LRestartInterrupt: evidence(
@@ -1212,7 +1406,7 @@ export const workerEffectTransferRoutes = {
         "connectCodexForControl",
         "parameter",
         "effectSource",
-        slot("right", "resume?.source"),
+        slot(["right", 0], "resume?.source"),
       ),
       call(
         codex,
@@ -1260,9 +1454,10 @@ export const workerEffectTransferRoutes = {
     [
       call(wait, "tick", "withEffectPreparation", slot([1, "callee"], "combineEffectSources")),
       call(
-        codex,
-        "deliverOwnerWait",
+        waitAffiliation,
+        "prepareOwnerWaitTarget",
         "combineEffectSources",
+        slot(0, "source"),
         slot([1, "callee"], "withEffectPreparation"),
       ),
       call(codex, "deliverOwnerWait", "managedRecordInWorkspace", slot(2, "record.id")),
@@ -1473,10 +1668,10 @@ export const workerEffectTransferRoutes = {
     [
       call(
         socket,
-        "request",
+        "answerDiscovery",
         "write",
         slot([0, "type"], '"client-discovery-response"'),
-        slot([0, "requestId"], "message.requestId"),
+        slot([0, "requestId"], "requestId"),
         slot(2, null),
       ),
     ],

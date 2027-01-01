@@ -21,6 +21,7 @@ import { queueReadFactsChanged } from "../../sessions/queue-read-world";
 import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import { pathIdentity } from "../../paths";
+import { codexOwnerWaitAvailable } from "./codex-capability-projection";
 import { CODEX_AUTH_UNAVAILABLE } from "./codex-send-auth";
 import type { ManagedRecord } from "./managed-records";
 import type { DeferredCodexSendOwner, DeferredCodexSendResult } from "../../orchestration-service";
@@ -75,6 +76,7 @@ type Delivery =
   | { status: "retry" | "paused" | "held" };
 
 export type OwnerWaitDispatch = {
+  kind: "worker" | "person";
   source: EffectSourceCheck | undefined;
   markBusinessDispatch(targetSource: EffectSourceCheck | undefined): void;
 };
@@ -84,6 +86,14 @@ export function isOwnerWaitHeld(reason: unknown): boolean {
     reason === REMOTE_ERROR_CODES.delegationPaused ||
     reason === REMOTE_ERROR_CODES.workerNotAssigned
   );
+}
+
+const recoverableUnwritten = new WeakSet<object>();
+
+// This proof is local to one physical write attempt and cannot be inferred from a receipt reason.
+export function retainUnwrittenOwnerWait<T extends object>(receipt: T): T {
+  recoverableUnwritten.add(receipt);
+  return receipt;
 }
 
 export async function classifyOwnerWaitDelivery(
@@ -109,7 +119,8 @@ export async function classifyOwnerWaitDelivery(
   const reason = typeof detail === "string" ? detail : REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
   if (receipt.accepted !== false || receipt.controlOutcome !== "not-dispatched")
     return { status: "unknown", reason };
-  if (guarded && isOwnerWaitHeld(reason)) return { status: "held" };
+  if (guarded && (isOwnerWaitHeld(reason) || recoverableUnwritten.has(receipt)))
+    return { status: "held" };
   if ([OWNER_WAIT_PAUSED, "schedule-permit-unavailable", CODEX_AUTH_UNAVAILABLE].includes(reason))
     return { status: "paused" };
   if (reason === "codex-owner-busy") return { status: "retry" };
@@ -167,6 +178,10 @@ export class CodexOwnerWait {
       bootId: string;
       deliver(entry: OwnerWaitEntry, attempt: OwnerWaitDispatch): Promise<Delivery>;
       canDeliver(entry: OwnerWaitEntry): "ready" | "paused" | "revoked";
+      captureAffiliation?(entry: OwnerWaitEntry): {
+        registered?: boolean;
+        check: EffectSourceCheck;
+      };
       changed(sessionId: string): void;
       report(entry: OwnerWaitEntry, result: DeferredCodexSendResult): void;
     },
@@ -480,6 +495,43 @@ export class CodexOwnerWait {
     return { accepted: true };
   }
 
+  project(sessionId: string, live: Record<string, unknown>, controls: boolean) {
+    const entry = this.read(sessionId);
+    if (entry) {
+      const paused = this.paused(entry);
+      const canResume =
+        controls &&
+        paused &&
+        !entry.delivering &&
+        (live.reason === null || codexOwnerWaitAvailable(live, controls));
+      return {
+        ...live,
+        sendEnabled: canResume,
+        ownerWaitAvailable: canResume,
+        ownerWait: {
+          requestId: entry.request.requestId,
+          status: paused ? "paused" : "waiting-for-owner",
+          source: entry.worker ? "worker" : "user",
+          ...(!entry.worker &&
+            entry.delivering &&
+            entry.bootId !== this.deps.bootId && {
+              dismissible: true,
+            }),
+          ...(entry.worker && { laneId: entry.worker.laneId }),
+        },
+      };
+    }
+    if (codexOwnerWaitAvailable(live, controls))
+      return {
+        ...live,
+        ownerWaitAvailable: true,
+        // A follower may hold a different revision than the inactive session. The current
+        // send path will either verify that follower or verify the inactive record.
+        sendEnabled: true,
+      };
+    return live;
+  }
+
   #clear(sessionId: string): void {
     clearTimeout(this.#timers.get(sessionId));
     this.#timers.delete(sessionId);
@@ -522,6 +574,25 @@ export class CodexOwnerWait {
       this.#clear(request.sessionId);
       return;
     }
+    const worker = entry.worker;
+    const workerSource =
+      worker && captureQueuedWorkerEffect(this.deps.dataDir, worker.leadId, worker.laneId);
+    const affiliation = worker && this.deps.captureAffiliation?.(entry);
+    if (affiliation?.registered === false) {
+      const reason = REMOTE_ERROR_CODES.workerNotAssigned;
+      this.#clear(request.sessionId);
+      if (
+        this.#settle(
+          entry,
+          { accepted: false, completed: false, controlOutcome: "not-dispatched", reason },
+          "unwritten",
+        )
+      ) {
+        this.#changed(request.sessionId);
+        this.deps.report(entry, { status: "refused", reason });
+      }
+      return;
+    }
     const access = this.deps.canDeliver(entry);
     if (access === "revoked") {
       this.cancel(entry);
@@ -541,7 +612,7 @@ export class CodexOwnerWait {
     // Reads can publish a pause or ownership change before returning. Leave
     // only the captured authority and timer checks in the handoff's final pass.
     const source =
-      entry.worker &&
+      workerSource &&
       withEffectPreparation(
         () => {
           const waiting = this.observe(request.sessionId);
@@ -559,11 +630,12 @@ export class CodexOwnerWait {
             );
         },
         combineEffectSources(
-          captureQueuedWorkerEffect(this.deps.dataDir, entry.worker.leadId, entry.worker.laneId),
+          workerSource,
           () => {
-            if (this.#stopped || this.#timers.get(request.sessionId) !== timer)
+            if (!affiliation || this.#stopped || this.#timers.get(request.sessionId) !== timer)
               throw new LeadCallerAbandonedError(REMOTE_ERROR_CODES.workerNotAssigned);
           },
+          affiliation?.check,
         ),
       );
     const markBusinessDispatch = (targetSource: EffectSourceCheck | undefined) => {
@@ -584,7 +656,11 @@ export class CodexOwnerWait {
       const started = this.#setDelivering(entry, true, targetSource ?? source);
       if (!started) throw new Error("codex-owner-wait-cancelled");
     };
-    const result = await this.deps.deliver(entry, { source, markBusinessDispatch });
+    const result = await this.deps.deliver(entry, {
+      kind: worker ? "worker" : "person",
+      source,
+      markBusinessDispatch,
+    });
     // Another authenticated action may have replaced or removed this row during preflight.
     const latest = this.read(request.sessionId);
     if (
@@ -631,7 +707,7 @@ export class CodexOwnerWait {
   #settle(
     entry: OwnerWaitEntry,
     result: Record<string, unknown>,
-    mode: "sent" | "cancel" | "dismiss" = "sent",
+    mode: "sent" | "cancel" | "dismiss" | "unwritten" = "sent",
     source?: EffectSourceCheck,
   ): boolean {
     const { request } = entry;
@@ -644,7 +720,9 @@ export class CodexOwnerWait {
               ? "DELETE FROM codex_owner_wait WHERE session_id=? AND request_id=? AND delivering=0"
               : mode === "dismiss"
                 ? "DELETE FROM codex_owner_wait WHERE session_id=? AND request_id=? AND delivering=1 AND boot_id<>?"
-                : "DELETE FROM codex_owner_wait WHERE session_id=? AND request_id=? AND boot_id=?";
+                : mode === "unwritten"
+                  ? "DELETE FROM codex_owner_wait WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0"
+                  : "DELETE FROM codex_owner_wait WHERE session_id=? AND request_id=? AND boot_id=?";
           const key = [request.sessionId, request.requestId];
           if (mode !== "cancel") key.push(this.deps.bootId);
           const remove = db.prepare(query);

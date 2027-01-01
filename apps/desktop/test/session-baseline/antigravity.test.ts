@@ -45,6 +45,7 @@ import { Commands } from "../../../../packages/backend/src/commands";
 import { inspectWorkspace } from "../../../../packages/backend/src/asset-scanner";
 import { LeadReportPumps } from "../../../../packages/backend/src/orchestration/lead-report-pumps";
 import { ensureWorkerDispatchTable } from "../../../../packages/backend/src/orchestration/worker-dispatch-types";
+import type { AntigravityD4WriteObserver } from "../../../../packages/backend/src/agents/antigravity/d4-write-observer";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
 import {
   sessionResultProjectors,
@@ -107,6 +108,7 @@ function fakeAcp(nativeMode = "default") {
   let createNativeSession: (() => string) | undefined;
   let onPrompt: (() => void) | undefined;
   let onClose: ((frame: Frame) => void) | undefined;
+  let onResume: (() => void) | undefined;
   let listedSessions: { sessionId: string; cwd: string }[] | undefined;
   let pendingEvent: { matches(event: AcpEvent): boolean; consumed(): void } | undefined;
   const receive = (frame: Omit<Frame, "jsonrpc">, matches: (event: AcpEvent) => boolean) => {
@@ -176,8 +178,10 @@ function fakeAcp(nativeMode = "default") {
           });
         if (frame.method === "session/list")
           answer({ id: frame.id, result: { sessions: listedSessions ?? [] } });
-        if (frame.method === "session/load" || frame.method === "session/resume")
+        if (frame.method === "session/load" || frame.method === "session/resume") {
+          if (frame.method === "session/resume") onResume?.();
           answer({ id: frame.id, result: { configOptions: configOptions() } });
+        }
         if (frame.method === "session/close") {
           onClose?.(frame);
           answer({ id: frame.id, result: {} });
@@ -250,6 +254,12 @@ function fakeAcp(nativeMode = "default") {
     },
     onClose: (callback?: (frame: Frame) => void) => {
       onClose = callback;
+    },
+    onResume: (callback?: () => void) => {
+      onResume = callback;
+    },
+    setNativeOption: (key: string, value: string) => {
+      config[key] = value;
     },
     listSessions: (sessions: { sessionId: string; cwd: string }[]) => {
       listedSessions = sessions;
@@ -442,7 +452,10 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     prompt: "Start the private Worker",
   });
 
-  async function installSharedAcp(sharedNative: string) {
+  async function installSharedAcp(
+    sharedNative: string,
+    observeD4Write?: AntigravityD4WriteObserver,
+  ) {
     vi.mocked(SessionReaders.prototype.antigravityControlExecutable).mockReturnValue(
       await realpath(process.execPath),
     );
@@ -473,6 +486,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           const peer = AntigravityAcp.spawn(ticket, [], slot, options.environment, {
             sharedSessions: {},
             afterExit: lifecycle.onExit,
+            observeD4Write,
           });
           vi.spyOn(peer, "childPid", "get").mockReturnValue(pid);
           return peer;
@@ -547,17 +561,33 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     { transition: "pause and resume after commit", outcome: "not-dispatched" },
     { transition: "pause after native close", outcome: "unknown" },
     { transition: "another Lead pauses", outcome: "accepted" },
+    { transition: "restore original settings after resume", outcome: "accepted" },
+    { transition: "pause before restoring settings", outcome: "unknown" },
+    { transition: "pause at settings write", outcome: "unknown" },
     { transition: "registry does not forward the permit", outcome: "not-dispatched" },
   ] as const)(
     "checks shared AGY restart at each physical handoff ($transition)",
     async ({ transition, outcome }) => {
       await openPrivateBackend(false, "shared");
       const native = randomUUID();
-      const owner = await installSharedAcp(native);
+      let pauseAtSettingsWrite: (() => void) | undefined;
+      let settingsWriteChecks = 0;
+      const owner = await installSharedAcp(native, ({ phase, method, sessionId }) => {
+        if (
+          phase === "permit-consumed" &&
+          method === "session/set_config_option" &&
+          sessionId === native &&
+          pauseAtSettingsWrite
+        ) {
+          settingsWriteChecks++;
+          pauseAtSettingsWrite();
+        }
+      });
       const created = await host.http("/managed/create", privateRequest());
       expect(created).toMatchObject({ status: 200, body: { nativeId: native } });
       const worker = String(created.body.sessionId);
       await finishPrivateCreate(worker, promptFrames().at(-1)!);
+      const restoresSettings = transition.includes("settings");
 
       const wall = Date.now();
       const clock = vi.spyOn(Date, "now").mockReturnValue(wall);
@@ -577,6 +607,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           lead: { paused: false },
         });
         expect(service).toBeDefined();
+        if (transition === "pause at settings write") {
+          pauseAtSettingsWrite = () => service!.pause(source.id);
+        }
         const unrelated =
           transition === "another Lead pauses" ? await openTerminalLead() : undefined;
         if (unrelated) {
@@ -628,6 +661,11 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
             if ((frame.params as { sessionId?: string } | undefined)?.sessionId === native)
               service!.pause(source.id);
           });
+        if (restoresSettings)
+          acp.onResume(() => {
+            acp.setNativeOption("model", "sonnet");
+            if (transition === "pause before restoring settings") service!.pause(source.id);
+          });
         try {
           const result = await source.terminal.postRaw("/v1/lead-call", {
             name: "worker_restart",
@@ -650,7 +688,29 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
               : outcome === "unknown"
                 ? [["session/close", native]]
                 : [];
-          expect.soft(steps).toEqual(expected);
+          expect.soft(steps).toEqual(
+            transition === "pause before restoring settings" ||
+              transition === "pause at settings write"
+              ? [
+                  ["session/close", native],
+                  ["session/resume", native],
+                ]
+              : expected,
+          );
+          expect.soft(settingsWriteChecks).toBe(transition === "pause at settings write" ? 1 : 0);
+          if (restoresSettings)
+            expect
+              .soft(
+                acp.frames
+                  .slice(frameStart)
+                  .filter(({ method }) => method === "session/set_config_option")
+                  .map(({ params }) => params),
+              )
+              .toEqual(
+                outcome === "accepted"
+                  ? [{ sessionId: native, configId: "model", value: "flash" }]
+                  : [],
+              );
           expect.soft(ack).toMatchObject({
             requestId: expect.any(String),
             accepted: outcome === "accepted",
@@ -669,6 +729,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
             );
         } finally {
           acp.onClose();
+          acp.onResume();
           commit.mockRestore();
           registry?.mockRestore();
         }

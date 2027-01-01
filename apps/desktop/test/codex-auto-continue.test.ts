@@ -9,6 +9,7 @@ import {
   type ReadDeliveryReply,
 } from "@agentkib/backend/read-delivery-ipc";
 import { openReadDeliveryService } from "@agentkib/backend/read-delivery-service";
+import { BackendStore } from "../../../packages/backend/src/store";
 import { unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
@@ -675,8 +676,12 @@ describe("cold Codex Worker dispatch account preflight", () => {
       f.root,
       "fixture-boot",
       {
-        control: (value, _intent, _interaction, source) =>
-          f.web.managedControl(value, false, delegatedWorkerControlOptions(source)),
+        control: (value, intent, _interaction, source) =>
+          f.web.managedControl(
+            value,
+            false,
+            intent ? undefined : delegatedWorkerControlOptions(source),
+          ),
         cancelDeferredCodexSend: async (...args) => provider.cancelDeferredCodexSend(...args),
         deferCodexSend: async (...args) => {
           await beforeProviderRoute?.();
@@ -1116,6 +1121,11 @@ describe("cold Codex Worker dispatch account preflight", () => {
 
   it("sends an accepted owner wait after the MCP caller disconnects and the owner releases", async () => {
     const { f, service, leadId, deviceId } = await leadWithColdWorker();
+    const catalogOwner = openReadDeliveryService(f.root);
+    cleanups.push(() => catalogOwner.close());
+    new BackendStore(path.join(f.root, "agentkib.db"), {
+      initializeSessionAffiliation: true,
+    }).close();
     vi.spyOn(CodexFollowerConnection, "supported").mockReturnValue(false);
     const locks = path.join(f.home, "thread-writer-locks");
     mkdirSync(locks, { recursive: true });
@@ -19246,6 +19256,152 @@ describe("a managed Codex turn that meets the usage limit", () => {
         clock.mockRestore();
         unregister();
       }
+    },
+  );
+
+  it.each([
+    { method: "turn/start", expires: false },
+    { method: "turn/start", expires: true },
+    { method: "thread/queue/add", expires: false },
+    { method: "thread/queue/add", expires: true },
+    { method: "thread/queue/start", expires: false },
+    { method: "thread/queue/start", expires: true },
+  ])(
+    "checks hosted $method at actual stdin after dispatch bookkeeping (expires=$expires)",
+    async ({ method, expires }) => {
+      const f = fixture();
+      f.setServerUserAgent(method === "turn/start" ? "agentkib/0.147.0" : "agentkib/0.167.0");
+      if (method === "turn/start") f.withoutQueue();
+      const provider = f.web.codexSessionProvider() as CodexSessionProvider;
+      const workerId = f.summary.id;
+      const leadId = "project-agent";
+      const lead = new OrchestrationService(
+        f.root,
+        "fixture-boot",
+        {
+          control: (request, _intent, _interaction, source) =>
+            provider.workerTurnSend(request, source),
+          live: f.live,
+          events: async () => [],
+          session: (id) =>
+            id === workerId ? { agent: "codex", workspaceId: "workspace", title: null } : null,
+          managed: async () => true,
+          workspaces: () => [{ id: "workspace", name: "Fixture" }],
+        },
+        (id) => id === leadId,
+      );
+      cleanups.push(() => lead.close());
+      await lead.assignWorkers({
+        sessionId: leadId,
+        deviceId: "fixture",
+        workspaceId: "workspace",
+        workers: [workerId],
+      });
+      expect(await f.send()).toMatchObject({ accepted: true });
+      const queued = await lead.call(leadId, "worker_send", {
+        worker: "worker-1",
+        mode: "queue",
+        text: "Hosted input",
+      });
+      expect(JSON.parse(queued.text)).toMatchObject({ accepted: true, operation: "queue-add" });
+      const resident = f.servers.at(-1)!;
+      resident.complete();
+      const [row] = await provider.ownerWaitScheduleList();
+      expect(row).toMatchObject({ hostQueue: true, next: { itemId: expect.any(String) } });
+      const request = {
+        agent: "codex",
+        hostQueue: true,
+        sessionId: row!.sessionId,
+        runtimeBootId: row!.runtimeBootId,
+        expectedRevision: row!.revision,
+        itemId: row!.next!.itemId,
+        requestId: row!.next!.requestId,
+        deviceId: row!.next!.deviceId,
+      };
+      const permit = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-prepare",
+      });
+      expect(permit).toMatchObject({ accepted: true, expiresAt: expect.any(Number) });
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        exitCode: null,
+        signalCode: null,
+      });
+      const wire = Reflect.construct(CodexAppServerSession, [child]) as CodexAppServerSession;
+      const frames: Array<Record<string, unknown>> = [];
+      child.stdin.on("data", (bytes: Buffer) => {
+        const frame = JSON.parse(bytes.toString());
+        frames.push(frame);
+        const result =
+          frame.method === "thread/queue/add"
+            ? {
+                queuedSubmission: {
+                  id: "staged-input",
+                  clientUserMessageId: frame.params.clientUserMessageId,
+                },
+              }
+            : frame.method === "thread/queue/delete"
+              ? { deleted: true }
+              : { turn: { id: "hosted-turn", status: "inProgress" } };
+        child.stdout.write(JSON.stringify({ id: frame.id, result }) + "\n");
+      });
+      const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+      cleanups.push(() => {
+        child.emit("close", 0);
+        child.stdin.destroy();
+        child.stdout.destroy();
+        clock.mockRestore();
+      });
+      const native = resident as unknown as CodexAppServerSession;
+      const realRequest = native.request.bind(native);
+      let marked = false;
+      vi.spyOn(native, "request").mockImplementation((...args) => {
+        if (
+          !["turn/start", "thread/queue/add", "thread/queue/start", "thread/queue/delete"].includes(
+            args[0],
+          )
+        )
+          return realRequest(...args);
+        if (args[0] === method) {
+          const mark = args[2];
+          args[2] = () => {
+            mark?.();
+            marked = true;
+            clock.mockReturnValue(Number(permit.expiresAt) + Number(expires));
+          };
+        }
+        return wire.request(...args);
+      });
+      const result = await provider.ownerWaitSchedule({
+        ...request,
+        operation: "schedule-dispatch",
+        permitId: permit.permitId,
+      });
+      expect(marked).toBe(true);
+      expect(result).toMatchObject({
+        accepted: !expires,
+        controlOutcome: expires ? "not-dispatched" : "accepted",
+        scheduleNative: !expires || method === "thread/queue/start",
+      });
+      expect(frames.map((frame) => frame.method)).toEqual(
+        method === "turn/start"
+          ? expires
+            ? []
+            : ["turn/start"]
+          : expires
+            ? method === "thread/queue/add"
+              ? []
+              : ["thread/queue/add", "thread/queue/delete"]
+            : ["thread/queue/add", "thread/queue/start"],
+      );
+      if (!expires)
+        expect(frames[0]?.params).toMatchObject({
+          threadId: nativeId,
+          clientUserMessageId: request.requestId,
+          input: [expect.objectContaining({ text: "Hosted input" })],
+        });
     },
   );
 

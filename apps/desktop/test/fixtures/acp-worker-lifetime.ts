@@ -1,7 +1,7 @@
+import { Socket } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import { performance } from "node:perf_hooks";
 import { expect, vi } from "vitest";
-import { AntigravityAcp } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
 import { claudeProjectAgentBridge } from "../../../../packages/backend/src/agents/claude/claude-project-agent-bridge";
 import { DevinSessionProvider } from "../../../../packages/backend/src/agents/devin/session-provider";
@@ -344,6 +344,7 @@ export async function expectAcpWorkerStop(
     nativeId: string;
     deviceId: string;
     live(): Promise<unknown>;
+    observeCancel?(observe: (params: { sessionId: string }) => void): () => void;
     ended?(): Promise<unknown>;
   },
 ) {
@@ -354,28 +355,27 @@ export async function expectAcpWorkerStop(
   const terminal = await connectAcpFixtureLead(cleanups, context);
   const started = Date.now();
   const clock = vi.spyOn(Date, "now").mockReturnValue(started);
-  const originalCancel = AntigravityAcp.prototype.cancel;
   const frames: Array<{ sessionId: string }> = [];
   const encountered = Promise.withResolvers<void>();
-  const cancel = vi.spyOn(AntigravityAcp.prototype, "cancel").mockImplementation(function (
-    this: AntigravityAcp,
-    ...args
-  ) {
-    const write = this.writer.write;
-    const physical = vi.spyOn(this.writer, "write").mockImplementation(function (
-      this: AntigravityAcp["writer"],
-      ...writeArgs: Parameters<typeof write>
-    ) {
-      const frame = JSON.parse(String(writeArgs[0]));
-      if (frame.method === "session/cancel") {
-        frames.push(frame.params);
-        if (boundary === "expires after native handoff") clock.mockReturnValue(started + 35_001);
-        encountered.resolve();
-      }
-      return Reflect.apply(write, this, writeArgs);
-    });
-    return originalCancel.apply(this, args).finally(() => physical.mockRestore());
-  });
+  const observe = (params: { sessionId: string }) => {
+    if (params.sessionId !== nativeId) return;
+    frames.push(params);
+    if (boundary === "expires after native handoff") clock.mockReturnValue(started + 35_001);
+    encountered.resolve();
+  };
+  const original = Socket.prototype.write;
+  const physical = context.observeCancel
+    ? undefined
+    : vi.spyOn(Socket.prototype, "write").mockImplementation(function (
+        this: Socket,
+        ...args: Parameters<typeof original>
+      ) {
+        const result = Reflect.apply(original, this, args);
+        if (String(args[0]).includes('"method":"session/cancel"'))
+          observe(JSON.parse(String(args[0])).params);
+        return result;
+      });
+  const detach = context.observeCancel?.(observe);
   const exec = DatabaseSync.prototype.exec;
   let dispatch: DatabaseSync | undefined;
   let committed = 0;
@@ -455,7 +455,8 @@ export async function expectAcpWorkerStop(
     await context.ended?.();
   } finally {
     observer.mockRestore();
-    cancel.mockRestore();
+    physical?.mockRestore();
+    detach?.();
     clock.mockRestore();
     for (const cleanup of cleanups.reverse()) await cleanup();
   }

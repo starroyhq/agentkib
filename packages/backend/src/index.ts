@@ -126,7 +126,7 @@ import {
   workerCatalogWithResumeAffiliations,
   workerLaneObservations,
 } from "./orchestration/lane-host";
-import { delegatedWorkerControlOptions, enterWorkerProvider } from "./orchestration/worker-effect";
+import { delegatedWorkerControlOptions, enterDelegatedWorker } from "./orchestration/worker-effect";
 import { watchMacHostRouteRecovery } from "./orchestration/worker-network-recovery";
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { claudeProjectAgentBridge } from "./agents/claude/claude-project-agent-bridge";
@@ -2557,7 +2557,6 @@ export class TypeScriptBackend {
         data?: Array<Record<string, unknown>>;
       }>,
   });
-
   #dshLeadReports = dshLeadReports(
     () => this.#dataDir,
     () => this.#dshSessionProvider,
@@ -2694,7 +2693,7 @@ export class TypeScriptBackend {
         Promise.resolve(false),
       deferCodexSend: (...args) =>
         this.#withWebRead((owner) =>
-          enterWorkerProvider(args[3]?.beforeWorkerDispatch, () =>
+          enterDelegatedWorker(args[3]?.beforeWorkerDispatch, () =>
             (owner.codexSessionProvider() as CodexSessionProvider).deferCodexSend(...args),
           ),
         ),
@@ -2750,8 +2749,9 @@ export class TypeScriptBackend {
       control: (value, intent, interaction, beforeDispatch, codexFollowerSelection) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
         const sessionId = value.sessionId;
-        const enter = <T>(invoke: () => T) => enterWorkerProvider(beforeDispatch, invoke);
-        if (intent)
+        // oxfmt-ignore
+        const enter = <T>(invoke: () => T) => intent === "person-stop" ? invoke() : enterDelegatedWorker(beforeDispatch, invoke);
+        if (intent && intent !== "person-stop")
           return this.#withWebRead((owner) => {
             const provider = owner.codexSessionProvider();
             const isCodex = () => session(sessionId)?.agent === "codex";
@@ -2762,15 +2762,15 @@ export class TypeScriptBackend {
           if (dsh(sessionId)) {
             const request = { ...value, sessionId };
             return enter(() =>
-              this.#dshSessionProvider.orchestrationRequest(request, true, beforeDispatch),
+              this.#dshSessionProvider.orchestrationRequest(request, !intent, beforeDispatch),
             );
           }
-          if (session(sessionId)?.agent === "claude-code") {
-            const request = claudeWorkerControlInput(value);
-            return enter(() => this.#claudeSessionProvider!.native(request, beforeDispatch));
-          }
-          const options = delegatedWorkerControlOptions(beforeDispatch, codexFollowerSelection);
-          return this.#withWebRead((owner) => owner.managedControl(value, false, options));
+          // oxfmt-ignore
+          if (session(sessionId)?.agent === "claude-code") return intent
+            ? this.#claudeSessionProvider!.native(claudeWorkerControlInput(value))
+            : enter(() => this.#claudeSessionProvider!.nativeWorker(claudeWorkerControlInput(value), beforeDispatch));
+          // oxfmt-ignore
+          return enter(() => this.#withWebRead((owner) => owner.managedControl(value, false, intent ? undefined : delegatedWorkerControlOptions(beforeDispatch, codexFollowerSelection))));
         };
         const source = { kind: "project-agent" as const };
         return this.#auditApprovalDecision(value, { source }, dispatch.bind(this), interaction);
@@ -2797,9 +2797,9 @@ export class TypeScriptBackend {
           };
         const claude = target.agent === "claude-code" ? this.#claudeSessionProvider : undefined;
         return claude
-          ? enterWorkerProvider(source, () => claude.restartWorker(request, verify, source))
+          ? enterDelegatedWorker(source, () => claude.restartWorker(request, verify, source))
           : this.#withWebRead((owner) =>
-              enterWorkerProvider(source, () =>
+              enterDelegatedWorker(source, () =>
                 owner.sessionProviders.restartWorker(target.agent, request, verify, source, grant),
               ),
             );

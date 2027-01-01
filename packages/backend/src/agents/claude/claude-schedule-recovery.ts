@@ -1,3 +1,4 @@
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import {
   REMOTE_CONTROL_OUTCOMES,
   REMOTE_ERROR_CODES,
@@ -61,6 +62,7 @@ export function observeScheduledStart(
 }
 
 export type ClaudeSchedulePermit = {
+  source: EffectSourceCheck;
   loginGeneration?: string | null;
   sessionId: string;
   generation: string;

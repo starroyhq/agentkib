@@ -680,7 +680,15 @@ export class AntigravitySharedProcess {
           if (onLateReceipt && !isRecord(receipt)) throw new AcpSharedOutcomeUnknown();
           releaseReference();
         }),
-      restart: (verify: () => void, grant: DelegatedAcpRestart) =>
+      restart: (
+        verify: () => void,
+        grant: DelegatedAcpRestart,
+        settings: readonly (readonly [string, string])[],
+        restore: (
+          configuration: unknown,
+          configure: (id: string, value: string) => Promise<unknown>,
+        ) => Promise<void>,
+      ) =>
         change(async () => {
           const originalTarget = withEffectPreparation(
             () => this.#assertAttachmentLease(connection),
@@ -700,17 +708,20 @@ export class AntigravitySharedProcess {
             reference.workspace,
             reference.mcpServers,
             originalTarget,
+            settings,
           );
           await this.#request(connection, () => restart.close(verify));
+          let resumed: unknown;
           try {
-            // Resume opens only after the acknowledged close of the original session.
-            const resumed = await this.#request(connection, () => restart.resume(verify));
-            delete reference.turnUncertain;
-            return resumed;
+            resumed = await this.#request(connection, () => restart.resume(verify));
           } catch (error) {
             this.#forget(connection, id, reference);
             throw error;
           }
+          delete reference.turnUncertain;
+          await restore(resumed, (id, value) =>
+            this.#request(connection, () => restart.configure(id, value, verify)),
+          );
         }),
     };
   }

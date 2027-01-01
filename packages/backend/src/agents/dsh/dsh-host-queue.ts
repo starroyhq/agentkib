@@ -11,6 +11,7 @@ import {
   MessageLeadReports,
   leadReportReceiptReader,
   leadReportTransferReceiptReader,
+  type LeadReportDispatch,
 } from "../../message-lead-reports";
 import type { DshSessionProvider } from "./session-provider";
 import type { DshBridge } from "./dsh-bridge";
@@ -31,6 +32,10 @@ const capabilityPause = {
 } as const;
 
 type NativeQueue = Record<string, unknown> & { data: { id: string }[] };
+export type DshQueueOrigin =
+  | { readonly kind: "person" }
+  | { readonly kind: "delegated"; readonly source: EffectSourceCheck | undefined }
+  | { readonly kind: "report"; readonly report: LeadReportDispatch | undefined };
 
 export function isDshHostQueueOperation(operation: string): boolean {
   return (
@@ -50,18 +55,21 @@ export async function routeDshHostQueue(
   delegated: boolean,
   dispatchBlocked = false,
   beforeEnqueue?: EffectSourceCheck,
+  report?: LeadReportDispatch,
 ): Promise<unknown> {
   const { queueSource: _queueSource, commandAccess, ...input } = request;
   const runNative = () => native({ ...input, commandAccess });
   const { sessionId, operation } = input;
   if (typeof operation !== "string") return runNative();
+  if (delegated && !["queue-list", "queue-add", "queue-steer"].includes(operation))
+    return unavailable;
   if (dispatchBlocked && (operation === "queue-add" || operation === "queue-resume"))
     return unavailable;
   if (serialOperations.has(operation))
     return serial.control(
       input,
       delegated,
-      undefined,
+      report,
       undefined,
       beforeEnqueue,
       undefined,
@@ -92,7 +100,7 @@ export async function routeDshHostQueue(
   const atNative = original.data.some(({ id }) => id === itemId);
   if (atHost === atNative) return unavailable;
   if (atNative) return runNative();
-  return operation === "queue-steer" ? unavailable : serial.control(input, delegated);
+  return operation === "queue-steer" ? unavailable : serial.control(input, delegated, report);
 }
 
 const MIGRATION_RETRY_MIN_MS = 10_000;
@@ -106,6 +114,7 @@ type QueueBridge = Pick<
   | "live"
   | "request"
   | "dispatchIdlePrompt"
+  | "delegatedRequest"
   | "replayQueueSubmission"
 >;
 
@@ -138,13 +147,23 @@ export class DshHostQueue {
     return { queue, dispatchBlocked: !capable && !startable };
   }
 
-  async request(
-    request: Record<string, unknown> & { sessionId: string },
-    delegated = false,
-    beforeDispatch?: EffectSourceCheck,
-  ) {
+  async request(request: Record<string, unknown> & { sessionId: string }, origin: DshQueueOrigin) {
+    if (!origin) throw new Error("permission-denied");
     const { sessionId, operation } = request;
-    if (operation === "stop")
+    const delegated = origin.kind === "delegated";
+    const report = origin.kind === "report" ? origin.report : undefined;
+    const beforeDispatch =
+      origin.kind === "delegated"
+        ? origin.source
+        : report && typeof report.beforeDispatch === "function"
+          ? () => report.beforeDispatch()
+          : undefined;
+    const runNative = (input: Record<string, unknown>) =>
+      origin.kind === "person"
+        ? this.bridge.request(input)
+        : this.bridge.delegatedRequest(input, beforeDispatch);
+    if (origin.kind !== "person" && typeof beforeDispatch !== "function") return runNative(request);
+    if (operation === "stop" && origin.kind === "person")
       return withPersonStopEffect(
         request,
         () => this.bridge.request(request),
@@ -152,7 +171,8 @@ export class DshHostQueue {
       );
     if (operation === "send" && request.allowQueue === true) {
       const { allowQueue: _allowQueue, ...value } = request;
-      const scope = !delegated && this.#scope(sessionId);
+      if (origin.kind !== "person") return runNative(value);
+      const scope = this.#scope(sessionId);
       return this.bridge.request(
         value,
         scope && this.bridge.supportsIdlePrompt(sessionId)
@@ -161,8 +181,6 @@ export class DshHostQueue {
       );
     }
     const isQueue = typeof operation === "string" && isDshHostQueueOperation(operation);
-    const runNative = (input: Record<string, unknown>) =>
-      this.bridge.request(input, undefined, beforeDispatch);
     if (!isQueue && operation !== "capabilities") return runNative(request);
     const scope = this.#scope(sessionId);
     if (!scope) return runNative(request);
@@ -184,6 +202,7 @@ export class DshHostQueue {
         delegated,
         host.dispatchBlocked,
         beforeDispatch,
+        report,
       );
     const result = await this.bridge.request(request);
     if (!result || typeof result !== "object") return result;
@@ -303,11 +322,6 @@ export function dshLeadReports(
   dataDir: () => string | undefined,
   provider: () => DshSessionProvider,
 ) {
-  const request = (value: Record<string, unknown>) => {
-    if (typeof value.sessionId !== "string" || !provider().bridge)
-      throw new Error("dsh-bridge-unavailable");
-    return provider().orchestrationRequest({ ...value, sessionId: value.sessionId });
-  };
   return new MessageLeadReports({
     dataDir,
     receipt: leadReportReceiptReader(dataDir),
@@ -317,8 +331,17 @@ export function dshLeadReports(
       if (!bridge) throw new Error("dsh-bridge-unavailable");
       return bridge.live(id, true);
     },
-    control: async (value) => (await request(value)) as Record<string, unknown>,
+    control: async (value, report) => {
+      if (typeof value.sessionId !== "string") throw new Error("dsh-bridge-unavailable");
+      return (await provider().reportRequest(
+        { ...value, sessionId: value.sessionId },
+        report,
+      )) as Record<string, unknown>;
+    },
     queue: async (sessionId) =>
-      (await request({ operation: "queue-list", sessionId })) as NativeQueue,
+      (await provider().orchestrationRequest(
+        { operation: "queue-list", sessionId },
+        false,
+      )) as NativeQueue,
   });
 }

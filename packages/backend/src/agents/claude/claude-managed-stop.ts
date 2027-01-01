@@ -1,33 +1,38 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import {
-  combineEffectSources,
-  deliverEffect,
-  EffectDelivery,
-  type EffectSourceCheck,
-} from "../../managed/effect-permission";
+  issueProcessStop,
+  processStopEntered,
+  processStopRefused,
+  type ProcessStopPermit,
+} from "../../native-process";
 import type { ClaudeRunnerState } from "./claude-managed-runner";
-import { ClaudeWorkerSourceRefused } from "./claude-runner-errors";
+import { ClaudeUndispatchedError, ClaudeWorkerSourceRefused } from "./claude-runner-errors";
 import { claudeInputWrite, type ClaudeInputWrite } from "./claude-send-trace";
 
-export type ClaudeStopHandoff = (write: () => void) => void;
+export type ClaudeStopHandoff = ProcessStopPermit;
 type InterruptBoundary = (() => void) | ClaudeInputWrite;
 
+class ClaudeRestartNotStarted extends ClaudeUndispatchedError {
+  constructor() {
+    super("worker-restart-not-ready");
+  }
+}
+
+export function requireClaudeRetirement(retired: boolean | null): void {
+  if (retired !== true) throw new ClaudeRestartNotStarted();
+}
+
 export function reserveClaudeRestartHandoff(source: EffectSourceCheck) {
-  const delivery = new EffectDelivery();
-  let refused = false;
-  const handoff: ClaudeStopHandoff = (write) => {
-    try {
-      deliverEffect([source], write, [delivery]);
-    } catch (error) {
-      // A rejected permit never reaches the first signal; a signal error may be ambiguous.
-      refused = delivery.pending;
-      throw error;
-    }
-  };
+  const handoff = issueProcessStop(source);
   return {
     handoff,
-    get refused() {
-      return refused;
+    unknownAfter(dispatch: boolean, error: unknown) {
+      return (
+        dispatch &&
+        !processStopRefused(handoff) &&
+        !(!processStopEntered(handoff) && error instanceof ClaudeRestartNotStarted)
+      );
     },
   };
 }
@@ -80,27 +85,16 @@ export async function stopClaudeManagedTurn(
     await options.terminate();
     return "terminated";
   }
-  const termination = new EffectDelivery();
-  let terminated = false;
-  await options.terminate((write) => {
-    try {
-      prepare();
-      deliverEffect(
-        [source],
-        () => {
-          terminated = true;
-          write();
-        },
-        [termination],
-      );
-    } catch (error) {
-      // A refusal of the new process stop cannot negate an interrupt already handed off.
-      if (handedOff && error instanceof ClaudeWorkerSourceRefused)
-        throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
-      throw error;
-    }
-  });
-  return terminated ? "terminated" : false;
+  const termination = issueProcessStop(source, prepare);
+  try {
+    await options.terminate(termination);
+  } catch (error) {
+    // A refusal of the new process stop cannot negate an interrupt already handed off.
+    if (handedOff && error instanceof ClaudeWorkerSourceRefused)
+      throw new Error(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
+    throw error;
+  }
+  return processStopEntered(termination) ? "terminated" : false;
 }
 
 export async function interruptClaudeManagedTurn(

@@ -1,11 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
 import type { Writable } from "node:stream";
-import {
-  deliverEffect,
-  EffectDelivery,
-  type EffectSourceCheck,
-} from "../../managed/effect-permission";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { createEffectPort, EffectNotEntered } from "../../managed/effect-port";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { ClaudeWorkerSourceRefused } from "./claude-runner-errors";
 import { localRuntimeTraceActive, recordLocalRuntimeTrace } from "../../local-runtime-activity";
@@ -133,44 +130,93 @@ export function traceClaudeInitialized(child: SupervisedClaudeChild): void {
   finishInitialize.delete(child);
 }
 
-export type ClaudeInputWrite = {
+declare const inputIdentity: unique symbol;
+export type ClaudeInputWrite = { readonly [inputIdentity]: true };
+type InputAction = {
   prepare?: () => void;
-  started?: () => void;
+  started: () => void;
   source?: EffectSourceCheck;
-  delivery?: EffectDelivery;
+  entered: boolean;
 };
+const inputs = new WeakMap<ClaudeInputWrite, InputAction>();
 
 export function claudeInputWrite(
-  prepare: ClaudeInputWrite["prepare"],
-  source: ClaudeInputWrite["source"],
-  started: NonNullable<ClaudeInputWrite["started"]>,
+  prepare: (() => void) | undefined,
+  source: EffectSourceCheck | undefined,
+  started: () => void,
 ): ClaudeInputWrite {
-  return { prepare, source, started, delivery: new EffectDelivery() };
+  const boundary = Object.freeze({}) as ClaudeInputWrite;
+  inputs.set(boundary, { prepare, source, started, entered: false });
+  return boundary;
+}
+
+export function prepareClaudeInput(
+  beforeWrite: (() => void) | ClaudeInputWrite | undefined,
+  submitsUserMessage: boolean,
+): ClaudeInputWrite | undefined {
+  if (typeof beforeWrite === "function" && !submitsUserMessage) {
+    beforeWrite();
+    return;
+  }
+  const boundary = typeof beforeWrite === "function" ? undefined : beforeWrite;
+  const action = boundary && inputs.get(boundary);
+  if ((submitsUserMessage || boundary) && (!action || action.entered))
+    throw new ClaudeWorkerSourceRefused(REMOTE_ERROR_CODES.staleClaudeRevision);
+  action?.prepare?.();
+  return boundary;
+}
+
+declare const stdinIdentity: unique symbol;
+type ClaudeStdin = { readonly [stdinIdentity]: true };
+type StdinWriter = (
+  data: Buffer,
+  boundary: ClaudeInputWrite | undefined,
+  ownsProcess: () => boolean,
+) => Promise<void>;
+const stdinWriters = new WeakMap<ClaudeStdin, StdinWriter>();
+
+export function bindClaudeStdin(stdin: Writable): ClaudeStdin {
+  type Frame = { data: Buffer; action?: InputAction };
+  const port = createEffectPort<Frame, Promise<void>>(
+    ({ data, action }) => ({ data: Buffer.from(data), action }),
+    ({ data, action }) => {
+      if (action) action.entered = true;
+      return new Promise<void>((resolve, reject) => {
+        try {
+          stdin.write(data, (error) => (error ? reject(error) : resolve()));
+        } finally {
+          action?.started();
+        }
+      });
+    },
+  );
+  const sink = Object.freeze({}) as ClaudeStdin;
+  stdinWriters.set(sink, (data, boundary, ownsProcess) => {
+    const action = boundary && inputs.get(boundary);
+    const target = () => {
+      if (!ownsProcess() || (boundary && (!action || action.entered)))
+        throw new ClaudeWorkerSourceRefused(REMOTE_ERROR_CODES.staleClaudeRevision);
+    };
+    const ticket = port.seal({ data, action }, action?.source ? [action.source, target] : [target]);
+    try {
+      return port.enter(ticket);
+    } catch (error) {
+      throw error instanceof EffectNotEntered ? error.failure : error;
+    }
+  });
+  return sink;
 }
 
 export function writeClaudeStdin(
-  stdin: Writable,
+  sink: ClaudeStdin,
   data: Buffer,
   submitsUserMessage: boolean,
   boundary: ClaudeInputWrite | undefined,
   ownsProcess: () => boolean,
 ): Promise<void> {
-  const target = () => {
-    if (!ownsProcess()) throw new ClaudeWorkerSourceRefused(REMOTE_ERROR_CODES.staleClaudeRevision);
-  };
-  const write = () =>
-    new Promise<void>((resolve, reject) =>
-      deliverEffect(
-        boundary?.source ? [boundary.source, target] : [target],
-        () => {
-          try {
-            stdin.write(data, (error) => (error ? reject(error) : resolve()));
-          } finally {
-            boundary?.started?.();
-          }
-        },
-        boundary?.delivery ? [boundary.delivery] : [],
-      ),
-    );
-  return submitsUserMessage ? measureClaudeSendWait("stdinMs", write) : write();
+  const write = stdinWriters.get(sink);
+  if (!write || (!boundary && submitsUserMessage))
+    throw new ClaudeWorkerSourceRefused(REMOTE_ERROR_CODES.staleClaudeRevision);
+  const submit = () => write(data, boundary, ownsProcess);
+  return submitsUserMessage ? measureClaudeSendWait("stdinMs", submit) : submit();
 }

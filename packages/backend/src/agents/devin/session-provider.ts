@@ -413,7 +413,6 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
     return this.management.receipt(value, deviceId);
   }
 
-  /** A print turn owns its process. The next send starts a new process with the same native ID. */
   async restartWorker(
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
@@ -1180,6 +1179,7 @@ export class DevinSessionProvider implements DevinExecutor, TypedSessionProvider
           request.decision,
           request.expectedRevision,
           beforeDispatch,
+          source,
         );
       } else {
         if (typeof request.turnId !== "string") throw new Error("missing-turn");

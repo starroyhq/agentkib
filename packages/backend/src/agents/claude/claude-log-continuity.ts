@@ -22,6 +22,7 @@ export type ClaudeLogProof = { generation: SessionLogGeneration; sequence: numbe
 type Lineage = {
   readonly file: string;
   readonly scope: string;
+  nativeRef?: string;
   observed?: BigIntStats;
   versionConflictThrough: number;
   pageVersion: number;
@@ -209,6 +210,10 @@ export class ClaudeLogRead implements SessionLogObserver {
     this.#lineage.opening = opening;
   }
 
+  bindNativeRef(nativeRef: string): void {
+    this.#lineage.nativeRef = nativeRef;
+  }
+
   proved(generation: SessionLogGeneration): boolean {
     const proof = this.#lineage.proof;
     return (
@@ -300,12 +305,12 @@ export class ClaudeLogContinuity {
     };
   }
 
-  observeBound(matches: (key: string) => boolean): ClaudeSourceObservation[] {
+  observeBound(matches: (key: string, nativeRef: string) => boolean): ClaudeSourceObservation[] {
     const sources: ClaudeSourceObservation[] = [];
     for (const [key, slot] of this.#slots) {
       const lineage = slot.lineage;
       const bound = lineage?.observed;
-      if (!lineage || !bound || !matches(key)) continue;
+      if (!lineage?.nativeRef || !bound || !matches(key, lineage.nativeRef)) continue;
       const current = () => this.#slots.get(key) === slot && slot.lineage === lineage;
       sources.push({
         file: lineage.file,

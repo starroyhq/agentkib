@@ -1450,6 +1450,64 @@ it
   15_000,
 );
 
+it.each(["events", "claudeEventsForSession"] as const)(
+  "keeps indexed ownership observations attached to the original native reference (%s)",
+  async (entry) => {
+    const f = createFakeClaude("agentkib-indexed-scope-");
+    directories.push(f.root);
+    const project = join(f.config, "projects", "fixture");
+    mkdirSync(project, { recursive: true });
+    const nativeRef = "A1234567-8BCD-4000-8000-A123456789BC";
+    const file = join(project, `${nativeRef}.jsonl`);
+    const row = (id: number) => ({
+      ...assistant(uuid(id), text, id - 2),
+      sessionId: nativeRef,
+      cwd: f.workspace,
+      timestamp: "2026-10-01T00:00:00.000Z",
+    });
+    const original = encode(row(2), row(3));
+    writeFileSync(file, original);
+    const store = new BackendStore(join(f.root, "backend.db"));
+    const commands = new Commands();
+    const readers = new SessionReaders(store.sessions, commands, f.environment, {
+      profiles: () => [],
+    });
+    try {
+      store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+        "fixture",
+        f.workspace,
+        "Fixture",
+        "healthy",
+        "2026-10-01T00:00:00.000Z",
+      );
+      const catalog = await readers.list("claude-code", f.workspace);
+      store.sessions.sync("fixture", "claude-code", catalog.sessions);
+      const sessionId = store.sessions.id("claude-code", nativeRef);
+      const read = (cursor: string | null = null) =>
+        entry === "events"
+          ? readers.events({ sessionId, cursor, limit: 1 })
+          : readers.claudeEventsForSession(sessionId, cursor, 1);
+      const initial = await read();
+      expect(initial.next_cursor).toEqual(expect.any(String));
+      expect(initial.block_source_scope).toEqual(expect.any(String));
+      truncateSync(file, 0);
+      await expect(read()).rejects.toThrow();
+      writeFileSync(file, original + encode(row(4)));
+      await expect(read(initial.next_cursor)).rejects.toThrow(
+        REMOTE_ERROR_CODES.transcriptCursorStale,
+      );
+      const replacement = await read();
+      expect(replacement.events[0]?.id).toBe(uuid(4));
+      expect(replacement.block_source_scope).not.toBe(initial.block_source_scope);
+    } finally {
+      readers.close();
+      commands.close();
+      store.close();
+    }
+  },
+);
+
 it("rejects an older cursor when an append follows a change to its original prefix", async () => {
   const opening = assistant(uuid(2), text, 0);
   const latest = assistant(uuid(3), text, 1);

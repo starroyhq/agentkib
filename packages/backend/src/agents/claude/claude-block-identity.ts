@@ -141,7 +141,7 @@ export class ClaudeBlockSources {
     return this.#continuity.start(key, file, firstPage);
   }
 
-  observeBound(matches: (key: string) => boolean) {
+  observeBound(matches: (key: string, nativeRef: string) => boolean) {
     return this.#continuity.observeBound(matches);
   }
 
@@ -159,6 +159,7 @@ export class ClaudeBlockSources {
       throw staleClaudeLog();
     }
     read.observeOpening(opening, true);
+    read.bindNativeRef(nativeId);
     return {
       source: {
         nativeId: nativeId.toLowerCase(),

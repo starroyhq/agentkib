@@ -714,12 +714,8 @@ export class SessionReaders {
 
   #observeClaudeLookup<T>(id: string, workspace: string, nested: boolean, read: () => T): T {
     const root = pathIdentity(workspace);
-    const sources = this.#paging.claudeBlocks.observeBound((key) => {
-      const [agent, nativeRef, directory] = JSON.parse(key) as [
-        NativeSession["agent"],
-        string,
-        string,
-      ];
+    const sources = this.#paging.claudeBlocks.observeBound((key, nativeRef) => {
+      const [agent, , directory] = JSON.parse(key) as [NativeSession["agent"], string, string];
       return (
         (directory === root || (nested && withinIdentity(directory, root))) &&
         this.store.id(agent, nativeRef) === id

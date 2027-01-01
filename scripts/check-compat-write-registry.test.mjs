@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   copyFileSync,
-  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -25,6 +24,8 @@ import { scanCompatWritePorts, scanPhysicalWritePorts } from "./scan-compat-writ
 import {
   executeCompatWitnesses,
   executeRegisteredMemberBaselines,
+  prepareWriteWitnessWorktree,
+  removeWriteWitnessWorktree,
 } from "./run-compat-write-witnesses.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -95,6 +96,7 @@ test("detects an unguarded AGY native approval reply in the named refusal assert
     [
       ["allow", "red"],
       ["withhold", "red"],
+      ["physical", "red"],
     ],
   );
   const refusal = result.mutations.find(({ kind }) => kind === "withhold");
@@ -214,6 +216,24 @@ function copyToFixture(fixtureRoot, path) {
   copyFileSync(join(root, path), target);
 }
 
+function runCli(fixtureRoot, args = [], env = {}) {
+  const result = spawnSync(process.execPath, ["scripts/check-compat-write-registry.mjs", ...args], {
+    cwd: fixtureRoot,
+    env: {
+      ...process.env,
+      COMPAT_WRITE_REGISTRY_HARD_GATE: "0",
+      COMPAT_WRITE_REGISTRY_BASE_SHA: "",
+      ...env,
+    },
+    encoding: "utf8",
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const prefix = "Compatibility write-port reconciliation ";
+  const line = result.stdout?.split("\n").find((entry) => entry.startsWith(prefix));
+  assert.ok(line, result.stderr || result.error?.message);
+  return { ...result, report: JSON.parse(line.slice(prefix.length)) };
+}
+
 function withCliFixture(files, verify) {
   const fixtureRoot = mkdtempSync(join(tmpdir(), "compat-write-registry-cli-"));
   const physicalFiles = registry.writePorts
@@ -246,28 +266,7 @@ function withCliFixture(files, verify) {
       copyToFixture(fixtureRoot, file);
     for (const directory of ["node_modules", "apps/web/node_modules"])
       symlinkSync(join(root, directory), join(fixtureRoot, directory), "dir");
-    const run = (args = [], env = {}) => {
-      const result = spawnSync(
-        process.execPath,
-        ["scripts/check-compat-write-registry.mjs", ...args],
-        {
-          cwd: fixtureRoot,
-          env: {
-            ...process.env,
-            COMPAT_WRITE_REGISTRY_HARD_GATE: "0",
-            COMPAT_WRITE_REGISTRY_BASE_SHA: "",
-            ...env,
-          },
-          encoding: "utf8",
-          maxBuffer: 4 * 1024 * 1024,
-        },
-      );
-      const prefix = "Compatibility write-port reconciliation ";
-      const line = result.stdout?.split("\n").find((entry) => entry.startsWith(prefix));
-      assert.ok(line, result.stderr || result.error?.message);
-      return { ...result, report: JSON.parse(line.slice(prefix.length)) };
-    };
-    verify(fixtureRoot, run);
+    verify(fixtureRoot, (args, env) => runCli(fixtureRoot, args, env));
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
@@ -485,6 +484,7 @@ test("standalone witness execution rejects unrelated operations and read-only en
     [
       ["antigravity-native-frame", "allow", "passed"],
       ["antigravity-native-frame", "withhold", "invalid"],
+      ["antigravity-native-frame", "physical", "passed"],
       ["managed-command-dispatch", "allow", "passed"],
       ["managed-command-dispatch", "withhold", "invalid"],
     ],
@@ -499,6 +499,7 @@ test("standalone witness execution rejects unrelated operations and read-only en
     [
       ["antigravity-native-frame", "allow", "red", null],
       ["antigravity-native-frame", "withhold", "unexecuted", "write-attempt binding drift"],
+      ["antigravity-native-frame", "physical", "red", null],
       ["managed-command-dispatch", "allow", "red", null],
       ["managed-command-dispatch", "withhold", "unexecuted", "write-attempt binding drift"],
     ],
@@ -506,20 +507,18 @@ test("standalone witness execution rejects unrelated operations and read-only en
 });
 
 test("blocks a new unmarked physical write and a synchronized marker and registry deletion", () => {
-  const witnesses = registry.writePorts.flatMap((port) =>
-    [port.allow.witness.file, port.withhold.witness.file, port.physicalWitness?.file].filter(
-      Boolean,
-    ),
+  const fixture = prepareWriteWitnessWorktree();
+  const { basis } = JSON.parse(
+    readFileSync(join(fixture, "docs/development/compat-write-port-transitions.json"), "utf8"),
   );
-  withCliFixture([registryPath, debtPath, ...new Set(witnesses)], (fixture, run) => {
-    for (const directory of ["packages/backend/src", "apps/desktop/electron/main"])
-      cpSync(join(root, directory), join(fixture, directory), { recursive: true });
+  const run = () => runCli(fixture, [], { COMPAT_WRITE_REGISTRY_BASE_SHA: basis });
+  try {
     const baseline = run();
     assert.equal(baseline.status, 0, baseline.stderr);
     assert.deepEqual(baseline.report.newDebt, []);
 
     const path = join(fixture, "packages/backend/src/sessions/queue-evidence-commit.ts");
-    const marker = "  const changed = database";
+    const marker = "  const mark = database.prepare(";
     const input = readFileSync(path, "utf8");
     const injected = '  database.prepare("UPDATE managed_commands SET phase=phase WHERE 0").run();';
     assert.ok(input.includes(marker));
@@ -563,20 +562,18 @@ test("blocks a new unmarked physical write and a synchronized marker and registr
     assert.equal(restored.status, 0, restored.stderr);
     assert.deepEqual(restored.report, baseline.report);
 
-    const git = (...args) => execFileSync("git", args, { cwd: fixture, encoding: "utf8" });
-    git("init", "--quiet");
-    git("add", "--force", debtPath);
-    const base = git("write-tree").trim();
     const frozenPath = join(fixture, debtPath);
     const frozen = JSON.parse(readFileSync(frozenPath, "utf8"));
     const [existing] = Object.keys(frozen.occurrences);
     frozen.occurrences[existing] += 1;
     writeFileSync(frozenPath, JSON.stringify(frozen));
-    const rebaselined = run([], { COMPAT_WRITE_REGISTRY_BASE_SHA: base });
+    const rebaselined = run();
     assert.equal(rebaselined.status, 1, rebaselined.stderr);
     assert.deepEqual(rebaselined.report.newDebt, []);
     assert.match(rebaselined.stderr, new RegExp(`frozen debt grew: ${existing}`));
-  });
+  } finally {
+    removeWriteWitnessWorktree(fixture);
+  }
 });
 
 function withDispatchWriteFixture(verify) {

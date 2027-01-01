@@ -272,7 +272,7 @@ function testCommand(directory, witness, reportFile, baselineNames, assertion) {
   return classifyWitnessRun(run, report, relativeFile, pattern, baselineNames, assertion);
 }
 
-function prepareWorktree() {
+export function prepareWriteWitnessWorktree() {
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
   const directory = mkdtempSync(join(tmpdir(), "compat-write-witness-"));
   execFileSync("git", ["worktree", "add", "--detach", directory, head], {
@@ -290,16 +290,17 @@ function prepareWorktree() {
       "node_modules",
       "apps/desktop/node_modules",
       "packages/backend/node_modules",
+      "packages/runtime-protocol/node_modules",
     ])
       symlinkSync(join(root, relative), join(directory, relative), "dir");
     return directory;
   } catch (error) {
-    removeWorktree(directory);
+    removeWriteWitnessWorktree(directory);
     throw error;
   }
 }
 
-function removeWorktree(directory) {
+export function removeWriteWitnessWorktree(directory) {
   try {
     execFileSync("git", ["worktree", "remove", "--force", directory], {
       cwd: root,
@@ -376,7 +377,7 @@ export function executeRegisteredMemberBaselines(registry) {
     Infinity,
   );
   if (!required.length) return [];
-  const directory = prepareWorktree();
+  const directory = prepareWriteWitnessWorktree();
   const reportFile = join(directory, ".compat-write-witness-vitest.json");
   try {
     return required.flatMap(({ port, target, witnesses }) =>
@@ -387,7 +388,7 @@ export function executeRegisteredMemberBaselines(registry) {
       })),
     );
   } finally {
-    removeWorktree(directory);
+    removeWriteWitnessWorktree(directory);
   }
 }
 
@@ -400,7 +401,7 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
   const mutations = [];
   const expected = { callPoint: 0, physicalWrite: 0 };
   let missing = 0;
-  const directory = prepareWorktree();
+  const directory = prepareWriteWitnessWorktree();
   const reportFile = join(directory, ".compat-write-witness-vitest.json");
   try {
     for (const { port, target, witnesses } of plans) {
@@ -428,7 +429,7 @@ export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
       }
     }
   } finally {
-    removeWorktree(directory);
+    removeWriteWitnessWorktree(directory);
   }
   const count = (status, target) =>
     mutations.filter(

@@ -51,7 +51,14 @@ const io = vi.hoisted(() => ({
         file: string;
         opened(): void;
         descriptor(sample: BigIntStats): void;
-        read(handle: FileHandle, position: number, length: number, bytesRead: number): void;
+        beforeRead?(position: number, length: number): void;
+        read(
+          handle: FileHandle,
+          position: number,
+          length: number,
+          bytesRead: number,
+          bytes: Buffer,
+        ): void;
         path(sample: BigIntStats | undefined): void;
       }
     | undefined,
@@ -105,9 +112,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       handle.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
         const probe = io.appendProbe;
         if (probe && args[0] === probe.file) await probe.release;
+        const start = io.witness;
+        if (args[0] === start?.file) start.beforeRead?.(position, length);
         const result = await read(buffer, offset, length, position);
         const witness = io.witness;
-        if (args[0] === witness?.file) witness.read(handle, position, length, result.bytesRead);
+        if (args[0] === witness?.file)
+          witness.read(
+            handle,
+            position,
+            length,
+            result.bytesRead,
+            buffer.subarray(offset, offset + result.bytesRead),
+          );
         return result;
       }) as FileHandle["read"];
       const stat = handle.stat.bind(handle);
@@ -861,6 +877,9 @@ it
           "replace opening",
           "replace later row",
           "rewrite opening during append",
+          "read changed opening before EOF",
+          "read changed opening before EIO",
+          "read unchanged opening before EOF",
           "rewrite later without growth",
           "truncate and retain",
           "truncate and restore",
@@ -907,6 +926,8 @@ it
     const secondDelta = Promise.withResolvers<unknown>();
     const thirdDelta = Promise.withResolvers<unknown>();
     const preview = Promise.withResolvers<unknown>();
+    const confirmedTool = Promise.withResolvers<Record<string, unknown>>();
+    const confirmedText = Promise.withResolvers<Record<string, unknown>>();
     const waiting = Promise.withResolvers<void>();
     const waitingAgain = Promise.withResolvers<void>();
     let afterSecondDelta: (() => void) | undefined;
@@ -926,7 +947,13 @@ it
       stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: value } });
     const overflow = change.startsWith("exhaust the growth budget");
     const equalLengthChange = change === "rewrite later without growth";
-    const failedAttempt = overflow || equalLengthChange;
+    const openingReadError = change === "read changed opening before EIO";
+    const readChangedOpening = openingReadError || change === "read changed opening before EOF";
+    const shortOpeningRead = readChangedOpening || change === "read unchanged opening before EOF";
+    const checkConfirmations = shortOpeningRead || change === "append before";
+    const confirmedTextId = uuid(71);
+    const needsRetry = overflow || equalLengthChange;
+    const failedAttempt = needsRetry || shortOpeningRead;
     f.setPlan({
       onUser: [
         stream({ type: "message_start", message: { id: messageId, role: "assistant" } }),
@@ -936,10 +963,19 @@ it
           content_block: { type: "text", text: "" },
         }),
         delta("First"),
+        ...(checkConfirmations
+          ? [stream({ type: "content_block_start", index: 2, content_block: tool })]
+          : []),
         approval(requestId),
         { __wait: requestId },
         delta(" second"),
-        ...(failedAttempt ? [approval(retryId), { __wait: retryId }, delta(" third")] : []),
+        ...(checkConfirmations
+          ? [
+              assistant(uuid(70), tool, 2),
+              assistant(confirmedTextId, { ...text, text: "First second confirmed" }, 1),
+            ]
+          : []),
+        ...(needsRetry ? [approval(retryId), { __wait: retryId }, delta(" third")] : []),
       ],
     });
     const runner = new ClaudeManagedRunnerProcess(
@@ -956,6 +992,11 @@ it
       (type, payload) => {
         if (type === "item-upsert" && payload.ephemeral === true)
           preview.resolve(payload.block_identity);
+        if (type === "item-upsert" && payload.id === tool.id) confirmedTool.resolve(payload);
+        if (type === "snapshot" && Array.isArray(payload.items)) {
+          const confirmed = payload.items.find((item) => item.id === confirmedTextId);
+          if (confirmed) confirmedText.resolve(confirmed);
+        }
         if (type !== "text-delta") return;
         if (payload.text === "First") firstDelta.resolve(payload.block_identity);
         if (payload.text === " second") {
@@ -1010,6 +1051,9 @@ it
       let opens = 0;
       const handles = new Set<FileHandle>();
       const reads: number[] = [];
+      const shortOpening = encode(readChangedOpening ? row(2, changed) : first);
+      const openingSize = Buffer.byteLength(shortOpening);
+      const eofReads: Array<{ position: number; length: number; content: string }> = [];
       const samples: Array<number | undefined> = [];
       let middle = 0;
       let cutSample: BigIntStats | undefined;
@@ -1047,8 +1091,28 @@ it
         descriptor: (sample) => {
           if (descriptorCut) captureCut(sample);
         },
-        read: (handle, position, length, bytesRead) => {
+        beforeRead: (position, length) => {
+          if (shortOpeningRead && position === 0 && length === originalSize && !eofReads.length)
+            writeFileSync(file, shortOpening);
+          if (openingReadError && eofReads.length === 1 && position === openingSize) {
+            eofReads.push({ position, length, content: "" });
+            writeFileSync(file, original + suffix);
+            expectedFile = original + suffix;
+            throw Object.assign(new Error("opening record follow-up read failed"), { code: "EIO" });
+          }
+        },
+        read: (handle, position, length, bytesRead, bytes) => {
           handles.add(handle);
+          if (shortOpeningRead) {
+            if (!eofReads.length && position === 0 && length === originalSize)
+              eofReads.push({ position, length, content: bytes.toString("utf8") });
+            else if (eofReads.length === 1 && position === openingSize && bytesRead === 0) {
+              eofReads.push({ position, length, content: "" });
+              // The real read reached EOF; restore both rows before the next path sample.
+              writeFileSync(file, original + suffix);
+              expectedFile = original + suffix;
+            }
+          }
           if (position !== 0 || length < originalSize) return;
           reads.push(bytesRead);
           if (reads.length === 1) {
@@ -1091,8 +1155,37 @@ it
       const snapshot = runner.snapshot();
       await runner.approve(requestId, snapshot.turnId, "deny", snapshot.revision);
       const liveIdentity = await secondDelta.promise;
-      if (previewCut) await preview.promise;
+      if (previewCut || checkConfirmations) await preview.promise;
+      if (checkConfirmations) {
+        const [toolItem, textItem] = await Promise.all([
+          confirmedTool.promise,
+          confirmedText.promise,
+        ]);
+        expect(toolItem).toMatchObject({ id: tool.id, kind: "tool-summary" });
+        expect(textItem).toMatchObject({ id: confirmedTextId, content: "First second confirmed" });
+        if (shortOpeningRead) {
+          expect.soft(toolItem).not.toHaveProperty("block_identity");
+          expect.soft(textItem).not.toHaveProperty("block_identity");
+        } else {
+          expect.soft(toolItem.block_identity).toMatchObject({
+            scope: initial.block_source_scope,
+            index: 2,
+            kind: "tool-use",
+          });
+          expect.soft(textItem.block_identity).toEqual(initial.events[0]?.block_identity);
+        }
+      }
       io.witness = undefined;
+      if (shortOpeningRead) {
+        expect.soft(eofReads).toEqual([
+          { position: 0, length: originalSize, content: shortOpening },
+          { position: openingSize, length: originalSize - openingSize, content: "" },
+        ]);
+        expect.soft(samples).toContain(originalSize);
+        expect.soft(samples).not.toContain(openingSize);
+        expect.soft(lstatSync(file, { bigint: true }).ino).toBe(before.ino);
+        expect.soft(readFileSync(file, "utf8")).toBe(original + suffix);
+      }
 
       const truncated = finalCut || fastCut || innerCut || previewCut || descriptorCut;
       if (truncated) {
@@ -1134,6 +1227,7 @@ it
         change === "replace opening" ||
         change === "rewrite opening during append" ||
         change === "move and restore the path" ||
+        readChangedOpening ||
         truncated;
       const replacedLater = change === "replace later row" || equalLengthChange;
       if (fastCut || innerCut)
@@ -1148,7 +1242,8 @@ it
         );
       expect.soft(refreshed.block_source_scope === initial.block_source_scope).toBe(!rotation);
       if (replacedLater) expect.soft(refreshed.events[0]?.content).toBe(changed);
-      if (truncated) expect.soft(refreshed.events[0]?.content).toBe(expectedNew);
+      if (truncated || shortOpeningRead)
+        expect.soft(refreshed.events[0]?.content).toBe(expectedNew);
       if (rotation || replacedLater) {
         await expect
           .soft(read(initial.next_cursor))
@@ -1160,7 +1255,7 @@ it
           block_source_scope: initial.block_source_scope,
         });
       }
-      if (failedAttempt) {
+      if (needsRetry) {
         await waitingAgain.promise;
         const running = runner.snapshot();
         await runner.approve(retryId, running.turnId, "deny", running.revision);

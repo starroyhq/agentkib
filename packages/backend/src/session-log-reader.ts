@@ -35,6 +35,8 @@ type GenerationObservation = { generation: SessionLogGeneration; observed: BigIn
 
 export interface SessionLogSnapshot {
   readonly opened: BigIntStats;
+  bytesCurrent(): boolean;
+  invalidateBytes(): void;
   generation(): Promise<SessionLogGeneration>;
   currentGeneration(): Promise<SessionLogGeneration | undefined>;
   observeGeneration(): Promise<GenerationObservation | undefined>;
@@ -147,6 +149,7 @@ class SessionLog {
   #fd?: Promise<FileHandle>;
   #idle?: NodeJS.Timeout;
   #version?: Version;
+  #byteEpoch = {};
 
   constructor(
     readonly id: string,
@@ -159,6 +162,7 @@ class SessionLog {
 
   invalidateVersion(): void {
     this.#version?.blocks.clear();
+    this.#version?.reads.clear();
     this.#version = undefined;
   }
 
@@ -191,13 +195,15 @@ class SessionLog {
       observer?.assertCurrent();
       if (!opened.isFile() || !sameSessionLogSource(info, opened))
         throw new Error("transcript replaced while opening");
+      const epoch = this.#byteEpoch;
+      const bytesCurrent = () => epoch === this.#byteEpoch;
       const version = this.#select(fd, opened);
       const stat = (options?: { bigint: true }) => (options ? descriptorStat() : fd.stat());
       const observeGeneration = async () => {
         await version.ready;
         const current = await pathStat();
         observer?.assertCurrent();
-        if (!sameSessionLogSource(opened, current)) return;
+        if (!bytesCurrent() || !sameSessionLogSource(opened, current)) return;
         const selected = this.#select(fd, current);
         await selected.ready;
         // Keep the actual post-probe sample, even when it differs.
@@ -206,6 +212,12 @@ class SessionLog {
       };
       return {
         opened,
+        bytesCurrent,
+        invalidateBytes: () => {
+          if (!bytesCurrent()) return;
+          this.#byteEpoch = {};
+          this.invalidateVersion();
+        },
         generation: async () => {
           await version.ready;
           return version.generation;
@@ -353,7 +365,7 @@ class SessionLog {
     try {
       return await loading;
     } finally {
-      version.reads.delete(request);
+      if (version.reads.get(request) === loading) version.reads.delete(request);
     }
   }
 }

@@ -19,7 +19,8 @@ type Lineage = {
   readonly file: string;
   readonly scope: string;
   observed?: BigIntStats;
-  uncertainThrough: number;
+  versionConflictThrough: number;
+  pageVersion: number;
   opening?: ClaudeOpeningRecord;
   proof?: ClaudeLogProof;
   cursors: number;
@@ -36,7 +37,8 @@ function newLineage(file: string, observed?: BigIntStats): Lineage {
     file,
     scope: randomBytes(16).toString("base64url"),
     observed,
-    uncertainThrough: -1,
+    versionConflictThrough: -1,
+    pageVersion: 0,
     cursors: 0,
   };
 }
@@ -58,7 +60,7 @@ function pathLost(error: unknown): boolean {
 export class ClaudeLogRead implements SessionLogObserver {
   #lineage: Lineage;
   #firstPath = true;
-  #lastSample = -1;
+  #pageVersion: number;
   readonly #sequences = new WeakMap<BigIntStats, number>();
 
   constructor(
@@ -70,6 +72,7 @@ export class ClaudeLogRead implements SessionLogObserver {
     readonly release: () => void,
   ) {
     this.#lineage = lineage;
+    this.#pageVersion = lineage.pageVersion;
   }
 
   get scope() {
@@ -97,7 +100,6 @@ export class ClaudeLogRead implements SessionLogObserver {
       const firstPath = location === "path" && this.#firstPath;
       if (firstPath) this.#firstPath = false;
       const sequence = ++this.slot.sequence;
-      this.#lastSample = sequence;
       let stat: BigIntStats;
       try {
         stat = await read();
@@ -113,10 +115,10 @@ export class ClaudeLogRead implements SessionLogObserver {
       ) {
         this.#retire();
         if (!firstPath || !this.allowsNewLineage) throw staleClaudeLog();
-        this.slot.lineage = this.#lineage = newLineage(this.file, stat);
+        this.#startLineage(stat);
       } else {
         if (previous?.size === stat.size && !sameSessionLogVersion(previous, stat))
-          this.#lineage.uncertainThrough = sequence;
+          this.#lineage.versionConflictThrough = sequence;
         this.#lineage.observed = stat;
       }
       this.#sequences.set(stat, sequence);
@@ -130,10 +132,26 @@ export class ClaudeLogRead implements SessionLogObserver {
     return observation;
   }
 
+  #startLineage(observed?: BigIntStats): void {
+    this.slot.lineage = this.#lineage = newLineage(this.file, observed);
+    this.#pageVersion = this.#lineage.pageVersion;
+  }
+
   #retire(): void {
     const { file, observed } = this.#lineage;
     if (observed) invalidateSessionLogVersion(file, observed);
     this.slot.lineage = undefined;
+  }
+
+  /** A complete first row can disprove the identity even if the rest of the read fails. */
+  observePartialOpening(opening: ClaudeOpeningRecord): void {
+    this.assertCurrent();
+    if (
+      this.opening &&
+      !this.opening.recordUnverified &&
+      this.opening.fingerprint !== opening.fingerprint
+    )
+      this.#retire();
   }
 
   observeOpening(opening: ClaudeOpeningRecord, preparingPage = false): void {
@@ -142,7 +160,7 @@ export class ClaudeLogRead implements SessionLogObserver {
       const observed = this.#lineage.observed;
       this.#retire();
       if (!preparingPage || !this.allowsNewLineage) throw staleClaudeLog();
-      this.slot.lineage = this.#lineage = newLineage(this.file, observed);
+      this.#startLineage(observed);
     }
     this.#lineage.opening = opening;
   }
@@ -152,7 +170,7 @@ export class ClaudeLogRead implements SessionLogObserver {
     return (
       this.current() &&
       proof?.generation === generation &&
-      proof.sequence > this.#lineage.uncertainThrough
+      proof.sequence > this.#lineage.versionConflictThrough
     );
   }
 
@@ -161,7 +179,7 @@ export class ClaudeLogRead implements SessionLogObserver {
   }
 
   usable(proof: ClaudeLogProof): boolean {
-    return this.current() && proof.sequence > this.#lineage.uncertainThrough;
+    return this.current() && proof.sequence > this.#lineage.versionConflictThrough;
   }
 
   publish(proof: ClaudeLogProof): boolean {
@@ -181,9 +199,19 @@ export class ClaudeLogRead implements SessionLogObserver {
     );
   }
 
-  uncertain(): void {
-    if (!this.current() || this.#lastSample < (this.#lineage.proof?.sequence ?? -1)) return;
-    this.#lineage.uncertainThrough = Math.max(this.#lineage.uncertainThrough, this.#lastSample);
+  get pageVersion() {
+    return this.#pageVersion;
+  }
+
+  pagesCurrent(): boolean {
+    return this.current() && this.#pageVersion === this.#lineage.pageVersion;
+  }
+
+  /** A disproved page prefix invalidates derived pages, while the opening witness survives. */
+  invalidatePages(): boolean {
+    if (!this.pagesCurrent()) return false;
+    this.#lineage.pageVersion++;
+    return true;
   }
 
   retainCursor(): () => void {

@@ -15,6 +15,7 @@ import {
   symlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,6 +26,7 @@ const io = vi.hoisted(() => ({
   files: new Map<number, string>(),
   bytes: new Map<string, number>(),
   headers: new Map<string, number>(),
+  syncProbe: undefined as ((file: string, bytes: number, position: number) => void) | undefined,
   pageProbe: undefined as
     | { file: string; afterRead: (position: number, bytes: number) => void }
     | undefined,
@@ -51,7 +53,9 @@ vi.mock("node:fs", async (importOriginal) => {
       const bytes = Reflect.apply(actual.readSync, actual, args) as number;
       count(args[0], bytes);
       const file = io.files.get(args[0]);
-      if (file && (args as readonly unknown[])[4] === 0 && bytes > 0) {
+      const position = Number((args as readonly unknown[])[4]);
+      if (file) io.syncProbe?.(file, bytes, position);
+      if (file && position === 0 && bytes > 0) {
         io.headers.set(file, (io.headers.get(file) ?? 0) + 1);
       }
       return bytes;
@@ -390,14 +394,15 @@ async function legacyNativeObservation(f: Awaited<ReturnType<typeof fixture>>) {
   return hash.digest("hex");
 }
 
-it.each([
-  { warm: false, growing: false },
-  { warm: false, growing: true },
-  { warm: true, growing: false },
-  { warm: true, growing: true },
-])(
-  "keeps Claude first-screen file reads within budget (warm=$warm, growing=$growing)",
-  async ({ warm, growing }) => {
+it.each(
+  [false, true].flatMap((catalogWarm) =>
+    [false, true].flatMap((warm) =>
+      [false, true].map((growing) => ({ catalogWarm, warm, growing })),
+    ),
+  ),
+)(
+  "keeps Claude first-screen file reads within budget (catalog=$catalogWarm, warm=$warm, growing=$growing)",
+  async ({ catalogWarm, warm, growing }) => {
     const f = await fixture();
     const kib = 1024;
     const metadata =
@@ -433,15 +438,15 @@ it.each([
       if (growing) appendMetadata();
     }
 
-    // Observe the file reads made by paging, including the open and inherited
-    // byte witnesses. The separate synchronous catalog scan has its own limit.
-    let actualBytes = 0;
+    if (catalogWarm) await f.sessions.list("claude-code", f.workspace);
+    const syncBefore = io.bytes.get(f.file) ?? 0;
+    let pagingBytes = 0;
     let openingReads = 0;
     let appends = 0;
     io.pageProbe = {
       file: f.file,
       afterRead(position, bytes) {
-        actualBytes += bytes;
+        pagingBytes += bytes;
         if (position !== 0 || bytes !== 16 * kib) return;
         openingReads++;
         if (growing && appends < 3) {
@@ -461,15 +466,152 @@ it.each([
     expect(first.warnings).toContain("TRANSCRIPT_SCAN_BUDGET");
     expect(first.block_source_scope).toEqual(expect.any(String));
     expect(first.next_cursor).toEqual(expect.any(String));
+    const syncBytes = (io.bytes.get(f.file) ?? 0) - syncBefore;
+    expect(syncBytes).toBeGreaterThan(0);
     expect(
-      actualBytes,
-      "all target FileHandle bytes for one logical first page",
+      syncBytes + pagingBytes,
+      `first page read ${syncBytes} synchronous and ${pagingBytes} asynchronous target bytes`,
     ).toBeLessThanOrEqual(4 * 1024 ** 2);
     const older = await read(first.next_cursor);
     expect(older.events.map(({ content }) => content)).toContain("Synthetic earlier input");
     expect(older.block_source_scope).toBe(first.block_source_scope);
   },
 );
+
+it.each(["catalog", "unmanaged"] as const)(
+  "keeps the $0 Claude first page usable after the candidate's early workspace evidence changes",
+  async (entry) => {
+    const f = await fixture();
+    const outside = path.join(f.root, "workspacX");
+    mkdirSync(outside);
+    const previous = JSON.stringify({ ...JSON.parse(f.head), cwd: outside }) + "\n";
+    expect(Buffer.byteLength(previous)).toBe(Buffer.byteLength(f.head));
+    const padding =
+      JSON.stringify({ type: "file-history-snapshot", data: "x".repeat(64 * 1024) }) + "\n";
+    const earlier = f.message("Synthetic earlier input");
+    const latest = f.message("Synthetic latest reply", "assistant");
+    writeFileSync(f.file, previous + padding.repeat(52) + earlier + padding.repeat(76) + latest);
+
+    const syncBefore = io.bytes.get(f.file) ?? 0;
+    let pagingBytes = 0;
+    let changed = 0;
+    io.pageProbe = { file: f.file, afterRead: (_position, bytes) => (pagingBytes += bytes) };
+    io.syncProbe = (file, bytes, position) => {
+      if (file !== f.file || position !== 0 || !bytes || changed) return;
+      changed++;
+      const fd = openSync(file, "r+");
+      try {
+        writeSync(fd, Buffer.from(f.head), 0, Buffer.byteLength(f.head), 0);
+      } finally {
+        closeSync(fd);
+      }
+      appendFileSync(file, JSON.stringify({ type: "mode", mode: "normal" }) + "\n");
+    };
+    try {
+      const first =
+        entry === "catalog"
+          ? await f.sessions.events({ sessionId: f.id, limit: 20 })
+          : await f.sessions.claudeEventsForSession(f.id, null, 20);
+      expect(changed).toBe(1);
+      expect(first.events.map(({ content }) => content)).toContain("Synthetic latest reply");
+      expect(first.block_source_scope).toEqual(expect.any(String));
+      expect(first.next_cursor).toEqual(expect.any(String));
+      const syncBytes = (io.bytes.get(f.file) ?? 0) - syncBefore;
+      expect(
+        syncBytes + pagingBytes,
+        `first page read ${syncBytes} synchronous and ${pagingBytes} asynchronous target bytes`,
+      ).toBeLessThanOrEqual(4 * 1024 ** 2);
+      io.pageProbe = undefined;
+      const older = await f.sessions.eventsForNative(
+        "claude-code",
+        f.nativeId,
+        f.workspace,
+        first.next_cursor,
+        20,
+      );
+      expect(older.events.map(({ content }) => content)).toContain("Synthetic earlier input");
+      expect(older.block_source_scope).toBe(first.block_source_scope);
+    } finally {
+      io.syncProbe = undefined;
+      io.pageProbe = undefined;
+    }
+  },
+);
+
+it.each(["ordinary", "sidechain", "other native ID"] as const)(
+  "checks the original Claude directory evidence beyond the first block (%s)",
+  async (kind) => {
+    const f = await fixture();
+    const padding = (
+      JSON.stringify({ type: "progress", data: "x".repeat(4 * 1024) }) + "\n"
+    ).repeat(17);
+    const main = JSON.parse(f.head);
+    if (kind === "sidechain") main.isSidechain = true;
+    const latest = JSON.parse(f.message("Synthetic current reply", "assistant"));
+    if (kind === "other native ID") latest.sessionId = randomUUID();
+    writeFileSync(f.file, padding + JSON.stringify(main) + "\n" + JSON.stringify(latest) + "\n");
+    const discoveries = vi.spyOn(ClaudeSessions.prototype, "list");
+    const read = f.sessions.claudeEventsForSession(f.id, null, 20);
+    if (kind === "ordinary") {
+      expect((await read).events.map(({ content }) => content)).toContain(
+        "Synthetic current reply",
+      );
+      expect(discoveries).not.toHaveBeenCalled();
+    } else {
+      await expect(read).rejects.toThrow(
+        kind === "sidechain" ? "session-workspace-mismatch" : "session-unavailable",
+      );
+    }
+  },
+);
+
+it("refuses a superseded full directory scan for this page and recovers on a stable request", async () => {
+  const f = await fixture();
+  const padding = JSON.stringify({ type: "progress", data: "x".repeat(64 * 1024) }) + "\n";
+  writeFileSync(
+    path.join(path.dirname(f.file), "sessions-index.json"),
+    JSON.stringify({
+      version: 1,
+      entries: [{ sessionId: f.nativeId, projectPath: f.workspace, fullPath: f.file }],
+    }),
+  );
+  const current = f.message("Synthetic current reply", "assistant");
+  const latest = f.message("Synthetic latest reply", "assistant");
+  const anotherId = randomUUID();
+  const drifted = current.replace(f.nativeId, anotherId);
+  expect(Buffer.byteLength(drifted)).toBe(Buffer.byteLength(current));
+  const wrongAt = Buffer.byteLength(f.head + padding.repeat(2));
+  writeFileSync(f.file, f.head + padding.repeat(2) + drifted + padding.repeat(60));
+  const syncBefore = io.bytes.get(f.file) ?? 0;
+  let changed = 0;
+  let pagingBytes = 0;
+  io.pageProbe = { file: f.file, afterRead: (_position, bytes) => (pagingBytes += bytes) };
+  io.syncProbe = (file, bytes, position) => {
+    if (file !== f.file || position < 2 * 1024 ** 2 || !bytes || changed) return;
+    changed++;
+    const fd = openSync(file, "r+");
+    try {
+      writeSync(fd, Buffer.from(current), 0, Buffer.byteLength(current), wrongAt);
+    } finally {
+      closeSync(fd);
+    }
+    appendFileSync(file, latest);
+  };
+  try {
+    await expect(f.sessions.events({ sessionId: f.id, limit: 20 })).rejects.toThrow(
+      "TRANSCRIPT_CURSOR_STALE",
+    );
+    expect(changed).toBe(1);
+    expect((io.bytes.get(f.file) ?? 0) - syncBefore).toBe(2304 * 1024);
+    expect(pagingBytes).toBe(0);
+  } finally {
+    io.syncProbe = undefined;
+    io.pageProbe = undefined;
+  }
+  const stable = await f.sessions.events({ sessionId: f.id, limit: 20 });
+  expect(stable.events.map(({ content }) => content)).toContain("Synthetic latest reply");
+  expect(stable.next_cursor).toEqual(expect.any(String));
+});
 
 describe("Claude read observation cost and identity boundaries", () => {
   it.skipIf(process.platform === "win32")(

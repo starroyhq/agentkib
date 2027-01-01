@@ -62,7 +62,11 @@ import {
   type SessionHistoryProvider,
 } from "./sessions/history-provider";
 import { createSessionSubagents, getSessionProviderReader } from "./sessions/providers";
-import { readClaudeSourceInScope } from "./sessions/claude-read-scope";
+import {
+  chargeClaudeTranscriptRead,
+  readClaudeSourceInScope,
+  withClaudeTranscriptReadCost,
+} from "./sessions/claude-read-scope";
 
 export type { DshSessionSource, NativeListing } from "./sessions/history-provider";
 
@@ -537,10 +541,18 @@ export class SessionReaders {
     count: number,
     retain: boolean,
   ): Promise<ConversationEventPage | null> {
-    const source = this.#verifiedClaudeControlSource(nativeRef, workspace, undefined, false, true);
-    return source
-      ? this.#readEvents(source.session, workspace, null, count, source.transcript, retain)
-      : null;
+    return withClaudeTranscriptReadCost(null, () => {
+      const source = this.#verifiedClaudeControlSource(
+        nativeRef,
+        workspace,
+        undefined,
+        false,
+        true,
+      );
+      return source
+        ? this.#readEvents(source.session, workspace, null, count, source.transcript, retain)
+        : null;
+    });
   }
   /** A native EnterWorktree move keeps its original UUID and transcript, not its opening cwd. */
   verifiedClaudeBridgeTranscript(nativeId: string, sourceWorkspace: string, workspace: string) {
@@ -722,15 +734,17 @@ export class SessionReaders {
     count: number,
     retain = true,
   ): Promise<ConversationEventPage> {
-    const source = this.verifiedClaudeReadSource(id);
-    return this.#readEvents(
-      source.native,
-      source.workspace,
-      cursor,
-      count,
-      source.transcript,
-      retain,
-    );
+    return withClaudeTranscriptReadCost(cursor, () => {
+      const source = this.verifiedClaudeReadSource(id);
+      return this.#readEvents(
+        source.native,
+        source.workspace,
+        cursor,
+        count,
+        source.transcript,
+        retain,
+      );
+    });
   }
   /** Control needs the directory to exist; a read may name a deleted one by its recorded path. */
   #verifiedClaudeControlSource(
@@ -793,6 +807,7 @@ export class SessionReaders {
         if (allowUnwrittenTranscript && info.size === 0) return false;
         const buffer = Buffer.alloc(256 * 1024);
         const size = readSync(fd, buffer, 0, buffer.length, 0);
+        chargeClaudeTranscriptRead(transcript)?.(size);
         for (const line of buffer.subarray(0, size).toString("utf8").split("\n")) {
           let row: unknown;
           try {
@@ -1039,15 +1054,17 @@ export class SessionReaders {
       }),
       value,
     );
-    const { native, workspace, transcript } = await this.resolve(sessionId);
-    return this.#readEvents(
-      native,
-      workspace,
-      cursor ?? null,
-      limit ?? 50,
-      transcript,
-      retainCursor !== false,
-    );
+    return withClaudeTranscriptReadCost(cursor ?? null, async () => {
+      const { native, workspace, transcript } = await this.resolve(sessionId);
+      return this.#readEvents(
+        native,
+        workspace,
+        cursor ?? null,
+        limit ?? 50,
+        transcript,
+        retainCursor !== false,
+      );
+    });
   }
   hasImageReferences(ids: readonly string[]): boolean {
     return this.#paging.hasImageReferences(ids);
@@ -1196,10 +1213,12 @@ export class SessionReaders {
         await options.codexRolloutVerified?.(await verifyTranscript(), page.warnings);
       return page;
     }
-    if (reader?.nativeWorkspaceSource) {
-      const source = reader.nativeWorkspaceSource(nativeRef, workspace);
-      return this.#readEvents(source.native, workspace, cursor, limit, source.transcript, retain);
-    }
+    const nativeWorkspaceSource = reader?.nativeWorkspaceSource;
+    if (nativeWorkspaceSource)
+      return withClaudeTranscriptReadCost(cursor, () => {
+        const source = nativeWorkspaceSource.call(reader, nativeRef, workspace);
+        return this.#readEvents(source.native, workspace, cursor, limit, source.transcript, retain);
+      });
     const listing = await this.list(agent, workspace);
     const native = listing.sessions.find(
       (candidate) => candidate.native_ref === nativeRef && candidate.agent === agent,

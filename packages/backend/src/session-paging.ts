@@ -54,6 +54,7 @@ import {
 type TranscriptReadContext = HistoryScanContext & {
   toolOutput?: TranscriptToolOutput;
   rollout?: SessionLogRollout;
+  claudeSourceReadBytes?: number;
 };
 const EMPTY_BLOCK = Buffer.alloc(0);
 const SCAN_BYTES = 16 * 1024 * 1024,
@@ -76,6 +77,12 @@ interface Snapshot {
   fingerprint: string;
   rollout?: SessionLogRollout;
 }
+class TranscriptSnapshotConflict extends Error {
+  constructor(readonly snapshot: Snapshot) {
+    super(REMOTE_ERROR_CODES.transcriptCursorStale);
+  }
+}
+
 interface State extends EventState {
   snapshot: Snapshot;
   position: number;
@@ -401,10 +408,7 @@ export class SessionPaging {
       try {
         const prepared =
           read && claudeNativeId
-            ? await this.claudeBlocks.prepare(read, claudeNativeId, fd).catch((error: unknown) => {
-                read.uncertain();
-                throw error;
-              })
+            ? await this.claudeBlocks.prepare(read, claudeNativeId, fd)
             : undefined;
         const verify = async () => {
           if (!read) return;
@@ -425,7 +429,11 @@ export class SessionPaging {
             imageScanBudget,
             prepared?.source,
           ).catch(async (error: unknown) => {
-            // An old cursor can fail its own witness while the source remains valid.
+            if (read && error instanceof TranscriptSnapshotConflict) {
+              this.#discardConflictingCursors(error.snapshot, read.scope);
+              if (read.invalidatePages()) fd.invalidateBytes();
+            }
+            // A failed page can still have observed a path interruption.
             if (read?.current()) await fd.pathStat().catch(() => {});
             throw error;
           });
@@ -446,6 +454,7 @@ export class SessionPaging {
                 context,
                 imageScope,
                 prepared?.source,
+                read?.pageVersion,
                 load,
                 verify,
               );
@@ -456,7 +465,11 @@ export class SessionPaging {
       // Release can wait on a real close. Check the lineage at the actual handoff.
       if (
         generation !== this.#generation ||
-        (read && (!delivery.proof || !read.publish(delivery.proof)))
+        (read &&
+          (!read.pagesCurrent() ||
+            !fd.bytesCurrent() ||
+            !delivery.proof ||
+            !read.publish(delivery.proof)))
       )
         throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
       const page = this.#publishPage(delivery.candidate, read);
@@ -476,6 +489,7 @@ export class SessionPaging {
     context: TranscriptReadContext,
     imageScope: string,
     source: ClaudeBlockSource | undefined,
+    pageVersion: number | undefined,
     load: () => Promise<PageDelivery>,
     verify: () => Promise<ClaudeLogProof | undefined>,
   ): Promise<PageDelivery> {
@@ -497,6 +511,7 @@ export class SessionPaging {
       metadata.mtimeNs,
       metadata.ctimeNs,
       source?.scope,
+      pageVersion,
     ].join(":");
     const cached = this.#livePages.get(key);
     if (
@@ -598,7 +613,7 @@ export class SessionPaging {
     firstScreen = false,
     claudeBlockSource?: ClaudeBlockSource,
   ): ReadSteps<PageCandidate> {
-    const { toolOutput, rollout, ...toolContext } = context;
+    const { toolOutput, rollout, claudeSourceReadBytes = 0, ...toolContext } = context;
     if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("Invalid event limit");
     const metadata = (yield { stat: true }) as BigIntStats;
     if (!metadata.isFile() || metadata.size > BigInt(Number.MAX_SAFE_INTEGER))
@@ -644,7 +659,12 @@ export class SessionPaging {
     const reader = new ReverseReader(
         Math.min(
           firstScreen
-            ? FIRST_PAGE_BYTES - 24 * 1024 - (claudeBlockSource ? CLAUDE_TRANSCRIPT_READ_BUDGET : 0)
+            ? Math.max(
+                0,
+                FIRST_PAGE_BYTES -
+                  24 * 1024 -
+                  (claudeBlockSource ? CLAUDE_TRANSCRIPT_READ_BUDGET + claudeSourceReadBytes : 0),
+              )
             : SCAN_BYTES,
           imageScanBudget?.remainingBytes ?? SCAN_BYTES,
         ),
@@ -811,6 +831,23 @@ export class SessionPaging {
     };
   }
 
+  #discardConflictingCursors(disproved: Snapshot, blockScope: string): void {
+    for (const [key, { state }] of this.#states) {
+      const snapshot = state.snapshot;
+      if (
+        state.claudeBlockSource?.scope === blockScope &&
+        snapshot.path === disproved.path &&
+        snapshot.scope === disproved.scope &&
+        snapshot.identity === disproved.identity &&
+        snapshot.length === disproved.length &&
+        snapshot.fingerprint === disproved.fingerprint &&
+        snapshot.modified === disproved.modified &&
+        snapshot.changed === disproved.changed
+      )
+        this.#forgetCursor(key);
+    }
+  }
+
   #forgetCursor(key: string): void {
     this.#states.get(key)?.release?.();
     this.#states.delete(key);
@@ -866,7 +903,7 @@ export class SessionPaging {
       (yield* fingerprint(snapshot.length, storageChanged || metadata.size !== length, rollout)) !==
         snapshot.fingerprint
     )
-      throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+      throw new TranscriptSnapshotConflict(snapshot);
     if (storageChanged) {
       state.snapshot = {
         ...snapshot,

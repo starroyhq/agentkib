@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { lexicalPathIdentity } from "../paths";
 import type { SessionReaders } from "../session-readers";
 import type { NativeSession } from "../session-store";
 
@@ -49,4 +50,37 @@ export function readClaudeSourceInScope(
     sessions.set(id, { error });
     throw error;
   }
+}
+
+const firstPageReads = new AsyncLocalStorage<{
+  bytes: Map<string, number>;
+  unstable: Set<string>;
+}>();
+
+/** Count source discovery and ownership reads separately for each first-page request. */
+export function withClaudeTranscriptReadCost<T>(cursor: string | null, read: () => T): T {
+  return cursor === null
+    ? firstPageReads.run({ bytes: new Map(), unstable: new Set() }, read)
+    : read();
+}
+
+export function chargeClaudeTranscriptRead(file: string): ((bytes: number) => void) | undefined {
+  const reads = firstPageReads.getStore()?.bytes;
+  if (!reads) return;
+  const key = lexicalPathIdentity(file);
+  return (bytes) => {
+    reads.set(key, (reads.get(key) ?? 0) + bytes);
+  };
+}
+
+export function claudeTranscriptReadBytes(file: string): number | undefined {
+  return firstPageReads.getStore()?.bytes.get(lexicalPathIdentity(file));
+}
+
+export function markClaudeTranscriptReadUnstable(file: string): void {
+  firstPageReads.getStore()?.unstable.add(lexicalPathIdentity(file));
+}
+
+export function claudeTranscriptReadUnstable(file: string): boolean {
+  return firstPageReads.getStore()?.unstable.has(lexicalPathIdentity(file)) ?? false;
 }

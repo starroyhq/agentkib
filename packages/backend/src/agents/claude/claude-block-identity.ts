@@ -109,25 +109,33 @@ export type ClaudeBlockScopeProof = {
 };
 
 async function nativeSource(
+  read: ClaudeLogRead,
   log: SessionLogSnapshot,
   stat: BigIntStats,
 ): Promise<ClaudeOpeningRecord | undefined> {
   const size = Math.min(Number(stat.size), CLAUDE_SOURCE_HEAD_BYTES);
   const buffer = Buffer.allocUnsafe(size);
   let filled = 0;
+  let start = 0;
+  let scanFrom = 0;
+  let opening: ClaudeOpeningRecord | undefined;
   while (filled < size) {
     const { bytesRead } = await log.readCurrent(buffer, filled, size - filled, filled);
     if (!bytesRead) return;
     filled += bytesRead;
+    if (opening) continue;
+    const bytes = buffer.subarray(0, filled);
+    for (let end = bytes.indexOf(10, scanFrom); end >= 0; end = bytes.indexOf(10, start)) {
+      const row = bytes.subarray(start, end);
+      start = end + 1;
+      if (!row.some((byte) => byte !== 32 && byte !== 9 && byte !== 13)) continue;
+      opening = { fingerprint: createHash("sha256").update(row).digest("hex") };
+      if (filled < size) read.observePartialOpening(opening);
+      break;
+    }
+    scanFrom = filled;
   }
-  let start = 0;
-  for (let end = buffer.indexOf(10, start); end >= 0; end = buffer.indexOf(10, start)) {
-    const row = buffer.subarray(start, end);
-    if (row.some((byte) => byte !== 32 && byte !== 9 && byte !== 13))
-      return { fingerprint: createHash("sha256").update(row).digest("hex") };
-    start = end + 1;
-  }
-  return { fingerprint: "record-unavailable", recordUnverified: true };
+  return opening ?? { fingerprint: "record-unavailable", recordUnverified: true };
 }
 
 /** Only normal history reads establish a lineage. The runner reopens an already known one. */
@@ -150,10 +158,9 @@ export class ClaudeBlockSources {
     const generation = await log.generation();
     const opening = read.proved(generation)
       ? read.opening
-      : await nativeSource(log, generation.stat);
+      : await nativeSource(read, log, generation.stat);
     if (!opening) {
       await log.pathStat();
-      read.uncertain();
       throw staleClaudeLog();
     }
     read.observeOpening(opening, true);
@@ -185,7 +192,7 @@ export class ClaudeBlockSources {
         )
           return read.candidate(generation, observed);
 
-        const opening = await nativeSource(log, generation.stat);
+        const opening = await nativeSource(read, log, generation.stat);
         if (opening) read.observeOpening(opening);
         const current = await log.pathStat();
         if (!opening) break;
@@ -196,7 +203,6 @@ export class ClaudeBlockSources {
     } catch {
       // The observer already recorded any conclusive interruption at the point of sampling.
     }
-    read.uncertain();
   }
 
   async prove(key: string): Promise<ClaudeBlockScopeProof | undefined> {
@@ -220,7 +226,7 @@ export class ClaudeBlockSources {
         }
         if (proof && read.publish(proof)) return { read, proof };
       } catch {
-        read.uncertain();
+        // This attempt had no usable proof. Other readers keep their own evidence.
       } finally {
         read.release();
       }

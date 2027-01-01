@@ -4,8 +4,11 @@ import {
   appendFileSync,
   closeSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   truncateSync,
@@ -20,9 +23,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { Commands } from "../../../packages/backend/src/commands";
+import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
 import type { ConversationEventPage } from "../../../packages/backend/src/session-events";
 import { SessionPaging } from "../../../packages/backend/src/session-paging";
 import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
+import { SessionReaders } from "../../../packages/backend/src/session-readers";
+import { BackendStore } from "../../../packages/backend/src/store";
 
 type StatCall = {
   file: string;
@@ -30,7 +37,13 @@ type StatCall = {
   location: "path" | "descriptor";
   ordinal: number;
 };
-type ReadCall = { file: string; request: string | undefined; size: number; position: number };
+type ReadCall = {
+  file: string;
+  request: string | undefined;
+  size: number;
+  position: number;
+  openingRecord: boolean;
+};
 
 const request = new AsyncLocalStorage<{
   name: string;
@@ -84,12 +97,16 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       }) as FileHandle["stat"];
       const read = handle.read.bind(handle);
       handle.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
+        const requestName = request.getStore()?.name;
+        const openingRecord =
+          !!io.afterRead && new Error().stack?.includes("nativeSource") === true;
         const result = await read(buffer, offset, length, position);
         await io.afterRead?.({
           file,
-          request: request.getStore()?.name,
+          request: requestName,
           size: result.bytesRead,
           position,
+          openingRecord,
         });
         return result;
       }) as FileHandle["read"];
@@ -105,6 +122,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 const roots: string[] = [];
 const pagers: SessionPaging[] = [];
+const cleanupReaders: Array<() => void> = [];
 const nativeId = "00000000-4000-4000-8000-000000000005";
 const stale = REMOTE_ERROR_CODES.transcriptCursorStale;
 
@@ -112,15 +130,17 @@ afterEach(() => {
   io.beforeStat = io.afterStat = io.afterRead = io.afterClose = undefined;
   io.opens.length = 0;
   for (const paging of pagers.splice(0)) paging.clear();
+  for (const close of cleanupReaders.splice(0).reverse()) close();
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function row(number: number, text: string) {
+function row(number: number, text: string, workspace?: string) {
   return (
     JSON.stringify({
       type: "assistant",
       entrypoint: "sdk-cli",
       sessionId: nativeId,
+      ...(workspace && { cwd: workspace, timestamp: "2026-10-01T00:00:00.000Z" }),
       uuid: `00000000-4000-4000-8000-${String(number).padStart(12, "0")}`,
       apiBlockIndex: number,
       message: {
@@ -150,19 +170,64 @@ function fixture() {
     writeFileSync(next, row(1, "New opening") + row(2, "New second row"));
     renameSync(next, file);
   };
-  const evict = async () => {
-    for (let i = 0; i < 8; i++) {
-      const other = join(dir, `reader-${i}.jsonl`);
-      writeFileSync(other, "{}\n");
-      await (await openSessionLog(other)).close();
-    }
-  };
   const pageStat = (call: StatCall, actor: string, ordinal: number) =>
     call.file === file &&
     call.request === actor &&
     call.location === "descriptor" &&
     call.ordinal === ordinal;
-  return { file, paging, first, second, page, replace, evict, pageStat };
+  return { file, paging, first, second, page, replace, evict: () => evictReaders(dir), pageStat };
+}
+
+async function evictReaders(dir: string) {
+  for (let index = 0; index < 8; index++) {
+    const other = join(dir, `reader-${index}.jsonl`);
+    writeFileSync(other, "{}\n");
+    await (await openSessionLog(other)).close();
+  }
+}
+
+function nativeFixture() {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "agentkib-native-claude-concurrency-")));
+  roots.push(dir);
+  const workspace = join(dir, "workspace");
+  const config = join(dir, "claude");
+  const project = join(config, "projects", "fixture");
+  mkdirSync(workspace);
+  mkdirSync(project, { recursive: true });
+  const file = join(project, `${nativeId}.jsonl`);
+  const store = new BackendStore(join(dir, "backend.db"));
+  const commands = new Commands();
+  const sessions = new SessionReaders(
+    store.sessions,
+    commands,
+    { HOME: dir, CLAUDE_CONFIG_DIR: config },
+    { profiles: () => [] } as unknown as CursorBridge,
+  );
+  cleanupReaders.push(
+    () => store.close(),
+    () => commands.close(),
+    () => sessions.close(),
+  );
+  const entry = (number: number, body: string) => row(number, body, workspace);
+  const page = (actor: string, cursor: string | null = null, limit = 1, retain = true) =>
+    request.run({ name: actor, pathSamples: 0, descriptorSamples: 0 }, () =>
+      sessions.eventsForNative(
+        "claude-code",
+        nativeId,
+        workspace,
+        cursor,
+        limit,
+        undefined,
+        retain,
+      ),
+    );
+  return {
+    file,
+    entry,
+    page,
+    prove: sessions.claudeBlockScope(nativeId, workspace),
+    evict: () => evictReaders(dir),
+  };
 }
 
 function latch() {
@@ -500,5 +565,318 @@ it("rejects the small older snapshot after a later-row edit while preserving the
   await expect(page("verified cursor", latest.next_cursor)).resolves.toMatchObject({
     events: [{ content: "Opening row" }],
     block_source_scope: latest.block_source_scope,
+  });
+});
+
+function paddedTranscript(entry: (number: number, body: string) => string, tailBytes: number) {
+  const padding = (size: number) =>
+    JSON.stringify({ type: "progress", data: "x".repeat(size) }) + "\n";
+  const beforeEdit = entry(1, "Opening row") + padding(1_800);
+  const beforeText = entry(2, "Synthetic note");
+  const textOffset =
+    Buffer.byteLength(beforeEdit) + Buffer.from(beforeText).indexOf("Synthetic note");
+  const original = Buffer.from(beforeEdit + beforeText + padding(tailBytes));
+  // The edit changes the cursor witness while both 1-KiB cache-inheritance probes agree.
+  expect(textOffset).toBeGreaterThan(1024);
+  expect(textOffset + Buffer.byteLength("Synthetic note")).toBeLessThan(4096);
+  expect(original.length - textOffset).toBeGreaterThan(4096);
+  return { original, textOffset };
+}
+
+function overwriteNativeText(file: string, offset: number, text: string) {
+  const fd = openSync(file, "r+");
+  try {
+    const bytes = Buffer.from(text);
+    expect(writeSync(fd, bytes, 0, bytes.length, offset)).toBe(bytes.length);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+it.each([
+  { tail: 16 * 1024, restoreAfterRefresh: true },
+  { tail: 80 * 1024, restoreAfterRefresh: true },
+  { tail: 16 * 1024, restoreAfterRefresh: false },
+  { tail: 80 * 1024, restoreAfterRefresh: false },
+])(
+  "keeps a disproved native cursor retired and refreshes from actual bytes ($tail, refresh=$restoreAfterRefresh)",
+  async ({ tail, restoreAfterRefresh }) => {
+    const { file, entry, page, prove } = nativeFixture();
+    const { original: oldBytes, textOffset } = paddedTranscript(entry, tail);
+    writeFileSync(file, oldBytes);
+    const original = await page("original");
+    expect(original.events).toMatchObject([{ content: "Synthetic note" }]);
+    expect(original.next_cursor).toEqual(expect.any(String));
+    const scope = scopeOf(original);
+    const live = await prove();
+    expect(live?.scope).toBe(scope);
+    expect(live?.isCurrent()).toBe(true);
+
+    overwriteNativeText(file, textOffset, "Synthetic edit");
+    const expected = Buffer.from(oldBytes);
+    expected.write("Synthetic edit", textOffset);
+    const appended = entry(3, "Added after edit");
+    appendFileSync(file, appended);
+    expect(readFileSync(file)).toEqual(Buffer.concat([expected, Buffer.from(appended)]));
+    const cursorReads: number[] = [];
+    io.afterRead = (call) => {
+      if (call.file === file && call.request === "old cursor" && call.size === 4096)
+        cursorReads.push(call.position);
+    };
+
+    await expect.soft(page("old cursor", original.next_cursor)).rejects.toThrow(stale);
+    expect(cursorReads).toEqual([0, oldBytes.length - 4096]);
+    expect(live?.isCurrent()).toBe(true);
+    if (restoreAfterRefresh) {
+      await expect.soft(page("first front refresh", null, 3)).resolves.toMatchObject({
+        block_source_scope: scope,
+        events: [
+          { content: "Opening row" },
+          { content: "Synthetic edit" },
+          { content: "Added after edit" },
+        ],
+      });
+      const fresh = await outcome(page("fresh cursor source"));
+      expect.soft(fresh).toMatchObject({
+        value: {
+          block_source_scope: scope,
+          next_cursor: expect.any(String),
+          events: [{ content: "Added after edit" }],
+        },
+      });
+      if ("value" in fresh)
+        await expect.soft(page("fresh cursor", fresh.value.next_cursor)).resolves.toMatchObject({
+          block_source_scope: scope,
+          events: [{ content: "Synthetic edit" }],
+        });
+      expect(await live?.revalidate()).toBe(true);
+    }
+
+    overwriteNativeText(file, textOffset, "Synthetic note");
+    appendFileSync(file, entry(4, "Added after restoration"));
+    expect(readFileSync(file).subarray(0, oldBytes.length)).toEqual(oldBytes);
+    await expect
+      .soft(page("restored bytes against rejected cursor", original.next_cursor))
+      .rejects.toThrow(stale);
+    if (!restoreAfterRefresh) {
+      await expect(page("first refresh after restore", null, 4)).resolves.toMatchObject({
+        block_source_scope: scope,
+        events: [
+          { content: "Opening row" },
+          { content: "Synthetic note" },
+          { content: "Added after edit" },
+          { content: "Added after restoration" },
+        ],
+      });
+      expect(await live?.revalidate()).toBe(true);
+    }
+  },
+);
+
+it.each([16 * 1024, 80 * 1024])(
+  "keeps the native cursor and appended rows at both proof ranges without an edit (%i)",
+  async (tail) => {
+    const { file, entry, page, prove } = nativeFixture();
+    const { original: contents } = paddedTranscript(entry, tail);
+    writeFileSync(file, contents);
+    const original = await page("original");
+    const scope = scopeOf(original);
+    const live = await prove();
+    expect(live?.scope).toBe(scope);
+    appendFileSync(file, entry(3, "Pure append"));
+    await expect(page("old cursor", original.next_cursor)).resolves.toMatchObject({
+      block_source_scope: scope,
+      events: [{ content: "Opening row" }],
+    });
+    await expect(page("first front refresh", null, 3)).resolves.toMatchObject({
+      block_source_scope: scope,
+      events: [
+        { content: "Opening row" },
+        { content: "Synthetic note" },
+        { content: "Pure append" },
+      ],
+    });
+    expect(await live?.revalidate()).toBe(true);
+  },
+);
+
+/** Wait for the actual descriptor release after all page checks, then let the caller resume. */
+async function holdAfterNativeClose<T>(
+  file: string,
+  actor: string,
+  evict: () => Promise<void>,
+  read: () => Promise<T>,
+) {
+  await evict();
+  const reading = latch();
+  const closing = latch();
+  let descriptorSamples = 0;
+  io.afterStat = (call) => {
+    if (call.file === file && call.request === actor && call.location === "descriptor")
+      descriptorSamples++;
+  };
+  io.afterRead = async (call) => {
+    if (call.file !== file || call.request !== actor) return;
+    io.afterRead = undefined;
+    await reading.hold();
+  };
+  const pending = outcome(read());
+  const finish = () => {
+    reading.release();
+    closing.release();
+    return pending;
+  };
+  try {
+    await waitForIo(reading.waiting, pending);
+    // Removing the cached handle leaves the in-use descriptor valid until its last release.
+    await evict();
+    io.afterClose = async (closed) => {
+      if (closed !== file || request.getStore()?.name !== actor) return;
+      io.afterClose = undefined;
+      await closing.hold();
+    };
+    reading.release();
+    await waitForIo(closing.waiting, pending);
+    expect(descriptorSamples).toBeGreaterThanOrEqual(3);
+    io.afterStat = undefined;
+    return finish;
+  } catch (error) {
+    await finish();
+    throw error;
+  }
+}
+
+it.each([
+  { mode: "stable peer", growth: 0 },
+  { mode: "peer I/O error", growth: 0 },
+  { mode: "two peer verification appends then stable", growth: 3 },
+  { mode: "all three peer verification rounds grow", growth: 4 },
+])("delivers an independently verified native cursor after $mode", async ({ mode, growth }) => {
+  const { file, entry, page, evict, prove } = nativeFixture();
+  writeFileSync(file, entry(1, "Opening row") + entry(2, "Second row"));
+  const first = await page("original");
+  const scope = scopeOf(first);
+  const cursor = first.next_cursor;
+  expect(cursor).toEqual(expect.any(String));
+  const delivery = await holdAfterNativeClose(file, "verified ticket", evict, () =>
+    page("verified ticket", cursor),
+  );
+  try {
+    const seen: number[] = [];
+    const ioError = Object.assign(new Error("Fixture I/O failed after a physical read"), {
+      code: "EIO",
+    });
+    let length = lstatSync(file).size;
+    const lengths = [length];
+    io.afterRead = (call) => {
+      if (
+        call.file !== file ||
+        call.request !== "peer" ||
+        !call.openingRecord ||
+        call.position !== 0
+      )
+        return;
+      seen.push(call.size);
+      if (mode === "peer I/O error") throw ioError;
+      if (seen.length > growth) return;
+      const added = entry(seen.length + 2, `Peer append ${seen.length}`);
+      appendFileSync(file, added);
+      length += Buffer.byteLength(added);
+      lengths.push(length);
+    };
+    const peer = await outcome(page("peer"));
+    io.afterRead = undefined;
+    if (mode === "peer I/O error") expect(peer).toEqual({ error: ioError });
+    else if (growth === 4) expect(peer).toMatchObject({ error: new Error(stale) });
+    else
+      expect(peer).toMatchObject({
+        value: {
+          block_source_scope: scope,
+          events: [{ content: "Second row" }],
+        },
+      });
+    expect(seen).toEqual(lengths.slice(0, growth === 4 ? 4 : undefined));
+    expect(lstatSync(file).size).toBe(length);
+
+    expect.soft(await delivery()).toMatchObject({
+      value: { block_source_scope: scope, events: [{ content: "Opening row" }] },
+    });
+    await expect(page("retry original ticket", cursor)).resolves.toMatchObject({
+      block_source_scope: scope,
+      events: [{ content: "Opening row" }],
+    });
+    expect((await prove())?.scope).toBe(scope);
+  } finally {
+    await delivery();
+  }
+});
+
+it("rejects an unpublished background page once another reader disproves its sampled prefix", async () => {
+  const { file, entry, page, evict } = nativeFixture();
+  const { original: contents, textOffset } = paddedTranscript(entry, 80 * 1024);
+  writeFileSync(file, contents);
+  const original = await page("original");
+  const scope = scopeOf(original);
+  const delivery = await holdAfterNativeClose(file, "unpublished background", evict, () =>
+    page("unpublished background", null, 3, false),
+  );
+  try {
+    overwriteNativeText(file, textOffset, "Synthetic edit");
+    appendFileSync(file, entry(3, "Added after edit"));
+    await expect(page("disproved ticket", original.next_cursor)).rejects.toThrow(stale);
+    expect.soft(await delivery()).toMatchObject({ error: new Error(stale) });
+    await expect(page("fresh background", null, 3, false)).resolves.toMatchObject({
+      block_source_scope: scope,
+      events: [
+        { content: "Opening row" },
+        { content: "Synthetic edit" },
+        { content: "Added after edit" },
+      ],
+    });
+  } finally {
+    await delivery();
+  }
+});
+
+it("retires both tickets for one disproved snapshot and keeps a shorter independent ticket", async () => {
+  const { file, entry, page } = nativeFixture();
+  const stable = entry(1, "Opening row") + entry(2, "Second row");
+  writeFileSync(file, stable);
+  const independent = await page("unaffected shorter ticket");
+  const scope = scopeOf(independent);
+
+  const beforeEdit = stable + JSON.stringify({ type: "progress", data: "x".repeat(1_400) }) + "\n";
+  const editedRow = entry(3, "Synthetic note");
+  const textOffset =
+    Buffer.byteLength(beforeEdit) + Buffer.from(editedRow).indexOf("Synthetic note");
+  const end = JSON.stringify({ type: "progress", data: "x".repeat(80 * 1024) }) + "\n";
+  appendFileSync(file, beforeEdit.slice(stable.length) + editedRow + end);
+  const affected = await page("affected longer ticket");
+  const alias = await page("another ticket for the same snapshot");
+  expect(new Set([independent.next_cursor, affected.next_cursor, alias.next_cursor]).size).toBe(3);
+  expect([affected.next_cursor, alias.next_cursor]).toEqual([
+    expect.any(String),
+    expect.any(String),
+  ]);
+  expect(affected.events).toEqual(alias.events);
+  expect(scopeOf(affected)).toBe(scope);
+  expect(scopeOf(alias)).toBe(scope);
+  expect(textOffset).toBeGreaterThan(Buffer.byteLength(stable));
+  expect(textOffset + Buffer.byteLength("Synthetic note")).toBeLessThan(4096);
+
+  overwriteNativeText(file, textOffset, "Synthetic edit");
+  appendFileSync(file, entry(4, "Added after edit"));
+  await expect(page("disproved longer ticket", affected.next_cursor)).rejects.toThrow(stale);
+  overwriteNativeText(file, textOffset, "Synthetic note");
+  appendFileSync(file, entry(5, "Added after restoration"));
+  await expect
+    .soft(page("disproved longer ticket after restoration", affected.next_cursor))
+    .rejects.toThrow(stale);
+  await expect
+    .soft(page("alias of the disproved snapshot", alias.next_cursor))
+    .rejects.toThrow(stale);
+  await expect(page("independent shorter ticket", independent.next_cursor)).resolves.toMatchObject({
+    block_source_scope: scope,
+    events: [{ content: "Opening row" }],
   });
 });

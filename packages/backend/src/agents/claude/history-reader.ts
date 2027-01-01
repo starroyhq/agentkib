@@ -1,3 +1,7 @@
+import {
+  claudeTranscriptReadBytes,
+  claudeTranscriptReadUnstable,
+} from "../../sessions/claude-read-scope";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { catalogClaudeTranscripts } from "./claude-sessions";
 import { readClaudeDocument } from "../../session-document-providers";
@@ -64,12 +68,18 @@ export function createClaudeHistoryReader({
         if (!source) throw new Error("Claude session is no longer available");
         file = source.transcript;
       }
+      if (claudeTranscriptReadUnstable(file))
+        throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
       return paging.readTranscript(
         file,
         offset,
         count,
         "claude-code",
-        { workspace, cwd: native.cwd ?? workspace },
+        {
+          workspace,
+          cwd: native.cwd ?? workspace,
+          claudeSourceReadBytes: offset === null ? claudeTranscriptReadBytes(file) : undefined,
+        },
         retain,
         imageScope(native, workspace),
         imageScanBudget,

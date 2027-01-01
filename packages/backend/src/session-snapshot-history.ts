@@ -2,6 +2,11 @@ import { conversationBlockSourceScope } from "@agentkib/runtime-protocol";
 import { projectWorkerDispatches } from "./orchestration/worker-dispatch-projection";
 import type { WorkerDispatchAdapter } from "./orchestration/worker-dispatch-proof";
 import { projectWorkerReports } from "./worker-report-ledger";
+import {
+  carryHistoryDelivery,
+  historyDeliveryCurrent,
+  requireHistoryDelivery,
+} from "./sessions/history-delivery";
 
 export interface SnapshotHistory {
   items: Record<string, unknown>[];
@@ -47,11 +52,11 @@ export function snapshotHistoryFromNativePage(
   const incomplete =
     Array.isArray(page.warnings) &&
     page.warnings.some((warning) => incompleteHistoryWarnings.has(warning));
-  return {
+  return carryHistoryDelivery(original, {
     items: Array.isArray(page.events) ? page.events.filter(record) : [],
     completeItems: page.next_cursor === null && !incomplete,
     ...(blockSourceScope && { blockSourceScope }),
-  };
+  });
 }
 
 const MAX_ENTRIES = 32;
@@ -106,17 +111,18 @@ export class SessionSnapshotHistory {
     // never reuse an indexed projection after its ownership changes.
     if (before === null) {
       this.#remove(sessionId);
-      return load();
+      return requireHistoryDelivery(await load());
     }
     const cached = this.#entries.get(sessionId);
     if (
       cached?.version === before &&
       revision === this.#revision &&
+      historyDeliveryCurrent(cached.value) &&
       (!cached.imageIds.length || this.hasImageReferences?.(cached.imageIds) !== false)
     ) {
       this.#entries.delete(sessionId);
       this.#entries.set(sessionId, cached);
-      return structuredClone(cached.value);
+      return carryHistoryDelivery(cached.value, structuredClone(cached.value));
     }
     this.#remove(sessionId);
     const value = await load();
@@ -125,6 +131,7 @@ export class SessionSnapshotHistory {
     // not seed a later poll with an older projection under a newer identity.
     const after = await readVersion();
     signal?.throwIfAborted();
+    requireHistoryDelivery(value);
     if (after !== before || revision !== this.#revision) return value;
     const bytes = Buffer.byteLength(JSON.stringify(value));
     if (bytes > MAX_BYTES) return value;
@@ -144,7 +151,7 @@ export class SessionSnapshotHistory {
     }
     this.#entries.set(sessionId, {
       version: before,
-      value: structuredClone(value),
+      value: carryHistoryDelivery(value, structuredClone(value)),
       bytes,
       imageIds: [...imageIds],
     });

@@ -35,14 +35,19 @@ export async function readClaudeInputBytes(
   offset: number,
   length: number,
   position: number,
+  observeOpening?: (bytesRead: number) => void,
 ): Promise<{ bytesRead: number }> {
   const count = Math.min(length, claudeInputReadBytesAvailable(budget));
   if (count === 0) return { bytesRead: 0 };
   budget.remainingBytes -= count;
   let bytesRead = 0;
   try {
-    ({ bytesRead } = await log.readCurrent(buffer, offset, count, position));
-    return { bytesRead };
+    const result = await log.readCurrent(buffer, offset, count, position, (count) => {
+      bytesRead = count;
+      observeOpening?.(count);
+    });
+    bytesRead = result.bytesRead;
+    return result;
   } finally {
     budget.remainingBytes += count - bytesRead;
   }

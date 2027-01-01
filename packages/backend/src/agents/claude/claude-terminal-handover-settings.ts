@@ -3,6 +3,7 @@ import {
   isClaudePermissionMode,
   type ClaudePermissionMode,
 } from "@agentkib/runtime-protocol";
+import type { SessionReaders } from "../../session-readers";
 import type {
   ClaudeContinuationOptions,
   StagedTerminalAdoption,
@@ -41,6 +42,14 @@ export function applyUnboundWorkerPermission(
   const ceiling = isClaudePermissionMode(saved) ? saved : "default";
   settings.permissionMode =
     saved === undefined || permissionRank[terminal] < permissionRank[ceiling] ? terminal : ceiling;
+}
+
+export function observeClaudeHandover<T>(
+  sessions: SessionReaders,
+  { target: { nativeId, registeredWorkspace } }: ClaudeTerminalHandoverSource,
+  read: (nativeId: string) => T,
+): T {
+  return sessions.observeClaudeWorkspaceLookup(nativeId, registeredWorkspace, () => read(nativeId));
 }
 
 export function readClaudeHandoverPermission(transcript: string, nativeId: string) {
@@ -209,12 +218,17 @@ export function prepareClaudeHandoverCommit(
 export async function stageUnboundClaudeWorkerSend(
   record: ClaudeRecord,
   proof: ReturnType<ClaudeTranscriptProofs["resume"]>,
+  sessions: SessionReaders,
 ) {
   return {
     record,
     terminalAdoption: {
       version: proof.version,
-      permissionMode: await readClaudeWorkerHandoverPermission(proof.transcript, record.nativeId),
+      permissionMode: await sessions.observeClaudeNativeLookup(
+        record.nativeId,
+        record.workspace,
+        () => readClaudeWorkerHandoverPermission(proof.transcript, record.nativeId),
+      ),
     },
   };
 }

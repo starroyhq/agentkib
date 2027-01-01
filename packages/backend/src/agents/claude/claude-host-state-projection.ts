@@ -11,6 +11,7 @@ import {
 } from "@agentkib/runtime-protocol";
 import type { ConversationEventPage } from "../../session-events";
 import { stableJson } from "../../sessions/control-admission";
+import { carryHistoryDelivery } from "../../sessions/history-delivery";
 import { displayNativeHandoverModel } from "./claude-handover-model-state";
 import type { ClaudeRecord } from "./claude-managed-record";
 import type {
@@ -200,13 +201,13 @@ export function projectClaudeManagedHistory(
     const index = turnStart < 0 ? events.length : turnStart;
     events = [...events.slice(0, index), input, ...events.slice(index)];
   }
-  if (history && !pendingFirstTurn) return { ...history, events };
+  if (history && !pendingFirstTurn) return carryHistoryDelivery(history, { ...history, events });
   // A first turn assembled from live items does not establish a native page boundary.
-  return {
+  return carryHistoryDelivery(history, {
     events,
     warnings: history?.warnings ?? [],
     ...(history?.block_source_scope && { block_source_scope: history.block_source_scope }),
-  };
+  });
 }
 
 export function readClaudeSettingsInput(

@@ -49,7 +49,7 @@ import type { ConversationEventPage } from "./session-events";
 import type { DocumentOptions, SessionDocument } from "./session-model";
 import { readEventDocument } from "./session-document-providers";
 import { canonicalize, pathIdentity } from "./paths";
-import { within } from "./files";
+import { within, withinIdentity } from "./files";
 import { handoffActive, handoffCheckpoint, readHandoff } from "./handoff-work";
 import { readCheckout } from "./git-checkouts";
 import { isReparseOrSymlink } from "./native-files";
@@ -62,7 +62,20 @@ import {
   type SessionHistoryProvider,
 } from "./sessions/history-provider";
 import { createSessionSubagents, getSessionProviderReader } from "./sessions/providers";
-import { readClaudeSourceInScope } from "./sessions/claude-read-scope";
+import {
+  CLAUDE_OWNER_HEADER_BYTES,
+  chargeClaudeTranscriptRead,
+  readClaudeSourceInScope,
+  type ClaudeReadSource,
+  withClaudeTranscriptReadCost,
+} from "./sessions/claude-read-scope";
+import {
+  observeClaudeTranscriptDescriptor,
+  observeClaudeTranscriptBytes,
+  openObservedClaudeTranscript,
+  sampleClaudeTranscriptPath,
+  withClaudeSourceObservation,
+} from "./sessions/claude-source-observation";
 
 export type { DshSessionSource, NativeListing } from "./sessions/history-provider";
 
@@ -200,7 +213,12 @@ export class SessionReaders {
         this.verifiedCodexSubagentParent(sessionId, nativeId, workspace),
       verifiedClaudeImageSource: (id) => this.verifiedClaudeReadSource(id),
       verifiedClaudeNativeSource: (nativeRef, workspace) => {
-        const source = this.#verifiedClaudeControlSource(nativeRef, workspace);
+        const source = this.observeClaudeNativeLookup(
+          nativeRef,
+          workspace,
+          () => this.#verifiedClaudeControlSource(nativeRef, workspace),
+          true,
+        );
         return { native: source.session, transcript: source.transcript };
       },
     };
@@ -515,12 +533,14 @@ export class SessionReaders {
     return this.#antigravity.readHandoff(nativeRef);
   }
   verifiedClaudeControlTarget(nativeRef: string, workspace: string): string {
-    const source = this.#claude.targetedSource(nativeRef, null);
-    const share =
-      source && !source.session.sidechain
-        ? { current: { sessions: [source], incomplete: false } }
-        : undefined;
-    return this.#verifiedClaudeControlSource(nativeRef, workspace, share).transcript;
+    return this.observeClaudeNativeLookup(nativeRef, workspace, () => {
+      const source = this.#claude.targetedSource(nativeRef, null);
+      const share =
+        source && !source.session.sidechain
+          ? { current: { sessions: [source], incomplete: false } }
+          : undefined;
+      return this.#verifiedClaudeControlSource(nativeRef, workspace, share).transcript;
+    });
   }
 
   /** A first managed turn can be visible before there is any transcript to verify. */
@@ -537,10 +557,14 @@ export class SessionReaders {
     count: number,
     retain: boolean,
   ): Promise<ConversationEventPage | null> {
-    const source = this.#verifiedClaudeControlSource(nativeRef, workspace, undefined, false, true);
-    return source
-      ? this.#readEvents(source.session, workspace, null, count, source.transcript, retain)
-      : null;
+    return withClaudeTranscriptReadCost(null, () => {
+      const source = this.observeClaudeNativeLookup(nativeRef, workspace, () =>
+        this.#verifiedClaudeControlSource(nativeRef, workspace, undefined, false, true),
+      );
+      return source
+        ? this.#readEvents(source.session, workspace, null, count, source.transcript, retain)
+        : null;
+    });
   }
   /** A native EnterWorktree move keeps its original UUID and transcript, not its opening cwd. */
   verifiedClaudeBridgeTranscript(nativeId: string, sourceWorkspace: string, workspace: string) {
@@ -550,6 +574,16 @@ export class SessionReaders {
   }
 
   verifyClaudeBridgeWorktree(
+    nativeId: string,
+    sourceWorkspace: string,
+    candidateWorkspace: string,
+  ): string {
+    return this.observeClaudeNativeLookup(nativeId, sourceWorkspace, () =>
+      this.#verifyClaudeBridgeWorktree(nativeId, sourceWorkspace, candidateWorkspace),
+    );
+  }
+
+  #verifyClaudeBridgeWorktree(
     nativeId: string,
     sourceWorkspace: string,
     candidateWorkspace: string,
@@ -597,17 +631,27 @@ export class SessionReaders {
       return [primary.commonDir, admin].join("\0");
     };
     const beforeLayout = layout(),
-      transcript = this.verifiedClaudeControlTarget(nativeId, source),
-      metadata = lstatSync(transcript, { bigint: true });
+      transcript = this.verifiedClaudeControlTarget(nativeId, source);
+    const samplePath = () =>
+      sampleClaudeTranscriptPath(transcript, () => lstatSync(transcript, { bigint: true }));
+    const metadata = samplePath();
     if (!metadata.isFile() || isReparseOrSymlink(transcript, metadata)) fail();
     const version = claudeBridgeFileVersion(metadata),
-      fd = openSync(transcript, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      fd = openObservedClaudeTranscript(transcript);
+    const sampleDescriptor = () => {
+      const sample = fstatSync(fd, { bigint: true });
+      observeClaudeTranscriptDescriptor(transcript, sample);
+      return sample;
+    };
     try {
-      if (claudeBridgeFileVersion(fstatSync(fd, { bigint: true })) !== version) fail();
+      const opened = sampleDescriptor();
+      if (claudeBridgeFileVersion(opened) !== version) fail();
       const size = Math.min(Number(metadata.size), 512 * 1024),
         start = Number(metadata.size) - size,
-        buffer = Buffer.alloc(size),
-        count = readSync(fd, buffer, 0, buffer.length, start);
+        buffer = Buffer.alloc(size);
+      const observe = observeClaudeTranscriptBytes(transcript, opened, start);
+      const count = readSync(fd, buffer, 0, buffer.length, start);
+      observe?.(start, buffer.subarray(0, count));
       if (count !== size) fail();
       const text = buffer.toString("utf8"),
         lines = (start ? text.slice(text.indexOf("\n") + 1) : text).split("\n");
@@ -644,8 +688,8 @@ export class SessionReaders {
         typeof latest.message !== "object" ||
         Array.isArray(latest.message) ||
         (latest.message as Record<string, unknown>).role !== latest.type ||
-        claudeBridgeFileVersion(fstatSync(fd, { bigint: true })) !== version ||
-        claudeBridgeFileVersion(lstatSync(transcript, { bigint: true })) !== version
+        claudeBridgeFileVersion(sampleDescriptor()) !== version ||
+        claudeBridgeFileVersion(samplePath()) !== version
       )
         fail();
     } finally {
@@ -654,7 +698,7 @@ export class SessionReaders {
     // The bounded tail must not validate a file or Git layout swapped after its opening proof.
     if (
       this.verifiedClaudeControlTarget(nativeId, source) !== transcript ||
-      claudeBridgeFileVersion(lstatSync(transcript, { bigint: true })) !== version ||
+      claudeBridgeFileVersion(samplePath()) !== version ||
       layout() !== beforeLayout
     )
       fail();
@@ -666,20 +710,83 @@ export class SessionReaders {
     workspace: string,
     share?: ClaudeControlMetadataShare,
   ) {
-    const { session } = this.#verifiedClaudeControlSource(nativeRef, workspace, share);
+    const { session } = this.observeClaudeNativeLookup(nativeRef, workspace, () =>
+      this.#verifiedClaudeControlSource(nativeRef, workspace, share),
+    );
     return { title: session.title, created_at: session.created_at, updated_at: session.updated_at };
   }
-  /** Read-only resolution checks the indexed identity without parsing or hashing its history. */
+
+  /** Resolve the read-only source and record contradictions from its ownership checks. */
   verifiedClaudeReadSource(id: string) {
-    return readClaudeSourceInScope(this, id, () => this.#locateClaudeReadSource(id));
+    return readClaudeSourceInScope(this, id, () =>
+      this.withVerifiedClaudeReadSource(id, (source) => source, true),
+    );
   }
 
-  #locateClaudeReadSource(id: string) {
+  withVerifiedClaudeReadSource<T>(
+    id: string,
+    read: (source: ClaudeReadSource) => T,
+    sampleUnseen = false,
+  ): T {
     const summary = this.store.get(id);
     if (!summary) throw new Error("session-unavailable");
     if (summary.agent !== "claude-code" || summary.sidechain)
       throw new Error("session-not-controllable");
     const root = canonicalize(this.store.workspacePath(summary.workspace_id));
+    const locate = () => this.#locateClaudeReadSourceInWorkspace(id, summary.workspace_id, root);
+    return this.observeClaudeLookup(
+      id,
+      root,
+      true,
+      () => read(readClaudeSourceInScope(this, id, locate)),
+      sampleUnseen,
+    );
+  }
+
+  observeClaudeNativeLookup<T>(
+    nativeRef: string,
+    workspace: string,
+    read: () => T,
+    sampleUnseen = false,
+  ): T {
+    const key = this.#imageScope({ agent: "claude-code", native_ref: nativeRef }, workspace);
+    return withClaudeSourceObservation(
+      this.#paging.claudeBlocks.observeBound((candidate) => candidate === key),
+      read,
+      sampleUnseen,
+    );
+  }
+
+  observeClaudeWorkspaceLookup<T>(nativeRef: string, workspace: string, read: () => T): T {
+    const root = pathIdentity(workspace);
+    const sources = this.#paging.claudeBlocks.observeBound((key, boundNativeRef) => {
+      const [, , directory] = JSON.parse(key) as [NativeSession["agent"], string, string];
+      return (
+        boundNativeRef.toLowerCase() === nativeRef.toLowerCase() && withinIdentity(directory, root)
+      );
+    });
+    return withClaudeSourceObservation(sources, read, false);
+  }
+
+  observeClaudeLookup<T>(
+    id: string,
+    workspace: string,
+    nested: boolean,
+    read: () => T,
+    sampleUnseen = true,
+  ): T {
+    const root = pathIdentity(workspace);
+    const sources = this.#paging.claudeBlocks.observeBound((key, nativeRef) => {
+      const [agent, , directory] = JSON.parse(key) as [NativeSession["agent"], string, string];
+      return (
+        (directory === root || (nested && withinIdentity(directory, root))) &&
+        this.store.id(agent, nativeRef) === id
+      );
+    });
+    return withClaudeSourceObservation(sources, read, sampleUnseen);
+  }
+
+  #locateClaudeReadSourceInWorkspace(id: string, workspaceId: string, root: string) {
     const hint = this.store.nativeRefHint?.(id);
     const target = this.#claude.targetedSource(
       hint ?? ((nativeRef) => this.store.id("claude-code", nativeRef) === id),
@@ -706,7 +813,7 @@ export class SessionReaders {
       directory.missing,
     );
     return {
-      workspaceId: summary.workspace_id,
+      workspaceId,
       workspace,
       /** Reading still works; continuing needs the folder back. */
       directoryMissing: directory.missing,
@@ -722,15 +829,17 @@ export class SessionReaders {
     count: number,
     retain = true,
   ): Promise<ConversationEventPage> {
-    const source = this.verifiedClaudeReadSource(id);
-    return this.#readEvents(
-      source.native,
-      source.workspace,
-      cursor,
-      count,
-      source.transcript,
-      retain,
-    );
+    return withClaudeTranscriptReadCost(cursor, () => {
+      const source = this.verifiedClaudeReadSource(id);
+      return this.#readEvents(
+        source.native,
+        source.workspace,
+        cursor,
+        count,
+        source.transcript,
+        retain,
+      );
+    });
   }
   /** Control needs the directory to exist; a read may name a deleted one by its recorded path. */
   #verifiedClaudeControlSource(
@@ -783,16 +892,22 @@ export class SessionReaders {
       throw new Error("session-workspace-mismatch");
     const transcript = source.transcript;
     const verifyHeader = () => {
-      const pathInfo = lstatSync(transcript);
+      const pathInfo = sampleClaudeTranscriptPath(transcript, () =>
+        lstatSync(transcript, { bigint: true }),
+      );
       if (!pathInfo.isFile() || pathInfo.isSymbolicLink())
         throw new Error("Claude transcript symlink unsupported");
-      const fd = openSync(transcript, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+      const fd = openObservedClaudeTranscript(transcript);
       try {
-        const info = fstatSync(fd);
+        const info = fstatSync(fd, { bigint: true });
+        observeClaudeTranscriptDescriptor(transcript, info);
         if (!info.isFile()) throw new Error("unverified-session-identity");
-        if (allowUnwrittenTranscript && info.size === 0) return false;
-        const buffer = Buffer.alloc(256 * 1024);
+        if (allowUnwrittenTranscript && info.size === 0n) return false;
+        const buffer = Buffer.alloc(CLAUDE_OWNER_HEADER_BYTES);
+        const observe = observeClaudeTranscriptBytes(transcript, info, 0);
         const size = readSync(fd, buffer, 0, buffer.length, 0);
+        observe?.(0, buffer.subarray(0, size));
+        chargeClaudeTranscriptRead(transcript)?.(size);
         for (const line of buffer.subarray(0, size).toString("utf8").split("\n")) {
           let row: unknown;
           try {
@@ -823,11 +938,13 @@ export class SessionReaders {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(nativeRef))
       throw new Error("unverified-session-identity");
     const root = canonicalize(workspaceRoot);
-    const source = this.#claude
-      .list(null)
-      .sessions.find(
-        (candidate) => candidate.session.native_ref.toLowerCase() === nativeRef.toLowerCase(),
-      );
+    const source = this.observeClaudeWorkspaceLookup(nativeRef, root, () =>
+      this.#claude
+        .list(null)
+        .sessions.find(
+          (candidate) => candidate.session.native_ref.toLowerCase() === nativeRef.toLowerCase(),
+        ),
+    );
     if (!source || source.session.sidechain) throw new Error("unverified-session-identity");
     const cwd = canonicalize(source.cwd);
     const relative = path.relative(root, cwd);
@@ -948,7 +1065,10 @@ export class SessionReaders {
     const workspace = this.store.workspacePath(summary.workspace_id);
     if (reader?.resolve) {
       // Resolve ownership and the transcript together for each request.
-      const source = await reader.resolve(id, workspace);
+      const lookup = reader.resolve.bind(reader, id, workspace);
+      const source = await (reader.nativeWorkspaceSource
+        ? this.observeClaudeLookup(id, workspace, false, lookup)
+        : lookup());
       verifyIndexedBinding(workspace);
       if (source) return { summary, ...source, providerResolved: true as const };
       if (agent !== "antigravity")
@@ -1039,15 +1159,17 @@ export class SessionReaders {
       }),
       value,
     );
-    const { native, workspace, transcript } = await this.resolve(sessionId);
-    return this.#readEvents(
-      native,
-      workspace,
-      cursor ?? null,
-      limit ?? 50,
-      transcript,
-      retainCursor !== false,
-    );
+    return withClaudeTranscriptReadCost(cursor ?? null, async () => {
+      const { native, workspace, transcript } = await this.resolve(sessionId);
+      return this.#readEvents(
+        native,
+        workspace,
+        cursor ?? null,
+        limit ?? 50,
+        transcript,
+        retainCursor !== false,
+      );
+    });
   }
   hasImageReferences(ids: readonly string[]): boolean {
     return this.#paging.hasImageReferences(ids);
@@ -1196,10 +1318,12 @@ export class SessionReaders {
         await options.codexRolloutVerified?.(await verifyTranscript(), page.warnings);
       return page;
     }
-    if (reader?.nativeWorkspaceSource) {
-      const source = reader.nativeWorkspaceSource(nativeRef, workspace);
-      return this.#readEvents(source.native, workspace, cursor, limit, source.transcript, retain);
-    }
+    const nativeWorkspaceSource = reader?.nativeWorkspaceSource;
+    if (nativeWorkspaceSource)
+      return withClaudeTranscriptReadCost(cursor, () => {
+        const source = nativeWorkspaceSource.call(reader, nativeRef, workspace);
+        return this.#readEvents(source.native, workspace, cursor, limit, source.transcript, retain);
+      });
     const listing = await this.list(agent, workspace);
     const native = listing.sessions.find(
       (candidate) => candidate.native_ref === nativeRef && candidate.agent === agent,
@@ -1220,17 +1344,22 @@ export class SessionReaders {
     const ref = native.native_ref,
       agent = native.agent;
     const reader = this.#history.get(agent);
-    if (reader)
-      return reader.events({
-        native,
-        workspace,
-        offset,
-        count,
-        transcript,
-        retain,
-        imageScanBudget,
-        codexManagedMessageIds,
-      });
+    if (reader) {
+      const read = () =>
+        reader.events({
+          native,
+          workspace,
+          offset,
+          count,
+          transcript,
+          retain,
+          imageScanBudget,
+          codexManagedMessageIds,
+        });
+      return reader.nativeWorkspaceSource && !transcript
+        ? this.observeClaudeLookup(this.store.id(agent, ref), workspace, false, read, false)
+        : read();
+    }
     switch (agent) {
       case "grok-build":
         return this.#paging.read(

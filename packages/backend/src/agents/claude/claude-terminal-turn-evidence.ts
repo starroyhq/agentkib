@@ -9,6 +9,7 @@ import {
   sessionLogIdentity,
   type SessionLogSnapshot,
 } from "../../session-log-reader";
+import { observeClaudeTranscriptLog } from "../../sessions/claude-source-observation";
 import { claudeNativeFailure } from "./claude-native-failure";
 import { sameClaudeTranscript } from "./claude-transcript-proof";
 
@@ -79,6 +80,9 @@ export async function* completeClaudeTail(
         filled,
         block.length - filled,
         start + filled,
+        start === 0
+          ? (count) => log.observeOpeningBytes?.(0, block.subarray(0, filled + count))
+          : undefined,
       );
       if (!bytesRead) {
         if (checkBudget) throw new Error("Incomplete Claude model evidence read");
@@ -270,8 +274,11 @@ export async function readVerifiedClaudeTail<T>(
   read: (log: SessionLogSnapshot, version: BigIntStats) => Promise<T | undefined>,
   checkBudget?: () => void,
 ): Promise<T | undefined> {
+  const observer = observeClaudeTranscriptLog(transcript);
   try {
-    const log = await openSessionLog(transcript);
+    const log = await (observer
+      ? openSessionLog(transcript, observer)
+      : openSessionLog(transcript));
     try {
       checkBudget?.();
       const before = await log.stat({ bigint: true });
@@ -282,7 +289,8 @@ export async function readVerifiedClaudeTail<T>(
       if (result === undefined) return undefined;
       const after = await log.stat({ bigint: true });
       checkBudget?.();
-      const current = await lstat(transcript, { bigint: true });
+      const takePath = () => lstat(transcript, { bigint: true });
+      const current = await (observer ? observer.sample("path", takePath) : takePath());
       checkBudget?.();
       if (
         !sameClaudeTranscript(before, after) ||

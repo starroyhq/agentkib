@@ -118,6 +118,12 @@ function host(
     } as unknown as BackendStore,
     {
       verifiedClaudeControlTarget: (id: string) => path.join(f.config, `${id}.jsonl`),
+      withVerifiedClaudeReadSource<T>(
+        id: string,
+        read: (source: ReturnType<SessionReaders["verifiedClaudeReadSource"]>) => T,
+      ) {
+        return read((this as unknown as SessionReaders).verifiedClaudeReadSource(id));
+      },
       verifiedClaudeReadSource: (id: string) => ({
         nativeId: id,
         workspaceId: "workspace",

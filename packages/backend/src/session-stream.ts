@@ -40,6 +40,7 @@ import {
 } from "./session-snapshot-reads";
 import { openingInputId, readOpeningHistory } from "./session-stream-opening-history";
 import { observePublication, retainObservedSnapshot } from "./session-stream-reconciliation";
+import { requireHistoryDelivery } from "./sessions/history-delivery";
 import { reconcileCodexCompletion, type CodexEndState } from "./session-stream/terminal-evidence";
 const MAX_SUBSCRIPTIONS = 128;
 const MAX_REPLAY_EVENTS = 256;
@@ -276,6 +277,7 @@ export class SessionStreamHub {
       return this.#terminatedSeed(sessionId);
     if (!snapshot) throw seedError;
     if (!retainObservedSnapshot({ snapshot })) throw new Error("session-unavailable");
+    requireHistoryDelivery(snapshot);
     if (!sessionId) this.#snapshotReads.requireCurrentCatalog(snapshot);
     let source = this.#sources.get(key);
     if (!source) {
@@ -890,6 +892,7 @@ export class SessionStreamHub {
       }
       if (source.historyRevision !== historyRevision) return;
       if (!this.#acceptPublication(source, read.live)) return;
+      requireHistoryDelivery(read);
       const previousCacheEpoch = source.historyCacheEpoch;
       const snapshot = this.#reconcileSnapshot(source, read);
       const unchanged =

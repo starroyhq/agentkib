@@ -9,6 +9,8 @@ const requireWeb = createRequire(new URL("../../../web/package.json", import.met
 const { parseSync } = await import(pathToFileURL(requireWeb.resolve("vite")));
 const backend = "packages/backend/src";
 
+export { parseSync, importedNames, property, unwrap, walk };
+
 // Inventory protected product state, including writes introduced in new modules.
 const collections = new Set([
   "reportDeliveries",

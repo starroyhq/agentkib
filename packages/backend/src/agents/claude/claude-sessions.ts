@@ -1,9 +1,7 @@
 import {
   closeSync,
-  constants,
   fstatSync,
   lstatSync,
-  openSync,
   readdirSync,
   readSync,
   statSync,
@@ -14,10 +12,24 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { fileTime } from "../../asset-scanner";
+import {
+  chargeClaudeTranscriptRead,
+  claudeTranscriptReadCost,
+  CLAUDE_FIRST_PAGE_BODY_BYTES,
+  CLAUDE_OWNER_HEADER_BYTES,
+} from "../../sessions/claude-read-scope";
 import { claudeConfigFiles, resolveClaudeConfig } from "./claude-config";
 import { isFile, readText, safeAncestors, within, withinLexical } from "../../files";
 import { isProbeWorkspace, pathIdentity } from "../../paths";
 import { jsonLines } from "../../jsonl";
+import { SESSION_LOG_BLOCK_BYTES } from "../../session-log-reader";
+import {
+  isObservedClaudeTranscriptFile,
+  observeClaudeTranscriptDescriptor,
+  observeClaudeTranscriptBytes,
+  openObservedClaudeTranscript,
+  sampleClaudeTranscriptPath,
+} from "../../sessions/claude-source-observation";
 import { sessionTitle, type NativeSessionSource } from "../codex/codex-sessions";
 import { isClaudeEcho } from "../../session-document-providers";
 import type { NativeCatalogListing, NativeListing } from "../../sessions/history-provider";
@@ -49,9 +61,12 @@ function latest(a: string | null, b: string | null): string | null {
 function readable(file: string): boolean {
   let fd: number | undefined;
   try {
-    if (!lstatSync(file).isFile()) return false;
-    fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    return fstatSync(fd).isFile();
+    const stat = sampleClaudeTranscriptPath(file, () => lstatSync(file, { bigint: true }));
+    if (!stat.isFile()) return false;
+    fd = openObservedClaudeTranscript(file);
+    const opened = fstatSync(fd, { bigint: true });
+    observeClaudeTranscriptDescriptor(file, opened);
+    return opened.isFile();
   } catch {
     return false;
   } finally {
@@ -106,6 +121,9 @@ const HEADER_BYTES = 2 * 1024 * 1024;
 const HEADER_LINES = 256;
 /** Claude appends renames and generated titles late, so the newest values live near the end. */
 const TAIL_BYTES = 256 * 1024;
+const RESERVE_OWNER_AND_BODY = CLAUDE_OWNER_HEADER_BYTES + SESSION_LOG_BLOCK_BYTES;
+const EARLY_DIRECTORY_READ_BYTES =
+  CLAUDE_FIRST_PAGE_BODY_BYTES - HEADER_BYTES - TAIL_BYTES - RESERVE_OWNER_AND_BODY;
 const SCAN_CACHE_LIMIT = 4096;
 /** Claude Code leaves these out of `/resume` and `--continue`: SDK and `-p` runs, and daemons. */
 const PROGRAMMATIC_ENTRYPOINTS = new Set(["sdk-cli", "sdk-ts", "sdk-py"]);
@@ -203,17 +221,31 @@ function noteTitle(
   if (!internal && id && title) (custom ? customTitles : aiTitles).set(id, title);
 }
 /** Reads at most TAIL_BYTES from the end; the first (possibly partial) line is dropped. */
-function tailLines(file: string): string[] {
-  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+function tailLines(
+  file: string,
+  onRead: ((bytes: number) => void) | undefined,
+  onOpen: (stat: BigIntStats) => void,
+  onShortRead: () => void,
+): string[] {
+  const fd = openObservedClaudeTranscript(file);
   try {
-    const metadata = fstatSync(fd);
-    if (!metadata.isFile() || metadata.size === 0) return [];
-    const start = Math.max(0, metadata.size - TAIL_BYTES),
-      buffer = Buffer.allocUnsafe(metadata.size - start);
+    const metadata = fstatSync(fd, { bigint: true });
+    observeClaudeTranscriptDescriptor(file, metadata);
+    onOpen(metadata);
+    const size = Number(metadata.size);
+    if (!metadata.isFile() || size === 0) return [];
+    const start = Math.max(0, size - TAIL_BYTES),
+      buffer = Buffer.allocUnsafe(size - start);
+    const observe = observeClaudeTranscriptBytes(file, metadata, start);
     let filled = 0;
     while (filled < buffer.length) {
       const count = readSync(fd, buffer, filled, buffer.length - filled, start + filled);
-      if (!count) break;
+      observe?.(start + filled, buffer.subarray(filled, filled + count));
+      onRead?.(count);
+      if (!count) {
+        onShortRead();
+        break;
+      }
       filled += count;
     }
     let from = 0;
@@ -253,17 +285,55 @@ function tailEntrypoint(lines: string[]): string | null {
   }
   return null;
 }
-function scanTranscript(file: string): TranscriptScan {
-  const stat = lstatSync(file, { bigint: true });
+function scanTranscript(file: string): TranscriptScan;
+function scanTranscript(file: string, workspace: string): TranscriptScan | undefined;
+function scanTranscript(file: string, workspace?: string): TranscriptScan | undefined {
+  const samplePath = () =>
+    sampleClaudeTranscriptPath(file, () => lstatSync(file, { bigint: true }));
+  const cost = claudeTranscriptReadCost(file);
+  const unstable = () => {
+    if (cost) cost.directory = { state: "unstable" };
+    return new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+  };
+  const stat = samplePath();
   if (!stat.isFile()) throw new Error("Transcript must be a regular file");
-  const version = fileVersion(stat),
-    cached = scans.get(file);
+  const version = fileVersion(stat);
+  if (
+    cost?.directory?.state === "unstable" ||
+    (cost?.directory?.state === "complete" && cost.directory.version !== version)
+  )
+    throw unstable();
+  // An early refusal carries no parsed data into the complete listing.
+  const cached = scans.get(file);
   if (cached?.version === version) return cached.scan;
+  const onRead = chargeClaudeTranscriptRead(file);
+  const headerBytes = onRead
+    ? Math.min(
+        HEADER_BYTES,
+        CLAUDE_FIRST_PAGE_BODY_BYTES - (cost?.bytes ?? 0) - TAIL_BYTES - RESERVE_OWNER_AND_BODY,
+      )
+    : HEADER_BYTES;
+  if (headerBytes <= 0) throw unstable();
+  const target = onRead ? workspace : undefined;
+  const candidateLimit = EARLY_DIRECTORY_READ_BYTES - (cost?.bytes ?? 0);
+  const stopCandidate = () => {
+    if (cost) cost.directory = { state: "early", version };
+    return undefined;
+  };
+  let complete = true;
+  const opened = (metadata: BigIntStats) => {
+    complete &&= fileVersion(metadata) === version;
+  };
+  const shortRead = () => {
+    complete = false;
+  };
+  let scannedHeader = 0;
+  let candidateExhausted = false;
   const scan: TranscriptScan = {
     nativeRef: path.basename(file, ".jsonl"),
     cwd: null,
     created: null,
-    updated: fileTime(file),
+    updated: fileTime(file, stat.mtimeNs),
     branch: null,
     sidechain: null,
     entrypoint: null,
@@ -275,7 +345,27 @@ function scanTranscript(file: string): TranscriptScan {
   };
   // Claude Code reads the session kind from the first message record, else from any record.
   let messageKind = false;
-  for (const { value } of jsonLines(file, { bytes: HEADER_BYTES, lines: HEADER_LINES })) {
+  for (const { value } of jsonLines(file, {
+    bytes: headerBytes,
+    lines: HEADER_LINES,
+    observeTranscript: true,
+    onOpen: opened,
+    // A candidate without workspace evidence can leave enough room for a fresh complete scan.
+    readLimit:
+      target === undefined
+        ? undefined
+        : () => {
+            if (scan.cwd !== null) return Infinity;
+            const remaining = candidateLimit - scannedHeader;
+            if (remaining <= 0) candidateExhausted = true;
+            return remaining;
+          },
+    onRead: (bytes) => {
+      scannedHeader += bytes;
+      onRead?.(bytes);
+      if (!bytes) shortRead();
+    },
+  })) {
     const row = record(value);
     if (!row) continue;
     scan.entrypoint ??= text(row.entrypoint);
@@ -291,7 +381,14 @@ function scanTranscript(file: string): TranscriptScan {
       continue;
     }
     scan.nativeRef = text(row.sessionId) ?? scan.nativeRef;
-    scan.cwd ??= text("cwd" in row ? row.cwd : row.projectPath);
+    if (scan.cwd === null) {
+      scan.cwd = text("cwd" in row ? row.cwd : row.projectPath);
+      // Subsequent rows cannot change this directory witness. A possible
+      // match still needs the entire opening and tail windows.
+      if (target !== undefined && scan.cwd !== null && !within(scan.cwd, target)) {
+        return stopCandidate();
+      }
+    }
     scan.branch ??= text(row.gitBranch);
     if (scan.sidechain === null && ["user", "assistant"].includes(String(row.type)))
       scan.sidechain = typeof row.isSidechain === "boolean" ? row.isSidechain : false;
@@ -303,13 +400,30 @@ function scanTranscript(file: string): TranscriptScan {
       if (title) scan.firstPrompts.set(scan.nativeRef, title);
     }
   }
+  if (candidateExhausted) return stopCandidate();
+  if (
+    headerBytes < HEADER_BYTES &&
+    scannedHeader === headerBytes &&
+    BigInt(headerBytes) < stat.size
+  )
+    throw unstable();
   // Tail records are newer than anything in the header, so they overwrite it.
-  const tail = tailLines(file);
-  tailTitles(tail, scan.customTitles, scan.aiTitles);
-  scan.entrypoint ??= tailEntrypoint(tail);
+  try {
+    const tail = tailLines(file, onRead, opened, shortRead);
+    tailTitles(tail, scan.customTitles, scan.aiTitles);
+    scan.entrypoint ??= tailEntrypoint(tail);
+    const finalVersion = fileVersion(samplePath());
+    if (!complete || finalVersion !== version) {
+      if (cost) throw unstable();
+      return scan;
+    }
+  } catch (error) {
+    if (cost) cost.directory = { state: "unstable" };
+    throw error;
+  }
+  if (cost) cost.directory = { state: "complete", version };
   scans.delete(file);
-  if (fileVersion(lstatSync(file, { bigint: true })) === version)
-    scans.set(file, { version, scan });
+  scans.set(file, { version, scan });
   if (scans.size > SCAN_CACHE_LIMIT) scans.delete(scans.keys().next().value as string);
   return scan;
 }
@@ -537,7 +651,10 @@ export class ClaudeSessions {
     });
     if (errors.length || paths.length !== 1) return;
     try {
-      const source = transcriptHeader(paths[0]!);
+      const file = paths[0]!;
+      const scan = workspace === null ? scanTranscript(file) : scanTranscript(file, workspace);
+      if (!scan) return;
+      const source = transcriptHeader(file, isProbeWorkspace, scan);
       if (
         source &&
         matches(source.session.native_ref) &&
@@ -586,9 +703,11 @@ export class ClaudeSessions {
         expectedFile
           ? (entry, file) => {
               if (entry.name.toLowerCase() !== expectedFile) return;
-              const metadata = lstatSync(file, { throwIfNoEntry: false });
+              const metadata = sampleClaudeTranscriptPath(file, () =>
+                lstatSync(file, { bigint: true, throwIfNoEntry: false }),
+              );
               // Seen during the CLI's first append: a zero-byte regular file still has no history.
-              if (metadata && (!metadata.isFile() || metadata.size !== 0))
+              if (metadata && (!metadata.isFile() || metadata.size !== 0n))
                 hasTranscriptCandidate = true;
             }
           : undefined,
@@ -610,7 +729,15 @@ export class ClaudeSessions {
     }
     const update = (session: NativeSessionSource, file: string) => {
       session.transcript = file;
-      session.session.updated_at = latest(session.session.updated_at, fileTime(file));
+      try {
+        const stat = sampleClaudeTranscriptPath(file, () => statSync(file, { bigint: true }));
+        session.session.updated_at = latest(
+          session.session.updated_at,
+          fileTime(file, stat.mtimeNs),
+        );
+      } catch {
+        // Keep the indexed display time when the current timestamp is unavailable.
+      }
       session.session.availability = readable(file) ? "readable" : "metadata-only";
       if (!session.session.sidechain) {
         try {
@@ -666,7 +793,10 @@ export class ClaudeSessions {
         .sort(([a], [b]) => compareUtf8(a, b))
         .map(([, value]) => value)
         .filter(
-          (value) => isFile(value.transcript) && !probeWorkspace(value.cwd) && belongs(value.cwd),
+          (value) =>
+            isObservedClaudeTranscriptFile(value.transcript) &&
+            !probeWorkspace(value.cwd) &&
+            belongs(value.cwd),
         ),
       incomplete: errors.length > 0,
       ...(expectedFile ? { hasTranscriptCandidate } : {}),

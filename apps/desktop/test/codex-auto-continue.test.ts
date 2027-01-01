@@ -33,6 +33,7 @@ import {
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os, { homedir, tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -79,6 +80,7 @@ import { ClaudeHostStateStore } from "../../../packages/backend/src/agents/claud
 import { AUTO_CONTINUE_TEXT } from "../../../packages/backend/src/usage-limit";
 import * as codexFollowerLocks from "../../../packages/backend/src/agents/codex/codex-follower-operation-lock";
 import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
+import { CodexModelTurns } from "../../../packages/backend/src/agents/codex/codex-model-turn-observation";
 import { CodexUsageLimits } from "../../../packages/backend/src/agents/codex/usage-limits";
 import { withPersonStop } from "../../../packages/backend/src/sessions/person-stop";
 import {
@@ -4300,6 +4302,161 @@ describe("a Codex Project Agent's thread", () => {
       expect(readControlReceipt(f.root, { requestId, deviceId })).toMatchObject({
         status: "accepted",
       });
+    },
+  );
+
+  // The app-server fixture is a Node shebang launcher. This group exercises the real stdio parser.
+  it
+    .skipIf(process.platform === "win32")
+    .each([
+      "healthy",
+      "same-client",
+      "different-thread",
+      "before-ack",
+      "after-ack-same-write",
+      "after-ack-separate",
+      "interrupted",
+    ] as const)(
+    "keeps Worker restart bound to its original client over stdio (%s)",
+    async (mode) => {
+      const requestId = randomUUID();
+      const turnId = randomUUID();
+      const otherClient = randomUUID();
+      const otherThread = randomUUID();
+      const f = fixture(true);
+      const frames = path.join(f.root, "restart-frames.jsonl");
+      const release = path.join(f.root, "release-start-notification");
+      const server = {
+        account: chatgptAccount("account-a", "restart-workspace"),
+        model: { ...listedCodexModel("model-a"), serviceTiers: [{ id: "priority" }] },
+        workspace: f.workspace,
+        threadId: nativeId,
+        turnId,
+        otherClient,
+        otherThread,
+        mode,
+        frames,
+        release,
+      };
+      const script = fileURLToPath(
+        new URL("./fixtures/codex-worker-restart-server.cjs", import.meta.url),
+      );
+      writeFileSync(
+        path.join(f.bin, "codex"),
+        [
+          `#!${process.execPath}`,
+          `process.env.AGENTKIB_RESTART_TEST_SERVER = ${JSON.stringify(JSON.stringify(server))};`,
+          `require(${JSON.stringify(script)});`,
+          "",
+        ].join("\n"),
+      );
+      writeFileSync(frames, "");
+      f.start.mockRestore();
+      // These observers pass through to the real provider. They show processing order,
+      // including the case where both protocol frames arrive in one stdout write.
+      const replies = vi.spyOn(CodexModelTurns.prototype, "observeReply");
+      const notifications = vi.spyOn(CodexModelTurns.prototype, "notification");
+      const ownership = vi.spyOn(CodexModelTurns.prototype, "captureTurnOwnership");
+      const foreignFrame = () => {
+        const index = notifications.mock.calls.findIndex(([, value]) => {
+          const frame = value as {
+            params?: { threadId?: string; turn?: { id?: string; items?: { clientId?: string }[] } };
+          };
+          return (
+            frame.params?.threadId === nativeId &&
+            frame.params.turn?.id === turnId &&
+            frame.params.turn.items?.some(({ clientId }) => clientId === otherClient)
+          );
+        });
+        return notifications.mock.invocationCallOrder[index];
+      };
+      const readFrames = () =>
+        readFileSync(frames, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { method: string; params: unknown });
+      const writes = (since: number) =>
+        readFrames()
+          .slice(since)
+          .filter(({ method }) =>
+            ["turn/interrupt", "thread/resume", "turn/start"].includes(method),
+          );
+      const receipt = (id: string) =>
+        readControlReceipt(f.root, { requestId: id, deviceId: "fixture" });
+
+      const opened = await f.send({ requestId });
+      const replyIndex = replies.mock.calls.findIndex(
+        ([observation]) => observation?.requestId === requestId,
+      );
+      const ackOrder = replies.mock.invocationCallOrder[replyIndex];
+      expect(ackOrder).toBeDefined();
+      if (mode === "before-ack") {
+        expect(opened).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+        expect(receipt(requestId)).toMatchObject({ status: "unknown" });
+        expect(foreignFrame()).toBeLessThan(ackOrder!);
+        return;
+      }
+
+      expect(opened).toMatchObject({ accepted: true });
+      const { call, lead, leadId } = await workerSettingsFixture(f);
+      const conflictBeforeInterrupt =
+        mode === "after-ack-same-write" || mode === "after-ack-separate";
+      if (mode === "after-ack-separate") writeFileSync(release, "");
+      if (conflictBeforeInterrupt) {
+        await vi.waitFor(() => expect(foreignFrame()).toBeGreaterThan(ackOrder!));
+      }
+      expect(await f.live()).toMatchObject({ status: "running", turnId, stopEnabled: true });
+      const beforeRestart = readFrames().length;
+      const restart = await call("worker_restart");
+      const restarts = lead.status(leadId)?.records.filter(({ kind }) => kind === "restart") ?? [];
+      const ownershipIndex = ownership.mock.calls.findIndex(([id]) => id === turnId);
+      const ownershipOrder = ownership.mock.invocationCallOrder[ownershipIndex];
+      expect(ownershipOrder).toBeDefined();
+      expect(receipt(requestId)).toMatchObject({ status: "accepted" });
+
+      const interrupt = { method: "turn/interrupt", params: { threadId: nativeId, turnId } };
+      if (conflictBeforeInterrupt) {
+        expect(foreignFrame()).toBeLessThan(ownershipOrder!);
+        expect(writes(beforeRestart)).toEqual([]);
+        expect(restarts).toHaveLength(0);
+        expect(restart).toMatchObject({ accepted: false, reason: "model-unverified" });
+        const beforeStop = readFrames().length;
+        expect(await f.send({ operation: "stop", turnId })).toMatchObject({ accepted: true });
+        expect(writes(beforeStop)).toEqual([interrupt]);
+      } else if (mode === "interrupted") {
+        expect(foreignFrame()).toBeGreaterThan(ownershipOrder!);
+        expect(writes(beforeRestart)).toEqual([interrupt]);
+        expect(restarts).toHaveLength(1);
+        expect(restart).toMatchObject({
+          accepted: false,
+          outcome: "unknown",
+          reason: "control-outcome-unconfirmed",
+        });
+        expect(restarts[0]?.requestId).toBe(restart.requestId);
+        expect(receipt(restart.requestId)).toMatchObject({
+          status: "unknown",
+          operation: "worker-restart",
+        });
+        const beforeRetry = readFrames().length;
+        expect(await call("worker_restart")).toMatchObject({
+          accepted: false,
+          requestId: restart.requestId,
+        });
+        expect(writes(beforeRetry)).toEqual([]);
+      } else {
+        expect(writes(beforeRestart)).toEqual([
+          interrupt,
+          { method: "thread/resume", params: expect.objectContaining({ threadId: nativeId }) },
+        ]);
+        expect(restarts).toHaveLength(1);
+        expect(restart).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        expect(restarts[0]?.requestId).toBe(restart.requestId);
+        expect(receipt(restart.requestId)).toMatchObject({
+          status: "accepted",
+          operation: "worker-restart",
+        });
+      }
     },
   );
 

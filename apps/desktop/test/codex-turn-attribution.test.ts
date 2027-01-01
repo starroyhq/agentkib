@@ -3,6 +3,7 @@ import {
   accumulateTurnEvidence,
   emptyTurnEvidence,
   inferredTurnRefusal,
+  projectTurnAttribution,
   reduceTurnAttribution,
   type TurnEvidence,
   type TurnReport,
@@ -186,4 +187,35 @@ it("preserves the same facts and verdicts after every next step in a bounded two
     }
   }
   expect(observed.size).toBe(1 << reports.length);
+});
+
+it("preserves exact delivery while holding a refusal with incomplete identity evidence", () => {
+  for (const identityIncomplete of [false, true]) {
+    const id = "native-turn";
+    const turn = emptyTurnEvidence(id, identityIncomplete);
+    accumulateTurnEvidence(turn, {
+      kind: "terminal",
+      id,
+      client: [own],
+      succeeded: false,
+      failureWithoutReason: false,
+      refusal: 1,
+    });
+    const facts = {
+      requestId: own,
+      candidates: new Map([[id, turn]]),
+      excluded: new Set<string>(),
+      overflowed: false,
+    };
+    const reasons = new Map([[id, true]]);
+    const expected = identityIncomplete ? "pending" : "denied";
+    expect(projectTurnAttribution(facts, reasons, true).denial).toBe(expected);
+    const exactAck = projectTurnAttribution(
+      { ...facts, acknowledgment: { id, client: [own] } },
+      reasons,
+      true,
+    );
+    expect(exactAck.relation).toEqual({ kind: "acknowledged", id });
+    expect(exactAck.denial).toBe(expected);
+  }
 });

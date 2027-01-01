@@ -319,8 +319,18 @@ input.on('line', (line) => {
         frame(opening);
       }
       if (mode.startsWith('deliver-post-error-') && deferredRefusal) {
-        const step = mode.slice('deliver-post-error-'.length);
+        const [step, count = '0'] = mode.slice('deliver-post-error-'.length).split(':');
         fs.writeFileSync(process.env.FIXTURE_MODE, 'offer-other');
+        // Fill the evidence window with other rounds before releasing the original event.
+        const terminal = step === 'terminal';
+        for (let index = 0; index < Number(count); index++) {
+          const turn = turnWithClient({
+            ...otherTurn,
+            id: '01900000-0000-7000-8002-' + String(index).padStart(12, '0'),
+            status: terminal ? 'completed' : 'inProgress',
+          }, 'other-customer-' + index, []);
+          notifyTurn(terminal ? 'turn/completed' : 'turn/started', turn);
+        }
         frame(deferredRefusal[step]);
       }
       if (mode.startsWith('omit-b-after-')) {
@@ -971,9 +981,19 @@ describe("history references through the real Backend and native protocol", () =
     25_000,
   );
 
-  it.each(["same-client", "foreign-client", "foreign-thread", "conflicting-client"] as const)(
-    "collects an unassigned final error before a late terminal disambiguates it (%s)",
-    async (variant) => {
+  it.each([
+    ["same-client", 0, 0],
+    ["foreign-client", 0, 0],
+    ["foreign-thread", 0, 0],
+    ["conflicting-client", 0, 0],
+    ["conflicting-client", 31, 0],
+    ["conflicting-client", 32, 0],
+    ["conflicting-client", 33, 0],
+    ["same-client", 33, 0],
+    ["conflicting-client", 0, 33],
+  ] as const)(
+    "collects an unassigned final error before a late terminal (%s, %s closed, %s open)",
+    async (variant, closed, open) => {
       const f = await fixture("codex", false, "0.177.1", "control-only");
       await f.setNativeCase("account-switch-account-late-error");
       const { text: _text, ...choice } = await f.input();
@@ -987,7 +1007,7 @@ describe("history references through the real Backend and native protocol", () =
       await f.setNativeCase(`attribution-error-first-${variant}`);
       expect(await f.local("/send", request)).toMatchObject({ status: 502 });
       expect(await f.receipt(request.requestId)).toMatchObject({ body: { status: "unknown" } });
-      await f.setNativeCase("deliver-post-error-error");
+      await f.setNativeCase(`deliver-post-error-error:${open}`);
       expect(await settings()).toMatchObject({ status: 200 });
       const errorOnly = await f.local("/managed/options");
       expect(errorOnly.body.models).not.toContainEqual(
@@ -996,7 +1016,7 @@ describe("history references through the real Backend and native protocol", () =
           availability: { available: false, reason: "account-restricted" },
         }),
       );
-      await f.setNativeCase("deliver-post-error-terminal");
+      await f.setNativeCase(`deliver-post-error-terminal:${closed}`);
       expect(await settings()).toMatchObject({ status: 200 });
       const denied = variant === "same-client";
       const conflicted = variant === "conflicting-client";

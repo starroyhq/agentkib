@@ -55,6 +55,7 @@ class DispatchedTurn {
   deliveryConfirmed = false;
   relationIntact = true;
   overflowed = false;
+  #foreignIdentityGap = false;
   adopted?: string;
   lastRefusal?: "pending" | "denied";
   success = false;
@@ -94,34 +95,42 @@ class DispatchedTurn {
       const clients = report.kind === "error" ? [] : report.client;
       const own = clients.includes(this.requestId);
       if (!own && (previous || clients.length)) {
-        const foreign = previous ?? emptyTurnEvidence(report.id);
+        const foreign = previous ?? this.#newEvidence(report.id);
+        if (!previous && this.foreign.size >= TURN_HISTORY_LIMIT) {
+          const closed = [...this.foreign.values()].find(({ terminal }) => terminal);
+          if (!closed) {
+            // No live identity can be discarded to make room for new evidence.
+            this.#foreignIdentityGap = true;
+            return;
+          }
+          this.foreign.delete(closed.id);
+          this.refusalAt.delete(closed.id);
+        }
         this.#accumulate(foreign, report);
         this.foreign.set(report.id, foreign);
-        if (this.foreign.size > TURN_HISTORY_LIMIT) {
-          const oldest = this.foreign.keys().next();
-          if (!oldest.done) {
-            this.foreign.delete(oldest.value);
-            this.refusalAt.delete(oldest.value);
-          }
-        }
         return;
       }
       if (this.candidates.size >= TURN_HISTORY_LIMIT) {
         this.overflowed = true;
         if (!own) return;
         const replaceable = [...this.candidates.values()].find(
-          ({ clients }) => !clients.has(this.requestId),
+          ({ id, clients }) => id !== this.acknowledgment?.id && !clients.has(this.requestId),
         );
         if (!replaceable) return;
         this.candidates.delete(replaceable.id);
         this.refusalAt.delete(replaceable.id);
       }
-      row = previous ?? emptyTurnEvidence(report.id);
+      row = previous ?? this.#newEvidence(report.id);
       this.foreign.delete(report.id);
       this.candidates.set(report.id, row);
     }
     this.#accumulate(row, report);
     if (report.kind === "terminal" && this.adopted === report.id) this.finishedAt = report.id;
+  }
+
+  #newEvidence(id: string) {
+    // A new row may have had an identity report while the live budget was full.
+    return emptyTurnEvidence(id, this.#foreignIdentityGap);
   }
 
   #accumulate(row: TurnEvidence, report: TurnReport) {
@@ -133,8 +142,10 @@ class DispatchedTurn {
 
   acknowledge(turn: JsonObject, sequence: number) {
     if (this.acknowledgment || typeof turn.id !== "string" || !turn.id) return;
-    const foreign = this.foreign.get(turn.id);
-    if (foreign) this.candidates.set(turn.id, foreign);
+    // Reserve the acknowledged row for both early and late identities of this turn.
+    const row = this.foreign.get(turn.id) ?? this.candidates.get(turn.id);
+    this.foreign.delete(turn.id);
+    this.candidates.set(turn.id, row ?? this.#newEvidence(turn.id));
     this.acknowledgment = { id: turn.id, client: turnClient(turn), sequence };
     this.rpcFinished = true;
     this.deliveryConfirmed = this.flush().kind === "acknowledged";
@@ -165,6 +176,7 @@ class DispatchedTurn {
 
     if (
       relation.kind === "conflict" ||
+      associated?.identityIncomplete ||
       (this.adopted && (!("id" in relation) || this.adopted !== relation.id))
     ) {
       this.relationIntact = false;

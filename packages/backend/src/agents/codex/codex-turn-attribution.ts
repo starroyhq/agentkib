@@ -3,6 +3,7 @@ export type TurnClient = readonly string[];
 
 export type TurnEvidence = {
   readonly id: string;
+  readonly identityIncomplete: boolean;
   started: boolean;
   startedAt?: number;
   terminal: boolean;
@@ -55,9 +56,10 @@ export function accumulateTurnEvidence(row: TurnEvidence, report: TurnReport) {
   row.terminalRefusal |= report.refusal;
 }
 
-export function emptyTurnEvidence(id: string): TurnEvidence {
+export function emptyTurnEvidence(id: string, identityIncomplete = false): TurnEvidence {
   return {
     id,
+    identityIncomplete,
     started: false,
     terminal: false,
     succeeded: false,
@@ -89,7 +91,8 @@ export function reduceTurnAttribution(facts: TurnDispatchFacts): Relation {
   if (row && (row.clientConflict || (row.clients.size > 0 && !row.clients.has(requestId))))
     return { kind: "conflict" };
   if (ack && ackOwn) return { kind: "acknowledged", id: ack.id };
-  if (facts.overflowed) return { kind: "conflict" };
+  if (facts.overflowed || row?.identityIncomplete || matches[0]?.identityIncomplete)
+    return { kind: "conflict" };
   if (ack && matches.length === 1) return { kind: "acknowledged", id: ack.id };
 
   const unmatched = genuine.filter(({ clients, started }) => started && clients.size === 0);
@@ -120,7 +123,7 @@ export function projectTurnAttribution(
   const relation = reduceTurnAttribution(facts);
   const associated = "id" in relation ? facts.candidates.get(relation.id) : undefined;
   const refusal = associated ? inferredTurnRefusal(associated) : 0;
-  if (associated && refusal === 1)
+  if (associated && refusal === 1 && !associated.identityIncomplete)
     return {
       relation,
       associated,

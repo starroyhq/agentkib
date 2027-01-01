@@ -159,6 +159,7 @@ async function fixture({
   workerWorkspaceAlias = false,
   notify,
   observeNativeRequest,
+  turnStartRefusal,
   settingsBeforeNativeWrite,
   account = "quit-fixture",
   routing,
@@ -175,6 +176,7 @@ async function fixture({
   workerWorkspaceAlias?: boolean;
   notify?: (method: string, params: unknown) => void;
   observeNativeRequest?: (method: string, params: Body) => void;
+  turnStartRefusal?: () => { code: number; message: string } | undefined;
   settingsBeforeNativeWrite?: (
     method: string,
     current: Body,
@@ -625,7 +627,14 @@ async function fixture({
           nativeOutput({ method: "serverRequest/resolved", params: { threadId, requestId: id } });
           return;
         }
-        if (method === "turn/start") pipeStarts.push(params);
+        if (method === "turn/start") {
+          pipeStarts.push(params);
+          const error = turnStartRefusal?.();
+          if (error) {
+            nativeOutput({ id, error });
+            return;
+          }
+        }
         try {
           const result = await emulator.request(method, params);
           child.stdout.write(JSON.stringify({ id, result }) + "\n");
@@ -1914,6 +1923,26 @@ describe("Codex quit continuation through the backend runtime", () => {
           marks: ["attachment", "business"],
         },
         {
+          pause: "during final target read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "pause and resume at final target read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "pause and resume during final wait read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "target changed during final read",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
           pause: "native input",
           methods: ["thread/resume", "turn/start"],
           marks: ["attachment", "business"],
@@ -1923,8 +1952,17 @@ describe("Codex quit continuation through the backend runtime", () => {
         async ({ pause, methods, marks }) => {
           const owner = "agentkib-local-owner";
           const text = "Send the accepted owner-wait input";
+          const resume = pause.startsWith("pause and resume");
+          const changedTarget = pause === "target changed during final read";
+          const finalRead =
+            pause === "pause and resume during final wait read"
+              ? "SELECT entry, boot_id, delivering FROM codex_owner_wait WHERE session_id=?"
+              : pause.includes("final")
+                ? "SELECT record FROM managed_sessions WHERE id=?"
+                : undefined;
           const frames: { method: string; params: Body; paused: boolean | undefined }[] = [];
           let tracking = false;
+          let businessCommitted = false;
           const f = await fixture({
             affiliationOwner: true,
             useAppServerPipe: true,
@@ -1977,7 +2015,7 @@ describe("Codex quit continuation through the backend runtime", () => {
             pauseCount++;
             expect(orchestration.pause(host.leadId).paused).toBe(true);
             expect(lead()?.paused).toBe(true);
-            if (pause === "pause and resume at business commit") {
+            if (resume) {
               expect(orchestration.resume(host.leadId, owner).paused).toBe(false);
               expect(lead()?.paused).toBe(false);
             }
@@ -2000,6 +2038,7 @@ describe("Codex quit continuation through the backend runtime", () => {
             function (this: CodexNativeAttachment, ...args) {
               if (tracking && pause === "before business mark") pauseLead();
               business.apply(this, args);
+              if (tracking) businessCommitted = true;
               if (
                 tracking &&
                 (pause === "business commit" || pause === "pause and resume at business commit")
@@ -2011,12 +2050,56 @@ describe("Codex quit continuation through the backend runtime", () => {
             },
           );
 
+          // The assignment check can read the same managed record. The target
+          // check needs its own observation after the business mark returns.
+          let checkingAssignment = false;
+          const canDeliver = OrchestrationService.prototype.checkDeferredCodexSend;
+          vi.spyOn(OrchestrationService.prototype, "checkDeferredCodexSend").mockImplementation(
+            function (this: OrchestrationService, ...args) {
+              checkingAssignment = true;
+              try {
+                return canDeliver.apply(this, args);
+              } finally {
+                checkingAssignment = false;
+              }
+            },
+          );
+          let observedFinalRead = false;
+          let changedTargetRead: StatementSync | undefined;
+          const get = StatementSync.prototype.get;
+          vi.spyOn(StatementSync.prototype, "get").mockImplementation(function (
+            this: StatementSync,
+            ...args
+          ) {
+            const row = Reflect.apply(get, this, args) as ReturnType<typeof get>;
+            if (changedTargetRead !== this) return row;
+            expect(args).toEqual([f.sessionId]);
+            if (typeof row?.record !== "string") throw new Error("Missing final managed record");
+            return {
+              ...row,
+              record: JSON.stringify({ ...JSON.parse(row.record), archived: true }),
+            };
+          });
+
           const statements = new WeakSet<StatementSync>();
           const evidenceWrites: Array<{ kind: string; requestId: unknown }> = [];
           const prepare = DatabaseSync.prototype.prepare;
           vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
             function (this: DatabaseSync, sql) {
               const statement = prepare.call(this, sql);
+              if (
+                tracking &&
+                businessCommitted &&
+                !observedFinalRead &&
+                !checkingAssignment &&
+                sql === finalRead
+              ) {
+                observedFinalRead = true;
+                expect(nativeWrites(frames).map(({ method }) => method)).toEqual(["thread/resume"]);
+                expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 1 });
+                if (changedTarget) changedTargetRead = statement;
+                else pauseLead();
+              }
               if (sql.startsWith("UPDATE managed_commands SET evidence="))
                 statements.add(statement);
               return statement;
@@ -2061,6 +2144,8 @@ describe("Codex quit continuation through the backend runtime", () => {
             releaseAccount.resolve();
           }
           const attemptId = await attemptReceipt.promise;
+          expect(observedFinalRead).toBe(Boolean(finalRead));
+          expect(nativeWrites(frames).map(({ method }) => method)).toEqual(methods);
           const delivered = pause === "never" || pause === "native input";
           if (delivered) {
             await expect.poll(wait).toBeUndefined();
@@ -2071,7 +2156,11 @@ describe("Codex quit continuation through the backend runtime", () => {
               .toMatchObject({ request_id: original.requestId, delivering: 0 });
             expect(receipt(attemptId)).toMatchObject({
               status: "not-dispatched",
-              ack: { reason: REMOTE_ERROR_CODES.delegationPaused },
+              ack: {
+                reason: changedTarget
+                  ? REMOTE_ERROR_CODES.workerNotAssigned
+                  : REMOTE_ERROR_CODES.delegationPaused,
+              },
             });
           }
           expect(receipt(original.requestId)).toMatchObject({
@@ -2079,7 +2168,6 @@ describe("Codex quit continuation through the backend runtime", () => {
             ack: { status: delivered ? "sent" : "waiting-for-owner" },
           });
           const writes = nativeWrites(frames);
-          expect(writes.map(({ method }) => method)).toEqual(methods);
           expect(writes).toEqual(
             methods.map((method) =>
               expect.objectContaining({
@@ -2095,9 +2183,11 @@ describe("Codex quit continuation through the backend runtime", () => {
             ),
           );
           expect(evidenceWrites).toEqual(marks.map((kind) => ({ kind, requestId: attemptId })));
-          expect(pauseCount).toBe(pause === "never" || pause === "account read" ? 0 : 1);
+          expect(pauseCount).toBe(
+            pause === "never" || pause === "account read" || changedTarget ? 0 : 1,
+          );
 
-          if (pause === "pause and resume at business commit") {
+          if (resume || changedTarget) {
             frames.length = 0;
             await expect
               .poll(() => receipt(original.requestId)?.ack?.status, { timeout: 9_000 })
@@ -2109,6 +2199,101 @@ describe("Codex quit continuation through the backend runtime", () => {
             expect(wait()).toBeUndefined();
           }
           tracking = false;
+        },
+        16_000,
+      );
+
+      it.each([
+        { nativeCode: 0, status: "accepted" },
+        { nativeCode: -32602, status: "not-dispatched" },
+        { nativeCode: -32603, status: "unknown" },
+      ] as const)(
+        "keeps the original and attempt receipts consistent after a Worker owner wait ($status)",
+        async ({ nativeCode, status }) => {
+          const owner = "agentkib-local-owner";
+          const text = "Send once after the owner releases the Worker";
+          let draining = false;
+          const f = await fixture({
+            affiliationOwner: true,
+            useAppServerPipe: true,
+            turnStartRefusal: () =>
+              draining && nativeCode
+                ? {
+                    code: nativeCode,
+                    message: nativeCode === -32602 ? "Invalid params" : "Internal error",
+                  }
+                : undefined,
+          });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          await host.restart();
+          const registry = new LeadRegistry(f.data, "observe");
+          const lead = () => registry.observeLead(host.leadId);
+          const release = acquirePortableFileLease(f.lock);
+          cleanups.push(release);
+          const original = await host.send(text);
+          expect(original).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+          release();
+          expect(
+            await host.runtime.control(f.sessionId, "settings", { model, effort }),
+          ).toMatchObject({ accepted: true });
+
+          const readReceipt = (requestId: string) =>
+            readControlReceipt(f.data, { deviceId: owner, requestId });
+          const settled = Promise.withResolvers<void>();
+          const attempts = () =>
+            withManagedLedgerReader(f.data, (db) =>
+              db
+                .prepare("SELECT request_id FROM managed_commands WHERE session_id=?")
+                .all(f.sessionId)
+                .map(({ request_id }) => String(request_id)),
+            ) ?? [];
+          const previous = new Set(attempts());
+          cleanups.push(
+            observeManagedCommandResolutions(f.data, (requestId) => {
+              if (requestId === original.requestId) settled.resolve();
+            }),
+          );
+          const report = vi.spyOn(OrchestrationService.prototype, "deferredCodexSendResult");
+          const before = f.pipeStarts.length;
+          draining = true;
+          await settled.promise;
+
+          const ids = attempts().filter((id) => !previous.has(id));
+          expect(ids).toEqual([expect.any(String)]);
+          const attempt = readReceipt(ids[0]!);
+          const receipt = readReceipt(original.requestId);
+          expect(f.pipeStarts.slice(before)).toMatchObject([{ threadId, input: [{ text }] }]);
+          expect(attempt).toMatchObject({ status, sessionId: f.sessionId });
+          expect(receipt).toMatchObject({ status, sessionId: f.sessionId });
+          expect(
+            withManagedLedgerReader(f.data, (db) =>
+              db
+                .prepare("SELECT request_id FROM codex_owner_wait WHERE session_id=?")
+                .get(f.sessionId),
+            ),
+          ).toBeUndefined();
+          const reported = report.mock.calls.filter(([, id]) => id === original.requestId);
+          const preview = lead()?.lanes[0]?.lastReport?.preview ?? "";
+          if (status === "accepted") {
+            expect(receipt?.ack?.status).toBe("sent");
+            expect(reported).toMatchObject([[{}, original.requestId, { status: "sent" }]]);
+          } else if (status === "not-dispatched") {
+            const reason = REMOTE_ERROR_CODES.codexTurnStartRejected;
+            expect(attempt?.ack?.reason).toBe(reason);
+            expect(receipt?.ack).toMatchObject({ controlOutcome: status, reason });
+            expect(reported).toMatchObject([
+              [{}, original.requestId, { status: "refused", reason }],
+            ]);
+            expect(preview).toContain(`was refused (${reason})`);
+          } else {
+            expect(receipt?.ack).toMatchObject({
+              controlOutcome: "unknown",
+              reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+            });
+            expect(reported).toEqual([]);
+            expect(preview).not.toContain("the message waiting for ChatGPT was refused");
+          }
         },
         16_000,
       );

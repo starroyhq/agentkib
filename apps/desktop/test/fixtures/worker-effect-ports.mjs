@@ -1368,7 +1368,7 @@ const groups = [
         "call",
         "enterWorkerProvider",
         null,
-        ["source", "() => claude.restartWorker(request, beforeDispatch)"],
+        ["source", "() => claude.restartWorker(request, beforeDispatch, source)"],
         null,
       ],
       [
@@ -2165,6 +2165,8 @@ const groups = [
   [
     "agents/claude/claude-managed-runner.ts",
     [
+      ["stopActiveProcess", "call", "terminate", "this", ["handoff"], null],
+      ["shutdown", "call", "terminate", "this", ["handoff"], null],
       ["terminate", "call", "terminate", "this", ["handoff"], null],
       [
         "terminateWorker",
@@ -2182,6 +2184,14 @@ const groups = [
   [
     "agents/claude/claude-managed-stop.ts",
     [
+      [
+        "reserveClaudeRestartHandoff",
+        "call",
+        "deliverEffect",
+        null,
+        ["[source]", "write", "[delivery]"],
+        null,
+      ],
       [
         "stopClaudeManagedTurn",
         "call",

@@ -2014,16 +2014,20 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         );
         const locked = record().snapshot;
         await expect(
-          owner.restartWorker({
-            sessionId: id,
-            requestId: randomUUID(),
-            deviceId: "desktop-local",
-            workspaceId: "workspace",
-            runtimeBootId: owner.bootId,
-            expectedRevision: locked.revision,
-            experimentalEnabled: true,
-            turnId: requestId,
-          }),
+          owner.restartWorker(
+            {
+              sessionId: id,
+              requestId: randomUUID(),
+              deviceId: "desktop-local",
+              workspaceId: "workspace",
+              runtimeBootId: owner.bootId,
+              expectedRevision: locked.revision,
+              experimentalEnabled: true,
+              turnId: requestId,
+            },
+            vi.fn(),
+            vi.fn(),
+          ),
         ).resolves.toMatchObject({ accepted: false, reason: "control-outcome-unconfirmed" });
         const live = await owner.request({
           operation: "live",

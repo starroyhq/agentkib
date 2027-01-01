@@ -2331,7 +2331,8 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const runner = f.runner(nativeId);
       const restart = await restartRequest(f.owner, id);
       const beforeDispatch = vi.fn();
-      const result = await f.owner.restartWorker(restart, beforeDispatch);
+      const source = vi.fn();
+      const result = await f.owner.restartWorker(restart, beforeDispatch, source);
       expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
       expect(runner.hasWorker).toBe(false);
       expect(await queue()).toMatchObject({ data: (waiting as { data: unknown }).data });
@@ -2354,7 +2355,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         args: expect.arrayContaining([`--resume=${nativeId}`]),
       });
       expect(readFileSync(transcript, "utf8").startsWith(history)).toBe(true);
-      expect(await f.owner.restartWorker(restart, beforeDispatch)).toEqual(result);
+      expect(await f.owner.restartWorker(restart, beforeDispatch, source)).toEqual(result);
       expect(beforeDispatch).toHaveBeenCalledTimes(1);
     });
 
@@ -2366,7 +2367,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       const runner = f.runner(nativeId);
       await f.startExternal(nativeId);
       const beforeDispatch = vi.fn();
-      expect(await f.owner.restartWorker(restart, beforeDispatch)).toMatchObject({
+      expect(await f.owner.restartWorker(restart, beforeDispatch, vi.fn())).toMatchObject({
         accepted: false,
         controlOutcome: "not-dispatched",
         reason: "worker-restart-user-only",
@@ -2390,7 +2391,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       );
       const beforeDispatch = vi.fn();
       expect(
-        await provider.restartWorker(await restartRequest(f.owner, id), beforeDispatch),
+        await provider.restartWorker(await restartRequest(f.owner, id), beforeDispatch, vi.fn()),
       ).toMatchObject({
         accepted: false,
         controlOutcome: "not-dispatched",
@@ -2406,9 +2407,13 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       await f.dispatch(id);
       const restart = await restartRequest(f.owner, id);
       expect(
-        await f.owner.restartWorker(restart, () => {
-          throw new Error("delegation-paused");
-        }),
+        await f.owner.restartWorker(
+          restart,
+          () => {
+            throw new Error("delegation-paused");
+          },
+          vi.fn(),
+        ),
       ).toMatchObject({
         accepted: false,
         controlOutcome: "not-dispatched",
@@ -2430,18 +2435,23 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
           throw new Error("lost cleanup confirmation");
         });
       const beforeDispatch = vi.fn();
-      expect(await f.owner.restartWorker(restart, beforeDispatch)).toMatchObject({
+      const source = vi.fn();
+      expect(await f.owner.restartWorker(restart, beforeDispatch, source)).toMatchObject({
         accepted: false,
         controlOutcome: "unknown",
         reason: "control-outcome-unconfirmed",
       });
-      expect(await f.owner.restartWorker(restart, beforeDispatch)).toMatchObject({
+      expect(await f.owner.restartWorker(restart, beforeDispatch, source)).toMatchObject({
         accepted: false,
         controlOutcome: "unknown",
         reason: "control-outcome-unconfirmed",
       });
       expect(
-        await f.owner.restartWorker({ ...restart, requestId: randomUUID() }, beforeDispatch),
+        await f.owner.restartWorker(
+          { ...restart, requestId: randomUUID() },
+          beforeDispatch,
+          source,
+        ),
       ).toMatchObject({ accepted: false, controlOutcome: "unknown" });
       expect(nativeRestart).toHaveBeenCalledTimes(1);
       expect(beforeDispatch).toHaveBeenCalledTimes(1);

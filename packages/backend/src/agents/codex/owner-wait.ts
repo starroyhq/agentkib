@@ -1,4 +1,8 @@
-import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  combineEffectSources,
+  withEffectPreparation,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
 import { captureQueuedWorkerEffect } from "../../orchestration/worker-effect";
 import { applyManagedEffect } from "../../managed/managed-write-epoch";
@@ -65,7 +69,10 @@ export function ownerWaitBindingReason(
 }
 
 type StoredWait = OwnerWaitEntry & { bootId: string; delivering: boolean };
-type Delivery = DeferredCodexSendResult | { status: "retry" | "paused" | "held" };
+type Delivery =
+  | DeferredCodexSendResult
+  | { status: "unknown"; reason: string }
+  | { status: "retry" | "paused" | "held" };
 
 export type OwnerWaitDispatch = {
   source: EffectSourceCheck | undefined;
@@ -79,23 +86,33 @@ export function isOwnerWaitHeld(reason: unknown): boolean {
   );
 }
 
-export function classifyOwnerWaitDelivery(
-  result: unknown,
+export async function classifyOwnerWaitDelivery(
+  outcome: Promise<unknown>,
+  attempt: Pick<OwnerWaitEntry["request"], "requestId" | "sessionId" | "runtimeBootId">,
   guarded: boolean,
   interveningExternalTurns: boolean,
-): Delivery {
+): Promise<Delivery> {
+  const result = await outcome.catch(() => undefined);
   const receipt =
     result && typeof result === "object" && !Array.isArray(result)
       ? (result as Record<string, unknown>)
       : null;
-  if (receipt?.accepted === true) return { status: "sent", interveningExternalTurns };
-  const detail = receipt?.reason ?? receipt?.error;
-  const reason = typeof detail === "string" ? detail : "control-outcome-unconfirmed";
-  const notDispatched = receipt?.controlOutcome === "not-dispatched";
-  if (guarded && notDispatched && isOwnerWaitHeld(reason)) return { status: "held" };
+  if (
+    receipt?.requestId !== attempt.requestId ||
+    receipt.sessionId !== attempt.sessionId ||
+    receipt.runtimeBootId !== attempt.runtimeBootId
+  )
+    return { status: "unknown", reason: REMOTE_ERROR_CODES.controlOutcomeUnconfirmed };
+  if (receipt.accepted === true && receipt.controlOutcome === undefined)
+    return { status: "sent", interveningExternalTurns };
+  const detail = receipt.reason ?? receipt.error;
+  const reason = typeof detail === "string" ? detail : REMOTE_ERROR_CODES.controlOutcomeUnconfirmed;
+  if (receipt.accepted !== false || receipt.controlOutcome !== "not-dispatched")
+    return { status: "unknown", reason };
+  if (guarded && isOwnerWaitHeld(reason)) return { status: "held" };
   if ([OWNER_WAIT_PAUSED, "schedule-permit-unavailable", CODEX_AUTH_UNAVAILABLE].includes(reason))
     return { status: "paused" };
-  if (reason === "codex-owner-busy" && notDispatched) return { status: "retry" };
+  if (reason === "codex-owner-busy") return { status: "retry" };
   return { status: "refused", reason };
 }
 
@@ -521,15 +538,14 @@ export class CodexOwnerWait {
       this.#changed(request.sessionId);
       return;
     }
+    // Reads can publish a pause or ownership change before returning. Leave
+    // only the captured authority and timer checks in the handoff's final pass.
     const source =
       entry.worker &&
-      combineEffectSources(
-        captureQueuedWorkerEffect(this.deps.dataDir, entry.worker.leadId, entry.worker.laneId),
+      withEffectPreparation(
         () => {
           const waiting = this.observe(request.sessionId);
           if (
-            this.#stopped ||
-            this.#timers.get(request.sessionId) !== timer ||
             waiting?.request.requestId !== request.requestId ||
             waiting.bootId !== this.deps.bootId
           )
@@ -542,6 +558,13 @@ export class CodexOwnerWait {
                 : REMOTE_ERROR_CODES.workerNotAssigned,
             );
         },
+        combineEffectSources(
+          captureQueuedWorkerEffect(this.deps.dataDir, entry.worker.leadId, entry.worker.laneId),
+          () => {
+            if (this.#stopped || this.#timers.get(request.sessionId) !== timer)
+              throw new LeadCallerAbandonedError(REMOTE_ERROR_CODES.workerNotAssigned);
+          },
+        ),
       );
     const markBusinessDispatch = (targetSource: EffectSourceCheck | undefined) => {
       if (!source) {
@@ -586,21 +609,18 @@ export class CodexOwnerWait {
       this.#arm(entry, next);
       return;
     }
-    const delivered = result.status === "sent";
-    const reason = result.status === "refused" ? result.reason : "control-outcome-unconfirmed";
+    // A business mark records an attempted dispatch, not its result. Only the
+    // same attempt's definite refusal can settle the original as not dispatched.
     const removed = this.#settle(
       entry,
-      delivered
-        ? {
-            accepted: true,
-            completed: false,
-            status: "sent",
-          }
+      result.status === "sent"
+        ? { accepted: true, completed: false, status: "sent" }
         : {
             accepted: false,
             completed: false,
-            reason,
-            controlOutcome: latest.delivering ? "unknown" : "not-dispatched",
+            reason:
+              "reason" in result ? result.reason : REMOTE_ERROR_CODES.controlOutcomeUnconfirmed,
+            controlOutcome: result.status === "refused" ? "not-dispatched" : "unknown",
           },
     );
     if (!removed) return;

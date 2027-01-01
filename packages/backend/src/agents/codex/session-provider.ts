@@ -316,7 +316,11 @@ import {
 import { CodexModelTurns, observeCodexTurnAuthorization } from "./codex-model-turn-observation";
 import type { LaneObserver } from "../../sessions/lane-observer";
 import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
-import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  combineEffectSources,
+  withEffectPreparation,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 import type { CodexWorkerSendOptions } from "../../orchestration/lane-host";
 import type {
   DeferredCodexSendOwner,
@@ -7214,35 +7218,37 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       } catch {
         // Observation must not grant or block a send.
       }
-      const interveningExternalTurns =
+      const interveningTurns =
         !!entry.worker &&
         (await this.#externalTurns.endedTurns(entry.nativeId, Date.now(), transcript)).some(
           (turn) => Date.parse(turn.startedAt ?? turn.endedAt ?? "") >= entry.acceptedAt,
         );
       const source =
         dispatch.source &&
-        combineEffectSources(dispatch.source, () => {
-          const latest = managedRecordInWorkspace(this.host.dataDir, this.host.store, record.id);
-          if (
-            !latest ||
-            ownerWaitBindingReason(entry, latest, (value) => this.#assertManagedHome(value))
-          )
-            throw new LeadCallerAbandonedError(REMOTE_ERROR_CODES.workerNotAssigned);
-        });
-      const result = await this.host.admitControl(
-        {
-          ...entry.request,
-          requestId: randomUUID(),
-          runtimeBootId: this.host.runtimeBootId,
-          expectedRevision: record.snapshot?.revision ?? 0,
-        },
-        (request, fingerprint) =>
-          this.#codexControl(request, fingerprint, {
-            restrictNativePolicy: entry.restrictNativePolicy,
-            ownerWaitDispatch: { ...dispatch, source },
+        combineEffectSources(
+          dispatch.source,
+          withEffectPreparation(() => {
+            const latest = managedRecordInWorkspace(this.host.dataDir, this.host.store, record.id);
+            if (
+              !latest ||
+              ownerWaitBindingReason(entry, latest, (value) => this.#assertManagedHome(value))
+            )
+              throw new LeadCallerAbandonedError(REMOTE_ERROR_CODES.workerNotAssigned);
           }),
+        );
+      const attempt = {
+        ...entry.request,
+        requestId: randomUUID(),
+        runtimeBootId: this.host.runtimeBootId,
+        expectedRevision: record.snapshot?.revision ?? 0,
+      };
+      const result = this.host.admitControl(attempt, (request, fingerprint) =>
+        this.#codexControl(request, fingerprint, {
+          restrictNativePolicy: entry.restrictNativePolicy,
+          ownerWaitDispatch: { ...dispatch, source },
+        }),
       );
-      return classifyOwnerWaitDelivery(result, Boolean(dispatch.source), interveningExternalTurns);
+      return classifyOwnerWaitDelivery(result, attempt, !!source, interveningTurns);
     } catch (error) {
       return refused(error instanceof Error ? error.message : "control-outcome-unconfirmed");
     }

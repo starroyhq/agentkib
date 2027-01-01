@@ -2796,13 +2796,13 @@ export class TypeScriptBackend {
             reason: "workspace-not-allowed",
           };
         const claude = target.agent === "claude-code" ? this.#claudeSessionProvider : undefined;
-        if (claude)
-          return enterWorkerProvider(source, () => claude.restartWorker(request, beforeDispatch));
-        return this.#withWebRead((owner) =>
-          enterWorkerProvider(source, () =>
-            owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch, source),
-          ),
-        );
+        return claude
+          ? enterWorkerProvider(source, () => claude.restartWorker(request, beforeDispatch, source))
+          : this.#withWebRead((owner) =>
+              enterWorkerProvider(source, () =>
+                owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch, source),
+              ),
+            );
       },
       events: async (sessionId, limit) => {
         const bridge = dsh(sessionId);

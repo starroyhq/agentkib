@@ -40,8 +40,8 @@ function fixture() {
   mkdirSync(path.join(home, "thread-writer-locks"), { recursive: true });
 
   const send = vi.fn();
-  const deliver = vi.fn<OwnerWaitDependencies["deliver"]>(async (_entry, beforeDispatch) => {
-    beforeDispatch();
+  const deliver = vi.fn<OwnerWaitDependencies["deliver"]>(async (_entry, dispatch) => {
+    dispatch.markBusinessDispatch(dispatch.source);
     send();
     return { status: "sent", interveningExternalTurns: false };
   });
@@ -169,11 +169,11 @@ describe("Codex owner wait", () => {
     const f = fixture();
     writeFileSync(f.lock, "");
     const leftBehind = statSync(f.lock);
-    f.deliver.mockImplementation(async (entry, beforeDispatch) => {
+    f.deliver.mockImplementation(async (entry, dispatch) => {
       // Taking the lock in the fake native resume also proves that the probe released it.
       const release = acquirePortableFileLease(entry.lock);
       try {
-        beforeDispatch();
+        dispatch.markBusinessDispatch(dispatch.source);
         f.send();
         return { status: "sent", interveningExternalTurns: false };
       } finally {
@@ -219,10 +219,10 @@ describe("Codex owner wait", () => {
     const f = fixture();
     const preflight = Promise.withResolvers<void>();
     const refused = vi.fn();
-    f.deliver.mockImplementation(async (_entry, beforeDispatch) => {
+    f.deliver.mockImplementation(async (_entry, dispatch) => {
       await preflight.promise;
       try {
-        beforeDispatch();
+        dispatch.markBusinessDispatch(dispatch.source);
       } catch (error) {
         refused(error);
         return { status: "refused", reason: "codex-owner-wait-cancelled" };
@@ -245,8 +245,8 @@ describe("Codex owner wait", () => {
   it("does not cancel a dispatch that has crossed the write boundary", async () => {
     const f = fixture();
     const sent = Promise.withResolvers<void>();
-    f.deliver.mockImplementation(async (_entry, beforeDispatch) => {
-      beforeDispatch();
+    f.deliver.mockImplementation(async (_entry, dispatch) => {
+      dispatch.markBusinessDispatch(dispatch.source);
       await sent.promise;
       return { status: "sent", interveningExternalTurns: true };
     });
@@ -285,8 +285,8 @@ describe("Codex owner wait", () => {
   it("does not retry an interrupted dispatch and can dismiss its unknown receipt", async () => {
     const f = fixture();
     const pending = Promise.withResolvers<void>();
-    f.deliver.mockImplementation(async (_entry, beforeDispatch) => {
-      beforeDispatch();
+    f.deliver.mockImplementation(async (_entry, dispatch) => {
+      dispatch.markBusinessDispatch(dispatch.source);
       await pending.promise;
       return { status: "sent", interveningExternalTurns: false };
     });
@@ -373,7 +373,7 @@ describe("Codex owner wait", () => {
         ...remote,
         restrictNativePolicy: true,
       },
-      expect.any(Function),
+      expect.objectContaining({ source: undefined, markBusinessDispatch: expect.any(Function) }),
     );
     expect(f.send).toHaveBeenCalledTimes(1);
     expect(f.ownerWait.scheduleList()).toEqual([]);
@@ -384,10 +384,10 @@ describe("Codex owner wait", () => {
     const remote = { ...f.entry, request: { ...f.entry.request, deviceId: "paired-device" } };
     const preflight = Promise.withResolvers<void>();
     const rejected = vi.fn();
-    f.deliver.mockImplementation(async (_entry, beforeDispatch) => {
+    f.deliver.mockImplementation(async (_entry, dispatch) => {
       await preflight.promise;
       try {
-        beforeDispatch();
+        dispatch.markBusinessDispatch(dispatch.source);
         f.send();
       } catch (error) {
         rejected(error);
@@ -449,7 +449,10 @@ describe("Codex owner wait", () => {
     expect(f.read()).toBeUndefined();
     expect(f.ownerWait.read(other.request.sessionId)?.request).toEqual(other.request);
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(f.deliver).toHaveBeenCalledExactlyOnceWith(other, expect.any(Function));
+    expect(f.deliver).toHaveBeenCalledExactlyOnceWith(
+      other,
+      expect.objectContaining({ source: undefined, markBusinessDispatch: expect.any(Function) }),
+    );
     expect(f.send).toHaveBeenCalledTimes(1);
   });
 });

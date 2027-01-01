@@ -98,14 +98,38 @@ it("classifies each shared primitive call by its supported permission sources", 
 });
 
 it("matches independently required Worker source and target transfers against production AST", () => {
-  const result = auditWorkerEffectTransfers({ routes: workerEffectTransferRoutes });
-  expect(result.missing).toEqual([]);
-  expect(result.mismatched).toEqual([]);
-  expect(result.extra).toEqual([]);
-  const dimensions = result.matches.map(({ origin, admission, action, target, stage, identity }) =>
-    JSON.stringify([origin, admission, action, target, stage, identity]),
+  const { matches, ...drift } = auditWorkerEffectTransfers({ routes: workerEffectTransferRoutes });
+  expect(drift).toEqual({
+    missing: [],
+    mismatched: [],
+    extra: [],
+    missingRoutes: [],
+    extraRoutes: [],
+    routeDrift: [],
+  });
+  expect(matches.length).toBeGreaterThan(0);
+});
+
+it("rejects loss of a whole transfer obligation even with unchanged production calls", () => {
+  const routes = { ...workerEffectTransferRoutes };
+  expect(Object.hasOwn(routes, "LRestartInterrupt")).toBe(true);
+  delete routes.LRestartInterrupt;
+  const result = auditWorkerEffectTransfers({ routes });
+  expect(result.missingRoutes).toEqual(["LRestartInterrupt"]);
+  expect(result.extraRoutes).toEqual([]);
+});
+
+it("rejects loss of a required argument slot even with unchanged production calls", () => {
+  const original = workerEffectTransferRoutes.RWaitFinalRead;
+  const method = "ownerWaitBindingReason";
+  const steps = original.steps.map((step) =>
+    step.method === method ? { ...step, slots: step.slots.slice(0, -1) } : step,
   );
-  expect(new Set(dimensions).size).toBe(Object.keys(workerEffectTransferRoutes).length);
+  expect(steps).not.toEqual(original.steps);
+  const result = auditWorkerEffectTransfers({
+    routes: { ...workerEffectTransferRoutes, RWaitFinalRead: { ...original, steps } },
+  });
+  expect(result.routeDrift).toMatchObject([{ id: "RWaitFinalRead" }]);
 });
 
 it.each([
@@ -122,6 +146,27 @@ it.each([
     replacement: "ownerWaitDispatch?.markBusinessDispatch(undefined)",
     route: "RWaitBusinessCommit",
     slot: "markBusinessDispatch",
+  },
+  {
+    file: "agents/codex/session-provider.ts",
+    old: "ownerWaitBindingReason(entry, latest,",
+    replacement: "ownerWaitBindingReason(entry, record,",
+    route: "RWaitFinalRead",
+    slot: "ownerWaitBindingReason",
+  },
+  {
+    file: "index.ts",
+    old: "claude.restartWorker(request, beforeDispatch, source)",
+    replacement: "claude.restartWorker(request, beforeDispatch)",
+    route: "LRestartClaudeProvider",
+    slot: "restartWorker",
+  },
+  {
+    file: "agents/claude/claude-managed-runner.ts",
+    old: "this.#stopActiveProcess(false, handoff)",
+    replacement: "this.#stopActiveProcess(false)",
+    route: "LRestartClaudeSignal",
+    slot: "stopActiveProcess",
   },
   {
     file: "orchestration-service.ts",
@@ -215,11 +260,22 @@ const sampleRoute = {
   },
 };
 
+const sampleObligations = {
+  LStop: ["terminal / L / stop / follower / wire", "capture(0) deliver(1)"],
+};
+
 it("accepts a Worker transfer only with the original local binding", () => {
-  const scan = auditWorkerEffectTransfers({ routes: sampleRoute, read: () => sampleTransfer });
+  const scan = auditWorkerEffectTransfers({
+    routes: sampleRoute,
+    obligations: sampleObligations,
+    read: () => sampleTransfer,
+  });
   expect(scan.missing).toEqual([]);
   expect(scan.mismatched).toEqual([]);
   expect(scan.extra).toEqual([]);
+  expect(scan.missingRoutes).toEqual([]);
+  expect(scan.extraRoutes).toEqual([]);
+  expect(scan.routeDrift).toEqual([]);
   expect(scan.matches).toHaveLength(2);
 });
 
@@ -252,6 +308,7 @@ it.each([
     expect(
       auditWorkerEffectTransfers({
         routes: sampleRoute,
+        obligations: sampleObligations,
         read: () => sampleTransfer.replace(original, replacement),
       })[failure].length,
     ).toBeGreaterThan(0);

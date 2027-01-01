@@ -12,6 +12,26 @@ import { claudeInputWrite, type ClaudeInputWrite } from "./claude-send-trace";
 export type ClaudeStopHandoff = (write: () => void) => void;
 type InterruptBoundary = (() => void) | ClaudeInputWrite;
 
+export function reserveClaudeRestartHandoff(source: EffectSourceCheck) {
+  const delivery = new EffectDelivery();
+  let refused = false;
+  const handoff: ClaudeStopHandoff = (write) => {
+    try {
+      deliverEffect([source], write, [delivery]);
+    } catch (error) {
+      // A rejected permit never reaches the first signal; a signal error may be ambiguous.
+      refused = delivery.pending;
+      throw error;
+    }
+  };
+  return {
+    handoff,
+    get refused() {
+      return refused;
+    },
+  };
+}
+
 export async function stopClaudeManagedTurn(
   state: ClaudeRunnerState,
   turnId: string,

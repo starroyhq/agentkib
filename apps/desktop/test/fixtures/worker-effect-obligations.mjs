@@ -19,6 +19,95 @@ export const workerEffectPrimitives = new Set([
   "stageEffectPermission",
   "stageEffectEpochChanges",
 ]);
+// The signing matrix names each supported origin, admission, action, target
+// and physical stage independently of the AST transfer selectors. The slots
+// are ordered parts of that path and must still exist if a selector is removed.
+const codexPipe = "requestCodexModelWrite(7) request(4 5) write(0 1) deliverEffect(0)";
+export const workerEffectTransferObligations = {
+  LRestartIngress: [
+    "MCP / L / restart / Worker / ingress",
+    "createLeadCallerWait(0) call(receiver 2) call(receiver 3,callerWait) call(callee,property 3) " +
+      "restart(0 1 2) prepareWorkerStop(1 2 4) readState(0) combineEffectSources(1 2)",
+  ],
+  LRestartFirst: [
+    "MCP / L / restart / Worker restart registry / first-change",
+    "reserveWorkerRestart(0 1 3 4) stageEffectPermission(1)",
+  ],
+  LRestartCommit: [
+    "MCP / L / restart / Worker restart registry / root-commit",
+    "stageEffectPermission(1) assertEffectSources(0)",
+  ],
+  LRestartProvider: [
+    "MCP / L / restart / Codex managed / provider-entry",
+    "restart(receiver 2) restartWorker(receiver 0 3) enterWorkerProvider(0 1) restartWorker(0 2)",
+  ],
+  LRestartClaudeProvider: [
+    "terminal / L / restart / Claude managed / provider-entry",
+    "restartWorker(receiver 0 1 2) enterWorkerProvider(0 1) restartWorker(receiver 0 1 2)",
+  ],
+  LRestartClaudeSignal: [
+    "terminal / L / restart / Claude managed / process-signal",
+    "reserveClaudeRestartHandoff(0) dispatch(receiver 0) restartForDelegation(0 1 2) " +
+      "stopActiveProcess(1) terminate(0) retireIfInactive(2) shutdown(0) terminate(0) " +
+      "terminateWorker(0) deliverEffect(0 1 2)",
+  ],
+  LRestartInterrupt: [
+    "MCP / L / restart / Codex managed / interrupt-wire",
+    "codexControl(2,workerRestart,source) effectSource(initializer,0) " + codexPipe,
+  ],
+  LRestartReattach: [
+    "MCP / L / restart / Codex managed / reattach-wire",
+    "resume(initializer,source) connectCodexForControl(1 4) effectSource(right) " +
+      "attachManagedRunner(6,effectSource) " +
+      codexPipe,
+  ],
+  RWaitSource: [
+    "accepted owner wait / R / send / Codex cold / drain-admission",
+    "captureQueuedWorkerEffect(0 1 2) deliver(receiver 0 1,source 1,markBusinessDispatch) " +
+      "deliverOwnerWait(0 1) combineEffectSources(0) codexControl(2,ownerWaitDispatch 2,callerWait) " +
+      "effectSource(initializer,1) connectCodexForControl(9)",
+  ],
+  RWaitAttachCommit: [
+    "accepted owner wait / R / send / Codex cold / attachment-commit",
+    "dispatched(1) stageEffectPermission(1) updateCommandEvidencePreservingQueue(2 3) " +
+      "dispatchManagedCommand(1 2) assertEffectSources(0)",
+  ],
+  RWaitAttachWire: ["accepted owner wait / R / send / Codex cold / attachment-wire", codexPipe],
+  RWaitFinalRead: [
+    "accepted owner wait / R / send / Codex cold / handoff-preparation",
+    "withEffectPreparation(1,callee) combineEffectSources(1,callee) managedRecordInWorkspace(2) " +
+      "ownerWaitBindingReason(0 1)",
+  ],
+  RWaitBusinessCommit: [
+    "accepted owner wait / R / send / Codex cold / business-commit",
+    "markBusinessDispatch(receiver 0) setDelivering(0 1 2) writeAdmission(2) applyManagedEffect(1) " +
+      "businessDispatch(1) acknowledgeDispatchedManagedCommand(3) stageEffectPermission(1) " +
+      "assertEffectSources(0)",
+  ],
+  RWaitBusinessWire: ["accepted owner wait / R / send / Codex cold / business-wire", codexPipe],
+  LStopSource: ["terminal / L / stop / Worker / ingress", "prepareWorkerStop(1 2 4)"],
+  LStopFollowerSelection: [
+    "terminal / L / stop / Codex follower / target-selection",
+    "captureCodexFollowerStop(0 1) control(receiver 3 4) captureFollowerTarget(0 1) " +
+      "return(argument,generation argument,turnId) return(argument) delegatedWorkerControlOptions(0 1) " +
+      "return(argument,codexFollowerSelection) control(receiver 3 4) " +
+      "codexFollowerSelectionSource(0 1 2) followerTarget(0 1 2) state.settingsWriteScope(operator right)",
+  ],
+  LStopFollowerWire: [
+    "terminal / L / stop / Codex follower / wire",
+    "codexFollowerControl(6) mutate(4) mutate(4) request(receiver 2 5,left 5,right,0) write(2) deliverEffect(0)",
+  ],
+  PersonalStopRoute: ["person / independent / stop / Worker / wire", "control(receiver 3 4)"],
+  NativeUnprotectedModelWrite: [
+    "person/system / independent / native control / Codex App Server / wire",
+    "request(4 5)",
+  ],
+  FollowerDiscoveryReply: [
+    "protocol / independent / discovery reply / Codex follower / wire",
+    "write(0,type 0,requestId 2)",
+  ],
+};
+
 const trackedCalls = new Map([
   [
     "orchestration-service.ts",
@@ -146,7 +235,10 @@ const trackedReturns = new Map([
 const nativeWriters = new Set(["stdin", "writer", "socket", "#socket"]);
 const scopedCallOwners = new Map([
   ["agents/claude/claude-managed-read.ts#stop", ["controlImpl"]],
-  ["agents/claude/claude-managed-runner.ts#terminate", ["terminate", "terminateWorker"]],
+  [
+    "agents/claude/claude-managed-runner.ts#terminate",
+    ["terminate", "terminateWorker", "stopActiveProcess", "shutdown"],
+  ],
   ["agents/claude/claude-runner-supervisor.ts#send", ["terminate"]],
   ["agents/codex/codex-app-server.ts#write", ["request", "respond", "respondError"]],
   ["agents/codex/codex-app-server.ts#onResult", ["request"]],

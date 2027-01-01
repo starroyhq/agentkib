@@ -14,6 +14,7 @@ import {
   type TypedSessionProvider,
 } from "../../session-provider";
 import type { WorkerRestartRequest, WorkerRestartResult } from "../../orchestration-service";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
 import { quitWorkBlocked, type NoteQuitWorkReason } from "../../sessions/quit-work-result";
 import { withProviderCapabilities } from "../../sessions/providers";
 import { legacySessionFields, sessionQuerySchema } from "../../sessions/routing";
@@ -674,6 +675,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
   restartWorker(
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
+    source: EffectSourceCheck,
   ): Promise<WorkerRestartResult> {
     const { sessionId, requestId } = request;
     if (this.#terminalOwnsSession(sessionId))
@@ -683,7 +685,7 @@ export class ClaudeSessionProvider implements SessionProvider, TypedSessionProvi
         requestId,
         reason: "worker-restart-user-only",
       });
-    return this.managed.restartWorker(request, beforeDispatch);
+    return this.managed.restartWorker(request, beforeDispatch, source);
   }
 
   contextUsage(sessionId: string) {

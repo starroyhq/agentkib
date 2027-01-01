@@ -5491,6 +5491,95 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
     }
 
     it.skipIf(process.platform !== "darwin").each([
+      ["running", "valid"],
+      ["running", "at lease boundary"],
+      ["running", "expires before first signal"],
+      ["running", "expires after first signal"],
+      ["idle", "valid"],
+      ["idle", "expires before first signal"],
+    ] as const)(
+      "checks delegated Claude restart at the first process signal (%s, %s)",
+      async (status, timing) => {
+        const expiresBefore = timing === "expires before first signal";
+        const expiresAfter = timing === "expires after first signal";
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+        const nativeSpawn = claudeRunnerSpawn.spawnClaudeRunner;
+        let child: ReturnType<typeof nativeSpawn> | undefined;
+        const spawn = vi
+          .spyOn(claudeRunnerSpawn, "spawnClaudeRunner")
+          .mockImplementation((...args) => (child = nativeSpawn(...args)));
+        try {
+          writeFileSync(modeFile, status === "running" ? "hold" : "ordinary");
+          const lead = await terminalSession();
+          const source = await connectTerminal(lead.sessionId, lead.nativeId);
+          await source.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+          const worker = await create();
+          expect(await source.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+            lead: { paused: false },
+          });
+          expect(await send(worker)).toMatchObject({ status: 200 });
+          await expect.poll(async () => (await live(worker)).status).toBe(status);
+          const pid = child?.pid;
+          expect(pid).toEqual(expect.any(Number));
+          expect(child?.exitCode).toBeNull();
+          expect(child?.signalCode).toBeNull();
+
+          const signals: NodeJS.Signals[] = [];
+          const sendSignal = process.kill.bind(process);
+          const kill = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+            const sent = sendSignal(target, signal);
+            if (target === pid && (signal === "SIGSTOP" || signal === "SIGKILL")) {
+              signals.push(signal);
+              if (expiresAfter) clock.mockReturnValue(start + 35_001);
+            }
+            return sent;
+          });
+          const commit = afterDispatchCommit(() => {
+            if (timing === "at lease boundary") clock.mockReturnValue(start + 35_000);
+            if (expiresBefore) clock.mockReturnValue(start + 35_001);
+          });
+          try {
+            const result = await source.postRaw("/v1/lead-call", {
+              name: "worker_restart",
+              input: { worker: "worker-1" },
+            });
+            const parsed = JSON.parse(result.body.text);
+            const outcome = expiresBefore ? "not-dispatched" : "accepted";
+            expect(result.status).toBe(200);
+            expect.soft(commit.commits()).toBe(1);
+            expect.soft(signals).toEqual(expiresBefore ? [] : ["SIGSTOP", "SIGKILL"]);
+            expect.soft(parsed).toMatchObject({
+              requestId: expect.any(String),
+              accepted: !expiresBefore,
+              controlOutcome: outcome,
+              ...(expiresBefore && { reason: "lead-unavailable" }),
+            });
+            expect
+              .soft(
+                readControlReceipt(data, {
+                  requestId: parsed.requestId,
+                  deviceId: "agentkib-local-owner",
+                }),
+              )
+              .toMatchObject({ sessionId: worker, operation: "worker-restart", status: outcome });
+            expect(await live(worker)).toMatchObject({ status: expiresBefore ? status : "idle" });
+            if (expiresBefore) {
+              expect(child?.exitCode).toBeNull();
+              expect(child?.signalCode).toBeNull();
+            }
+          } finally {
+            commit.restore();
+            kill.mockRestore();
+          }
+        } finally {
+          spawn.mockRestore();
+          clock.mockRestore();
+        }
+      },
+    );
+
+    it.skipIf(process.platform !== "darwin").each([
       ["interrupt", "valid"],
       ["interrupt", "expires at handoff"],
       ["process stop", "valid"],

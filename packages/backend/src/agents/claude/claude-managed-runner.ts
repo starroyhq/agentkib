@@ -2366,7 +2366,11 @@ export class ClaudeManagedRunnerProcess {
     );
   }
 
-  retireIfInactive(preservePendingWakes = false, revalidate?: () => void): Promise<boolean> | null {
+  retireIfInactive(
+    preservePendingWakes = false,
+    revalidate?: () => void,
+    handoff?: ClaudeStopHandoff,
+  ): Promise<boolean> | null {
     if (!this.#canRetireInactive(preservePendingWakes)) return null;
     if (!preservePendingWakes && this.state.durableJobs()) return null;
     const child = this.#child;
@@ -2384,7 +2388,7 @@ export class ClaudeManagedRunnerProcess {
       }
       this.#retiring = true;
       try {
-        await this.shutdown();
+        await this.shutdown(handoff);
         this.state.retireRequested = false;
         this.state.initialized = false;
         this.state.initId = "";
@@ -2634,20 +2638,20 @@ export class ClaudeManagedRunnerProcess {
   }
 
   /** Retire the owned process without losing work that exists only in its memory. */
-  async restartForDelegation(revision: number, dispatch: () => void): Promise<void> {
+  async restartForDelegation(revision: number, dispatch: () => void, handoff?: ClaudeStopHandoff) {
     if (!this.#restartReady()) throw new Error("worker-restart-not-ready");
     if (revision !== this.state.revision) throw new Error("stale-Claude-revision");
     if (this.state.waitingForSteering) throw new Error("worker-restart-native-input-pending");
     if (this.state.status === "idle") {
       dispatch();
-      await this.retireIfInactive();
+      await this.retireIfInactive(false, undefined, handoff);
       return;
     }
     // An accepted steer can still be waiting in the CLI's input queue until the turn ends.
     if (this.#steeringIds.size > 0) throw new Error("worker-restart-native-input-pending");
     this.state.assertCanStop(this.state.turnId, revision);
     dispatch();
-    await this.#stopActiveProcess(false);
+    await this.#stopActiveProcess(false, handoff);
   }
 
   /** Explicit app shutdown also stops turns that cannot be continued automatically. */
@@ -2658,10 +2662,10 @@ export class ClaudeManagedRunnerProcess {
     return this.#stopActiveProcess(true);
   }
 
-  async #stopActiveProcess(preserveSteering: boolean): Promise<void> {
+  async #stopActiveProcess(preserveSteering: boolean, handoff?: ClaudeStopHandoff): Promise<void> {
     this.#retiring = true;
     try {
-      await this.#terminate();
+      await this.#terminate(handoff);
       this.state.processStopped(preserveSteering);
       this.#notify();
     } finally {
@@ -2690,9 +2694,9 @@ export class ClaudeManagedRunnerProcess {
     );
   }
 
-  async shutdown(): Promise<void> {
+  async shutdown(handoff?: ClaudeStopHandoff): Promise<void> {
     if (!this.#child) return;
-    await this.#terminate();
+    await this.#terminate(handoff);
     this.state.subagentObservation.unavailable();
     this.state.workerEnded();
   }

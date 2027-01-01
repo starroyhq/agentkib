@@ -53,6 +53,8 @@ import {
   supportedStartupCleanupKind,
 } from "./claude-startup-ownership";
 import type { WorkerRestartLease } from "../../orchestration-worker-restart-recovery";
+import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { reserveClaudeRestartHandoff } from "./claude-managed-stop";
 import { preserveWorkerOutcome } from "../../orchestration-tool-results";
 import {
   hasClaudeLeaseReceipts,
@@ -5648,19 +5650,16 @@ export class ClaudeManagedReadOwner {
   restartWorker(
     request: WorkerRestartRequest,
     beforeDispatch: () => void,
+    source: EffectSourceCheck,
   ): Promise<WorkerRestartResult> {
     const { sessionId: id, requestId, deviceId } = request;
     return this.#serializeSession(id, async () => {
       const refused = (
         reason: string,
         controlOutcome: "not-dispatched" | "unknown" = "not-dispatched",
-      ): WorkerRestartResult => ({
-        accepted: false,
-        controlOutcome,
-        requestId,
-        reason,
-      });
+      ): WorkerRestartResult => ({ accepted: false, controlOutcome, requestId, reason });
       let dispatched = false;
+      const stop = reserveClaudeRestartHandoff(source);
       let finishReceipt: ((result: Record<string, unknown>) => void) | undefined;
       let replay: WorkerRestartResult | undefined;
       try {
@@ -5726,7 +5725,7 @@ export class ClaudeManagedReadOwner {
         )
           return refused("stale-Claude-revision");
 
-        await runner.restartForDelegation(snapshot.revision, () => {
+        const dispatch = () => {
           const prior = receipt.claim(id, deviceId, {
             operation: value.operation,
             workspaceId: record.workspaceId,
@@ -5741,9 +5740,10 @@ export class ClaudeManagedReadOwner {
           }
           finishReceipt = receipt.finish;
           beforeDispatch();
-          receipt.dispatch();
+          receipt.dispatch(source);
           dispatched = true;
-        });
+        };
+        await runner.restartForDelegation(snapshot.revision, dispatch, stop.handoff);
         if (runner.hasWorker) throw new Error("control-outcome-unconfirmed");
         if (snapshot.status !== "idle" && snapshot.turnId) {
           new ReadStateLedger(this.dataDir).record(
@@ -5778,7 +5778,7 @@ export class ClaudeManagedReadOwner {
         return result;
       } catch (error) {
         if (replay) return replay;
-        if (dispatched) return refused("control-outcome-unconfirmed", "unknown");
+        if (dispatched && !stop.refused) return refused("control-outcome-unconfirmed", "unknown");
         const result = refused(error instanceof Error ? error.message : "worker-restart-failed");
         finishReceipt?.(result);
         return result;

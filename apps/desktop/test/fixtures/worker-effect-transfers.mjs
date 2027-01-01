@@ -7,12 +7,23 @@ import {
   unwrap,
   walk,
 } from "./transition-write-port-inventory.mjs";
-import { workerEffectPrimitives } from "./worker-effect-obligations.mjs";
+import {
+  workerEffectPrimitives,
+  workerEffectTransferObligations,
+} from "./worker-effect-obligations.mjs";
 
 // One physical transaction or transport can serve several permission regimes.
 // Keep the regimes explicit even where the AST has just one consumer.
 const sharedCalls = [
   ["agents/acp/frame-write.ts", "writeAcpFrame", "deliverEffect", "wire", "ACP", "L/R/person"],
+  [
+    "agents/claude/claude-managed-stop.ts",
+    "reserveClaudeRestartHandoff",
+    "deliverEffect",
+    "signal",
+    "Claude restart",
+    "L",
+  ],
   [
     "agents/claude/claude-bridge-input-receipts.ts",
     "writeClaudePoll",
@@ -459,7 +470,28 @@ function scanTransfers(file, source, selectors) {
   return rows;
 }
 
-export function auditWorkerEffectTransfers({ routes, read = readBackendTransitionFile }) {
+export function auditWorkerEffectTransfers({
+  routes,
+  read = readBackendTransitionFile,
+  obligations = workerEffectTransferObligations,
+}) {
+  const missingRoutes = [];
+  const extraRoutes = Object.keys(routes).filter((id) => !Object.hasOwn(obligations, id));
+  const routeDrift = [];
+  for (const [id, [requiredDimensions, requiredSteps]] of Object.entries(obligations)) {
+    const route = routes[id];
+    if (!route) {
+      missingRoutes.push(id);
+      continue;
+    }
+    const { origin, admission, action, target, stage } = route.evidence;
+    const dimensions = [origin, admission, action, target, stage].join(" / ");
+    const steps = route.steps
+      .map(({ method, slots }) => `${method}(${slots.map(({ path }) => path.join(",")).join(" ")})`)
+      .join(" ");
+    if (dimensions !== requiredDimensions || steps !== requiredSteps)
+      routeDrift.push({ id, dimensions, steps, requiredDimensions, requiredSteps });
+  }
   const selectorsByFile = new Map();
   for (const [id, { steps }] of Object.entries(routes)) {
     for (const step of steps) {
@@ -530,13 +562,17 @@ export function auditWorkerEffectTransfers({ routes, read = readBackendTransitio
   }
   for (const row of [...actual.values()].flat())
     if (!consumed.has(row)) extra.push({ reason: "unclassified call", actual: row });
-  return { matches, missing, mismatched, extra };
+  return { matches, missing, mismatched, extra, missingRoutes, extraRoutes, routeDrift };
 }
 
 const orch = "orchestration-service.ts";
 const endpoint = "orchestration-endpoint.ts";
 const registry = "orchestration-registry.ts";
 const worker = "orchestration/worker-effect.ts";
+const claude = "agents/claude/session-provider.ts";
+const claudeManaged = "agents/claude/claude-managed-read.ts";
+const claudeRunner = "agents/claude/claude-managed-runner.ts";
+const claudeSignal = "agents/claude/claude-managed-stop.ts";
 const codex = "agents/codex/session-provider.ts";
 const attachment = "agents/codex/codex-native-attachment.ts";
 const wait = "agents/codex/owner-wait.ts";
@@ -770,7 +806,7 @@ export const workerEffectTransferRoutes = {
     ],
   ),
   LRestartClaudeProvider: evidence(
-    "MCP",
+    "terminal",
     "L",
     "restart",
     "Claude managed",
@@ -784,13 +820,57 @@ export const workerEffectTransferRoutes = {
         slot("receiver", "claude"),
         slot(0, "request"),
         slot(1, "beforeDispatch"),
+        slot(2, "source"),
       ),
       call(
         "index.ts",
         "restart",
         "enterWorkerProvider",
         slot(0, "source"),
-        slot(1, "() => claude.restartWorker(request, beforeDispatch)"),
+        slot(1, "() => claude.restartWorker(request, beforeDispatch, source)"),
+      ),
+      call(
+        claude,
+        "restartWorker",
+        "restartWorker",
+        slot("receiver", "this.managed"),
+        slot(0, "request"),
+        slot(1, "beforeDispatch"),
+        slot(2, "source"),
+      ),
+    ],
+  ),
+  LRestartClaudeSignal: evidence(
+    "terminal",
+    "L",
+    "restart",
+    "Claude managed",
+    "process-signal",
+    "original source on both running and resident idle processes",
+    [
+      call(claudeManaged, "restartWorker", "reserveClaudeRestartHandoff", slot(0, "source")),
+      call(claudeManaged, "dispatch", "dispatch", slot("receiver", "receipt"), slot(0, "source")),
+      call(
+        claudeManaged,
+        "restartWorker",
+        "restartForDelegation",
+        slot(0, "snapshot.revision"),
+        slot(1, "dispatch"),
+        slot(2, "stop.handoff"),
+      ),
+      call(claudeRunner, "restartForDelegation", "stopActiveProcess", slot(1, "handoff")),
+      call(claudeRunner, "stopActiveProcess", "terminate", slot(0, "handoff")),
+      call(claudeRunner, "restartForDelegation", "retireIfInactive", slot(2, "handoff")),
+      call(claudeRunner, "retireIfInactive", "shutdown", slot(0, "handoff")),
+      call(claudeRunner, "shutdown", "terminate", slot(0, "handoff")),
+      call(claudeRunner, "terminate", "terminateWorker", slot(0, "handoff")),
+      call(
+        claudeSignal,
+        "handoff",
+        "deliverEffect",
+        slot(0, "[source]"),
+        slot(1, "write"),
+        slot(2, "[delivery]"),
       ),
     ],
   ),
@@ -869,6 +949,37 @@ export const workerEffectTransferRoutes = {
     "attachment-wire",
     "queue attempt and native thread",
     attachmentWire,
+  ),
+  RWaitFinalRead: evidence(
+    "accepted owner wait",
+    "R",
+    "send",
+    "Codex cold",
+    "handoff-preparation",
+    "current target record and original waiting attempt",
+    [
+      call(wait, "tick", "withEffectPreparation", slot([1, "callee"], "combineEffectSources")),
+      call(
+        codex,
+        "deliverOwnerWait",
+        "combineEffectSources",
+        slot([1, "callee"], "withEffectPreparation"),
+      ),
+      call(codex, "deliverOwnerWait", "managedRecordInWorkspace", slot(2, "record.id")),
+      after(
+        call(
+          codex,
+          "deliverOwnerWait",
+          "ownerWaitBindingReason",
+          slot(0, "entry"),
+          slot(
+            1,
+            "latest",
+            "managedRecordInWorkspace(this.host.dataDir, this.host.store, record.id)",
+          ),
+        ),
+      ),
+    ],
   ),
   RWaitBusinessCommit: evidence(
     "accepted owner wait",

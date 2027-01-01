@@ -97,6 +97,7 @@ type PageDependency = {
   revoked: boolean;
   witness?: PendingPageWitness;
   joinedReaders: number;
+  cachedWitness?: true;
   releaseWitnessOnIdle?: true;
   sharedWitnessOwner?: PageDependency;
 };
@@ -187,13 +188,14 @@ async function readExactAsync(
 ): Promise<Buffer> {
   const buffer = Buffer.allocUnsafe(count);
   let filled = 0;
+  const observeRead =
+    witnessFor && observeWindow
+      ? (position: number, bytes: Buffer) => observeWindow(witnessFor, { position, bytes })
+      : undefined;
   while (filled < count) {
-    const { bytesRead } = await (fresh ? fd.readCurrent : fd.read)(
-      buffer,
-      filled,
-      count - filled,
-      position + filled,
-    );
+    const { bytesRead } = fresh
+      ? await fd.readCurrent(buffer, filled, count - filled, position + filled)
+      : await fd.read(buffer, filled, count - filled, position + filled, observeRead);
     if (!bytesRead) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     filled += bytesRead;
     if (fresh && (position === 0 || witnessFor)) {
@@ -415,7 +417,7 @@ export class SessionPaging {
     this.#generation++;
     for (const key of this.#states.keys()) this.#forgetCursor(key);
     for (const witness of this.#pendingWitnesses) this.#releaseWitness(witness);
-    this.#livePages.clear();
+    for (const key of this.#livePages.keys()) this.#evictCachedPage(key);
     this.#liveReads.clear();
     this.#pageDependencies.clear();
     this.claudeBlocks.clear();
@@ -657,12 +659,14 @@ export class SessionPaging {
     if (
       cached?.version === version &&
       this.#pageDependencyCurrent(cached.dependency) &&
+      (!source || context.rollout || this.#hasPageWitness(cached.dependency)) &&
       this.#images.hasReferences(
         cached.page.events.flatMap((event) => event.images?.map((image) => image.id) ?? []),
       )
     ) {
       if (dependency && cached.dependency?.snapshot)
         this.#bindPageDependency(dependency, cached.dependency.snapshot);
+      this.#retainPageWitness(dependency, cached.dependency);
       return {
         candidate: { page: structuredClone(cached.page) },
         proof: await verify(),
@@ -713,14 +717,27 @@ export class SessionPaging {
     dependency?: PageDependency,
   ): void {
     if (!this.#pageDependencyCurrent(dependency)) return;
-    this.#livePages.delete(cache.key);
+    // A cached Claude page supplies its original windows to subsequent readers.
+    if (dependency && !dependency.snapshot?.rollout && !this.#hasPageWitness(dependency)) return;
+    if (this.#livePages.get(cache.key)?.dependency === dependency)
+      this.#livePages.delete(cache.key);
+    else this.#evictCachedPage(cache.key);
     if (this.#livePages.size >= MAX_LIVE_PAGES)
-      this.#livePages.delete(this.#livePages.keys().next().value!);
+      this.#evictCachedPage(this.#livePages.keys().next().value!);
+    if (dependency?.witness) dependency.cachedWitness = true;
     this.#livePages.set(cache.key, {
       version: cache.version,
       page: structuredClone(page),
       dependency,
     });
+  }
+
+  #evictCachedPage(key: string): void {
+    const owner = this.#livePages.get(key)?.dependency;
+    this.#livePages.delete(key);
+    if (!owner) return;
+    owner.cachedWitness = undefined;
+    this.#releaseIdlePageWitness(owner);
   }
 
   async #readTranscriptPage(
@@ -1085,10 +1102,14 @@ export class SessionPaging {
       }
     }
     for (const [key, cached] of this.#livePages)
-      if (cached.dependency?.revoked) this.#livePages.delete(key);
+      if (cached.dependency?.revoked) this.#evictCachedPage(key);
     for (const [key, { state }] of this.#states)
       if (state.claudeBlockSource?.scope === scope && sameSnapshot(state.snapshot, snapshot, kind))
         this.#forgetCursor(key);
+  }
+
+  #hasPageWitness(dependency?: PageDependency): boolean {
+    return dependency?.witness !== undefined && this.#pendingWitnesses.has(dependency.witness);
   }
 
   #retainPageWitness(consumer?: PageDependency, owner?: PageDependency): void {
@@ -1111,7 +1132,8 @@ export class SessionPaging {
   }
 
   #releaseIdlePageWitness(dependency: PageDependency): void {
-    if (!dependency.releaseWitnessOnIdle || dependency.joinedReaders !== 0) return;
+    if (!dependency.releaseWitnessOnIdle || dependency.cachedWitness || dependency.joinedReaders)
+      return;
     this.#releaseWitness(dependency.witness);
     dependency.witness = undefined;
   }
@@ -1190,6 +1212,11 @@ export class SessionPaging {
       this.#forgetCursor(oldest);
     }
     const cachedBytes = this.#cachedBytes();
+    for (const [key, cached] of this.#livePages) {
+      if (cachedBytes + size + this.#pendingWitnessBytes <= MAX_CACHE_BYTES) break;
+      if (cached.dependency?.cachedWitness && !cached.dependency.joinedReaders)
+        this.#evictCachedPage(key);
+    }
     for (const witness of this.#pendingWitnesses) {
       if (cachedBytes + size + this.#pendingWitnessBytes <= MAX_CACHE_BYTES) break;
       if (!witness.owner?.joinedReaders) this.#releaseWitness(witness);

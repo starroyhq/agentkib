@@ -27,8 +27,20 @@ const requiredWitnessSlots = [
   ["initial validation receives the collection decision", "readPage", "witness-call"],
   ["last validation receives the collection decision", "readPage", "witness-call"],
   ["validation fingerprints with its original witness", "validate", "witness-call"],
+  ["initial fingerprint receives the opening witness", "readPage", "witness-call"],
+  ["comparison receives the observed windows", "recordPrefixEvidence", "witness-call"],
   ["registered windows belong to original dependency", "readTranscript", "call"],
   ["coalesced waiter takes the original witness", "readBackgroundPage", "call"],
+  ["cache hits require a retained page witness", "readBackgroundPage", "call", "condition"],
+  ["cache reader takes the original witness", "readBackgroundPage", "call"],
+  ["cached reader verifies after borrowing the witness", "readBackgroundPage", "call", "awaited"],
+  ["cache holds its producer's witness", "cachePage", "assignment"],
+  ["cache eviction releases its witness claim", "evictCachedPage", "assignment"],
+  ["witness remains live while cached or borrowed", "releaseIdlePageWitness", "condition-shape"],
+  ["physical window keeps original snapshot", "readExactAsync", "call"],
+  ["cached-capable read passes its physical observer", "readExactAsync", "call", "awaited"],
+  ["descriptor block receives its physical observer", "acquire", "call", "awaited", log],
+  ["only actual bytes reach the physical observer", "readBytes", "call", undefined, log],
   ["coalesced waiter awaits the original producer", "readBackgroundPage", "await"],
   ["coalesced waiter reads the original witness", "readBackgroundPage", "binding"],
   ["coalesced waiter checks the retained witness", "readBackgroundPage", "call", "condition"],
@@ -156,6 +168,9 @@ const pagingCalls = new Set([
   "bindSnapshot",
   "registerWitness",
   "retainPageWitness",
+  "hasPageWitness",
+  "releaseIdlePageWitness",
+  "evictCachedPage",
   "releasePageWitness",
   "pageDependencyCurrent",
   "recordPrefixEvidence",
@@ -278,6 +293,23 @@ const pagingPorts = [
     "this.#bindPageDependency(dependency, cached.dependency.snapshot)",
   ],
   [
+    "cache hits require a retained page witness",
+    "readBackgroundPage",
+    "this.#hasPageWitness(cached.dependency)",
+    "condition",
+  ],
+  [
+    "cache reader takes the original witness",
+    "readBackgroundPage",
+    "this.#retainPageWitness(dependency, cached.dependency)",
+  ],
+  [
+    "cached reader verifies after borrowing the witness",
+    "readBackgroundPage",
+    "verify()",
+    "awaited",
+  ],
+  [
     "coalescing only current producer",
     "readBackgroundPage",
     "this.#pageDependencyCurrent(active.dependency)",
@@ -309,23 +341,47 @@ const pagingPorts = [
   ],
   ["refill replaces exact page", "cachePage", "this.#livePages.delete(cache.key)"],
   [
+    "refill has the original retained window",
+    "cachePage",
+    "this.#hasPageWitness(dependency)",
+    "condition",
+  ],
+  ["replacement releases the prior witness", "cachePage", "this.#evictCachedPage(cache.key)"],
+  [
     "background page LRU",
     "cachePage",
-    "this.#livePages.delete(this.#livePages.keys().next().value!)",
+    "this.#evictCachedPage(this.#livePages.keys().next().value!)",
+  ],
+  ["single cache removal", "evictCachedPage", "this.#livePages.delete(key)"],
+  ["cache floor releases idle witnesses", "publishPage", "this.#evictCachedPage(key)"],
+  [
+    "cache eviction frees an unborrowed witness",
+    "evictCachedPage",
+    "this.#releaseIdlePageWitness(owner)",
+  ],
+  [
+    "waiter release frees an idle witness",
+    "releasePageWitness",
+    "this.#releaseIdlePageWitness(owner)",
+  ],
+  [
+    "producer release frees an idle witness",
+    "releasePageWitness",
+    "this.#releaseIdlePageWitness(dependency)",
   ],
   [
     "background cache entry has captured dependency",
     "cachePage",
     "this.#livePages.set(cache.key, { version: cache.version, page: structuredClone(page), dependency, })",
   ],
-  ["disproof evicts cached page", "invalidateSnapshot", "this.#livePages.delete(key)"],
+  ["disproof evicts cached page", "invalidateSnapshot", "this.#evictCachedPage(key)"],
   ["original ticket removal", "forgetCursor", "this.#states.delete(key)"],
   [
     "only path publishing cursor",
     "publishPage",
     "this.#states.set(next, { created: now, state, size, release: read?.retainCursor(), })",
   ],
-  ["clear invalidates cached pages", "clear", "this.#livePages.clear()"],
+  ["clear invalidates cached pages", "clear", "this.#evictCachedPage(key)"],
   ["clear invalidates coalescing", "clear", "this.#liveReads.clear()"],
 ].map(([stage, method, expression, find]) => pageSite(stage, method, expression, find));
 
@@ -354,10 +410,21 @@ const proofPorts = [
     "awaited",
   ),
   pageSite(
-    "original fresh or cached byte range",
+    "original direct byte range",
     "readExactAsync",
-    "(fresh ? fd.readCurrent : fd.read)( buffer, filled, count - filled, position + filled, )",
+    "fd.readCurrent(buffer, filled, count - filled, position + filled)",
     "awaited",
+  ),
+  pageSite(
+    "cached-capable read passes its physical observer",
+    "readExactAsync",
+    "fd.read(buffer, filled, count - filled, position + filled, observeRead)",
+    "awaited",
+  ),
+  pageSite(
+    "physical window keeps original snapshot",
+    "readExactAsync",
+    "observeWindow(witnessFor, { position, bytes })",
   ),
 
   pageSite(
@@ -390,6 +457,26 @@ const logPorts = [
   site("byte lease captures original epoch", log, "acquire", "captureByteUse(this.#epochs)"),
   site("byte reuse binds the original version", log, "acquire", "byteUse.reuse(version.reuse)"),
   site(
+    "descriptor block receives its physical observer",
+    log,
+    "acquire",
+    "this.#block( fd, version, at, count, observer, () => byteUse.reuse(version.reuse), observeRead, )",
+    "awaited",
+  ),
+  site(
+    "native descriptor provides observed physical bytes",
+    log,
+    "readBytes",
+    "fd.read(bytes, filled, length - filled, position + filled)",
+    "awaited",
+  ),
+  site(
+    "only actual bytes reach the physical observer",
+    log,
+    "readBytes",
+    "observeRead?.(position + start, bytes.subarray(start, filled))",
+  ),
+  site(
     "append version copies bounded prior bytes",
     log,
     "select",
@@ -408,6 +495,46 @@ const logPorts = [
 ];
 
 const witnessSlots = [
+  site(
+    "cache holds its producer's witness",
+    paging,
+    "cachePage",
+    "dependency.cachedWitness = true",
+    undefined,
+    "assignment",
+  ),
+  site(
+    "cache eviction releases its witness claim",
+    paging,
+    "evictCachedPage",
+    "owner.cachedWitness = undefined",
+    undefined,
+    "assignment",
+  ),
+  site(
+    "witness remains live while cached or borrowed",
+    paging,
+    "releaseIdlePageWitness",
+    "if (!dependency.releaseWitnessOnIdle || dependency.cachedWitness || dependency.joinedReaders) return;",
+    undefined,
+    "condition-shape",
+  ),
+  site(
+    "initial fingerprint receives the opening witness",
+    paging,
+    "readPage",
+    "fingerprint(length, false, rollout, opening)",
+    undefined,
+    "witness-call",
+  ),
+  site(
+    "comparison receives the observed windows",
+    paging,
+    "recordPrefixEvidence",
+    "comparePageWitness(witness, observedSnapshot, windows)",
+    undefined,
+    "witness-call",
+  ),
   site(
     "coalesced waiter reads the original witness",
     paging,
@@ -471,6 +598,19 @@ export const claudePageCaptureRegistrations = [
 
 const mustPrecede = [
   ["capture before opening", "source observer reaches descriptor"],
+  ["physical window keeps original snapshot", "cached-capable read passes its physical observer"],
+  [
+    "native descriptor provides observed physical bytes",
+    "only actual bytes reach the physical observer",
+  ],
+  ["cache hits require a retained page witness", "cache reader shares original snapshot"],
+  ["cache reader shares original snapshot", "cache reader takes the original witness"],
+  ["cache reader takes the original witness", "cached reader verifies after borrowing the witness"],
+  ["refill has the original retained window", "cache holds its producer's witness"],
+  ["cache holds its producer's witness", "background cache entry has captured dependency"],
+  ["cache eviction releases its witness claim", "cache eviction frees an unborrowed witness"],
+  ["initial fingerprint receives the opening witness", "fresh snapshot before validation"],
+  ["comparison receives the observed windows", "peer disproof reaches sibling dependencies"],
   ["last check", "each consumer releases its borrowed witness after handoff"],
   ["coalesced waiter takes the original witness", "coalesced waiter awaits the original producer"],
   ["coalesced waiter awaits the original producer", "coalesced waiter reads the original witness"],
@@ -529,6 +669,7 @@ function collect(file, source) {
   const result = [];
   walk(program, (node, ancestors) => {
     const method = ancestors.map(ownerOf).filter(Boolean).at(-1);
+    const callee = node.type === "CallExpression" ? resolve(node.callee, ancestors) : undefined;
     const special =
       file === paging &&
       ((method === "fingerprint" &&
@@ -543,14 +684,17 @@ function collect(file, source) {
           node.type === "CallExpression" &&
           property(node.callee) === "validate" &&
           "witness-call") ||
-        (method === "validate" &&
-          node.type === "CallExpression" &&
-          unwrap(node.callee)?.name === "fingerprint" &&
+        (((["validate", "readPage"].includes(method) && nameOf(callee) === "fingerprint") ||
+          (method === "recordPrefixEvidence" && nameOf(callee) === "comparePageWitness")) &&
           "witness-call") ||
         (method === "readBackgroundPage" &&
           node.type === "VariableDeclarator" &&
           node.id.name === "witness" &&
           "binding") ||
+        (node.type === "AssignmentExpression" &&
+          property(node.left) === "cachedWitness" &&
+          "assignment") ||
+        (method === "releaseIdlePageWitness" && node.type === "IfStatement" && "condition-shape") ||
         (method === "readBackgroundPage" &&
           node.type === "AwaitExpression" &&
           code(node.argument) === "active.pending" &&
@@ -565,8 +709,7 @@ function collect(file, source) {
       });
       return;
     }
-    if (node.type !== "CallExpression") return;
-    const callee = resolve(node.callee, ancestors);
+    if (!callee) return;
     const name =
       callee.type === "Identifier" ? (imports.get(callee.name) ?? callee.name) : property(callee);
     const receiver = callee.object ? code(resolve(callee.object, ancestors)) : undefined;
@@ -586,6 +729,9 @@ function collect(file, source) {
       file === log &&
       (name === "captureByteUse" ||
         name === "reuse" ||
+        name === "observeRead" ||
+        (receiver === "this" && name === "block") ||
+        (method === "readBytes" && receiver === "fd" && name === "read") ||
         (receiver === "version.blocks" && name === "set"));
     if (
       !handoffs.has(name) &&
@@ -595,7 +741,9 @@ function collect(file, source) {
       !bytePort &&
       !(
         file === paging &&
-        (pagingCalls.has(name) || (pagingCollections.has(receiver) && mutations.has(name)))
+        (pagingCalls.has(name) ||
+          (method === "readBackgroundPage" && name === "verify") ||
+          (pagingCollections.has(receiver) && mutations.has(name)))
       )
     )
       return;
@@ -639,11 +787,11 @@ export function auditClaudePageCapture({
   expected = claudePageCaptureRegistrations,
 } = {}) {
   const missingRegistrations = requiredWitnessSlots.filter(
-    ([stage, method, kind, requiredPlacement]) =>
+    ([stage, method, kind, requiredPlacement, file = paging]) =>
       expected.filter(
         (entry) =>
           entry.stage === stage &&
-          entry.file === paging &&
+          entry.file === file &&
           entry.method === method &&
           entry.kind === kind &&
           entry.find === requiredPlacement,

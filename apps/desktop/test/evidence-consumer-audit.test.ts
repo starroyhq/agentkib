@@ -101,6 +101,16 @@ it.each([
 
 it.each([
   [
+    "initial fingerprint receives the opening witness",
+    "fingerprint(length, false, rollout, opening)",
+    "fingerprint(length, false, rollout)",
+  ],
+  [
+    "comparison receives the observed windows",
+    "comparePageWitness(witness, observedSnapshot, windows)",
+    "comparePageWitness(witness, observedSnapshot, undefined)",
+  ],
+  [
     "fingerprint yields the original snapshot",
     "witnessFor: pageWitness?.snapshot",
     "witnessFor: undefined",
@@ -127,15 +137,16 @@ it.each([
   expect(result.missingRegistrations).toEqual([]);
 });
 
-it("rejects deletion of a required witness registration with unchanged production", () => {
-  const stage = "fingerprint yields the original snapshot";
+it.each([
+  ["fingerprint yields the original snapshot", "fingerprint", "yield"],
+  ["initial fingerprint receives the opening witness", "readPage", "witness-call"],
+  ["comparison receives the observed windows", "recordPrefixEvidence", "witness-call"],
+] as const)("rejects deletion of the %s registration", (stage, method, kind) => {
   const expected = claudePageCaptureRegistrations.filter((slot) => slot.stage !== stage);
   const result = auditClaudePageCapture({ expected });
   expect(expected).toHaveLength(claudePageCaptureRegistrations.length - 1);
-  expect(result.missingRegistrations).toEqual([[stage, "fingerprint", "yield"]]);
-  expect(result.additional).toContainEqual(
-    expect.objectContaining({ method: "fingerprint", kind: "yield" }),
-  );
+  expect(result.missingRegistrations).toEqual([[stage, method, kind]]);
+  expect(result.additional).toContainEqual(expect.objectContaining({ method, kind }));
 });
 
 it("still scans a publication module when all its registrations are removed", () => {
@@ -172,6 +183,48 @@ it.each([
   expect(result.missing).toContainEqual(
     expect.objectContaining({ file, signature: expect.stringMatching(`^${owner} ${call}[(]`) }),
   );
+});
+
+it("matches the original workspace when binding a terminal display source", () => {
+  const file = "session-readers.ts";
+  const owner = "observeClaudeWorkspaceLookup";
+  const signature = `${owner} pathIdentity(workspace)`;
+  const source = readClaudeSourceCaptureFile(file);
+  const original = "const root = pathIdentity(workspace);";
+  const methodStart = source.indexOf(`${owner}<T>(`);
+  expect(methodStart).toBeGreaterThanOrEqual(0);
+  const before = source.slice(0, methodStart);
+  const method = source.slice(methodStart);
+  expect(
+    method.startsWith(
+      `${owner}<T>(nativeRef: string, workspace: string, read: () => T): T {\n    ${original}`,
+    ),
+  ).toBe(true);
+  const result = auditClaudeSourceCapture({
+    read: (path: string) =>
+      path === file
+        ? before + method.replace(original, "const root = pathIdentity(nativeRef);")
+        : readClaudeSourceCaptureFile(path),
+  });
+  expect(result.missing).toContainEqual(expect.objectContaining({ file, signature }));
+  expect(result.additional).toContainEqual(
+    expect.objectContaining({ file, signature: `${owner} pathIdentity(nativeRef)` }),
+  );
+  expect(result.missingRegistrations).toEqual([]);
+});
+
+it("rejects deletion of the display workspace registration with unchanged production", () => {
+  const file = "session-readers.ts";
+  const owner = "observeClaudeWorkspaceLookup";
+  const signature = `${owner} pathIdentity(workspace)`;
+  const expected = new Map(claudeSourceCaptureRegistrations);
+  const entries = expected.get(file)!;
+  const retained = entries.filter((entry) => entry !== signature);
+  expect(retained).toHaveLength(entries.length - 1);
+  expected.set(file, retained);
+  const result = auditClaudeSourceCapture({ expected });
+  expect(result.missingRegistrations).toContainEqual([file, owner, "pathIdentity"]);
+  expect(result.additional).toContainEqual(expect.objectContaining({ file, signature }));
 });
 
 it("rejects deletion of a bridge source registration with unchanged production", () => {

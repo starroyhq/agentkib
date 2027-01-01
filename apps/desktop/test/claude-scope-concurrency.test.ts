@@ -1998,3 +1998,186 @@ it.each(["changed", "stable", "unrelated"] as const)(
     }
   },
 );
+
+// The later reader must reject old pages as soon as its first physical window contradicts them.
+for (const route of [
+  "opening",
+  "cached",
+  "cached with witness",
+  "cached after eviction",
+] as const) {
+  for (const fault of ["EIO", "pending"] as const) {
+    it.each(["changed", "stable", "unrelated"] as const)(
+      "R9 " + route + " " + fault + " %s",
+      async (mode) => {
+        const { file, entry, page, evict } = nativeFixture();
+        const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
+        const short = Buffer.from(
+          entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Shared tail"),
+        );
+        writeFileSync(file, short);
+        const { next_cursor: shortCursor, block_source_scope: scope } = await page("short ticket");
+        const { next_cursor: alias } = await page("same short snapshot alias");
+        const withShortReader = route === "opening" || route === "cached with witness";
+        expect(shortCursor).toEqual(expect.any(String));
+        expect(alias).toEqual(expect.any(String));
+        expect(alias).not.toBe(shortCursor);
+        expect(scope).toEqual(expect.any(String));
+        const reads: [number, number, boolean][] = [];
+        type Result = { value?: ConversationEventPage; error?: unknown };
+        const message = (r: Result) => (r.error instanceof Error ? r.error.message : undefined);
+        let late: () => Promise<Result>;
+        let deliver: typeof late | undefined;
+        if (route === "opening") {
+          late = await holdAfterNativeClose(file, "late", evict, () => page("late", null, 2, true));
+        } else {
+          await evict();
+          const warm = await page("warm", null, 6, false);
+          expect(warm.events[1].content).toBe("Shared head");
+          await evict();
+          const reading = latch(),
+            closing = latch();
+          io.afterRead = (c) => {
+            if (c.file === file && c.request === "cacheA") {
+              reads.push([c.position, c.size, c.openingRecord]);
+              if (reads.length === 1) return reading.hold();
+            }
+          };
+          const pending = outcome(page("cacheA", null, 6, false));
+          try {
+            await waitForIo(reading.waiting, pending);
+            await evict();
+            io.afterClose = async (path) => {
+              if (path === file && request.getStore()?.name === "cacheA") {
+                io.afterClose = undefined;
+                await closing.hold();
+              }
+            };
+            reading.release();
+            await waitForIo(closing.waiting, pending);
+          } catch (e) {
+            reading.release();
+            closing.release();
+            await pending;
+            throw e;
+          } finally {
+            io.afterRead = io.afterClose = undefined;
+          }
+          late = () => {
+            closing.release();
+            return pending;
+          };
+        }
+        const extension = Buffer.from(entry(4, "Long-only row"));
+        appendFileSync(file, extension);
+        const tailPosition = lstatSync(file).size - 4096;
+        if (withShortReader)
+          deliver = await holdAfterNativeClose(file, "verified short page", evict, () =>
+            page("verified short page", shortCursor),
+          );
+        const pos =
+          mode === "unrelated"
+            ? short.length + extension.indexOf("Long-only row")
+            : short.indexOf("Shared head");
+        const restore = () => {
+          if (mode !== "stable")
+            overwriteNativeText(file, pos, mode === "unrelated" ? "Long-only row" : "Shared head");
+        };
+        let edited = false,
+          tail = false;
+        const actor = "observing B",
+          waited = latch();
+        const record: [number, number, string][] = [];
+        const change = () => {
+          if (mode !== "stable")
+            overwriteNativeText(file, pos, mode === "unrelated" ? "Long-only cut" : "Edited part");
+          appendFileSync(file, entry(5, "growth"));
+          edited = true;
+        };
+        if (route === "cached after eviction") {
+          // Two distinct longer pages evict A without holding its snapshot or its windows.
+          for (const limit of [4, 5]) {
+            const fill = await page("evict the parked short cache entry", null, limit, false);
+            expect(fill.events.at(-1)?.content).toBe("Long-only row");
+          }
+        }
+        if (route === "opening") await evict();
+        else
+          io.beforeStat = (c) => {
+            if (
+              c.file === file &&
+              c.request === actor &&
+              c.location === "descriptor" &&
+              c.ordinal === 2
+            )
+              change();
+          };
+        io.afterRead = (c) => {
+          if (c.file === file && c.request === actor)
+            record.push([
+              c.position,
+              c.size,
+              c.position === 0
+                ? c.bytes
+                    .subarray(short.indexOf("Shared head"), short.indexOf("Shared head") + 11)
+                    .toString()
+                : "",
+            ]);
+        };
+        io.beforeRead = (c) => {
+          if (c.file !== file || c.request !== actor) return;
+          if (route === "opening" && !edited && c.position === 0 && c.size === 4096) change();
+          if (edited && c.position === tailPosition && c.size === 4096 && !tail) {
+            tail = true;
+            if (fault === "EIO") throw Object.assign(new Error("B tail EIO"), { code: "EIO" });
+            return waited.hold();
+          }
+        };
+        const observing = outcome(page(actor, null, 2, true));
+        try {
+          if (fault === "pending") await waitForIo(waited.waiting, observing);
+          else await observing;
+          io.beforeStat = io.afterRead = io.beforeRead = undefined;
+          const sibling = await deliver?.(),
+            peer = await late();
+          restore();
+          appendFileSync(file, entry(6, "growth after restore"));
+          const old = await outcome(page("old", shortCursor)),
+            aliasResult = await outcome(page("alias", alias));
+          const issued = peer.value?.next_cursor;
+          const next = issued ? await outcome(page("issued", issued)) : undefined;
+          waited.release();
+          const b = await observing;
+          const val = (r: Result) => r.value?.events.map((x) => x.content) ?? message(r);
+          expect(edited && tail).toBe(true);
+          if (withShortReader) expect(sibling).toBeDefined();
+          if (fault === "EIO") expect("error" in b && b.error).toMatchObject({ code: "EIO" });
+          expect(record.at(-1)).toEqual([
+            0,
+            4096,
+            mode === "changed" ? "Edited part" : "Shared head",
+          ]);
+          if (route === "opening")
+            expect(record.map((i) => i.slice(0, 2))).toEqual([
+              [0, short.length + extension.length],
+              [0, 4096],
+            ]);
+          else expect(reads).toEqual([[0, short.length, true]]);
+          for (const r of [sibling, peer, old, aliasResult]) {
+            if (!r) continue;
+            if (mode === "changed") expect.soft(message(r)).toBe(stale);
+            else expect.soft(val(r)).toContain("Shared head");
+          }
+          const shouldIssue = route === "opening" && mode !== "changed";
+          expect.soft(!!issued).toBe(shouldIssue);
+          if (shouldIssue)
+            expect.soft(next?.value?.events.map(({ content }) => content)).toEqual(["Opening row"]);
+        } finally {
+          io.beforeStat = io.afterRead = io.beforeRead = undefined;
+          waited.release();
+          await Promise.all([observing, deliver?.(), late()]);
+        }
+      },
+    );
+  }
+}

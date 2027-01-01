@@ -11,6 +11,7 @@ const APPEND_PROBE_BYTES = 1024;
 export const SESSION_LOG_APPEND_PROBE_BUDGET = 2 * APPEND_PROBE_BYTES;
 
 type Block = { position: number; bytes: Buffer };
+type ObserveLogRead = (position: number, bytes: Buffer) => void;
 /** The generation object belongs to an open descriptor; its metadata stamp can recur. */
 export type SessionLogGeneration = { fileVersion: string; stat: BigIntStats };
 type Version = {
@@ -46,11 +47,13 @@ export interface SessionLogSnapshot {
   pathStat(): Promise<BigIntStats>;
   stat(): Promise<Stats>;
   stat(options: { bigint: true }): Promise<BigIntStats>;
+  /** The callback receives only physical bytes read by this caller, in file coordinates. */
   read(
     buffer: Buffer,
     offset: number,
     length: number,
     position: number,
+    observeRead?: ObserveLogRead,
   ): Promise<{ bytesRead: number }>;
   readCurrent(
     buffer: Buffer,
@@ -139,14 +142,17 @@ async function readBytes(
   position: number,
   length: number,
   observer?: SessionLogObserver,
+  observeRead?: ObserveLogRead,
 ): Promise<Buffer> {
   const bytes = Buffer.allocUnsafe(length);
   let filled = 0;
   while (filled < length) {
     const { bytesRead } = await fd.read(bytes, filled, length - filled, position + filled);
     if (!bytesRead) break;
+    const start = filled;
     filled += bytesRead;
     if (position === 0) observer?.observeOpeningBytes(position, bytes.subarray(0, filled));
+    observeRead?.(position + start, bytes.subarray(start, filled));
   }
   return bytes.subarray(0, filled);
 }
@@ -257,7 +263,7 @@ class SessionLog {
         observeGeneration,
         pathStat,
         stat: stat as SessionLogSnapshot["stat"],
-        read: async (buffer, offset, length, position) => {
+        read: async (buffer, offset, length, position, observeRead) => {
           if (released) throw new Error("transcript read after close");
           await version.ready;
           let filled = 0;
@@ -267,8 +273,14 @@ class SessionLog {
               length - filled,
               SESSION_LOG_BLOCK_BYTES - (at % SESSION_LOG_BLOCK_BYTES),
             );
-            const part = await this.#block(fd, version, at, count, observer, () =>
-              byteUse.reuse(version.reuse),
+            const part = await this.#block(
+              fd,
+              version,
+              at,
+              count,
+              observer,
+              () => byteUse.reuse(version.reuse),
+              observeRead,
             );
             part.copy(buffer, offset + filled);
             filled += part.length;
@@ -354,11 +366,12 @@ class SessionLog {
     length: number,
     observer: SessionLogObserver | undefined,
     reuse: () => void,
+    observeRead?: ObserveLogRead,
   ): Promise<Buffer> {
     // Appends racing this read can be observed by its caller, but never seed
     // this version with bytes that weren't in its opening snapshot.
     if (version.reuse !== this.#epochs.reuse || BigInt(position + length) > version.stat.size)
-      return readBytes(fd, position, length, observer);
+      return readBytes(fd, position, length, observer, observeRead);
     const key = Math.floor(position / SESSION_LOG_BLOCK_BYTES);
     const cached = version.blocks.get(key);
     if (cached && cached.position <= position) {
@@ -380,9 +393,15 @@ class SessionLog {
       const bytes = retained
         ? Buffer.concat([
             retained,
-            await readBytes(fd, position + retained.length, length - retained.length, observer),
+            await readBytes(
+              fd,
+              position + retained.length,
+              length - retained.length,
+              observer,
+              observeRead,
+            ),
           ])
-        : await readBytes(fd, position, length, observer);
+        : await readBytes(fd, position, length, observer, observeRead);
       if (
         bytes.length === length &&
         this.#version === version &&

@@ -38,6 +38,7 @@ const requiredBridgeSlots = [
   [I, "request", "displayLive"],
   [SP, "legacyRoute", "displayLive"],
   [I, "request.observeDisplay", "observeClaudeWorkspaceLookup"],
+  [R, "observeClaudeWorkspaceLookup", "pathIdentity"],
   [BR, "displayLive", "observeDisplay"],
   [BR, "displayLive", "observe"],
   [D, "observe", "read"],
@@ -83,6 +84,7 @@ const observationCalls = new Set([
   "publishPathFailure",
   "pathFailed",
 ]);
+const sourceCall = (name) => observationCalls.has(name) || name === "pathIdentity";
 const key = (node) => node?.key?.name ?? node?.key?.value;
 const functionProperty = (node) =>
   node.type === "Property" && /Function/u.test(node.value?.type ?? "");
@@ -152,10 +154,7 @@ function inventory(file, input) {
       if (fs && ["ImportNamespaceSpecifier", "ImportDefaultSpecifier"].includes(specifier.type))
         namespaces.add(specifier.local.name);
       if (fs && specifier.type === "ImportSpecifier") fsImports.add(specifier.local.name);
-      if (
-        specifier.type === "ImportSpecifier" &&
-        (fs || observationCalls.has(specifier.imported.name))
-      )
+      if (specifier.type === "ImportSpecifier" && (fs || sourceCall(specifier.imported.name)))
         remember(specifier.local.name, specifier.imported.name, program);
     }
   }
@@ -171,7 +170,7 @@ function inventory(file, input) {
             : init;
         if (["Identifier", "MemberExpression"].includes(bound.type)) {
           const name = scopedCallName(bound, aliases, [program, ...scopes]);
-          if (fsSamples.has(name) || observationCalls.has(name)) {
+          if (fsSamples.has(name) || sourceCall(name)) {
             remember(node.id.name, name, scope);
             if (fsImports.has(bound.name) || namespaces.has(syntax(input, bound.object)))
               fsImports.add(node.id.name);
@@ -216,7 +215,8 @@ function inventory(file, input) {
       (file === R || file === H) &&
       ((["list", "targetedSource"].includes(name) && ["this.#claude", "claude"].includes(object)) ||
         (name === "verifiedClaudeControlTarget" && object === "this") ||
-        ["imageScope", "readClaudeSourceInScope", "nativeWorkspaceSource"].includes(name));
+        ["imageScope", "readClaudeSourceInScope", "nativeWorkspaceSource"].includes(name) ||
+        (file === R && owner === "observeClaudeWorkspaceLookup" && name === "pathIdentity"));
     const asyncSample =
       file === L &&
       ((["read", "stat"].includes(name) && callee.type === "MemberExpression") ||
@@ -460,6 +460,7 @@ export const claudeSourceCaptureRegistrations = new Map([
       ),
       ...at(
         "observeClaudeWorkspaceLookup",
+        "pathIdentity(workspace)",
         'observeBound((key,boundNativeRef)=>{const[,,directory]=JSON.parse(key)as[NativeSession["agent"],string,string];return(boundNativeRef.toLowerCase()===nativeRef.toLowerCase()&&withinIdentity(directory,root));})',
         "withClaudeSourceObservation(sources,read,false)",
       ),
@@ -772,9 +773,9 @@ export const claudeSourceCaptureRegistrations = new Map([
       ),
       ...at(
         "block",
-        "readBytes(fd,position,length,observer)",
-        "readBytes(fd,position+retained.length,length-retained.length,observer)",
-        "readBytes(fd,position,length,observer)",
+        "readBytes(fd,position,length,observer,observeRead)",
+        "readBytes(fd,position+retained.length,length-retained.length,observer,observeRead)",
+        "readBytes(fd,position,length,observer,observeRead)",
       ),
       ...at("observeOpenSessionLogGeneration", "logStat(file,observer)"),
       ...at("openSessionLog", "logStat(file,observer)"),
@@ -996,6 +997,15 @@ const shapes = [
       "constsize=readSync(fd,buffer,0,buffer.length,0);",
       "observeClaudeTranscriptOpening(transcript,info)?.(0,buffer.subarray(0,size));",
       "JSON.parse(line)",
+    ],
+  ],
+  [
+    R,
+    "observeClaudeWorkspaceLookup",
+    [
+      "constroot=pathIdentity(workspace);",
+      "constsources=this.#paging.claudeBlocks.observeBound(",
+      "returnwithClaudeSourceObservation(sources,read,false);",
     ],
   ],
   [

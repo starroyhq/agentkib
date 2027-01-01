@@ -48,6 +48,12 @@ import {
 } from "@agentkib/conversation-state";
 import { callLeadTool, post as postDshBridge } from "../../../packages/dsh-bridge-plugin/client.js";
 import { DshBridge } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
+import { probeDshWriter } from "../../../packages/backend/src/agents/dsh/dsh-writer";
+import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
+import {
+  createIdlePromptPermits,
+  startIdlePrompt,
+} from "../../../packages/dsh-bridge-plugin/idle-prompt.js";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
 import { installManagedClaimObserver } from "../../../packages/backend/src/managed/d4-claim-observer";
 import { RuntimeRequestError } from "../electron/main/runtime-host";
@@ -5710,6 +5716,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         now: number,
         running: boolean,
         live = true,
+        turn = running ? 1 : null,
       ) =>
         post(DSH_BRIDGE_PATHS.report, {
           token,
@@ -5731,7 +5738,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
               sessionId,
               live,
               status: running ? "running" : "idle",
-              turn: running ? 1 : null,
+              turn,
               cursor: -1,
               queue: [],
               streamText: "",
@@ -5966,9 +5973,17 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    async function registerDshWorker(start: number, running: boolean, idlePrompt = false) {
+    async function registerDshWorker(
+      start: number,
+      running: boolean,
+      idlePrompt = false,
+      leadTools = false,
+    ) {
       const { post, register, report } = dshTestClient();
-      const token = await register(undefined, idlePrompt ? { idlePrompt: true } : undefined);
+      const token = await register(undefined, {
+        ...(idlePrompt && { idlePrompt: true }),
+        ...(leadTools && { leadTools: true }),
+      });
       const target = "native-dsh-worker";
       await report(token, target, start, running);
       const store = new BackendStore(join(data, "agentkib.db"));
@@ -5977,6 +5992,196 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       if (!worker) throw new Error("Missing DSH Worker session");
       return { worker, target, token, post };
     }
+
+    function observeDshWorkerCall(worker: string, operation: "steer" | "send") {
+      const entered = Promise.withResolvers<DshBridge>();
+      const request = DshBridge.prototype.request;
+      const observer = vi.spyOn(DshBridge.prototype, "request").mockImplementation(function (
+        this: DshBridge,
+        ...args
+      ) {
+        const result = request.apply(this, args);
+        if (args[0].sessionId === worker && args[0].operation === operation) entered.resolve(this);
+        return result;
+      });
+      const originalRequestId = () => {
+        const requests = withManagedLedgerReader(data, (database) =>
+          database
+            .prepare("SELECT request_id AS id,phase FROM managed_commands WHERE session_id=?")
+            .all(worker),
+        );
+        expect(requests).toEqual([{ id: expect.any(String), phase: "prepared" }]);
+        return String(requests![0]!.id);
+      };
+      return { entered: entered.promise, originalRequestId, close: () => observer.mockRestore() };
+    }
+
+    it
+      .skipIf(process.platform !== "darwin")
+      .each(["same turn", "ended", "next turn", "observed restart", "ends after handoff"] as const)(
+      "binds a DSH Worker steer to the originally selected running turn (%s)",
+      async (change) => {
+        const { sessionId, nativeId } = await terminalSession();
+        const terminal = await connectTerminal(sessionId, nativeId);
+        await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+        const { worker, target, token, post } = await registerDshWorker(
+          Date.now(),
+          true,
+          false,
+          true,
+        );
+        expect(await terminal.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+          lead: { paused: false },
+        });
+        const original = await live(worker);
+        expect(original).toMatchObject({
+          status: "running",
+          turnId: "dsh-turn-1",
+          steerEnabled: true,
+        });
+        const observation = observeDshWorkerCall(worker, "steer");
+        const text = "Continue checking the original turn";
+        const pending = terminal.postRaw("/v1/lead-call", {
+          name: "worker_send",
+          input: { worker: "worker-1", mode: "steer", text },
+        });
+        const client = dshTestClient();
+        const report = (turn: number | null) =>
+          client.report(token, target, Date.now(), !!turn, true, turn);
+        try {
+          const bridge = await Promise.race([
+            observation.entered,
+            pending.then(() => {
+              throw new Error("Worker finished before target selection");
+            }),
+          ]);
+          const requestId = observation.originalRequestId();
+          const offers = async () => {
+            bridge.leadChanged();
+            const response = await post(DSH_BRIDGE_PATHS.poll, { token });
+            return response.commands.filter(
+              (command) =>
+                command.type === "prompt" &&
+                command.mode === "steer" &&
+                command.sessionId === target &&
+                command.requestId === requestId &&
+                command.content?.[0]?.text === text,
+            );
+          };
+          const expected = change === "same turn" || change === "ends after handoff";
+          if (!expected) {
+            await report(null);
+            expect((await live(worker)).turnId).toBeNull();
+          }
+          if (change === "next turn") await report(2);
+          if (change === "observed restart") await report(1);
+          expect((await live(worker)).connectionGeneration).toBe(original.connectionGeneration);
+
+          const delivered = await offers();
+          expect(delivered).toHaveLength(Number(expected));
+          if (change === "ends after handoff") await report(null);
+          if (delivered.length)
+            await post(DSH_BRIDGE_PATHS.result, {
+              token,
+              commandId: delivered[0]!.commandId,
+              ok: true,
+              value: { ok: true },
+            });
+          expect(JSON.parse((await pending).body.text)).toMatchObject({
+            requestId,
+            accepted: expected,
+            controlOutcome: expected ? "accepted" : "not-dispatched",
+          });
+          expect(await offers()).toHaveLength(0);
+        } finally {
+          observation.close();
+        }
+      },
+    );
+
+    it
+      .skipIf(process.platform !== "darwin")
+      .each(["free", "held", "observed release", "held after handoff"] as const)(
+      "keeps cold DSH Worker delivery on the original writer observation (%s)",
+      async (change) => {
+        const { sessionId, nativeId } = await terminalSession();
+        const terminal = await connectTerminal(sessionId, nativeId);
+        await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
+        const { worker, target, token, post } = await registerDshWorker(
+          Date.now(),
+          false,
+          false,
+          true,
+        );
+        const home = join(environment.HOME!, ".dsh");
+        const slug = workspace.replace(/[/\\:]+/g, "-").replace(/^-+/, "");
+        const directory = join(home, "sessions", `--${slug}--`, target);
+        mkdirSync(directory, { recursive: true });
+        expect(probeDshWriter(target, workspace, home)).toBe("free");
+        expect(await terminal.local("lead-assign-workers", { workers: [worker] })).toMatchObject({
+          lead: { paused: false },
+        });
+        await dshTestClient().report(token, target, Date.now(), false, false);
+        const observation = observeDshWorkerCall(worker, "send");
+        const text = "Check the workspace on the selected session";
+        const pending = terminal.postRaw("/v1/lead-call", {
+          name: "worker_send",
+          input: { worker: "worker-1", text },
+        });
+        let release: (() => void) | undefined;
+        try {
+          const bridge = await Promise.race([
+            observation.entered,
+            pending.then(() => {
+              throw new Error("Worker finished before target selection");
+            }),
+          ]);
+          const requestId = observation.originalRequestId();
+          const observeHeld = () => {
+            release = acquirePortableFileLease(join(directory, "session.lock"));
+            expect(probeDshWriter(target, workspace, home)).toBe("held");
+            expect(bridge.projectAgentRoles(worker).worker).toBe("dsh-session-in-use");
+          };
+          const offers = async () => {
+            bridge.leadChanged();
+            const response = await post(DSH_BRIDGE_PATHS.poll, { token });
+            return response.commands.filter(
+              (command) =>
+                command.type === "prompt" &&
+                command.sessionId === target &&
+                command.requestId === requestId &&
+                command.content?.[0]?.text === text,
+            );
+          };
+          if (change === "held" || change === "observed release") observeHeld();
+          if (change === "observed release") {
+            release?.();
+            release = undefined;
+            expect(probeDshWriter(target, workspace, home)).toBe("free");
+          }
+          const expected = change === "free" || change === "held after handoff";
+          const delivered = await offers();
+          expect(delivered).toHaveLength(Number(expected));
+          if (change === "held after handoff") observeHeld();
+          if (delivered.length)
+            await post(DSH_BRIDGE_PATHS.result, {
+              token,
+              commandId: delivered[0]!.commandId,
+              ok: true,
+              value: { ok: true },
+            });
+          expect(JSON.parse((await pending).body.text)).toMatchObject({
+            requestId,
+            accepted: expected,
+            controlOutcome: expected ? "accepted" : "not-dispatched",
+          });
+          expect(await offers()).toHaveLength(0);
+        } finally {
+          release?.();
+          observation.close();
+        }
+      },
+    );
 
     it
       .skipIf(process.platform !== "darwin")
@@ -6757,9 +6962,18 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
       },
     );
 
-    it.skipIf(process.platform !== "darwin")(
-      "drains an accepted DSH host queue entry after replacing the original Lead connection",
-      async () => {
+    it
+      .skipIf(process.platform !== "darwin")
+      .each([
+        "continuous drain",
+        "pause before take",
+        "pause before authorization",
+        "pause after mark",
+        "pause and resume after mark",
+        "pause after handoff",
+      ] as const)(
+      "binds each accepted DSH host queue drain to the current pause (%s)",
+      async (change) => {
         const { sessionId, nativeId } = await terminalSession();
         const terminal = await connectTerminal(sessionId, nativeId);
         await terminal.post("/v1/commands", { afterCommandId: null, waitMs: 0, leadTools: true });
@@ -6775,6 +6989,10 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(response.status).toBe(200);
         const submitted = JSON.parse(response.body.text);
         expect(submitted).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+        const observe = vi.spyOn(OrchestrationService.prototype, "overview");
+        expect((await terminal.local("lead-status")).lead).toMatchObject({ paused: false });
+        const orchestration = observe.mock.contexts.at(-1)!;
+        observe.mockRestore();
         await terminal.reconnect();
         await dshTestClient().report(token, target, Date.now(), false);
         const scheduled = (
@@ -6797,12 +7015,62 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         };
         const plan = await rpc("claude.managed", { ...claim, operation: "schedule-prepare" });
         expect(plan).toMatchObject({ accepted: true, permitId: expect.any(String) });
+        const beforeTake = change === "pause before take";
+        const entered = Promise.withResolvers<DshBridge>();
+        const original = DshBridge.prototype.dispatchIdlePrompt;
+        const dispatch =
+          beforeTake &&
+          vi.spyOn(DshBridge.prototype, "dispatchIdlePrompt").mockImplementation(function (
+            this: DshBridge,
+            ...args
+          ) {
+            const result = original.apply(this, args);
+            if (args[0].requestId === claim.requestId) entered.resolve(this);
+            return result;
+          });
         const pending = rpc("claude.managed", {
           ...claim,
           operation: "schedule-dispatch",
           permitId: plan.permitId,
           expectedRevision: plan.expectedRevision ?? claim.expectedRevision,
         });
+        const settle = async (issued: boolean) => {
+          expect(await pending).toMatchObject({
+            requestId: claim.requestId,
+            controlOutcome: issued ? "accepted" : "not-dispatched",
+          });
+          if (!issued)
+            expect(
+              withManagedLedgerReader(data, (db) =>
+                db
+                  .prepare(`
+              SELECT json_extract(item.value, '$.id') AS id, json_extract(item.value, '$.status') AS status
+              FROM claude_host_states state, json_each(state.record, '$.work') item
+              WHERE json_extract(item.value, '$.id')=?
+            `)
+                  .all(claim.itemId),
+              ),
+            ).toEqual([{ id: claim.itemId, status: "pending" }]);
+        };
+        if (beforeTake) {
+          try {
+            await Promise.race([
+              entered.promise,
+              pending.then(() => {
+                throw new Error("Drain completed before staging the DSH command");
+              }),
+            ]);
+            expect(orchestration.pause(sessionId).paused).toBe(true);
+            const poll = await post(DSH_BRIDGE_PATHS.poll, { token });
+            expect(
+              poll.commands.filter((command) => command.requestId === claim.requestId),
+            ).toEqual([]);
+            await settle(false);
+          } finally {
+            if (dispatch) dispatch.mockRestore();
+          }
+          return;
+        }
         const poll = await post(DSH_BRIDGE_PATHS.poll, { token });
         const commands = poll.commands.filter((command) => command.type === "idle-prompt");
         expect(commands).toEqual([
@@ -6815,15 +7083,69 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         ]);
         const [command] = commands;
         const permit = { token, commandId: command.commandId, permit: command.permit };
-        expect(await post(DSH_BRIDGE_PATHS.idleAdmission, permit)).toEqual({ authorized: true });
+        if (change === "pause before authorization")
+          expect(orchestration.pause(sessionId).paused).toBe(true);
+        const checksMark =
+          change === "pause after mark" || change === "pause and resume after mark";
+        const mark = checksMark
+          ? afterDispatchCommit(() => {
+              expect(orchestration.pause(sessionId).paused).toBe(true);
+              if (change === "pause and resume after mark")
+                expect(orchestration.resume(sessionId, "agentkib-local-owner").paused).toBe(false);
+            })
+          : undefined;
+        type Message = { id: string; source: { rpcId: string }; content: { text: string }[] };
+        const messages: Message[] = [];
+        const agent = {
+          id: target,
+          session: {
+            header: { id: target },
+            get seq() {
+              return messages.length;
+            },
+            eventAt: (position: number) => messages[position],
+          },
+          inbox: { nextTurn: [], nextStep: [] },
+          runMaintenance: async (run: (signal: AbortSignal) => unknown) =>
+            run(new AbortController().signal),
+          followup: (message: Message) => messages.push(message),
+        };
+        const services = {
+          agents: { get: () => agent },
+          attachments: { admitPromptContent: async (parts: unknown[]) => parts },
+          workspaceRegistry: { archivedSessionIds: [] },
+        };
+        const outcome = await startIdlePrompt(command, {
+          permits: createIdlePromptPermits(() => command.permit.generation),
+          service: (name: keyof typeof services) => services[name],
+          resolveAgent: async () => agent,
+          readContent: async (parts: unknown[]) => parts,
+          authorize: async () =>
+            (await post(DSH_BRIDGE_PATHS.idleAdmission, permit)).authorized === true,
+        }).finally(() => mark?.restore());
+        if (checksMark) expect(mark?.commits()).toBe(1);
+        if (change === "pause after handoff")
+          expect(orchestration.pause(sessionId).paused).toBe(true);
+        const issued = change === "continuous drain" || change === "pause after handoff";
+        expect(messages).toEqual(
+          issued
+            ? [
+                expect.objectContaining({
+                  id: claim.itemId,
+                  source: expect.objectContaining({ rpcId: submitted.requestId }),
+                  content: [{ type: "text", text }],
+                }),
+              ]
+            : [],
+        );
         expect(await post(DSH_BRIDGE_PATHS.idleAdmission, permit)).toEqual({ authorized: false });
         await post(DSH_BRIDGE_PATHS.result, {
           token,
           commandId: command.commandId,
           ok: true,
-          value: { status: "accepted" },
+          value: outcome,
         });
-        expect(await pending).toMatchObject({ controlOutcome: "accepted" });
+        await settle(issued);
       },
     );
 

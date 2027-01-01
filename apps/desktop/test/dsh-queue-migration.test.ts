@@ -831,7 +831,7 @@ describe("DSH queue migration journal", () => {
             status: "idle",
             sendEnabled: true,
           }),
-          async (request, beforeWrite) =>
+          async (request, beforeWrite, _restrictNativePolicy, _item, drain) =>
             acceptScheduledFixture(
               f.root,
               queuedSendRequest(
@@ -864,6 +864,7 @@ describe("DSH queue migration journal", () => {
                     permit,
                   },
                   beforeWrite,
+                  { target: () => {}, drain },
                 );
                 if (!admission.authorize(permit)) throw new Error("not-dispatched");
                 expect(admission.authorize(permit)).toBe(false);
@@ -1071,7 +1072,7 @@ describe("DSH queue migration journal", () => {
           status: "idle",
           sendEnabled: true,
         }),
-        async (request, beforeWrite, restrictNativePolicy) =>
+        async (request, beforeWrite, restrictNativePolicy, _item, drain) =>
           acceptScheduledFixture(
             f.root,
             queuedSendRequest(
@@ -1104,6 +1105,7 @@ describe("DSH queue migration journal", () => {
                   permit,
                 },
                 beforeWrite,
+                { target: () => {}, drain },
               );
               if (!admission.authorize(permit)) throw new Error("not-dispatched");
             },

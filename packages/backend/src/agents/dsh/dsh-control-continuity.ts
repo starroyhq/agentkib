@@ -164,7 +164,9 @@ export class DshControlContinuity<R extends Runtime> {
     const current = tracked.epoch.capture();
     const turnCurrent = selection.kind === "running-turn" ? tracked.turn.capture() : undefined;
     const writerCurrent =
-      selection.kind === "delivery" && !value.loaded ? tracked.coldWriter.capture() : undefined;
+      selection.kind === "delivery" && !value.runtime.states.get(id)?.live
+        ? tracked.coldWriter.capture()
+        : undefined;
     tracked.users++;
     return {
       current: () =>

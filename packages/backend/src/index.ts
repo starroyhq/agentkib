@@ -2772,10 +2772,7 @@ export class TypeScriptBackend {
             const request = claudeWorkerControlInput(value);
             return enter(() => this.#claudeSessionProvider!.native(request, beforeDispatch));
           }
-          const options = {
-            ...delegatedWorkerControlOptions(beforeDispatch),
-            codexFollowerApproval,
-          };
+          const options = delegatedWorkerControlOptions(beforeDispatch, codexFollowerApproval);
           return this.#withWebRead((owner) => owner.managedControl(value, false, options));
         };
         const source = { kind: "project-agent" as const };

@@ -40,6 +40,8 @@ import {
   dshConversationEvents,
   type DshBridgeOptions,
 } from "../../../packages/backend/src/agents/dsh/dsh-bridge";
+import { probeDshWriter } from "../../../packages/backend/src/agents/dsh/dsh-writer";
+import { acquirePortableFileLease } from "../../../packages/backend/src/managed-session-lock";
 import {
   createDshWorker,
   DshLaneWatch,
@@ -850,6 +852,7 @@ async function fixture({
   reconcileGiveUpMs = 300,
   waitForWatch = true,
   onSessionsChanged,
+  writerStatus,
   cachedSessionIds = [],
   setupDsh,
 }: {
@@ -862,6 +865,7 @@ async function fixture({
   reconcileGiveUpMs?: number;
   waitForWatch?: boolean;
   onSessionsChanged?: DshBridgeOptions["sessionsChanged"];
+  writerStatus?: DshBridgeOptions["writerStatus"];
   cachedSessionIds?: string[];
   setupDsh?: (dsh: ReturnType<typeof fakeDsh>) => void;
 } = {}) {
@@ -904,6 +908,7 @@ async function fixture({
     workspaceFor: (cwd) =>
       cwd.startsWith(workspace) ? { id: "workspace", path: workspace } : null,
     workspacePath: (id) => (id === "workspace" ? workspace : null),
+    writerStatus,
     sessionsChanged: (ids) => {
       changed.push(ids);
       onSessionsChanged?.(ids);
@@ -1066,19 +1071,39 @@ describe("DeepSeek Harness host queue dispatch", () => {
 
   it.each([
     "cold send",
+    ...(process.platform === "darwin" || process.platform === "linux"
+      ? ([
+          "cold send while held",
+          "cold send after observed release",
+          "cold send after summary-only release",
+          "cold send after unobserved release",
+        ] as const)
+      : []),
     "cold idle grant",
     "stable idle grant",
     "controller returned before idle grant",
     "controller observed offline after idle mark",
+    "queue paused after idle mark",
+    "queue pause returned after idle mark",
   ] as const)("binds DSH transport to the selected controller ($0)", async (scenario) => {
-    const f = await fixture();
-    f.plugin.close();
+    let storage: string | undefined;
+    let sessionsChanged: (() => void) | undefined;
+    const f = await fixture({
+      writerStatus: (id, cwd) => (storage ? probeDshWriter(id, cwd, storage) : "free"),
+      onSessionsChanged: () => sessionsChanged?.(),
+      lead: { sessions: () => [], tools: () => null, call: async () => ({ text: "" }) },
+    });
     const status = () =>
       f.bridge.management({
         operation: "dsh-bridge-status",
         deviceId: "agentkib-local-owner",
       }).runtimes as unknown[];
-    await until(() => status().length === 0);
+    const detached = Promise.withResolvers<void>();
+    sessionsChanged = () => {
+      if (!status().length) detached.resolve();
+    };
+    f.plugin.close();
+    await detached.promise;
     const registration = JSON.parse(
       readFileSync(path.join(f.agentkibHome, "dsh-bridge", "discovery-v1.json"), "utf8"),
     );
@@ -1105,7 +1130,7 @@ describe("DeepSeek Harness host queue dispatch", () => {
           })
         ).token,
       );
-    const report = (token: string, loaded: boolean) =>
+    const report = (token: string, loaded: boolean, summaryOnly = false) =>
       socket(DSH_BRIDGE_PATHS.report, {
         token,
         sessions: [
@@ -1121,24 +1146,34 @@ describe("DeepSeek Harness host queue dispatch", () => {
             origin: null,
           },
         ],
-        states: [
-          {
-            sessionId: "session-a",
-            status: "idle",
-            live: loaded,
-            turn: null,
-            cursor: -1,
-            queue: [],
-            streamText: "",
-            streamTruncated: false,
-            pending: 0,
-          },
-        ],
+        states: summaryOnly
+          ? []
+          : [
+              {
+                sessionId: "session-a",
+                status: "idle",
+                live: loaded,
+                turn: null,
+                cursor: -1,
+                queue: [],
+                streamText: "",
+                streamTruncated: false,
+                pending: 0,
+              },
+            ],
       });
     const first = await register();
     const cold = scenario.startsWith("cold");
-    const direct = scenario === "cold send";
-    await report(first, !cold);
+    const direct = scenario.startsWith("cold send");
+    const compareWriter = direct && scenario !== "cold send";
+    storage = compareWriter ? path.join(f.root, "native-dsh-home") : undefined;
+    const slug = f.workspace.replace(/[/\\:]+/g, "-").replace(/^-+/, "");
+    const sessionDir = storage
+      ? path.join(storage, "sessions", `--${slug}--`, "session-a")
+      : undefined;
+    if (sessionDir) mkdirSync(sessionDir, { recursive: true });
+    const summaryOnly = scenario === "cold send after summary-only release";
+    await report(first, !cold || summaryOnly, summaryOnly);
     const sessionId = "ak-session-a";
     const deviceId = "device-1";
     const data = path.join(f.root, "data");
@@ -1153,7 +1188,8 @@ describe("DeepSeek Harness host queue dispatch", () => {
         runtimeBootId: String(live().runtimeBootId),
       }),
       async () => live(),
-      (request, admitted, item) => host.dispatch(request, admitted, item),
+      (request, admitted, _restrictNativePolicy, item, drain) =>
+        host.dispatch(request, admitted, item, drain),
     );
     const host = new DshHostQueue(queue, f.bridge);
     const text = "Input through the original DSH controller";
@@ -1197,10 +1233,54 @@ describe("DeepSeek Harness host queue dispatch", () => {
       permit: { id: string; generation: string; expiresAt: number };
       content?: unknown;
     };
-    const awaited = await until(async () => {
+    const pollInput = async () => {
+      f.bridge.leadChanged();
       const poll = await socket(DSH_BRIDGE_PATHS.poll, { token: first });
-      return (poll.commands as Command[]).find((command) => command.requestId === attempt);
-    });
+      return (poll.commands as Command[]).filter((command) => command.requestId === attempt);
+    };
+    let release: (() => void) | undefined;
+    if (sessionDir) {
+      expect(readPendingManagedCommands(data, sessionId)).toContainEqual(
+        expect.objectContaining({ requestId: origin, phase: "prepared" }),
+      );
+      release = acquirePortableFileLease(path.join(sessionDir, "session.lock"));
+      if (scenario !== "cold send after unobserved release")
+        expect(f.bridge.projectAgentRoles(sessionId).worker).toBe("dsh-session-in-use");
+      if (scenario !== "cold send while held") {
+        release();
+        release = undefined;
+      }
+    }
+    const offered = await pollInput().finally(() => release?.());
+    const expected =
+      !summaryOnly &&
+      scenario !== "cold send while held" &&
+      scenario !== "cold send after observed release";
+    expect(offered).toHaveLength(Number(expected));
+    if (!expected) {
+      expect(await pending).toMatchObject({ requestId: origin, controlOutcome: "not-dispatched" });
+      expect(await pollInput()).toHaveLength(0);
+      const next = randomUUID();
+      const resumed = f.bridge.request({
+        ...input,
+        requestId: next,
+        expectedRevision: live().revision,
+        operation: "send",
+      });
+      f.bridge.leadChanged();
+      const retry = await socket(DSH_BRIDGE_PATHS.poll, { token: first });
+      const matches = retry.commands.filter((command: Command) => command.requestId === next);
+      expect(matches).toHaveLength(1);
+      await socket(DSH_BRIDGE_PATHS.result, {
+        token: first,
+        commandId: matches[0].commandId,
+        ok: true,
+        value: { ok: true },
+      });
+      expect(await resumed).toMatchObject({ requestId: next, controlOutcome: "accepted" });
+      return;
+    }
+    const awaited = offered[0]!;
     expect(awaited).toMatchObject({
       type: direct ? "prompt" : "idle-prompt",
       requestId: attempt,
@@ -1214,6 +1294,7 @@ describe("DeepSeek Harness host queue dispatch", () => {
         value: { ok: true },
       });
       expect(await pending).toMatchObject({ accepted: true, requestId: origin });
+      expect(await pollInput()).toHaveLength(0);
       return;
     }
     const beforeGrant = readPendingManagedCommands(data, sessionId).find(
@@ -1232,13 +1313,16 @@ describe("DeepSeek Harness host queue dispatch", () => {
     }
 
     const lostAfterMark = scenario === "controller observed offline after idle mark";
+    const pausedAfterMark =
+      scenario === "queue paused after idle mark" ||
+      scenario === "queue pause returned after idle mark";
     const now = Date.now();
     const clock = lostAfterMark && vi.spyOn(Date, "now").mockReturnValue(now);
     const exec = DatabaseSync.prototype.exec;
     let mark: DatabaseSync | undefined;
     let marked = 0;
     const observe =
-      lostAfterMark &&
+      (lostAfterMark || pausedAfterMark) &&
       vi
         .spyOn(DatabaseSync.prototype, "exec")
         .mockImplementation(function (this: DatabaseSync, sql) {
@@ -1251,6 +1335,15 @@ describe("DeepSeek Harness host queue dispatch", () => {
               clock.mockReturnValue(now + 45_001);
               expect(status()).toEqual([]);
               clock.mockReturnValue(now + 1);
+            }
+            if (pausedAfterMark) {
+              const key = queue.scope(sessionId)!.key;
+              queue.stateStore.pause(key, "user-paused");
+              expect(queue.stateStore.peek(key)?.paused).toBe(true);
+              if (scenario === "queue pause returned after idle mark") {
+                queue.stateStore.resumeSerialQueueIf(key, () => true);
+                expect(queue.stateStore.peek(key)?.paused).toBe(false);
+              }
             }
           }
         });
@@ -1276,7 +1369,7 @@ describe("DeepSeek Harness host queue dispatch", () => {
       if (clock) clock.mockRestore();
     }
     const active = scenario === "stable idle grant" || scenario === "cold idle grant";
-    if (lostAfterMark) expect(marked).toBe(1);
+    if (lostAfterMark || pausedAfterMark) expect(marked).toBe(1);
     expect(authorize).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ status: active ? "accepted" : "revoked" });
     expect(peer.agent.followup).toHaveBeenCalledTimes(Number(active));
@@ -1469,6 +1562,7 @@ describe("DeepSeek Harness host queue dispatch", () => {
           text: "queue input",
         },
         beforeDispatch,
+        () => {},
       );
     const admit = vi.fn();
     const pending = dispatch(admit);
@@ -1493,11 +1587,15 @@ describe("DeepSeek Harness host queue dispatch", () => {
         runtimeBootId: String(scope().runtimeBootId),
       }),
       async () => scope(),
-      (request, admitted) =>
-        f.bridge.dispatchIdlePrompt(request, () => {
-          expect(followup).not.toHaveBeenCalled();
-          admitted();
-        }),
+      (request, admitted, _restrictNativePolicy, _item, drain) =>
+        f.bridge.dispatchIdlePrompt(
+          request,
+          () => {
+            expect(followup).not.toHaveBeenCalled();
+            admitted();
+          },
+          drain,
+        ),
     );
     const sessionId = "ak-session-a";
     const deviceId = "device-1";
@@ -1615,7 +1713,8 @@ describe("DeepSeek Harness host queue dispatch", () => {
           runtimeBootId: String(live().runtimeBootId),
         }),
         async () => live(),
-        (request, admitted) => f.bridge.dispatchIdlePrompt(request, admitted),
+        (request, admitted, _restrictNativePolicy, _item, drain) =>
+          f.bridge.dispatchIdlePrompt(request, admitted, drain),
       );
       const routedQueue = new DshHostQueue(queue, f.bridge);
       const control = (operation: string, text: string, extra: Record<string, unknown> = {}) =>
@@ -1698,14 +1797,14 @@ describe("DeepSeek Harness host queue dispatch", () => {
       text: "result may be unknown",
     };
     const admit = vi.fn();
-    await expect(f.bridge.dispatchIdlePrompt(request, admit)).resolves.toMatchObject({
+    await expect(f.bridge.dispatchIdlePrompt(request, admit, () => {})).resolves.toMatchObject({
       controlOutcome: "unknown",
     });
     await f.bridge.request({ operation: "reconcile", sessionId, experimentalEnabled: true });
     expect(
       readControlReceipt(path.join(f.root, "data"), { requestId, deviceId: "device-1" }),
     ).toMatchObject({ status: "unknown", ack: { recovery: "orphaned-dsh-idle-prompt" } });
-    await expect(f.bridge.dispatchIdlePrompt(request, admit)).resolves.toMatchObject({
+    await expect(f.bridge.dispatchIdlePrompt(request, admit, () => {})).resolves.toMatchObject({
       controlOutcome: "unknown",
     });
     expect(admit).toHaveBeenCalledTimes(1);

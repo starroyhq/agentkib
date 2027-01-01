@@ -768,13 +768,14 @@ export const claudeSourceCaptureRegistrations = new Map([
       ...at("acquire.readCurrent", "read(buffer,offset,length,position)"),
       ...at(
         "select",
-        "readBytes(fd,first.position,first.bytes.length,observer)",
-        "readBytes(fd,last.position,last.bytes.length,observer)",
+        "readBytes(fd,first.position,first.bytes.length,observer,compareProbe(first))",
+        "readBytes(fd,last.position,last.bytes.length,observer,compareProbe(last))",
       ),
       ...at(
         "block",
         "readBytes(fd,position,length,observer,observeRead)",
         "readBytes(fd,position+retained.length,length-retained.length,observer,observeRead)",
+        "readBytes(fd,position,length,observer,observeRead)",
         "readBytes(fd,position,length,observer,observeRead)",
       ),
       ...at("observeOpenSessionLogGeneration", "logStat(file,observer)"),

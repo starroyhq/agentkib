@@ -10,6 +10,7 @@ import {
 const backend = new URL("../../../../packages/backend/src/", import.meta.url);
 const paging = "session-paging.ts";
 const log = "session-log-reader.ts";
+const continuity = "agents/claude/claude-log-continuity.ts";
 
 const snapshot = "session-snapshot-history.ts";
 const stream = "session-stream.ts";
@@ -20,65 +21,160 @@ const errors = "session-history-errors.ts";
 
 // Keep the scan roots independent of the declaration list. Removing the
 // last declaration in a module still leaves its live handoff in the scan.
-const pageCaptureFiles = [paging, log, snapshot, stream, owner, turnMeta, projection, errors];
+const pageCaptureFiles = [
+  paging,
+  log,
+  continuity,
+  snapshot,
+  stream,
+  owner,
+  turnMeta,
+  projection,
+  errors,
+];
 const requiredWitnessSlots = [
-  ["fingerprint yields the original snapshot", "fingerprint", "yield"],
-  ["Claude pages collect evidence independently of input tickets", "readPage", "binding"],
-  ["initial validation receives the collection decision", "readPage", "witness-call"],
-  ["last validation receives the collection decision", "readPage", "witness-call"],
-  ["validation fingerprints with its original witness", "validate", "witness-call"],
-  ["initial fingerprint receives the opening witness", "readPage", "witness-call"],
-  ["load forwards the opening callback to the transcript parser", "readTranscript", "witness-call"],
   [
-    "transcript parser forwards the opening callback to the page generator",
+    "page epoch requires the original source and expected epoch",
+    "pagesCurrent",
+    "guard",
+    undefined,
+    continuity,
+  ],
+  [
+    "only the holder of the current source epoch can invalidate it",
+    "invalidatePages",
+    "guard",
+    undefined,
+    continuity,
+  ],
+  [
+    "content disproof increments the shared page epoch",
+    "invalidatePages",
+    "update",
+    undefined,
+    continuity,
+  ],
+  ["capture the original consumer dependency after source preparation", "readTranscript", "call"],
+  ["keep the original input ticket pinned for the read", "readTranscript", "call"],
+  ["load passes the original reader and dependency to the parser", "readTranscript", "call"],
+  [
+    "observer closure keeps the original dependency and byte invalidator",
     "readTranscriptPage",
-    "witness-call",
+    "binding",
   ],
-  ["first collected window joins the original witness", "fingerprint", "call"],
-  ["only the first window starts opening retention", "fingerprint", "condition-shape"],
+  ["physical listener captures actual bytes independently of fresh", "readExactAsync", "binding"],
+  ["fresh reads publish each completed physical segment", "readExactAsync", "call"],
+  ["ordinary reads carry the bound physical callback", "readExactAsync", "call", "awaited"],
+  ["whole-window evidence does not claim a physical read", "readExactAsync", "call"],
+  ["fingerprint marks each yielded range for observation", "fingerprint", "yield"],
+  ["first page fingerprints the descriptor's length", "readPage", "call"],
+  ["validation fingerprints the original EOF", "validate", "call"],
+  ["bind the actual source and epoch", "capturePageDependency", "binding"],
   [
-    "opening witness belongs to the original dependency with reserved bytes",
-    "readTranscript",
+    "page dependency requires its original source, epoch, and bytes",
+    "pageDependencyCurrent",
+    "return-shape",
+  ],
+  [
+    "compare the actual window against the original epoch",
+    "observePageWindow",
     "call",
+    "condition",
   ],
-  ["mark witness as opening before assigning it to the dependency", "readTranscript", "assignment"],
-  ["first opening stores the witness on the original dependency", "readTranscript", "assignment"],
-  ["settle the opening witness after the full fingerprint", "readTranscript", "assignment"],
-  ["completed opening applies disproof to its bound snapshot", "readTranscript", "call"],
-  ["opening witnesses cannot be reclaimed by page publication", "publishPage", "condition-shape"],
-  ["comparison receives the observed windows", "recordPrefixEvidence", "witness-call"],
-  ["registered windows belong to original dependency", "readTranscript", "call"],
-  ["coalesced waiter takes the original witness", "readBackgroundPage", "call"],
-  ["cache hits require a retained page witness", "readBackgroundPage", "call", "condition"],
-  ["cache reader takes the original witness", "readBackgroundPage", "call"],
-  ["cached reader verifies after borrowing the witness", "readBackgroundPage", "call", "awaited"],
-  ["cache holds its producer's witness", "cachePage", "assignment"],
-  ["cache eviction releases its witness claim", "evictCachedPage", "assignment"],
-  ["witness remains live while cached or borrowed", "releaseIdlePageWitness", "condition-shape"],
-  ["ordinary reads construct the original window observer", "readExactAsync", "binding"],
+  ["native window forwards the original reader's bytes", "readTranscriptPage", "call"],
   [
-    "ordinary reads receive the observer before fresh-only sampling",
-    "readExactAsync",
-    "read-branch",
+    "append head probe observes with the original observer and baseline",
+    "select",
+    "call",
+    undefined,
+    log,
   ],
-  ["consumer records the original witness owner", "retainPageWitness", "assignment"],
-  ["borrow counts against the original owner", "retainPageWitness", "update"],
-  ["release selects the recorded witness owner", "releasePageWitness", "binding"],
-  ["release clears the consumer's witness owner", "releasePageWitness", "assignment"],
-  ["release decrements the original owner", "releasePageWitness", "update"],
-  ["physical window keeps original snapshot", "readExactAsync", "call"],
-  ["cached-capable read passes its physical observer", "readExactAsync", "call", "awaited"],
-  ["descriptor block receives its physical observer", "acquire", "call", "awaited", log],
-  ["only actual bytes reach the physical observer", "readBytes", "call", undefined, log],
+  [
+    "append tail probe observes with the original observer and baseline",
+    "select",
+    "call",
+    undefined,
+    log,
+  ],
+  ["changed append bytes notify the original source observer", "select", "call", undefined, log],
+  ["append comparison binds the matching old block and bytes", "select", "binding", undefined, log],
+  [
+    "append disproof advances its original reader epoch",
+    "observeContentConflict",
+    "call",
+    undefined,
+    continuity,
+  ],
+  ["physical overlap advances only the original epoch", "observePageWindow", "call"],
+  ["full prefix conflict advances only the original epoch", "readTranscript", "call"],
+  ["invalidate the original reader's epoch", "invalidatePageGeneration", "call", "condition"],
+  ["drop only tickets of the rejected page", "invalidatePageGeneration", "guard"],
+  ["drop only cache entries of the rejected page", "invalidatePageGeneration", "guard"],
+  ["final check includes the original input ticket", "pageHandoff", "guard"],
+  ["last check", "readTranscript", "call"],
+  ["body and next-ticket handoff", "readTranscript", "call"],
+  ["only path publishing cursor", "publishPage", "call"],
+  [
+    "background page version incorporates original source and epoch",
+    "readBackgroundPage",
+    "binding",
+  ],
   ["coalesced waiter awaits the original producer", "readBackgroundPage", "await"],
-  ["coalesced waiter reads the original witness", "readBackgroundPage", "binding"],
-  ["coalesced waiter checks the retained witness", "readBackgroundPage", "call", "condition"],
+  ["advance foreground LRU only for unpinned tickets", "reservePageBytes", "guard", "claude-lru"],
+  ["generic FIFO preserves pinned tickets", "reservePageBytes", "guard", "generic-fifo"],
+  ["generic FIFO stops at the legacy ticket limit", "reservePageBytes", "fifo-guard"],
+  ["reserve evicts an idle cached page only", "reservePageBytes", "guard"],
   [
-    "each consumer releases its borrowed witness after handoff",
-    "readTranscript",
-    "call",
-    "finally",
+    "reserve observes foreground authority before evicting tickets",
+    "reservePageBytes",
+    "foreground-guard",
   ],
+  ["original direct byte range", "readExactAsync", "call", "awaited"],
+  ["fresh cache comparison is bound before the original read", "readExactAsync", "binding"],
+  ["fresh cache comparison observes only the completed segment", "readExactAsync", "call"],
+  ["only actual bytes reach the physical observer", "readBytes", "call", undefined, log],
+  ["new cache discard uses the checked descriptor bytes", "acquire", "call", undefined, log],
+  ["original log version still owns cache discard", "acquire", "guard", undefined, log],
+  ["fallback physical block read keeps its observer", "block", "guard", undefined, log],
+  ["old block identity cannot be refilled after discard", "block", "guard", undefined, log],
+  ["register original dependency as version consumer", "capturePageDependency", "call"],
+  ["first page binds its original empty snapshot", "readPage", "call"],
+  ["continuation binds the original ticket snapshot", "readPage", "call"],
+  ["original observed snapshot flows into the dependency", "readTranscriptPage", "binding-edge"],
+  ["initial page metadata belongs to its actual descriptor", "readTranscriptPage", "guard"],
+  ["retained fragment is copied before lasting storage", "observePageWindow", "binding"],
+  ["source scope comes from the original reader", "capturePageDependency", "binding"],
+  ["active generation is looked up only in that source scope", "capturePageDependency", "call"],
+  [
+    "generation selection compares the original reader epoch",
+    "capturePageDependency",
+    "generation-guard",
+  ],
+  [
+    "replacement generation keeps the original scope and epoch",
+    "capturePageDependency",
+    "epoch-binding",
+  ],
+  ["first validation checks the original signature before scanning", "readPage", "call"],
+  ["final validation checks the same snapshot after scanning", "readPage", "call"],
+  ["comparison records the actual returned window", "observePageWindow", "call"],
+  ["physical fragment checks the original page before preservation", "observePageWindow", "guard"],
+  [
+    "cached mismatch denies this version without advancing the page epoch",
+    "observePageWindow",
+    "version-rejection",
+  ],
+  [
+    "version rejection compares the exact original snapshot",
+    "invalidateSnapshotVersion",
+    "binding",
+  ],
+  ["version mismatch rejects matching active consumers", "invalidateSnapshotVersion", "guard"],
+  ["temporary cache-hit reference retains the original producer", "readBackgroundPage", "binding"],
+  ["temporary coalesced reference retains the original producer", "readBackgroundPage", "binding"],
+  ["handoff releases the original producer reference", "readTranscript", "call", "finally"],
+  ["release reader state after handoff", "readTranscript", "call", "finally"],
+  ["unpin the original ticket after handoff", "readTranscript", "call", "finally"],
 ];
 
 const rawText = (text) => text.replace(/\s+/gu, " ").trim();
@@ -90,12 +186,28 @@ const ownerOf = (node) =>
     : node.type === "FunctionDeclaration"
       ? node.id?.name
       : undefined;
+const functionScope = (ancestors) =>
+  ancestors.findLast(({ type }) =>
+    ["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"].includes(type),
+  )?.start;
 
 const handoffs = new Set([
   "bindHistoryDelivery",
   "carryHistoryDelivery",
   "requireHistoryDelivery",
   "historyDeliveryCurrent",
+]);
+
+// The shared page epoch compares windows without transferring a reader's eligibility
+// after expiry. These names belonged to the retired per-ticket exception.
+const retiredPageWitnessNames = new Set([
+  "comparePageWitness",
+  "hasPageWitness",
+  "retainPageWitness",
+  "releaseIdlePageWitness",
+  "releasePageWitness",
+  "sharedWitnessOwner",
+  "joinedReaders",
 ]);
 
 const site = (stage, file, method, expression, find, kind = "call") => ({
@@ -189,155 +301,299 @@ const upperCachePorts = [
 ];
 
 const pagingCalls = new Set([
+  "activeCursor",
+  "bindHistoryDelivery",
   "bytesCurrent",
-  "publish",
   "canCache",
   "capturePageDependency",
-  "bindPageDependency",
-  "bindSnapshot",
-  "registerWitness",
-  "retainOpening",
-  "retainPageWitness",
-  "hasPageWitness",
-  "releaseIdlePageWitness",
+  "compareCachedRead",
+  "compareCache",
+  "check",
+  "close",
+  "outsideWindow",
+  "dropPageGeneration",
   "evictCachedPage",
-  "releasePageWitness",
-  "releaseWitness",
+  "expireLater",
+  "fingerprint",
+  "fits",
+  "forgetCursor",
+  "invalidateBytes",
+  "invalidatePageGeneration",
+  "invalidatePages",
+  "invalidateSnapshotVersion",
+  "observeOpeningBytes",
+  "observePageWindow",
+  "observeRead",
+  "observeWindow",
+  "openSessionLog",
   "pageDependencyCurrent",
-  "recordPrefixEvidence",
-  "invalidateSnapshot",
   "pageHandoff",
+  "pagesCurrent",
+  "pathStat",
+  "pinCursor",
+  "pruneCursors",
+  "publish",
   "publishPage",
   "cachePage",
-  "observeWindow",
   "readExactAsync",
-  "openSessionLog",
-  "pathStat",
-  "invalidateBytes",
-  "invalidateReusableBytes",
-  "close",
-  "check",
+  "readPage",
+  "readTranscriptPage",
+  "releasePageReader",
+  "releaseRetainedPage",
+  "reservePageBytes",
+  "retainCursor",
+  "unpinCursor",
+  "usable",
+  "validate",
+  "fitsCursor",
+  "verify",
+  "bindSnapshot",
+  "holdWindow",
+  "retainPageEvidence",
+  "releasePageEvidence",
+  "releaseSource",
+  "releaseEvidence",
+  "releaseShared",
+  "windowsConflict",
 ]);
-const pagingCollections = new Set(["this.#states", "this.#livePages", "this.#liveReads"]);
-const mutations = new Set(["set", "delete", "clear"]);
-const pageSite = (stage, method, expression, find) => site(stage, paging, method, expression, find);
+const pagingCollections = new Set([
+  "this.#states",
+  "this.#livePages",
+  "this.#liveReads",
+  "this.#pageGenerations",
+  "page.windows",
+  "page.readers",
+  "dependency.windows",
+  "dependency.page.readers",
+]);
+const mutations = new Set(["set", "delete", "clear", "add"]);
+const pageSite = (stage, method, expression, find, kind) =>
+  site(stage, paging, method, expression, find, kind);
+
 const pagingPorts = [
+  [
+    "sync parser for independent source types",
+    "read",
+    "this.#readPage( file, cursor, limit, format, context, retain, imageScope, imageScanBudget, )",
+  ],
+  [
+    "time-only conflict evicts same-version cache entries",
+    "invalidateSnapshotVersion",
+    "this.#evictCachedPage(key)",
+  ],
+  ["unpin reschedules pending expiration", "unpinCursor", "this.#expireLater()"],
   ["sync paging for independent source types", "read", "this.#publishPage(next.value)"],
-  ["capture before opening", "readTranscript", "this.#capturePageDependency(read.scope)"],
+  [
+    "incoming ticket identifies the original record",
+    "readTranscript",
+    "this.#activeCursor(cursor)",
+  ],
+  [
+    "keep the original input ticket pinned for the read",
+    "readTranscript",
+    "this.#pinCursor(cursor!, pinned)",
+  ],
   ["source observer reaches descriptor", "readTranscript", "openSessionLog(file, read)"],
-  ["bind original snapshot", "readTranscript", "this.#bindPageDependency(dependency, snapshot)"],
   [
-    "completed opening applies disproof to its bound snapshot",
+    "capture the original consumer dependency after source preparation",
     "readTranscript",
-    'this.#invalidateSnapshot(snapshot, dependency.scope, "prefix")',
+    "this.#capturePageDependency(read, fd.bytesCurrent)",
   ],
   [
-    "opening witness belongs to the original dependency with reserved bytes",
+    "load passes the original reader and dependency to the parser",
     "readTranscript",
-    "this.#registerWitness(samples, dependency.scope, dependency, bytes)",
+    "this.#readTranscriptPage( fd, file, cursor, limit, format, context, retain, imageScope, imageScanBudget, prepared?.source, read, dependency, input, )",
   ],
   [
-    "registered windows belong to original dependency",
+    "full prefix conflict advances only the original epoch",
     "readTranscript",
-    "this.#registerWitness(samples, dependency.scope, dependency)",
+    "this.#invalidatePageGeneration(dependency, fd.invalidateBytes)",
   ],
   [
-    "each consumer releases its borrowed witness after handoff",
+    "version mismatch only revokes the observed version",
     "readTranscript",
-    "this.#releasePageWitness(dependency)",
-    "finally",
-  ],
-  [
-    "an independently verified ticket holds its own witness",
-    "readTranscript",
-    "this.#registerWitness(independent, read.scope)",
-  ],
-  [
-    "replace the prior witness with independently verified ticket data",
-    "readTranscript",
-    "this.#releaseWitness(dependency?.witness)",
-  ],
-  ["clear releases each outstanding witness", "clear", "this.#releaseWitness(witness)"],
-  [
-    "finish releases the temporary verification witness",
-    "readTranscript",
-    "this.#releaseWitness(witness)",
-  ],
-  [
-    "errors release the temporary verification witness",
-    "readTranscript",
-    "this.#releaseWitness(witness)",
-    "finally",
-  ],
-  [
-    "release an unborrowed witness",
-    "releaseIdlePageWitness",
-    "this.#releaseWitness(dependency.witness)",
-  ],
-  ["capacity reclaims only eligible witnesses", "publishPage", "this.#releaseWitness(witness)"],
-  [
-    "full or version mismatch",
-    "readTranscript",
-    "this.#invalidateSnapshot(error.snapshot, read.scope, error.kind)",
-  ],
-  [
-    "full prefix and independent pages",
-    "readTranscript",
-    'this.#recordPrefixEvidence(error.snapshot, read.scope, error.windows, "conflict")',
-  ],
-  [
-    "full prefix byte invalidation",
-    "readTranscript",
-    "fd.invalidateBytes(error.windows !== undefined)",
+    "this.#invalidateSnapshotVersion(dependency.page, error.snapshot)",
   ],
   ["failed read retains path observation", "readTranscript", "fd.pathStat()"],
+  [
+    "read stays on its original proof",
+    "readTranscript",
+    "this.claudeBlocks.verify(read, fd, prepared?.witness)",
+    "awaited",
+  ],
+  ["first reader verifies through its captured reader", "readTranscript", "verify()", "awaited"],
   ["actual descriptor release", "readTranscript", "fd.close()", "awaited"],
   [
-    "bind selected producers to last check",
+    "bind selected producers and input to last check",
     "readTranscript",
-    "this.#pageHandoff( generation, read, delivery.proof, dependency, delivery.dependency, )",
+    "this.#pageHandoff( generation, read, delivery.proof, dependency, delivery.dependency, cursor, input, )",
   ],
   ["last check", "readTranscript", "check()"],
-  ["body and next-ticket handoff", "readTranscript", "this.#publishPage(delivery.candidate, read)"],
+  [
+    "publication consumes original source proof",
+    "readTranscript",
+    "read.publish(delivery.proof)",
+    "condition",
+  ],
+  [
+    "body and next-ticket handoff",
+    "readTranscript",
+    "this.#publishPage(delivery.candidate, dependency)",
+  ],
+  [
+    "refill requires eligible original source proof",
+    "readTranscript",
+    "read.canCache(delivery.proof)",
+    "condition",
+  ],
   [
     "background refill",
     "readTranscript",
     "this.#cachePage(delivery.cache, page, delivery.dependency)",
   ],
   ["upper owner receives original check", "readTranscript", "bindHistoryDelivery(page, check)"],
-  ["peer observation invalidates byte reuse", "readTranscriptPage", "fd.invalidateReusableBytes()"],
   [
-    "first collected window joins the original witness",
-    "fingerprint",
-    "retainOpening?.(pageWitness, count * ranges.length)",
+    "release reader state after handoff",
+    "readTranscript",
+    "this.#releasePageReader(dependency)",
+    "finally",
   ],
   [
-    "native byte observation before next awaited window",
-    "readExactAsync",
-    "observeWindow?.(witnessFor, { position, bytes })",
+    "unpin the original ticket after handoff",
+    "readTranscript",
+    "this.#unpinCursor(cursor!, pinned)",
+    "finally",
   ],
   [
-    "native window forwards observed bytes",
+    "cached producer proof",
+    "readBackgroundPage",
+    "this.#pageDependencyCurrent(cached.dependency)",
+    "condition",
+  ],
+  ["cached reader verifies before delivery", "readBackgroundPage", "verify()", "awaited"],
+  [
+    "coalescing only current producer",
+    "readBackgroundPage",
+    "this.#pageDependencyCurrent(active.dependency)",
+    "condition",
+  ],
+  [
+    "coalesced flight carries original producer",
+    "readBackgroundPage",
+    "flight = { pending: loading, dependency }",
+    undefined,
+    "binding",
+  ],
+  [
+    "cached hit retains its page evidence",
+    "readBackgroundPage",
+    "this.#retainPageEvidence(cached.dependency)",
+  ],
+  [
+    "coalesced waiter retains its page evidence",
+    "readBackgroundPage",
+    "this.#retainPageEvidence(active.dependency)",
+  ],
+  ["cached failure releases its temporary producer", "readBackgroundPage", "releaseShared?.()"],
+  ["coalesced failure releases its temporary producer", "readBackgroundPage", "releaseShared?.()"],
+  ["refill retains the original producer", "cachePage", "this.#retainPageEvidence(dependency)"],
+  [
+    "handoff releases the original producer reference",
+    "readTranscript",
+    "delivery?.releaseShared?.()",
+    "finally",
+  ],
+  ["coalesced producer installed", "readBackgroundPage", "this.#liveReads.set(request, flight)"],
+  ["coalesced producer retired", "readBackgroundPage", "this.#liveReads.delete(request)"],
+  [
+    "refill requires original producer generation",
+    "cachePage",
+    "this.#pageDependencyCurrent(dependency)",
+    "condition",
+  ],
+  [
+    "same owner replacement keeps the existing retention",
+    "cachePage",
+    "this.#livePages.delete(cache.key)",
+  ],
+  ["replacement releases the prior generation", "cachePage", "this.#evictCachedPage(cache.key)"],
+  [
+    "background page LRU",
+    "cachePage",
+    "this.#evictCachedPage(this.#livePages.keys().next().value!)",
+  ],
+  [
+    "background cache entry has original dependency",
+    "cachePage",
+    "this.#livePages.set(cache.key, { version: cache.version, page: structuredClone(page), dependency, })",
+  ],
+  ["single cache removal", "evictCachedPage", "this.#livePages.delete(key)"],
+  [
+    "cache eviction releases the saved generation",
+    "evictCachedPage",
+    "this.#releaseRetainedPage(owner)",
+  ],
+  [
+    "parser receives the pinned original ticket",
     "readTranscriptPage",
-    'this.#recordPrefixEvidence(snapshot, read.scope, [window], "observed-window")',
+    "this.#readPage( file, cursor, limit, format, context, retain, imageScope, imageScanBudget, cursor === null, blockSource, input, dependency && ((snapshot) => (dependency.snapshot = snapshot)), )",
+  ],
+  [
+    "native window forwards the original reader's bytes",
+    "readTranscriptPage",
+    "this.#observePageWindow( dependency, window, physical, cursor !== null || retain || !!imageScanBudget, fd.invalidateBytes, )",
   ],
   [
     "native byte read keeps its context and observer",
     "readTranscriptPage",
     "readExactAsync(fd, block, read, observeWindow)",
+    "awaited",
   ],
-  ["fresh snapshot before validation", "readPage", "bindSnapshot?.(snapshot, opening)"],
-  ["original ticket before validation", "readPage", "bindSnapshot?.(state.snapshot)"],
   [
-    "original proof windows retained before delivery",
+    "first page fingerprints the descriptor's length",
     "readPage",
-    "bindSnapshot?.(state.snapshot, firstWitness)",
+    "fingerprint(length, false, rollout)",
   ],
   [
-    "peer disproof reaches sibling dependencies",
-    "recordPrefixEvidence",
-    'this.#invalidateSnapshot(snapshot, blockScope, "prefix")',
+    "validation fingerprints the original EOF",
+    "validate",
+    "fingerprint(snapshot.length, fresh, rollout)",
   ],
+  ["first page binds its original empty snapshot", "readPage", "bindSnapshot?.(snapshot)"],
+  ["continuation binds the original ticket snapshot", "readPage", "bindSnapshot?.(state.snapshot)"],
+  [
+    "register original dependency as version consumer",
+    "capturePageDependency",
+    "page.readers.add(dependency)",
+  ],
+  [
+    "release enters through the original window reader",
+    "releasePageReader",
+    "dependency.page.readers.delete(dependency)",
+  ],
+  ["paged input checks the original ticket", "readPage", "this.#activeCursor(cursor)"],
+  [
+    "capture rejects a superseded source epoch",
+    "capturePageDependency",
+    "read.pagesCurrent()",
+    "condition",
+  ],
+  [
+    "capture drops a prior generation only when replacing it",
+    "capturePageDependency",
+    "this.#dropPageGeneration(page)",
+  ],
+  [
+    "capture installs the generation of the original reader",
+    "capturePageDependency",
+    "this.#pageGenerations.set(scope, page)",
+  ],
+  [
+    "producer still holds its original epoch",
+    "pageDependencyCurrent",
+    "dependency.read.pagesCurrent()",
+  ],
+  ["producer still holds its original bytes", "pageDependencyCurrent", "dependency.bytesCurrent()"],
   [
     "consumer remains original",
     "pageHandoff",
@@ -351,178 +607,340 @@ const pagingPorts = [
     "condition",
   ],
   [
-    "cached producer proof",
-    "readBackgroundPage",
-    "this.#pageDependencyCurrent(cached.dependency)",
+    "input still matches its pinned record",
+    "pageHandoff",
+    "this.#activeCursor(cursor!)",
     "condition",
   ],
+  ["original read still accepts the proof", "pageHandoff", "read.usable(proof)", "condition"],
   [
-    "cache reader shares original snapshot",
-    "readBackgroundPage",
-    "this.#bindPageDependency(dependency, cached.dependency.snapshot)",
-  ],
-  [
-    "cache hits require a retained page witness",
-    "readBackgroundPage",
-    "this.#hasPageWitness(cached.dependency)",
-    "condition",
-  ],
-  [
-    "cache reader takes the original witness",
-    "readBackgroundPage",
-    "this.#retainPageWitness(dependency, cached.dependency)",
-  ],
-  [
-    "cached reader verifies after borrowing the witness",
-    "readBackgroundPage",
-    "verify()",
-    "awaited",
-  ],
-  [
-    "coalescing only current producer",
-    "readBackgroundPage",
-    "this.#pageDependencyCurrent(active.dependency)",
-    "condition",
-  ],
-  [
-    "coalesced waiter takes the original witness",
-    "readBackgroundPage",
-    "this.#retainPageWitness(dependency, active.dependency)",
-  ],
-  [
-    "coalesced waiter checks the retained witness",
-    "readBackgroundPage",
-    "this.#pendingWitnesses.has(witness)",
-    "condition",
-  ],
-  [
-    "coalesced waiter shares original snapshot",
-    "readBackgroundPage",
-    "this.#bindPageDependency(dependency, result.dependency.snapshot)",
-  ],
-  ["coalesced producer installed", "readBackgroundPage", "this.#liveReads.set(request, flight)"],
-  ["coalesced producer retired", "readBackgroundPage", "this.#liveReads.delete(request)"],
-  [
-    "refill requires original byte and snapshot proof",
-    "cachePage",
+    "stale samples cannot publish disproof",
+    "observePageWindow",
     "this.#pageDependencyCurrent(dependency)",
     "condition",
   ],
-  ["refill replaces exact page", "cachePage", "this.#livePages.delete(cache.key)"],
   [
-    "refill has the original retained window",
-    "cachePage",
-    "this.#hasPageWitness(dependency)",
+    "compare the actual window against the original epoch",
+    "observePageWindow",
+    "windowsConflict(previous, window)",
     "condition",
   ],
-  ["replacement releases the prior witness", "cachePage", "this.#evictCachedPage(cache.key)"],
   [
-    "background page LRU",
-    "cachePage",
-    "this.#evictCachedPage(this.#livePages.keys().next().value!)",
+    "physical overlap advances only the original epoch",
+    "observePageWindow",
+    "this.#invalidatePageGeneration(dependency, invalidateBytes)",
   ],
-  ["single cache removal", "evictCachedPage", "this.#livePages.delete(key)"],
-  ["cache floor releases idle witnesses", "publishPage", "this.#evictCachedPage(key)"],
+  ["deduplicate retained comparison windows", "observePageWindow", "outsideWindow(part, previous)"],
   [
-    "cache eviction frees an unborrowed witness",
-    "evictCachedPage",
-    "this.#releaseIdlePageWitness(owner)",
+    "reserve before storing a comparison window",
+    "observePageWindow",
+    "this.#reservePageBytes(bytes, foreground)",
   ],
+  ["comparison records the actual returned window", "observePageWindow", "page.windows.add(saved)"],
   [
-    "waiter release frees an idle witness",
-    "releasePageWitness",
-    "this.#releaseIdlePageWitness(owner)",
-  ],
-  [
-    "producer release frees an idle witness",
-    "releasePageWitness",
-    "this.#releaseIdlePageWitness(dependency)",
+    "invalidate the original reader's epoch",
+    "invalidatePageGeneration",
+    "read.invalidatePages()",
+    "condition",
   ],
   [
-    "background cache entry has captured dependency",
-    "cachePage",
-    "this.#livePages.set(cache.key, { version: cache.version, page: structuredClone(page), dependency, })",
+    "invalidate byte reuse after advancing the epoch",
+    "invalidatePageGeneration",
+    "invalidateBytes()",
   ],
-  ["disproof evicts cached page", "invalidateSnapshot", "this.#evictCachedPage(key)"],
+  [
+    "reuse matching fragments only for their consumer",
+    "observePageWindow",
+    "this.#holdWindow(dependency, previous)",
+  ],
+  [
+    "stored fragment belongs to the current consumer",
+    "observePageWindow",
+    "this.#holdWindow(dependency, saved)",
+  ],
+  ["track one reference to the original window", "holdWindow", "dependency.windows.add(window)"],
+  [
+    "release last owner of exactly its window",
+    "releasePageEvidence",
+    "page.windows.delete(window)",
+    "condition",
+  ],
+  ["owner drops only its own set of windows", "releasePageEvidence", "dependency.windows.clear()"],
+  [
+    "ticket retains its producer's comparison evidence",
+    "publishPage",
+    "this.#retainPageEvidence(dependency)",
+  ],
+  ["ticket release includes source retention", "publishPage", "releaseSource?.()"],
+  ["ticket release includes fragment retention", "publishPage", "releaseEvidence?.()"],
+  ["remove old-generation tickets", "invalidatePageGeneration", "this.#forgetCursor(key)"],
+  ["remove old-generation cache entries", "invalidatePageGeneration", "this.#evictCachedPage(key)"],
+  [
+    "drop only the disproved generation",
+    "invalidatePageGeneration",
+    "this.#dropPageGeneration(page)",
+  ],
+  [
+    "time-only conflict forgets its own ticket",
+    "invalidateSnapshotVersion",
+    "this.#forgetCursor(key)",
+  ],
+  [
+    "last reader releases unused generation",
+    "releasePageReader",
+    "this.#releasePageEvidence(dependency)",
+  ],
+  [
+    "cache retention releases the original dependency",
+    "releaseRetainedPage",
+    "this.#releasePageEvidence(dependency)",
+  ],
+  [
+    "last owner releases unused generation",
+    "releasePageEvidence",
+    "this.#dropPageGeneration(page)",
+  ],
+  [
+    "generation removal accesses the captured scope",
+    "dropPageGeneration",
+    "this.#pageGenerations.delete(page.scope)",
+  ],
+
+  ["unpin tests original ticket expiration", "unpinCursor", "this.#activeCursor(key)", "condition"],
+  ["release expired input once unpinned", "unpinCursor", "this.#forgetCursor(key)"],
+  ["pruning releases expired unpinned tickets", "pruneCursors", "this.#forgetCursor(key)"],
   ["original ticket removal", "forgetCursor", "this.#states.delete(key)"],
+  ["original ticket releases its recorded generation", "forgetCursor", "record.release?.()"],
+  [
+    "reservation prunes before reclaiming LRU",
+    "reservePageBytes",
+    "this.#pruneCursors(performance.now())",
+  ],
+  ["cache reclamation follows LRU", "reservePageBytes", "this.#evictCachedPage(key)"],
+  [
+    "foreground reclamation releases an eligible old ticket",
+    "reservePageBytes",
+    "this.#forgetCursor(key)",
+    "claude-lru",
+  ],
+  ["cache reclaim exits when reservation fits", "reservePageBytes", "fits()", "condition"],
+  ["ticket reclaim exits when reservation fits", "reservePageBytes", "fits()", "condition"],
+  [
+    "reservation fails if protected storage still fills its budget",
+    "reservePageBytes",
+    "fits()",
+    "condition",
+  ],
+  [
+    "reserve capacity before ticket publication",
+    "publishPage",
+    'this.#reservePageBytes(size, true, dependency ? "claude" : "generic")',
+  ],
   [
     "only path publishing cursor",
     "publishPage",
-    "this.#states.set(next, { created: now, state, size, release: read?.retainCursor(), })",
+    "this.#states.set(next, { created: performance.now(), lastUsed: ++this.#cursorAccess, state, size, pins: 0, page: dependency?.page, release: dependency && (() => { releaseSource?.(); releaseEvidence?.(); }), })",
   ],
+  [
+    "retained ticket holds the original source reader",
+    "publishPage",
+    "dependency?.read.retainCursor()",
+  ],
+  ["ticket publication schedules expiry", "publishPage", "this.#expireLater()"],
+  ["expiry prunes through the shared capacity lifecycle", "expireLater", "this.#pruneCursors(now)"],
+  ["expiry reschedules while tickets remain", "expireLater", "this.#expireLater()"],
+  ["clear releases all recorded tickets", "clear", "this.#forgetCursor(key)"],
   ["clear invalidates cached pages", "clear", "this.#evictCachedPage(key)"],
+  ["clear releases all page generation evidence", "clear", "this.#dropPageGeneration(page)"],
+  [
+    "retention closure releases the exact producer",
+    "retainPageEvidence",
+    "this.#releaseRetainedPage(dependency)",
+  ],
+  [
+    "active generation is looked up only in that source scope",
+    "capturePageDependency",
+    "this.#pageGenerations.get(scope)",
+  ],
+  [
+    "first validation checks the original signature before scanning",
+    "readPage",
+    "this.#validate(file, format, imageScope, state, rollout)",
+  ],
+  [
+    "final validation checks the same snapshot after scanning",
+    "readPage",
+    "this.#validate(file, format, imageScope, state, rollout)",
+  ],
+  [
+    "generic FIFO checks original limit before reclaiming",
+    "reservePageBytes",
+    "fitsCursor()",
+    "condition",
+  ],
+  ["combined capacity includes cursor-only limit", "reservePageBytes", "fitsCursor()"],
+  [
+    "generic FIFO releases only eligible old tickets",
+    "reservePageBytes",
+    "this.#forgetCursor(key)",
+    "generic-fifo",
+  ],
   ["clear invalidates coalescing", "clear", "this.#liveReads.clear()"],
-].map(([stage, method, expression, find]) => pageSite(stage, method, expression, find));
-
-const proofPorts = [
-  pageSite(
-    "existing dependency still holds its original bytes",
-    "pageDependencyCurrent",
-    "dependency?.bytesCurrent?.()",
-  ),
-  pageSite(
+  [
     "descriptor sample for the page parser",
     "readTranscriptPage",
     "fd.stat({ bigint: true })",
     "awaited",
-  ),
-  pageSite(
+  ],
+  [
     "descriptor sample for background cache lookup",
     "readBackgroundPage",
     "fd.stat({ bigint: true })",
     "awaited",
-  ),
-  pageSite(
+  ],
+  [
     "descriptor sample before background cache refill",
     "readBackgroundPage",
     "fd.stat({ bigint: true })",
     "awaited",
-  ),
-  pageSite(
+  ],
+  [
+    "fresh compare captures independently of current cache",
+    "readExactAsync",
+    "fd.compareCachedRead()",
+  ],
+  [
+    "fresh cache comparison observes only the completed segment",
+    "readExactAsync",
+    "compareCache?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled))",
+  ],
+  [
     "original direct byte range",
     "readExactAsync",
     "fd.readCurrent(buffer, filled, count - filled, position + filled)",
     "awaited",
-  ),
-  pageSite(
-    "cached-capable read passes its physical observer",
+  ],
+  [
+    "ordinary reads carry the bound physical callback",
     "readExactAsync",
     "fd.read(buffer, filled, count - filled, position + filled, observeRead)",
     "awaited",
-  ),
-  pageSite(
-    "physical window keeps original snapshot",
+  ],
+  [
+    "physical observer receives original position and bytes",
     "readExactAsync",
-    "observeWindow(witnessFor, { position, bytes })",
-  ),
+    "observeWindow({ position, bytes }, true)",
+  ],
+  [
+    "fresh reads preserve first-row physical observation",
+    "readExactAsync",
+    "read?.observeOpeningBytes(position, buffer.subarray(0, filled))",
+  ],
+  [
+    "fresh reads publish each completed physical segment",
+    "readExactAsync",
+    "observeRead?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled))",
+  ],
+  [
+    "whole-window evidence does not claim a physical read",
+    "readExactAsync",
+    "observeWindow?.({ position, bytes: buffer }, false)",
+  ],
+].map(([stage, method, expression, find, kind]) => pageSite(stage, method, expression, find, kind));
 
-  pageSite(
-    "independent ticket has current physical bytes",
-    "readTranscript",
-    "fd.bytesCurrent()",
-    "condition",
-  ),
-  pageSite(
-    "publication keeps current physical bytes",
-    "readTranscript",
-    "fd.bytesCurrent()",
-    "condition",
-  ),
-  pageSite(
-    "publication consumes original source proof",
-    "readTranscript",
-    "read.publish(delivery.proof)",
-    "condition",
-  ),
-  pageSite(
-    "refill requires eligible original source proof",
-    "readTranscript",
-    "read.canCache(delivery.proof)",
-    "condition",
-  ),
-];
-
+const pageBindings = new Map([
+  ["readExactAsync", new Set(["observeRead", "compareCache"])],
+  ["readTranscript", new Set(["pinned"])],
+  ["readTranscriptPage", new Set(["observeWindow"])],
+  ["readBackgroundPage", new Set(["version", "flight", "releaseShared"])],
+  ["capturePageDependency", new Set(["scope", "page", "dependency"])],
+  ["observePageWindow", new Set(["saved"])],
+  ["invalidateSnapshotVersion", new Set(["matches"])],
+]);
 const logPorts = [
+  site(
+    "append head probe observes with the original observer and baseline",
+    log,
+    "select",
+    "readBytes(fd, first.position, first.bytes.length, observer, compareProbe(first))",
+  ),
+  site(
+    "append tail probe observes with the original observer and baseline",
+    log,
+    "select",
+    "readBytes(fd, last.position, last.bytes.length, observer, compareProbe(last))",
+  ),
+  site(
+    "changed append bytes notify the original source observer",
+    log,
+    "select",
+    "observer?.observeContentConflict?.()",
+  ),
+  site(
+    "append comparison binds the matching old block and bytes",
+    log,
+    "select",
+    "compareProbe = (expected: Block): ObserveLogRead => (position, bytes) => { const offset = position - expected.position; if (!bytes.equals(expected.bytes.subarray(offset, offset + bytes.length))) observer?.observeContentConflict?.(); }",
+    undefined,
+    "binding",
+  ),
+
+  site(
+    "fresh physical range uses its original descriptor",
+    log,
+    "acquire",
+    "fd.read(buffer, offset, length, position)",
+  ),
+  site(
+    "record cache version before fresh read",
+    log,
+    "acquire",
+    "compared = this.#version",
+    undefined,
+    "binding",
+  ),
+  site(
+    "original log version still owns cache discard",
+    log,
+    "acquire",
+    "if (compared && this.#version === compared) this.#discardDisprovedBlocks(compared, position, bytes);",
+    undefined,
+    "guard",
+  ),
+  site(
+    "new cache discard uses the checked descriptor bytes",
+    log,
+    "acquire",
+    "this.#discardDisprovedBlocks(compared, position, bytes)",
+  ),
+  site(
+    "fallback physical block read keeps its observer",
+    log,
+    "block",
+    "if (version.discardedBlocks.has(key)) return readBytes(fd, position, length, observer, observeRead);",
+    undefined,
+    "guard",
+  ),
+  site(
+    "old block identity cannot be refilled after discard",
+    log,
+    "block",
+    "if (this.cached && !version.discardedBlocks.has(key)) { version.blocks.delete(key); if (version.blocks.size >= MAX_LOG_BLOCKS) version.blocks.delete(version.blocks.keys().next().value!); version.blocks.set(key, { position, bytes }); }",
+    undefined,
+    "guard",
+  ),
+  site(
+    "discard marks the original block before removing it",
+    log,
+    "discardDisprovedBlocks",
+    "version.discardedBlocks.add(key)",
+  ),
+  site(
+    "discard removes only the disproved block",
+    log,
+    "discardDisprovedBlocks",
+    "version.blocks.delete(key)",
+  ),
   site("byte lease captures original epoch", log, "acquire", "captureByteUse(this.#epochs)"),
   site("byte reuse binds the original version", log, "acquire", "byteUse.reuse(version.reuse)"),
   site(
@@ -563,297 +981,410 @@ const logPorts = [
   ),
 ];
 
-const witnessSlots = [
-  site(
-    "transfer the independent witness out of the page candidate",
-    paging,
-    "readTranscript",
-    "delivery.candidate.witness = undefined",
+const bindingGuards = [
+  pageSite(
+    "active generation binding preserves its lookup result",
+    "capturePageDependency",
+    "page = this.#pageGenerations.get(scope)",
     undefined,
-    "assignment",
+    "binding",
   ),
-  site(
-    "detach replaced proof from its original dependency",
-    paging,
-    "readTranscript",
-    "dependency.witness = undefined",
+  pageSite(
+    "source scope comes from the original reader",
+    "capturePageDependency",
+    "scope = read.scope",
     undefined,
-    "assignment",
+    "binding",
   ),
-  site(
-    "detach released proof from its original dependency",
-    paging,
-    "releaseIdlePageWitness",
-    "dependency.witness = undefined",
+  pageSite(
+    "generation selection compares the original reader epoch",
+    "capturePageDependency",
+    "!page || page.version !== read.pageVersion",
     undefined,
-    "assignment",
+    "generation-guard",
   ),
-  site(
-    "load forwards the opening callback to the transcript parser",
-    paging,
-    "readTranscript",
-    "this.#readTranscriptPage(fd, file, cursor, limit, format, context, retain, imageScope, imageScanBudget, prepared?.source, read, bindSnapshot, retainOpening)",
+  pageSite(
+    "replacement generation keeps the original scope and epoch",
+    "capturePageDependency",
+    "page = { scope, version: read.pageVersion, windows: new Set(), readers: new Set(), retained: 0, }",
     undefined,
-    "witness-call",
+    "epoch-binding",
   ),
-  site(
-    "transcript parser forwards the opening callback to the page generator",
-    paging,
+  pageSite(
+    "generic FIFO stops at the legacy ticket limit",
+    "reservePageBytes",
+    'if (cursor === "generic") { for (const [key, record] of this.#states) { if (fitsCursor()) break; if (!record.pins) this.#forgetCursor(key); } }',
+    undefined,
+    "fifo-guard",
+  ),
+  pageSite(
+    "generic FIFO preserves pinned tickets",
+    "reservePageBytes",
+    "if (!record.pins) this.#forgetCursor(key);",
+    "generic-fifo",
+    "guard",
+  ),
+  pageSite(
+    "pin advances only the original record clock",
+    "pinCursor",
+    "record.lastUsed = ++this.#cursorAccess",
+    undefined,
+    "clock-update",
+  ),
+  pageSite(
+    "initial page metadata belongs to its actual descriptor",
     "readTranscriptPage",
-    "this.#readPage(file, cursor, limit, format, context, retain, imageScope, imageScanBudget, cursor === null, blockSource, bindSnapshot, retainOpening)",
+    "if (blockSource && !next.done) next = page.next(fd.opened);",
     undefined,
-    "witness-call",
+    "guard",
   ),
-  site(
-    "only the first window starts opening retention",
-    paging,
-    "fingerprint",
-    "if (pageWitness.windows.length === 1) retainOpening?.(pageWitness, count * ranges.length);",
+  pageSite(
+    "original observed snapshot flows into the dependency",
+    "readTranscriptPage",
+    "dependency.snapshot = snapshot",
     undefined,
-    "condition-shape",
+    "binding-edge",
   ),
-  site(
-    "mark witness as opening before assigning it to the dependency",
-    paging,
+  pageSite(
+    "pin only the original Claude ticket",
     "readTranscript",
-    "opening.opening = true",
-    undefined,
-    "assignment",
-  ),
-  site(
-    "first opening stores the witness on the original dependency",
-    paging,
-    "readTranscript",
-    "dependency.witness = opening",
-    undefined,
-    "assignment",
-  ),
-  site(
-    "settle the opening witness after the full fingerprint",
-    paging,
-    "readTranscript",
-    "opening.opening = undefined",
-    undefined,
-    "assignment",
-  ),
-  site(
-    "opening witnesses cannot be reclaimed by page publication",
-    paging,
-    "publishPage",
-    "if (!witness.opening && !witness.owner?.joinedReaders) this.#releaseWitness(witness);",
-    undefined,
-    "condition-shape",
-  ),
-  site(
-    "ordinary reads construct the original window observer",
-    paging,
-    "readExactAsync",
-    "observeRead = witnessFor && observeWindow ? (position: number, bytes: Buffer) => observeWindow(witnessFor, { position, bytes }) : undefined",
+    "pinned = read && input && cursor !== null ? input : undefined",
     undefined,
     "binding",
   ),
-  site(
-    "ordinary reads receive the observer before fresh-only sampling",
-    paging,
-    "readExactAsync",
-    "fresh ? await fd.readCurrent(buffer, filled, count - filled, position + filled) : await fd.read(buffer, filled, count - filled, position + filled, observeRead)",
-    undefined,
-    "read-branch",
-  ),
-  site(
-    "consumer records the original witness owner",
-    paging,
-    "retainPageWitness",
-    "consumer.sharedWitnessOwner = owner",
-    undefined,
-    "assignment",
-  ),
-  site(
-    "borrow counts against the original owner",
-    paging,
-    "retainPageWitness",
-    "owner.joinedReaders++",
-    undefined,
-    "update",
-  ),
-  site(
-    "release selects the recorded witness owner",
-    paging,
-    "releasePageWitness",
-    "owner = dependency.sharedWitnessOwner",
+  pageSite(
+    "retained fragment is copied before lasting storage",
+    "observePageWindow",
+    "saved = { position: part.position, bytes: Buffer.from(part.bytes), holders: 0 }",
     undefined,
     "binding",
   ),
-  site(
-    "release clears the consumer's witness owner",
-    paging,
-    "releasePageWitness",
-    "dependency.sharedWitnessOwner = undefined",
+  pageSite(
+    "physical fragment checks the original page before preservation",
+    "observePageWindow",
+    "if (!this.#pageDependencyCurrent(dependency) || !window.bytes.length) return;",
     undefined,
-    "assignment",
+    "guard",
   ),
-  site(
-    "release decrements the original owner",
-    paging,
-    "releasePageWitness",
-    "owner.joinedReaders--",
+  pageSite(
+    "cached mismatch denies this version without advancing the page epoch",
+    "observePageWindow",
+    "dependency.versionRejected = true",
     undefined,
-    "update",
+    "version-rejection",
   ),
-  site(
-    "cache holds its producer's witness",
-    paging,
-    "cachePage",
-    "dependency.cachedWitness = true",
+  pageSite(
+    "version rejection compares the exact original snapshot",
+    "invalidateSnapshotVersion",
+    "matches = (candidate?: Snapshot) => candidate?.identity === snapshot.identity && candidate.length === snapshot.length && candidate.modified === snapshot.modified && candidate.changed === snapshot.changed",
     undefined,
-    "assignment",
+    "binding",
   ),
-  site(
-    "cache eviction releases its witness claim",
-    paging,
-    "evictCachedPage",
-    "owner.cachedWitness = undefined",
+  pageSite(
+    "version mismatch rejects matching active consumers",
+    "invalidateSnapshotVersion",
+    "if (matches(dependency.snapshot)) dependency.versionRejected = true;",
     undefined,
-    "assignment",
+    "guard",
   ),
-  site(
-    "witness remains live while cached or borrowed",
-    paging,
-    "releaseIdlePageWitness",
-    "if (!dependency.releaseWitnessOnIdle || dependency.cachedWitness || dependency.joinedReaders) return;",
+  pageSite(
+    "version mismatch rejects only its own original ticket",
+    "invalidateSnapshotVersion",
+    "if (owner === page && matches(state.snapshot)) this.#forgetCursor(key);",
     undefined,
-    "condition-shape",
+    "guard",
   ),
-  site(
-    "initial fingerprint receives the opening witness",
-    paging,
-    "readPage",
-    "fingerprint(length, false, rollout, opening, retainOpening)",
+  pageSite(
+    "version mismatch evicts cache only for the same page and snapshot",
+    "invalidateSnapshotVersion",
+    "if (dependency?.page === page && matches(dependency.snapshot)) { dependency.versionRejected = true; this.#evictCachedPage(key); }",
     undefined,
-    "witness-call",
+    "guard",
   ),
-  site(
-    "comparison receives the observed windows",
-    paging,
-    "recordPrefixEvidence",
-    "comparePageWitness(witness, observedSnapshot, windows)",
-    undefined,
-    "witness-call",
-  ),
-  site(
-    "coalesced waiter reads the original witness",
-    paging,
+  pageSite(
+    "temporary cache-hit reference retains the original producer",
     "readBackgroundPage",
-    "witness = active.dependency?.witness",
+    "releaseShared = cached.dependency && this.#retainPageEvidence(cached.dependency)",
     undefined,
     "binding",
   ),
+  pageSite(
+    "temporary coalesced reference retains the original producer",
+    "readBackgroundPage",
+    "releaseShared = active.dependency && this.#retainPageEvidence(active.dependency)",
+    undefined,
+    "binding",
+  ),
+];
+const slots = [
+  ...bindingGuards,
+  pageSite(
+    "fresh cache comparison is bound before the original read",
+    "readExactAsync",
+    "compareCache = fresh && observeRead ? fd.compareCachedRead() : undefined",
+    undefined,
+    "binding",
+  ),
+  pageSite(
+    "return the same registered dependency",
+    "capturePageDependency",
+    "return dependency;",
+    undefined,
+    "return-shape",
+  ),
   site(
+    "advance revokes byte reuse for the original source",
+    continuity,
+    "invalidatePages",
+    "if (this.#lineage.observed) invalidateSessionLogVersion(this.file, this.#lineage.observed);",
+    undefined,
+    "guard",
+  ),
+  site(
+    "append disproof advances its original reader epoch",
+    continuity,
+    "observeContentConflict",
+    "this.invalidatePages()",
+  ),
+
+  site(
+    "page epoch requires the original source and expected epoch",
+    continuity,
+    "pagesCurrent",
+    "return this.current() && this.#pageVersion === this.#lineage.pageVersion;",
+    undefined,
+    "guard",
+  ),
+  site(
+    "only the holder of the current source epoch can invalidate it",
+    continuity,
+    "invalidatePages",
+    "if (!this.pagesCurrent()) return false;",
+    undefined,
+    "guard",
+  ),
+  site(
+    "content disproof increments the shared page epoch",
+    continuity,
+    "invalidatePages",
+    "this.#lineage.pageVersion++",
+    undefined,
+    "update",
+  ),
+  pageSite(
+    "bind the actual source and epoch",
+    "capturePageDependency",
+    "dependency = { read, page, bytesCurrent, windows: new Set<RetainedWindow>(), holders: 1 }",
+    undefined,
+    "binding",
+  ),
+  pageSite(
+    "page dependency requires its original source, epoch, and bytes",
+    "pageDependencyCurrent",
+    "return (!dependency || (!dependency.versionRejected && dependency.read.pagesCurrent() && dependency.bytesCurrent()));",
+    undefined,
+    "return-shape",
+  ),
+  pageSite(
+    "observer closure keeps the original dependency and byte invalidator",
+    "readTranscriptPage",
+    "observeWindow = dependency && !context.rollout ? (window: FingerprintWindow, physical: boolean) => this.#observePageWindow(dependency, window, physical, cursor !== null || retain || !!imageScanBudget, fd.invalidateBytes,) : undefined",
+    undefined,
+    "binding",
+  ),
+  pageSite(
+    "physical listener captures actual bytes independently of fresh",
+    "readExactAsync",
+    "observeRead = fingerprint && observeWindow ? (position: number, bytes: Buffer) => observeWindow({ position, bytes }, true) : undefined",
+    undefined,
+    "binding",
+  ),
+  pageSite(
+    "background page version incorporates original source and epoch",
+    "readBackgroundPage",
+    'version = [identity(metadata), metadata.size, metadata.mtimeNs, metadata.ctimeNs, dependency?.page.scope, dependency?.page.version,].join(":")',
+    undefined,
+    "binding",
+  ),
+  pageSite(
     "coalesced waiter awaits the original producer",
-    paging,
     "readBackgroundPage",
     "await active.pending",
     undefined,
     "await",
   ),
-  site(
-    "validation fingerprints with its original witness",
-    paging,
-    "validate",
-    "fingerprint(snapshot.length, fresh, rollout, witness)",
-    undefined,
-    "witness-call",
-  ),
-  site(
-    "fingerprint yields the original snapshot",
-    paging,
+  pageSite(
+    "fingerprint marks each yielded range for observation",
     "fingerprint",
-    "yield { ...range, fresh, witnessFor: pageWitness?.snapshot }",
+    "yield { ...range, fresh, fingerprint: true }",
     undefined,
     "yield",
   ),
-  site(
-    "Claude pages collect evidence independently of input tickets",
-    paging,
-    "readPage",
-    "collectWitness = claudeBlockSource !== undefined && !rollout",
+  pageSite(
+    "drop only tickets of the rejected page",
+    "invalidatePageGeneration",
+    "if (record.page === page) this.#forgetCursor(key);",
     undefined,
-    "binding",
+    "guard",
   ),
-  ...["initial", "last"].map((position) =>
-    site(
-      `${position} validation receives the collection decision`,
-      paging,
-      "readPage",
-      "this.#validate(file, format, imageScope, state, rollout, collectWitness)",
-      undefined,
-      "witness-call",
-    ),
+  pageSite(
+    "drop only cache entries of the rejected page",
+    "invalidatePageGeneration",
+    "if (cached.dependency?.page === page) this.#evictCachedPage(key);",
+    undefined,
+    "guard",
+  ),
+  pageSite(
+    "final check includes the original input ticket",
+    "pageHandoff",
+    "if (generation !== this.#generation || !this.#pageDependencyCurrent(consumer) || !this.#pageDependencyCurrent(producer) || (read && input && this.#activeCursor(cursor!) !== input) || (read && (!proof || !read.usable(proof)))) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);",
+    undefined,
+    "guard",
+  ),
+  pageSite(
+    "advance foreground LRU only for unpinned tickets",
+    "reservePageBytes",
+    "if (!record.pins) this.#forgetCursor(key);",
+    "claude-lru",
+    "guard",
+  ),
+  pageSite(
+    "reserve evicts an idle cached page only",
+    "reservePageBytes",
+    "if (dependency && !dependency.page.readers.size) this.#evictCachedPage(key);",
+    undefined,
+    "guard",
+  ),
+  pageSite(
+    "reserve observes foreground authority before evicting tickets",
+    "reservePageBytes",
+    'if (foreground && cursor !== "generic") { for (const [key, record] of [...this.#states].sort((a, b) => a[1].lastUsed - b[1].lastUsed)) { if (fits()) break; if (!record.pins) this.#forgetCursor(key); } }',
+    undefined,
+    "foreground-guard",
   ),
 ];
-
 export const claudePageCaptureRegistrations = [
   ...projectionPorts,
   ...upperCachePorts,
   ...pagingPorts,
-  ...proofPorts,
   ...logPorts,
-  ...witnessSlots,
+  ...slots,
 ];
 
 const mustPrecede = [
-  ["capture before opening", "source observer reaches descriptor"],
-  ["physical window keeps original snapshot", "cached-capable read passes its physical observer"],
   [
-    "ordinary reads construct the original window observer",
-    "ordinary reads receive the observer before fresh-only sampling",
+    "only the holder of the current source epoch can invalidate it",
+    "content disproof increments the shared page epoch",
   ],
-  ["consumer records the original witness owner", "borrow counts against the original owner"],
-  ["release selects the recorded witness owner", "release clears the consumer's witness owner"],
-  ["release clears the consumer's witness owner", "release decrements the original owner"],
-  ["release decrements the original owner", "waiter release frees an idle witness"],
+  ["keep the original input ticket pinned for the read", "source observer reaches descriptor"],
+  [
+    "capture the original consumer dependency after source preparation",
+    "load passes the original reader and dependency to the parser",
+  ],
+  [
+    "observer closure keeps the original dependency and byte invalidator",
+    "native byte read keeps its context and observer",
+  ],
+  [
+    "physical listener captures actual bytes independently of fresh",
+    "ordinary reads carry the bound physical callback",
+  ],
+  [
+    "fresh reads publish each completed physical segment",
+    "whole-window evidence does not claim a physical read",
+  ],
   [
     "native descriptor provides observed physical bytes",
     "only actual bytes reach the physical observer",
   ],
-  ["cache hits require a retained page witness", "cache reader shares original snapshot"],
-  ["cache reader shares original snapshot", "cache reader takes the original witness"],
-  ["cache reader takes the original witness", "cached reader verifies after borrowing the witness"],
-  ["refill has the original retained window", "cache holds its producer's witness"],
-  ["cache holds its producer's witness", "background cache entry has captured dependency"],
-  ["cache eviction releases its witness claim", "cache eviction frees an unborrowed witness"],
-  ["initial fingerprint receives the opening witness", "fresh snapshot before validation"],
-  ["fingerprint yields the original snapshot", "first collected window joins the original witness"],
   [
-    "settle the opening witness after the full fingerprint",
-    "completed opening applies disproof to its bound snapshot",
+    "compare the actual window against the original epoch",
+    "physical overlap advances only the original epoch",
   ],
-  ["completed opening applies disproof to its bound snapshot", "bind original snapshot"],
+  ["reserve before storing a comparison window", "comparison records the actual returned window"],
+  ["invalidate the original reader's epoch", "invalidate byte reuse after advancing the epoch"],
+  ["invalidate byte reuse after advancing the epoch", "remove old-generation tickets"],
+  ["invalidate byte reuse after advancing the epoch", "remove old-generation cache entries"],
   [
-    "opening witness belongs to the original dependency with reserved bytes",
-    "mark witness as opening before assigning it to the dependency",
+    "first page binds its original empty snapshot",
+    "first page fingerprints the descriptor's length",
+  ],
+  ["bind the actual source and epoch", "register original dependency as version consumer"],
+  ["register original dependency as version consumer", "return the same registered dependency"],
+  [
+    "initial page metadata belongs to its actual descriptor",
+    "native byte read keeps its context and observer",
   ],
   [
-    "mark witness as opening before assigning it to the dependency",
-    "first opening stores the witness on the original dependency",
+    "reserve before storing a comparison window",
+    "retained fragment is copied before lasting storage",
   ],
-  ["comparison receives the observed windows", "peer disproof reaches sibling dependencies"],
-  ["last check", "each consumer releases its borrowed witness after handoff"],
-  ["coalesced waiter takes the original witness", "coalesced waiter awaits the original producer"],
-  ["coalesced waiter awaits the original producer", "coalesced waiter reads the original witness"],
-  ["coalesced waiter reads the original witness", "coalesced waiter checks the retained witness"],
-  ["coalesced waiter checks the retained witness", "coalesced waiter shares original snapshot"],
   [
-    "initial validation receives the collection decision",
-    "original proof windows retained before delivery",
+    "retained fragment is copied before lasting storage",
+    "comparison records the actual returned window",
   ],
-  ["actual descriptor release", "bind selected producers to last check"],
-  ["bind selected producers to last check", "last check"],
+  [
+    "comparison records the actual returned window",
+    "stored fragment belongs to the current consumer",
+  ],
+  ["fresh cache comparison is bound before the original read", "original direct byte range"],
+  ["original direct byte range", "fresh cache comparison observes only the completed segment"],
+  ["record cache version before fresh read", "original log version still owns cache discard"],
+  [
+    "discard marks the original block before removing it",
+    "discard removes only the disproved block",
+  ],
+  [
+    "temporary cache-hit reference retains the original producer",
+    "cached reader verifies before delivery",
+  ],
+  [
+    "temporary coalesced reference retains the original producer",
+    "coalesced waiter awaits the original producer",
+  ],
+  [
+    "source scope comes from the original reader",
+    "active generation is looked up only in that source scope",
+  ],
+  [
+    "active generation is looked up only in that source scope",
+    "generation selection compares the original reader epoch",
+  ],
+  [
+    "replacement generation keeps the original scope and epoch",
+    "capture installs the generation of the original reader",
+  ],
+  [
+    "continuation binds the original ticket snapshot",
+    "first validation checks the original signature before scanning",
+  ],
+  [
+    "first page fingerprints the descriptor's length",
+    "first validation checks the original signature before scanning",
+  ],
+  [
+    "first validation checks the original signature before scanning",
+    "final validation checks the same snapshot after scanning",
+  ],
+  ["last check", "handoff releases the original producer reference"],
+  ["reserve capacity before ticket publication", "only path publishing cursor"],
+  ["reservation prunes before reclaiming LRU", "cache reclamation follows LRU"],
+  ["cache reclamation follows LRU", "foreground reclamation releases an eligible old ticket"],
+  ["actual descriptor release", "bind selected producers and input to last check"],
+  ["bind selected producers and input to last check", "last check"],
   ["last check", "body and next-ticket handoff"],
   ["last check", "background refill"],
+  ["last check", "release reader state after handoff"],
+  ["last check", "unpin the original ticket after handoff"],
   ["body and next-ticket handoff", "upper owner receives original check"],
   ["last stream version sample", "version re-read to delivery"],
   ["version re-read to delivery", "upper cache refill follows original proof"],
+];
+
+const synchronousHandoffs = [
+  ["last check", "body and next-ticket handoff"],
+  ["last check", "background refill"],
+  ["last check", "upper owner receives original check"],
 ];
 
 export function readClaudePageCaptureFile(file) {
@@ -894,77 +1425,124 @@ function collect(file, source) {
     return node;
   };
   const result = [];
+  const suspensions = [];
   walk(program, (node, ancestors) => {
     const method = ancestors.map(ownerOf).filter(Boolean).at(-1);
+    const scope = functionScope(ancestors);
+    if (node.type === "AwaitExpression" || node.type === "YieldExpression")
+      suspensions.push({ file, scope, start: node.start });
     const callee = node.type === "CallExpression" ? resolve(node.callee, ancestors) : undefined;
-    const special =
+    const retiredName = ownerOf(node) ?? property(node) ?? nameOf(callee);
+    if (
       file === paging &&
-      ((method === "fingerprint" &&
-        node.type === "YieldExpression" &&
-        unwrap(node.argument)?.type === "ObjectExpression" &&
-        "yield") ||
-        (method === "readPage" &&
-          node.type === "VariableDeclarator" &&
-          node.id.name === "collectWitness" &&
-          "binding") ||
-        (method === "readExactAsync" &&
-          node.type === "VariableDeclarator" &&
-          node.id.name === "observeRead" &&
-          "binding") ||
-        (method === "readExactAsync" &&
-          node.type === "ConditionalExpression" &&
-          [unwrap(node.consequent), unwrap(node.alternate)].some(
-            (branch) =>
-              branch.type === "AwaitExpression" &&
-              ["read", "readCurrent"].includes(property(unwrap(branch.argument)?.callee)),
-          ) &&
-          "read-branch") ||
-        (method === "releasePageWitness" &&
-          node.type === "VariableDeclarator" &&
-          node.id.name === "owner" &&
-          "binding") ||
-        (method === "readPage" &&
-          node.type === "CallExpression" &&
-          property(node.callee) === "validate" &&
-          "witness-call") ||
-        (((method === "readTranscript" && property(callee) === "readTranscriptPage") ||
-          (method === "readTranscriptPage" && property(callee) === "readPage")) &&
-          "witness-call") ||
-        (((["validate", "readPage"].includes(method) && nameOf(callee) === "fingerprint") ||
-          (method === "recordPrefixEvidence" && nameOf(callee) === "comparePageWitness")) &&
-          "witness-call") ||
-        (method === "readBackgroundPage" &&
-          node.type === "VariableDeclarator" &&
-          node.id.name === "witness" &&
-          "binding") ||
-        (node.type === "AssignmentExpression" &&
-          (["cachedWitness", "sharedWitnessOwner", "joinedReaders"].includes(property(node.left)) ||
-            (method === "readTranscript" &&
-              (property(node.left) === "opening" ||
-                (property(node.left) === "witness" &&
-                  unwrap(node.right)?.type !== "CallExpression"))) ||
-            (method === "releaseIdlePageWitness" && property(node.left) === "witness")) &&
-          "assignment") ||
-        (node.type === "UpdateExpression" &&
-          property(node.argument) === "joinedReaders" &&
-          "update") ||
-        (method === "releaseIdlePageWitness" && node.type === "IfStatement" && "condition-shape") ||
-        (node.type === "IfStatement" &&
-          ((method === "fingerprint" &&
-            nameOf(unwrap(node.consequent.expression)?.callee) === "retainOpening") ||
-            (method === "publishPage" &&
-              property(unwrap(node.consequent.expression)?.callee) === "releaseWitness")) &&
-          "condition-shape") ||
-        (method === "readBackgroundPage" &&
-          node.type === "AwaitExpression" &&
-          code(node.argument) === "active.pending" &&
-          "await"));
+      (retiredPageWitnessNames.has(retiredName) ||
+        (node.type === "Literal" && node.value === "compatible"))
+    ) {
+      result.push({
+        file,
+        method,
+        name: retiredName ?? node.value,
+        kind: "retired-witness",
+        expression: code(node),
+        start: node.start,
+      });
+      return;
+    }
+    const epochSlot =
+      file === continuity &&
+      ((method === "pagesCurrent" && node.type === "ReturnStatement" && "guard") ||
+        (method === "invalidatePages" && node.type === "IfStatement" && "guard") ||
+        (method === "invalidatePages" &&
+          node.type === "UpdateExpression" &&
+          property(node.argument) === "pageVersion" &&
+          "update"));
+    const binding =
+      node.type === "VariableDeclarator" && pageBindings.get(method)?.has(node.id.name);
+    const reservePath = ancestors
+      .filter(({ type }) => type === "IfStatement")
+      .map(({ test }) => compact(code(test)))
+      .find((test) => test === 'cursor==="generic"' || test === 'foreground&&cursor!=="generic"');
+    const consequent = node.type === "IfStatement" && node.consequent;
+    const guardedCall = consequent && property(unwrap(consequent.expression)?.callee);
+    const assignment = node.type === "AssignmentExpression" && property(node.left);
+    const logGuard =
+      file === log &&
+      node.type === "IfStatement" &&
+      ((method === "acquire" && guardedCall === "discardDisprovedBlocks") ||
+        (method === "block" &&
+          (code(node.test).includes("version.discardedBlocks") ||
+            (node.consequent.type === "BlockStatement" &&
+              code(node.test).includes("this.cached")))));
+    const pageGuard =
+      consequent &&
+      ((method === "observePageWindow" &&
+        node.consequent.type === "ReturnStatement" &&
+        code(node.test).includes("window.bytes")) ||
+        (method === "readTranscriptPage" &&
+          node.consequent.type === "ExpressionStatement" &&
+          unwrap(node.consequent.expression)?.type === "AssignmentExpression" &&
+          code(unwrap(node.consequent.expression).left) === "next") ||
+        (method === "invalidateSnapshotVersion" &&
+          !ancestors.some((ancestor) => ancestor.type === "IfStatement") &&
+          (guardedCall === "forgetCursor" || code(node.test).includes("matches("))));
+    const special =
+      epochSlot ||
+      (logGuard && "guard") ||
+      (file === log &&
+        method === "acquire" &&
+        node.type === "VariableDeclarator" &&
+        node.id.name === "compared" &&
+        "binding") ||
+      (file === log &&
+        method === "select" &&
+        node.type === "VariableDeclarator" &&
+        node.id.name === "compareProbe" &&
+        "binding") ||
+      (file === paging &&
+        ((pageGuard && "guard") ||
+          (method === "readTranscriptPage" && assignment === "snapshot" && "binding-edge") ||
+          (method === "capturePageDependency" &&
+            node.type === "AssignmentExpression" &&
+            node.left.name === "page" &&
+            "epoch-binding") ||
+          (method === "capturePageDependency" &&
+            node.type === "IfStatement" &&
+            node.consequent.type === "BlockStatement" &&
+            "generation-guard") ||
+          (method === "pinCursor" && assignment === "lastUsed" && "clock-update") ||
+          (method === "observePageWindow" &&
+            assignment === "versionRejected" &&
+            "version-rejection") ||
+          (method === "fingerprint" &&
+            node.type === "YieldExpression" &&
+            unwrap(node.argument)?.type === "ObjectExpression" &&
+            "yield") ||
+          (binding && "binding") ||
+          (node.type === "ReturnStatement" &&
+            ["capturePageDependency", "pageDependencyCurrent"].includes(method) &&
+            "return-shape") ||
+          (consequent &&
+            (method === "reservePageBytes" && code(node.test).startsWith("foreground")
+              ? "foreground-guard"
+              : method === "reservePageBytes" &&
+                  code(node.test).startsWith("cursor") &&
+                  node.consequent.type === "BlockStatement"
+                ? "fifo-guard"
+                : (((method === "invalidatePageGeneration" || method === "reservePageBytes") &&
+                    ["forgetCursor", "evictCachedPage"].includes(guardedCall)) ||
+                    (method === "pageHandoff" && consequent.type === "ThrowStatement")) &&
+                  "guard")) ||
+          (method === "readBackgroundPage" &&
+            node.type === "AwaitExpression" &&
+            code(node.argument) === "active.pending" &&
+            "await")));
     if (special) {
       result.push({
         file,
         method,
         kind: special,
-        expression: compact(code(node)),
+        expression: compact(code(special === "generation-guard" ? node.test : node)),
+        reservePath,
         start: node.start,
       });
       return;
@@ -990,18 +1568,28 @@ function collect(file, source) {
       (name === "captureByteUse" ||
         name === "reuse" ||
         name === "observeRead" ||
+        name === "observeContentConflict" ||
+        (method === "select" && name === "readBytes") ||
         (receiver === "this" && name === "block") ||
-        (method === "readBytes" && receiver === "fd" && name === "read") ||
-        (receiver === "version.blocks" && name === "set"));
+        (receiver === "fd" && name === "read") ||
+        (name === "discardDisprovedBlocks" && receiver === "this") ||
+        (receiver === "version.blocks" &&
+          (name === "set" || (name === "delete" && method === "discardDisprovedBlocks"))) ||
+        (receiver === "version.discardedBlocks" && name === "add"));
     if (
       !handoffs.has(name) &&
       !physicalPageRead &&
       !checksRetainedWitness &&
+      !(file === continuity && method === "observeContentConflict" && name === "invalidatePages") &&
       !upperPort &&
       !bytePort &&
       !(
         file === paging &&
         (pagingCalls.has(name) ||
+          (method === "forgetCursor" && receiver === "record" && name === "release") ||
+          (method === "capturePageDependency" &&
+            receiver === "this.#pageGenerations" &&
+            name === "get") ||
           (method === "readBackgroundPage" && name === "verify") ||
           (pagingCollections.has(receiver) && mutations.has(name)))
       )
@@ -1036,10 +1624,12 @@ function collect(file, source) {
       awaited,
       finalizer,
       byteRefill,
+      reservePath,
+      scope,
       start: node.start,
     });
   });
-  return result;
+  return { result, suspensions };
 }
 
 export function auditClaudePageCapture({
@@ -1057,7 +1647,9 @@ export function auditClaudePageCapture({
           entry.find === requiredPlacement,
       ).length !== 1,
   );
-  const actual = pageCaptureFiles.flatMap((file) => collect(file, read(file)));
+  const collected = pageCaptureFiles.map((file) => collect(file, read(file)));
+  const actual = collected.flatMap(({ result }) => result);
+  const suspensions = collected.flatMap(({ suspensions }) => suspensions);
   const matched = [];
   const missing = [];
   for (const { stage, file, method, kind, expression, find } of expected) {
@@ -1072,7 +1664,9 @@ export function auditClaudePageCapture({
         (find !== "condition" || site.condition) &&
         (find !== "awaited" || site.awaited) &&
         (find !== "finally" || site.finalizer) &&
-        (find !== "byte-refill" || site.byteRefill),
+        (find !== "byte-refill" || site.byteRefill) &&
+        (find !== "generic-fifo" || site.reservePath === 'cursor==="generic"') &&
+        (find !== "claude-lru" || site.reservePath === 'foreground&&cursor!=="generic"'),
     );
     if (position < 0) missing.push({ stage, file, method, expression });
     else matched.push({ stage, ...actual.splice(position, 1)[0] });
@@ -1082,5 +1676,19 @@ export function auditClaudePageCapture({
     const b = matched.find(({ stage }) => stage === next);
     return !a || !b || a.file !== b.file || a.method !== b.method || a.start >= b.start;
   });
+  for (const [first, next] of synchronousHandoffs) {
+    const a = matched.find(({ stage }) => stage === first);
+    const b = matched.find(({ stage }) => stage === next);
+    if (
+      a &&
+      b &&
+      (a.scope !== b.scope ||
+        suspensions.some(
+          ({ file, scope, start }) =>
+            file === a.file && scope === a.scope && a.start < start && start < b.start,
+        ))
+    )
+      outOfOrder.push([first, next]);
+  }
   return { matched, missing, additional: actual, outOfOrder, missingRegistrations };
 }

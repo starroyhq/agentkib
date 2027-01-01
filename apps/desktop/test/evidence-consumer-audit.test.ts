@@ -61,18 +61,24 @@ it("accounts for Claude snapshot capture and every page, cursor, and cache hando
 it.each([
   [
     "the observed window",
-    "observeWindow?.(witnessFor, { position, bytes })",
-    "observeWindow?.(witnessFor, { position, bytes: Buffer.alloc(0) })",
+    "observeWindow({ position, bytes }, true)",
+    "observeWindow({ position, bytes: Buffer.alloc(0) }, true)",
     "missing",
   ],
   [
     "the original snapshot",
-    "bindSnapshot?.(state.snapshot)",
-    "bindSnapshot?.(latest.snapshot)",
+    "dependency.snapshot = snapshot",
+    "dependency.snapshot = input?.state.snapshot",
     "missing",
   ],
   ["the awaited close", "await fd.close()", "void fd.close()", "outOfOrder"],
   ["the final check", "      check();", "", "outOfOrder"],
+  [
+    "an asynchronous gap after the last page check",
+    "      check();",
+    "      check();\n      await Promise.resolve();",
+    "outOfOrder",
+  ],
   [
     "the producer on cache refill",
     "this.#cachePage(delivery.cache, page, delivery.dependency)",
@@ -101,69 +107,167 @@ it.each([
 
 it.each([
   [
-    "initial fingerprint receives the opening witness",
-    "fingerprint(length, false, rollout, opening, retainOpening)",
+    "bind the actual source and epoch",
+    "const dependency = { read, page, bytesCurrent, windows: new Set<RetainedWindow>(), holders: 1 };",
+    "const dependency = { read: anotherRead, page, bytesCurrent, windows: new Set<RetainedWindow>(), holders: 1 };",
+  ],
+  [
+    "observer closure keeps the original dependency and byte invalidator",
+    "dependency && !context.rollout",
+    "dependency && cursor === null && !context.rollout",
+  ],
+  [
+    "native window forwards the original reader's bytes",
+    `this.#observePageWindow(
+              dependency,
+              window,
+              physical,
+              cursor !== null || retain || !!imageScanBudget,
+              fd.invalidateBytes,
+            )`,
+    `this.#observePageWindow(
+              anotherDependency,
+              window,
+              physical,
+              cursor !== null || retain || !!imageScanBudget,
+              fd.invalidateBytes,
+            )`,
+  ],
+  [
+    "physical listener captures actual bytes independently of fresh",
+    "fingerprint && observeWindow",
+    "fresh && fingerprint && observeWindow",
+  ],
+  [
+    "first page fingerprints the descriptor's length",
     "fingerprint(length, false, rollout)",
+    "fingerprint(0, false, rollout)",
   ],
   [
-    "first collected window joins the original witness",
-    "retainOpening?.(pageWitness, count * ranges.length)",
-    "retainOpening?.(pageWitness, count)",
+    "validation fingerprints the original EOF",
+    "fingerprint(snapshot.length, fresh, rollout)",
+    "fingerprint(Number(metadata.size), fresh, rollout)",
   ],
   [
-    "opening witness belongs to the original dependency with reserved bytes",
-    "this.#registerWitness(samples, dependency.scope, dependency, bytes)",
-    "this.#registerWitness(samples, dependency.scope, undefined, bytes)",
+    "fingerprint marks each yielded range for observation",
+    "yield { ...range, fresh, fingerprint: true }",
+    "yield { ...range, fresh }",
   ],
   [
-    "comparison receives the observed windows",
-    "comparePageWitness(witness, observedSnapshot, windows)",
-    "comparePageWitness(witness, observedSnapshot, undefined)",
+    "fresh reads publish each completed physical segment",
+    "observeRead?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled));",
+    "",
   ],
   [
-    "fingerprint yields the original snapshot",
-    "witnessFor: pageWitness?.snapshot",
-    "witnessFor: undefined",
+    "whole-window evidence does not claim a physical read",
+    "observeWindow?.({ position, bytes: buffer }, false)",
+    "observeWindow?.({ position, bytes: buffer }, true)",
   ],
   [
-    "Claude pages collect evidence independently of input tickets",
-    "const collectWitness = claudeBlockSource !== undefined && !rollout;",
-    "const collectWitness = false;",
+    "invalidate the original reader's epoch",
+    "if (!read.invalidatePages()) return;",
+    "if (!anotherRead.invalidatePages()) return;",
   ],
   [
-    "coalesced waiter takes the original witness",
-    "this.#retainPageWitness(dependency, active.dependency)",
-    "this.#retainPageWitness(dependency, undefined)",
+    "final check includes the original input ticket",
+    "(read && input && this.#activeCursor(cursor!) !== input) ||",
+    "",
   ],
   [
-    "ordinary reads construct the original window observer",
-    "witnessFor && observeWindow\n",
-    "fresh && witnessFor && observeWindow\n",
+    "drop only tickets of the rejected page",
+    "if (record.page === page) this.#forgetCursor(key);",
+    "if (record.page !== page) this.#forgetCursor(key);",
   ],
   [
-    "ordinary reads receive the observer before fresh-only sampling",
-    "const { bytesRead } = fresh\n",
-    "const { bytesRead } = !fresh\n",
+    "advance foreground LRU only for unpinned tickets",
+    `if (foreground && cursor !== "generic") {
+      for (const [key, record] of [...this.#states].sort((a, b) => a[1].lastUsed - b[1].lastUsed)) {
+        if (fits()) break;
+        if (!record.pins) this.#forgetCursor(key);
+      }
+    }`,
+    `if (foreground && cursor !== "generic") {
+      for (const [key, record] of [...this.#states].sort((a, b) => a[1].lastUsed - b[1].lastUsed)) {
+        if (fits()) break;
+        this.#forgetCursor(key);
+      }
+    }`,
   ],
   [
-    "consumer records the original witness owner",
-    "consumer.sharedWitnessOwner = owner;",
-    "consumer.sharedWitnessOwner = consumer;",
+    "unpin the original ticket after handoff",
+    "this.#unpinCursor(cursor!, pinned)",
+    "this.#unpinCursor(cursor!, latest)",
+  ],
+  ["coalesced waiter awaits the original producer", "await active.pending", "await load()"],
+  [
+    "first page binds its original empty snapshot",
+    "bindSnapshot?.(snapshot)",
+    "bindSnapshot?.(anotherSnapshot)",
   ],
   [
-    "borrow counts against the original owner",
-    "owner.joinedReaders++;",
-    "consumer.joinedReaders++;",
+    "initial page metadata belongs to its actual descriptor",
+    "next = page.next(fd.opened)",
+    "next = page.next(otherFd.opened)",
   ],
   [
-    "release selects the recorded witness owner",
-    "const owner = dependency.sharedWitnessOwner;",
-    "const owner = dependency;",
+    "register original dependency as version consumer",
+    "page.readers.add(dependency)",
+    "page.readers.add(anotherDependency)",
   ],
   [
-    "release decrements the original owner",
-    "owner.joinedReaders--;",
-    "dependency.joinedReaders--;",
+    "source scope comes from the original reader",
+    "const scope = read.scope;",
+    "const scope = otherRead.scope;",
+  ],
+  [
+    "generation selection compares the original reader epoch",
+    "if (!page || page.version !== read.pageVersion)",
+    "if (!page || page.version !== otherRead.pageVersion)",
+  ],
+  [
+    "replacement generation keeps the original scope and epoch",
+    "version: read.pageVersion,",
+    "version: otherRead.pageVersion,",
+  ],
+  [
+    "retained fragment is copied before lasting storage",
+    "Buffer.from(part.bytes)",
+    "Buffer.from(window.bytes)",
+  ],
+  [
+    "stored fragment belongs to the current consumer",
+    "this.#holdWindow(dependency, saved)",
+    "this.#holdWindow(anotherDependency, saved)",
+  ],
+  [
+    "version rejection compares the exact original snapshot",
+    "candidate.modified === snapshot.modified",
+    "candidate.modified === latest.modified",
+  ],
+  [
+    "version mismatch rejects matching active consumers",
+    "if (matches(dependency.snapshot)) dependency.versionRejected = true;",
+    "if (matches(anotherDependency.snapshot)) dependency.versionRejected = true;",
+  ],
+  [
+    "temporary coalesced reference retains the original producer",
+    "const releaseShared = active.dependency && this.#retainPageEvidence(active.dependency);",
+    "const releaseShared = active.dependency && this.#retainPageEvidence(dependency);",
+  ],
+  [
+    "handoff releases the original producer reference",
+    "delivery?.releaseShared?.();",
+    "anotherDelivery?.releaseShared?.();",
+  ],
+  [
+    "fresh cache comparison is bound before the original read",
+    "fresh && observeRead ? fd.compareCachedRead() : undefined",
+    "fresh && observeRead ? otherFd.compareCachedRead() : undefined",
+  ],
+  [
+    "fresh cache comparison observes only the completed segment",
+    "compareCache?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled))",
+    "compareCache?.(position, buffer.subarray(0, filled))",
   ],
 ] as const)("matches the required production slot for %s", (stage, expression, replacement) => {
   const file = "session-paging.ts";
@@ -178,19 +282,63 @@ it.each([
 });
 
 it.each([
-  ["fingerprint yields the original snapshot", "fingerprint", "yield"],
-  ["initial fingerprint receives the opening witness", "readPage", "witness-call"],
-  ["first collected window joins the original witness", "fingerprint", "call"],
-  ["comparison receives the observed windows", "recordPrefixEvidence", "witness-call"],
-  ["ordinary reads construct the original window observer", "readExactAsync", "binding"],
-  ["borrow counts against the original owner", "retainPageWitness", "update"],
-  ["release decrements the original owner", "releasePageWitness", "update"],
-] as const)("rejects deletion of the %s registration", (stage, method, kind) => {
+  ["fingerprint marks each yielded range for observation", "fingerprint", "yield"],
+  ["native window forwards the original reader's bytes", "readTranscriptPage", "call"],
+  [
+    "observer closure keeps the original dependency and byte invalidator",
+    "readTranscriptPage",
+    "binding",
+  ],
+  ["bind the actual source and epoch", "capturePageDependency", "binding"],
+  ["advance foreground LRU only for unpinned tickets", "reservePageBytes", "guard", "claude-lru"],
+  ["drop only tickets of the rejected page", "invalidatePageGeneration", "guard"],
+  ["first page binds its original empty snapshot", "readPage", "call"],
+  ["register original dependency as version consumer", "capturePageDependency", "call"],
+  ["retained fragment is copied before lasting storage", "observePageWindow", "binding"],
+  ["version mismatch rejects matching active consumers", "invalidateSnapshotVersion", "guard"],
+] as const)("rejects deletion of the %s registration", (stage, method, kind, ...placement) => {
   const expected = claudePageCaptureRegistrations.filter((slot) => slot.stage !== stage);
   const result = auditClaudePageCapture({ expected });
   expect(expected).toHaveLength(claudePageCaptureRegistrations.length - 1);
-  expect(result.missingRegistrations).toEqual([[stage, method, kind]]);
+  expect(result.missingRegistrations).toEqual([[stage, method, kind, ...placement]]);
   expect(result.additional).toContainEqual(expect.objectContaining({ method, kind }));
+});
+
+it.each([
+  [
+    "only actual bytes reach the physical observer",
+    "observeRead?.(position + start, bytes.subarray(start, filled))",
+    "observeRead?.(position + start, bytes.subarray(0, filled))",
+  ],
+  [
+    "original log version still owns cache discard",
+    "if (compared && this.#version === compared)",
+    "if (compared)",
+  ],
+  [
+    "new cache discard uses the checked descriptor bytes",
+    "this.#discardDisprovedBlocks(compared, position, bytes)",
+    "this.#discardDisprovedBlocks(this.#version, position, bytes)",
+  ],
+  [
+    "append head probe observes with the original observer and baseline",
+    "readBytes(fd, first.position, first.bytes.length, observer, compareProbe(first))",
+    "readBytes(fd, first.position, first.bytes.length, observer, compareProbe(last))",
+  ],
+  [
+    "fallback physical block read keeps its observer",
+    "if (version.discardedBlocks.has(key))\n      return readBytes(fd, position, length, observer, observeRead);",
+    "if (version.discardedBlocks.has(key))\n      return readBytes(fd, position, length, observer);",
+  ],
+] as const)("checks the original file bytes at %s", (stage, original, changed) => {
+  const file = "session-log-reader.ts";
+  const source = readClaudePageCaptureFile(file);
+  expect(source.split(original)).toHaveLength(2);
+  const result = auditClaudePageCapture({
+    read: (path: string) =>
+      path === file ? source.replace(original, changed) : readClaudePageCaptureFile(path),
+  });
+  expect(result.missing).toContainEqual(expect.objectContaining({ stage, file }));
 });
 
 it("still scans a publication module when all its registrations are removed", () => {
@@ -200,6 +348,45 @@ it("still scans a publication module when all its registrations are removed", ()
   expect(result.additional).toContainEqual(
     expect.objectContaining({ file, method: "readSessionHistory", name: "requireHistoryDelivery" }),
   );
+});
+
+it("requires an epoch check before advancing the shared Claude page epoch", () => {
+  const file = "agents/claude/claude-log-continuity.ts";
+  const source = readClaudePageCaptureFile(file);
+  const original = "if (!this.pagesCurrent()) return false;";
+  expect(source.split(original)).toHaveLength(2);
+  const result = auditClaudePageCapture({
+    read: (path: string) =>
+      path === file
+        ? source.replace(original, "if (!this.current()) return false;")
+        : readClaudePageCaptureFile(path),
+  });
+  expect(result.missing).toContainEqual(
+    expect.objectContaining({
+      file,
+      stage: "only the holder of the current source epoch can invalidate it",
+    }),
+  );
+  expect(result.additional).toContainEqual(
+    expect.objectContaining({ file, method: "invalidatePages", kind: "guard" }),
+  );
+});
+
+it("does not allow the retired per-ticket witness or compatibility escape in paging", () => {
+  const file = "session-paging.ts";
+  const source = readClaudePageCaptureFile(file);
+  const stale = `function retired(ticket: any) {
+    return ticket.sharedWitnessOwner?.witness?.status === "compatible";
+  }`;
+  const retired = (read: (path: string) => string) =>
+    auditClaudePageCapture({ read }).additional.filter(({ kind }) => kind === "retired-witness");
+  expect(retired(readClaudePageCaptureFile)).toEqual([]);
+  expect(
+    retired((path) => (path === file ? `${source}\n${stale}` : readClaudePageCaptureFile(path))),
+  ).toEqual([
+    expect.objectContaining({ method: "retired", name: "sharedWitnessOwner" }),
+    expect.objectContaining({ method: "retired", name: "compatible" }),
+  ]);
 });
 
 it.each([

@@ -1,11 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const desktop = join(root, "apps/desktop");
 const vitest = fileURLToPath(
   new URL("../apps/desktop/node_modules/vitest/vitest.mjs", import.meta.url),
 );
@@ -87,75 +86,190 @@ function declarationBody(source, symbol) {
   throw new Error(`call point body is unbalanced: ${symbol}`);
 }
 
-function mutateCallPoint(file, symbol) {
-  const source = readFileSync(file, "utf8");
-  const { opening, end } = declarationBody(source, symbol);
-  return `${source.slice(0, opening + 1)} throw new Error("compat witness mutation"); ${source.slice(end)}`;
+function productionMutation(directory, port, target) {
+  if (port.id === "antigravity-prompt-terminal")
+    return {
+      file: join(directory, "packages/backend/src/agents/antigravity/create-first-write.ts"),
+      replace: (source) =>
+        replaceOnce(
+          source,
+          "if (dispatchedKey)\n        return recordAntigravityPromptTerminal(",
+          "if (false && dispatchedKey)\n        return recordAntigravityPromptTerminal(",
+        ),
+    };
+  if (port.id === "antigravity-native-frame")
+    return {
+      file: join(directory, target.file),
+      replace: (source) => replaceOnce(source, "      permit?.consume();", ""),
+    };
+  if (port.id === "queued-upload-evidence" && target.kind === "physicalWrite")
+    return {
+      file: join(directory, target.file),
+      replace: (source) =>
+        replaceOnce(
+          source,
+          "    consumeTransitionPermit(pending.permit, pending.action, uploadEvidenceSubject(pending), [\n      `command:${pending.action}`,\n    ]);",
+          "",
+        ),
+    };
+  if (port.id === "queued-upload-evidence")
+    return {
+      file: join(directory, target.file),
+      replace: (source) =>
+        replaceOnce(
+          source,
+          '      commitUploadTransition(dataDir, b, exactRequest, turnId, "dispatched");',
+          "",
+        ),
+    };
+  return {
+    file: join(directory, target.file),
+    replace: (source) => {
+      const { opening, end } = declarationBody(source, target.symbol);
+      return `${source.slice(0, opening + 1)} return; ${source.slice(end)}`;
+    },
+  };
 }
 
-function testCommand(cwd, file, titles, config) {
-  const pattern = titles.map(titlePattern).join("|");
-  const relativeFile = file.replace(/^apps\/desktop\//, "");
+function replaceOnce(source, previous, replacement) {
+  const index = source.indexOf(previous);
+  if (index < 0 || index !== source.lastIndexOf(previous))
+    throw new Error(`production mutation must match exactly once: ${previous}`);
+  return source.slice(0, index) + replacement + source.slice(index + previous.length);
+}
+
+function isWitnessAssertion(message, relativeFile) {
+  if (typeof message !== "string" || !message.startsWith("AssertionError: ")) return false;
+  const sourceFrame = message
+    .replaceAll("\\", "/")
+    .split("\n")
+    .find((line) => /^\s+at .+?\/(?:apps|packages)\//.test(line));
+  return sourceFrame?.includes(`/apps/desktop/${relativeFile}:`) === true;
+}
+
+export function classifyWitnessRun(run, report, relativeFile, pattern, baselineNames) {
+  const output = `${run.stdout ?? ""}\n${run.stderr ?? ""}`;
+  if (run.error || run.signal || run.status === null)
+    return { result: "unexecuted", detail: run.error?.message ?? String(run.signal) };
+  if (!Array.isArray(report?.testResults)) {
+    if (/No test files found|No tests found/i.test(output))
+      return { result: "unexecuted", detail: output.trim() };
+    return { result: "invalid", detail: output.trim() || "missing Vitest JSON result" };
+  }
+  const suites = report.testResults.filter((suite) =>
+    suite.name?.replaceAll("\\", "/").endsWith(`/${relativeFile}`),
+  );
+  const suite = suites.length === 1 ? suites[0] : undefined;
+  if (!suite || !Array.isArray(suite.assertionResults))
+    return { result: "unexecuted", detail: `Vitest did not collect ${relativeFile}` };
+  if (suite.message || /(?:Transform failed|Failed to load|Build failed)/i.test(output))
+    return { result: "invalid", detail: suite.message || output.trim() };
+  if (/Uncaught Exception|Unhandled Rejection/i.test(output))
+    return { result: "nonAssertion", detail: output.trim() };
+  const ran = ({ status }) => status === "passed" || status === "failed";
+  const executed = suite.assertionResults.filter(
+    ({ title, ancestorTitles }) =>
+      (typeof title === "string" && pattern.test(title)) ||
+      ancestorTitles?.some((ancestor) => pattern.test(ancestor)),
+  );
+  const names = executed.map(({ fullName }) => fullName).sort();
+  if (
+    names.length === 0 ||
+    names.length !== suite.assertionResults.filter(ran).length ||
+    !executed.every(ran) ||
+    names.some((name) => typeof name !== "string" || !name) ||
+    (baselineNames && JSON.stringify(baselineNames) !== JSON.stringify(names))
+  )
+    return { result: "unexecuted", detail: "Vitest did not execute the expected witness cases" };
+  const failed = executed.filter(({ status }) => status === "failed");
+  if (run.status === 0 && report.success === true && failed.length === 0)
+    return { result: "passed", names };
+  if (
+    run.status === 1 &&
+    report.success === false &&
+    failed.length > 0 &&
+    report.numFailedTests === failed.length &&
+    failed.every(
+      ({ failureMessages }) =>
+        Array.isArray(failureMessages) &&
+        failureMessages.length > 0 &&
+        failureMessages.every((message) => isWitnessAssertion(message, relativeFile)),
+    )
+  )
+    return {
+      result: "red",
+      names,
+      detail: failed.flatMap(({ failureMessages }) => failureMessages).join("\n"),
+    };
+  return {
+    result: "nonAssertion",
+    names,
+    detail:
+      failed.flatMap(({ failureMessages = [] }) => failureMessages).join("\n") || output.trim(),
+  };
+}
+
+function testCommand(directory, witness, reportFile, baselineNames) {
+  if (!witness?.file || !witness?.anchor)
+    return { result: "unexecuted", detail: "missing witness file or anchor" };
+  const pattern = new RegExp(`^${titlePattern(witness.anchor)}$`);
+  const relativeFile = witness.file.replace(/^apps\/desktop\//, "");
   const project = filesystemWitnesses.has(relativeFile) ? "filesystem" : "desktop";
-  let output;
+  rmSync(reportFile, { force: true });
+  const run = spawnSync(
+    process.execPath,
+    [
+      vitest,
+      "run",
+      "--project",
+      project,
+      "--no-cache",
+      "--reporter=json",
+      `--outputFile=${reportFile}`,
+      `--testNamePattern=(?:^| )${titlePattern(witness.anchor)}(?:$| )`,
+      relativeFile,
+    ],
+    {
+      cwd: join(directory, "apps/desktop"),
+      encoding: "utf8",
+      maxBuffer: 4 * 1024 * 1024,
+      timeout: 120_000,
+    },
+  );
+  let report;
   try {
-    output = execFileSync(
-      process.execPath,
-      [
-        vitest,
-        "run",
-        "--project",
-        project,
-        "--no-cache",
-        ...(config ? ["--config", config] : []),
-        `--testNamePattern=${pattern}`,
-        relativeFile,
-      ],
-      { cwd, encoding: "utf8", stdio: "pipe" },
-    );
-  } catch (error) {
-    const output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
-    const invalid =
-      /(?:Transform failed|Failed to load|SyntaxError|Build failed|parse error|Unexpected token)/i.test(
-        output,
-      );
-    error.kind = invalid ? "invalid" : "red";
-    throw error;
+    report = JSON.parse(readFileSync(reportFile, "utf8"));
+  } catch {
+    // A missing or malformed report cannot prove that a test assertion ran.
   }
-  if (/Tests\s+0 passed/.test(output) || /No test files found/.test(output))
-    throw new Error(`witness did not execute: ${file}`);
-  return output;
-}
-
-function groupWitnesses(registry) {
-  const grouped = new Map();
-  for (const port of registry.writePorts) {
-    for (const kind of ["allow", "withhold"]) {
-      const witness = port[kind]?.witness;
-      if (!witness) continue;
-      const rows = grouped.get(witness.file) ?? [];
-      rows.push({ id: port.id, kind, title: witness.anchor });
-      grouped.set(witness.file, rows);
-    }
-  }
-  return grouped;
+  return classifyWitnessRun(run, report, relativeFile, pattern, baselineNames);
 }
 
 function prepareWorktree() {
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
   const directory = mkdtempSync(join(tmpdir(), "compat-write-witness-"));
-  execFileSync("git", ["worktree", "add", "--detach", directory, "HEAD"], {
+  execFileSync("git", ["worktree", "add", "--detach", directory, head], {
     cwd: root,
     stdio: "pipe",
   });
-  for (const relative of [
-    "node_modules",
-    "apps/desktop/node_modules",
-    "packages/backend/node_modules",
-  ]) {
-    const target = join(directory, relative);
-    symlinkSync(join(root, relative), target, "dir");
+  try {
+    const patch = execFileSync("git", ["diff", "--binary", head], {
+      cwd: root,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (patch.length)
+      execFileSync("git", ["apply", "--binary"], { cwd: directory, input: patch, stdio: "pipe" });
+    for (const relative of [
+      "node_modules",
+      "apps/desktop/node_modules",
+      "packages/backend/node_modules",
+    ])
+      symlinkSync(join(root, relative), join(directory, relative), "dir");
+    return directory;
+  } catch (error) {
+    removeWorktree(directory);
+    throw error;
   }
-  return directory;
 }
 
 function removeWorktree(directory) {
@@ -169,73 +283,109 @@ function removeWorktree(directory) {
   }
 }
 
+function witnessPlans(registry, limit) {
+  return registry.writePorts.slice(0, limit).flatMap((port) => [
+    {
+      port,
+      target: { kind: "callPoint", ...port.callPoint },
+      witnesses: [
+        ["allow", port.allow?.witness],
+        ["withhold", port.withhold?.witness],
+      ],
+    },
+    ...(port.physicalWrite || port.physicalWitness
+      ? [
+          {
+            port,
+            target: { kind: "physicalWrite", ...port.physicalWrite },
+            witnesses: [["physical", port.physicalWitness]],
+          },
+        ]
+      : []),
+  ]);
+}
+
 export function executeCompatWitnesses(registry, { limit = Infinity } = {}) {
-  const grouped = groupWitnesses(registry);
+  if (limit !== Infinity && (!Number.isSafeInteger(limit) || limit < 1))
+    throw new Error("compatibility witness limit must be a positive integer");
+  const plans = witnessPlans(registry, limit);
   const production = [];
+  const baselines = [];
   const mutations = [];
-  for (const [file, witnesses] of grouped) {
-    testCommand(
-      desktop,
-      file,
-      witnesses.map(({ title }) => title),
-    );
-    production.push({ file, witnesses: witnesses.length });
-  }
-  for (const port of registry.writePorts.slice(0, limit)) {
-    const targets = [
-      { kind: "callPoint", ...port.callPoint },
-      ...(port.physicalWrite ? [{ kind: "physicalWrite", ...port.physicalWrite }] : []),
-    ];
-    for (const target of targets) {
-      const directory = prepareWorktree();
+  const expected = { callPoint: 0, physicalWrite: 0 };
+  let missing = 0;
+  const directory = prepareWorktree();
+  const reportFile = join(directory, ".compat-write-witness-vitest.json");
+  try {
+    for (const { port, target, witnesses } of plans) {
+      expected[target.kind] += witnesses.length;
+      const rows = witnesses.map(([kind, witness]) => {
+        if (!target.file || !target.symbol || !witness?.file || !witness?.anchor) missing++;
+        const key = { id: port.id, kind, target: target.kind };
+        const observation = testCommand(directory, witness, reportFile);
+        const result = observation.result === "red" ? "baselineFailed" : observation.result;
+        baselines.push({ ...key, ...observation, result });
+        if (result === "passed") production.push({ file: witness.file, ...key });
+        return { key, witness, observation };
+      });
+      let mutation;
+      let mutationError;
       try {
-        const targetFile = join(directory, target.file);
-        writeFileSync(targetFile, mutateCallPoint(targetFile, target.symbol));
-        const affected = [];
-        const witnessRows =
-          target.kind === "physicalWrite"
-            ? [port.physicalWitness]
-            : [port.allow?.witness, port.withhold?.witness];
-        for (const witness of witnessRows) {
-          if (!witness) continue;
-          affected.push({
-            file: witness.file,
-            title: witness.anchor,
-            kind: witness === port.allow?.witness ? "allow" : "withhold",
+        mutation = productionMutation(directory, port, target);
+        mutation.original = readFileSync(mutation.file, "utf8");
+        writeFileSync(mutation.file, mutation.replace(mutation.original));
+      } catch (error) {
+        mutationError = error;
+      }
+      try {
+        for (const { key, witness, observation } of rows) {
+          if (observation.result !== "passed") {
+            mutations.push({ ...key, result: "unexecuted", detail: "witness baseline failed" });
+            continue;
+          }
+          if (mutationError) {
+            mutations.push({ ...key, result: "invalid", detail: mutationError.message });
+            continue;
+          }
+          const outcome = testCommand(directory, witness, reportFile, observation.names);
+          mutations.push({
+            ...key,
+            ...outcome,
+            result: outcome.result === "passed" ? "stayedGreen" : outcome.result,
           });
         }
-        for (const witness of affected) {
-          try {
-            testCommand(join(directory, "apps/desktop"), witness.file, [witness.title]);
-            throw new Error(`${port.id}/${witness.kind} stayed green after production mutation`);
-          } catch (error) {
-            if (error.message.includes("stayed green")) throw error;
-            mutations.push({
-              id: port.id,
-              kind: witness.kind,
-              target: target.kind,
-              result: error.kind ?? "red",
-              ...(error.kind === "invalid" ? { detail: error.message } : {}),
-            });
-          }
-        }
       } finally {
-        removeWorktree(directory);
+        if (mutation?.original !== undefined) writeFileSync(mutation.file, mutation.original);
       }
     }
+  } finally {
+    removeWorktree(directory);
   }
-  const witnessMutations = mutations.filter(({ target }) => target === "callPoint");
-  const physicalMutations = mutations.filter(({ target }) => target === "physicalWrite");
-  const red = witnessMutations.filter(({ result }) => result === "red").length;
-  const invalid = witnessMutations.filter(({ result }) => result === "invalid").length;
+  const count = (status, target) =>
+    mutations.filter(
+      (mutation) => mutation.result === status && (!target || mutation.target === target),
+    ).length;
+  const expectedCount = expected.callPoint + expected.physicalWrite;
+  const physicalBaselines = baselines.filter(
+    ({ target, result }) => target === "physicalWrite" && result === "passed",
+  ).length;
   return {
     production,
+    baselines,
     mutations,
-    red,
-    invalid,
-    physicalRed: physicalMutations.filter(({ result }) => result === "red").length,
-    physicalInvalid: physicalMutations.filter(({ result }) => result === "invalid").length,
-    detectionRate: witnessMutations.length ? red / witnessMutations.length : 0,
+    expected,
+    completed:
+      missing === 0 && production.length === expectedCount && count("red") === expectedCount,
+    red: count("red", "callPoint"),
+    invalid: count("invalid", "callPoint"),
+    physicalBaselines,
+    physicalRed: count("red", "physicalWrite"),
+    physicalInvalid: count("invalid", "physicalWrite"),
+    missing,
+    unexecuted: count("unexecuted"),
+    nonAssertion: count("nonAssertion"),
+    stayedGreen: count("stayedGreen"),
+    detectionRate: expectedCount ? count("red") / expectedCount : 0,
   };
 }
 
@@ -245,7 +395,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   );
   const limit = Number(process.env.COMPAT_WRITE_WITNESS_LIMIT ?? Infinity);
   try {
-    console.log(JSON.stringify(executeCompatWitnesses(registry, { limit })));
+    const report = executeCompatWitnesses(registry, { limit });
+    console.log(JSON.stringify(report));
+    if (!report.completed) process.exitCode = 1;
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

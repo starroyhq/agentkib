@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { findTransitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-port-inventory.mjs";
+import { scanSqlExecutions } from "./scan-compat-sql-executions.mjs";
 
 const productionRoots = ["packages/backend/src", "apps/desktop/electron/main"];
 const sourceExtension = /\.(?:ts|tsx|js|mjs)$/;
@@ -12,33 +13,6 @@ const declarationPatterns = [
 ];
 const effectPattern =
   /(?:\.run\s*\(|\.exec\s*\(|\.write\s*\(|\.send\s*\(|\.set\s*\(|\.commit\s*\(|\b(?:INSERT|UPDATE|DELETE|REPLACE)\b|\b(?:authorize|consume|commit|record|persist|migrate|settle|bind|queue|dispatch|withdraw|transfer|review)\w*\s*\()/i;
-const sqlIdentifier = '(?:[A-Za-z_][\\w$]*|"(?:[^"]|"")+"|`(?:[^`]|``)+`|\\[(?:[^\\]]|\\]\\])+\\])';
-const sqlWritePattern = new RegExp(
-  String.raw`\b(INSERT(?:\s+OR\s+\w+)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+(` +
-    sqlIdentifier +
-    String.raw`(?:\s*\.\s*` +
-    sqlIdentifier +
-    String.raw`)?)`,
-  "gi",
-);
-const protectedTable =
-  /^(?:managed_|worker_|orchestration_|claude_|codex_|queue_|dsh_|antigravity_|lead_)/;
-
-function normalizeSqlIdentifier(value) {
-  const trimmed = value.trim();
-  if (trimmed.startsWith('"') && trimmed.endsWith('"'))
-    return trimmed.slice(1, -1).replace(/""/g, '"');
-  if (trimmed.startsWith("`") && trimmed.endsWith("`"))
-    return trimmed.slice(1, -1).replace(/``/g, "`");
-  if (trimmed.startsWith("[") && trimmed.endsWith("]"))
-    return trimmed.slice(1, -1).replace(/\]\]/g, "]");
-  return trimmed;
-}
-
-function sqlTableName(value) {
-  return normalizeSqlIdentifier(value.split(".").at(-1));
-}
-
 function filesUnder(root, directory) {
   const absolute = join(root, directory);
   if (!statSafe(absolute)?.isDirectory()) return [];
@@ -116,51 +90,23 @@ export function scanCompatWritePorts(root = process.cwd()) {
   return { ports, errors };
 }
 
-function nearestOwner(source, offset) {
-  const declarations =
-    /(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|(?:export\s+)?class\s+([A-Za-z_$][\w$]*)|(?:async\s+)?(#?[A-Za-z_$][\w$]*)\([^)]*\)\s*(?::[^{}]+)?\s*\{/g;
-  let owner = "<module>";
-  let match;
-  while ((match = declarations.exec(source)) && match.index < offset)
-    owner = match[1] ?? (match[2] ? `class ${match[2]}` : match[3]);
-  return owner;
-}
-
 export function scanPhysicalWritePorts(root = process.cwd()) {
-  const rows = [];
-  const errors = [];
-  for (const file of filesUnder(root, "packages/backend/src")) {
-    const source = readFileSync(join(root, file), "utf8");
-    const relativeFile = file.replace(/^packages\/backend\/src\//, "");
+  const sources = new Map(
+    filesUnder(root, "packages/backend/src").map((file) => [
+      file.replaceAll("\\", "/").replace(/^packages\/backend\/src\//, ""),
+      readFileSync(join(root, file), "utf8"),
+    ]),
+  );
+  const { rows, errors, covered } = scanSqlExecutions(sources);
+  for (const [file, source] of sources) {
     try {
-      rows.push(
-        ...findTransitionWritePorts(relativeFile, source).map((row) => ({
-          ...row,
-          source: "transition-inventory",
-        })),
-      );
+      for (const row of findTransitionWritePorts(file, source)) {
+        if (!covered.get(file)?.has(JSON.stringify([row.line, row.expression])))
+          rows.push({ ...row, source: "transition-inventory" });
+      }
     } catch (error) {
       errors.push(`${file}: ${error.message}`);
     }
-    sqlWritePattern.lastIndex = 0;
-    let match;
-    while ((match = sqlWritePattern.exec(source))) {
-      if (!protectedTable.test(sqlTableName(match[2]))) continue;
-      rows.push({
-        file: relativeFile,
-        owner: nearestOwner(source, match.index),
-        operation: match[1].replace(/\s+/g, " "),
-        table: sqlTableName(match[2]),
-        line: source.slice(0, match.index).split("\n").length,
-        expression: match[0],
-        source: "sql",
-      });
-    }
   }
-  const unique = new Map();
-  for (const row of rows) {
-    const key = JSON.stringify([row.file, row.owner, row.line, row.expression]);
-    unique.set(key, row);
-  }
-  return { rows: [...unique.values()], errors };
+  return { rows, errors: [...new Set(errors)] };
 }

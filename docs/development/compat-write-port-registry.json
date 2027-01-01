@@ -23,8 +23,8 @@
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/native-control-evidence.test.ts",
-          "anchor": "preserves the accepted stop and records completion only on its own device, request and turn",
-          "entry": "finishManagedCommand",
+          "anchor": "does not settle a native receipt with $label",
+          "entry": "acceptNativeControlReceipt",
           "operation": "dispatchManagedCommandInTransaction",
           "callPoint": {
             "file": "packages/backend/src/sessions/queue-evidence-commit.ts",
@@ -331,8 +331,8 @@
       "allow": {
         "witness": {
           "file": "apps/desktop/test/antigravity-shared-worker-host.test.ts",
-          "anchor": "records both shared turns as unknown on a bad ACP frame and resumes their original sessions without replay",
-          "entry": "f.badPromptReply",
+          "anchor": "holds the original AGY quota terminal before idle, preserves FIFO and sends no more frames",
+          "entry": "f.failPrompt",
           "operation": "recordAntigravityPromptTerminal",
           "callPoint": {
             "file": "packages/backend/src/agents/antigravity/prompt-terminal.ts",
@@ -343,8 +343,8 @@
       "withhold": {
         "witness": {
           "file": "apps/desktop/test/antigravity-shared-worker-host.test.ts",
-          "anchor": "records a prompt terminal through the registered production observer",
-          "entry": "promptTerminal.recordAntigravityPromptTerminal",
+          "anchor": "keeps the quota terminal pending after the physical library changes",
+          "entry": "f.failPrompt",
           "operation": "recordAntigravityPromptTerminal",
           "callPoint": {
             "file": "packages/backend/src/agents/antigravity/prompt-terminal.ts",

@@ -3521,44 +3521,6 @@ it("refuses the first prompt when the slot identifies a different workspace", as
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(0);
 });
 
-it("records a prompt terminal through the registered production observer", async () => {
-  const f = fixture(false);
-  const created = await f.create();
-  expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
-  const prompt = f.writes.findLast(({ method }) => method === "session/prompt");
-  const binding = f.binding(created.sessionId);
-  if (binding.status !== "active" || !prompt) throw new Error("missing fixture binding");
-  const runner = { connected: true, sharedLease: undefined } as never;
-  const database = openManagedLedger(f.data, true);
-  if (!database) throw new Error("missing ledger");
-  const claim = database
-    .prepare("SELECT request_id,fingerprint,evidence FROM managed_commands WHERE request_id=?")
-    .get(created.requestId) as
-    | { request_id: string; fingerprint: string; evidence: string }
-    | undefined;
-  database.close();
-  if (!claim) throw new Error("missing create claim");
-  promptTerminal.recordAntigravityPromptTerminal(
-    f.data,
-    {
-      requestId: claim.request_id,
-      sessionId: created.sessionId,
-      deviceId,
-      fingerprint: claim.fingerprint,
-      evidence: claim.evidence,
-    },
-    {
-      binding: binding.binding,
-      runner,
-      idleCliVersion: { cliDatabaseIdentity: "fixture" },
-      nativeId: f.nativeId(created.sessionId),
-    },
-    { rpcId: String(prompt.id), outcome: "completed", at: Date.now() },
-    f.web.antigravitySessionProvider().host.runtimeBootId,
-  );
-  expect(f.receipt(created.requestId)).toBeDefined();
-});
-
 it("reads the idle session through the shared transport while leaving the running neighbor alone", async () => {
   const f = fixture(false, true);
   const a = await f.create();

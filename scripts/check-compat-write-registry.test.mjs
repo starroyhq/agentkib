@@ -1,12 +1,27 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { auditTransitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-port-inventory.mjs";
+import { transitionWritePorts } from "../apps/desktop/test/fixtures/transition-write-ports.mjs";
 import {
+  debtPath,
+  freezeCompatWriteDebt,
+  witnessExecutionErrors,
+} from "./compat-write-registry-evidence.mjs";
+import {
+  physicalReport,
   phaseForReport,
   registryPath,
   validateCompatWriteRegistry,
@@ -125,7 +140,16 @@ test("detects an unmarked managed-table UPDATE in a real temporary copy", () => 
       `${source}\nexport function unmarkedPhysicalWrite(database) { database.prepare("UPDATE managed_commands SET phase='prepared'").run(); }\n`,
     );
     const physical = scanPhysicalWritePorts(fixtureRoot);
-    assert.ok(physical.rows.some((row) => row.table === "managed_commands"));
+    assert.equal(
+      physical.rows.filter(
+        ({ source, owner, operation, table }) =>
+          source === "sql" &&
+          owner === "unmarkedPhysicalWrite" &&
+          operation === "UPDATE" &&
+          table === "managed_commands",
+      ).length,
+      1,
+    );
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
@@ -165,25 +189,236 @@ test("keeps activity storage writes statically visible", () => {
   assert.ok(physical.rows.some((row) => row.file === "sessions/activity-storage.ts"));
 });
 
-test("routes an unmarked managed-table UPDATE through the full validator", () => {
-  const fixtureRoot = realFixtureRoot();
+function copyToFixture(fixtureRoot, path) {
+  const target = join(fixtureRoot, path);
+  mkdirSync(dirname(target), { recursive: true });
+  copyFileSync(join(root, path), target);
+}
+
+function withCliFixture(files, verify) {
+  const fixtureRoot = mkdtempSync(join(tmpdir(), "compat-write-registry-cli-"));
   try {
-    const call = registry.writePorts[0].callPoint;
-    const file = join(fixtureRoot, call.file);
-    const source = readFileSync(file, "utf8");
-    writeFileSync(
-      file,
-      `${source}\nexport function unmarkedPhysicalWrite(database) { database.prepare("UPDATE managed_commands SET phase='prepared'").run(); }\n`,
-    );
-    const physical = scanPhysicalWritePorts(fixtureRoot);
-    const errors = validateCompatWriteRegistry(registry, fixtureRoot, {
-      physical,
-      reverse: auditTransitionWritePorts(undefined, { diagnosticOnly: true }),
-    }).join("\n");
-    assert.match(errors, /physical registry drift/);
+    for (const file of [
+      "scripts/check-compat-write-registry.mjs",
+      "scripts/compat-write-registry-evidence.mjs",
+      "scripts/scan-compat-write-ports.mjs",
+      "scripts/scan-compat-sql-executions.mjs",
+      "scripts/run-compat-write-witnesses.mjs",
+      "apps/desktop/test/fixtures/transition-write-port-inventory.mjs",
+      "apps/desktop/test/fixtures/transition-write-ports.mjs",
+      "apps/web/package.json",
+      "package.json",
+      ...files,
+    ])
+      copyToFixture(fixtureRoot, file);
+    for (const directory of ["node_modules", "apps/web/node_modules"])
+      symlinkSync(join(root, directory), join(fixtureRoot, directory), "dir");
+    const run = (args = [], env = {}) => {
+      const result = spawnSync(
+        process.execPath,
+        ["scripts/check-compat-write-registry.mjs", ...args],
+        {
+          cwd: fixtureRoot,
+          env: {
+            ...process.env,
+            COMPAT_WRITE_REGISTRY_HARD_GATE: "0",
+            COMPAT_WRITE_REGISTRY_BASE_SHA: "",
+            ...env,
+          },
+          encoding: "utf8",
+          maxBuffer: 4 * 1024 * 1024,
+        },
+      );
+      const prefix = "Compatibility write-port reconciliation ";
+      const line = result.stdout?.split("\n").find((entry) => entry.startsWith(prefix));
+      assert.ok(line, result.stderr || result.error?.message);
+      return { ...result, report: JSON.parse(line.slice(prefix.length)) };
+    };
+    verify(fixtureRoot, run);
   } finally {
     rmSync(fixtureRoot, { recursive: true, force: true });
   }
+}
+
+test("blocks a new unmarked physical write and a synchronized marker and registry deletion", () => {
+  const witnesses = registry.writePorts.flatMap((port) =>
+    [port.allow.witness.file, port.withhold.witness.file, port.physicalWitness?.file].filter(
+      Boolean,
+    ),
+  );
+  withCliFixture([registryPath, debtPath, ...new Set(witnesses)], (fixture, run) => {
+    for (const directory of ["packages/backend/src", "apps/desktop/electron/main"])
+      cpSync(join(root, directory), join(fixture, directory), { recursive: true });
+    const baseline = run();
+    assert.equal(baseline.status, 0, baseline.stderr);
+    assert.deepEqual(baseline.report.newDebt, []);
+
+    const path = join(fixture, "packages/backend/src/sessions/queue-evidence-commit.ts");
+    const marker = "  const changed = database";
+    const input = readFileSync(path, "utf8");
+    const injected = '  database.prepare("UPDATE managed_commands SET phase=phase WHERE 0").run();';
+    assert.ok(input.includes(marker));
+    writeFileSync(path, input.replace(marker, `${injected}\n${marker}`));
+    const unmarked = run();
+    assert.equal(unmarked.status, 1, unmarked.stderr);
+    assert.ok(unmarked.report.canonicalRows > baseline.report.canonicalRows);
+    assert.match(
+      unmarked.stderr,
+      /new write-port debt: sessions\/queue-evidence-commit.ts:\d+:\d+ dispatchManagedCommandInTransaction UPDATE managed_commands/,
+    );
+    writeFileSync(path, input);
+    assert.deepEqual(run().report, baseline.report);
+
+    const id = "antigravity-prompt-terminal";
+    const port = registry.writePorts.find((entry) => entry.id === id);
+    const portPath = join(fixture, port.callPoint.file);
+    const original = readFileSync(portPath, "utf8");
+    const annotation = `/* write-port: ${id} */`;
+    assert.ok(original.includes(annotation));
+    writeFileSync(portPath, original.replace(annotation, ""));
+    writeFileSync(
+      join(fixture, registryPath),
+      JSON.stringify({
+        ...registry,
+        writePorts: registry.writePorts.filter((entry) => entry.id !== id),
+      }),
+    );
+    const unregistered = run();
+    assert.equal(unregistered.status, 1, unregistered.stderr);
+    assert.equal(unregistered.report.canonicalRows, baseline.report.canonicalRows);
+    assert.deepEqual(unregistered.report.changedRegistrations, [id]);
+    assert.match(
+      unregistered.stderr,
+      /frozen write-port registration drift: antigravity-prompt-terminal/,
+    );
+
+    writeFileSync(portPath, original);
+    copyToFixture(fixture, registryPath);
+    const restored = run();
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.deepEqual(restored.report, baseline.report);
+
+    const git = (...args) => execFileSync("git", args, { cwd: fixture, encoding: "utf8" });
+    git("init", "--quiet");
+    git("add", "--force", debtPath);
+    const base = git("write-tree").trim();
+    const frozenPath = join(fixture, debtPath);
+    const frozen = JSON.parse(readFileSync(frozenPath, "utf8"));
+    const [existing] = Object.keys(frozen.occurrences);
+    frozen.occurrences[existing] += 1;
+    writeFileSync(frozenPath, JSON.stringify(frozen));
+    const rebaselined = run([], { COMPAT_WRITE_REGISTRY_BASE_SHA: base });
+    assert.equal(rebaselined.status, 1, rebaselined.stderr);
+    assert.deepEqual(rebaselined.report.newDebt, []);
+    assert.match(rebaselined.stderr, new RegExp(`frozen debt grew: ${existing}`));
+  });
+});
+
+test("hard CLI refuses a debt-only G1 made from the real registered native frame", () => {
+  const port = structuredClone(
+    registry.writePorts.find((entry) => entry.id === "antigravity-native-frame"),
+  );
+  port.classification = "legacy-registered";
+  port.legacy = {
+    physicalWrite: port.callPoint,
+    hContract: {
+      action: "send",
+      writeSet: "one native frame",
+      rollback: "before write",
+      unknown: "manual hold",
+    },
+    scope: {
+      owner: "host",
+      physicalLibrary: "AGY",
+      impactScope: "session",
+      compatibilityVersion: "0.41.x",
+    },
+    transition: {
+      reason: "awaiting migration",
+      retirementCondition: "new path only",
+      migrationTarget: "D",
+      preconditions: "host owner",
+      mutationWitness: "native frame",
+      latestCheckpoint: "G1",
+    },
+    compat: { id: port.id, expiresAt: "0.42.0", cleanupStatus: "open" },
+  };
+  withCliFixture(
+    [port.callPoint.file, port.allow.witness.file, port.withhold.witness.file],
+    (fixture, run) => {
+      const backendFile = port.callPoint.file.replace("packages/backend/src/", "");
+      const reverse = transitionWritePorts.filter(
+        ({ file, owner }) => file === backendFile && owner === "write",
+      );
+      assert.equal(reverse.length, 1);
+      writeFileSync(
+        join(fixture, "apps/desktop/test/fixtures/transition-write-ports.mjs"),
+        `export const transitionWritePorts = ${JSON.stringify(reverse)};\n`,
+      );
+      const isolatedRegistry = { schemaVersion: 1, writePorts: [port] };
+      mkdirSync(dirname(join(fixture, registryPath)), { recursive: true });
+      writeFileSync(join(fixture, registryPath), JSON.stringify(isolatedRegistry));
+      const physical = scanPhysicalWritePorts(fixture);
+      const { debt } = physicalReport(isolatedRegistry, physical, {
+        ports: physical.rows
+          .filter(({ owner }) => owner === "write")
+          .map((row) => ({ ...row, disposition: "permit" })),
+        drift: { missing: [], stale: [], missingPermits: [] },
+      });
+      writeFileSync(
+        join(fixture, debtPath),
+        JSON.stringify(freezeCompatWriteDebt(debt, isolatedRegistry)),
+      );
+
+      const advisory = run();
+      assert.equal(advisory.status, 0, advisory.stderr);
+      assert.deepEqual(advisory.report.phase, { current: "G1", green: false, next: "G2" });
+      assert.equal(advisory.report.classification.legacyRegistered, 1);
+      assert.doesNotMatch(advisory.stdout, /ports verified/);
+      for (const [args, env] of [
+        [["--hard"], {}],
+        [[], { COMPAT_WRITE_REGISTRY_HARD_GATE: "1" }],
+      ]) {
+        const hard = run(args, env);
+        assert.equal(hard.status, 1, hard.stderr);
+        assert.match(hard.stderr, /hard gate requires G2 or later \(current: G1\)/);
+        assert.doesNotMatch(hard.stdout, /ports verified/);
+      }
+    },
+  );
+});
+
+test("requires the exact allow, withhold and physical baseline and detection set", () => {
+  const port = registry.writePorts.find((entry) => entry.id === "queued-upload-evidence");
+  const scopedRegistry = { writePorts: [port] };
+  const targets = [
+    ["allow", "callPoint"],
+    ["withhold", "callPoint"],
+    ["physical", "physicalWrite"],
+  ];
+  const result = {
+    completed: true,
+    baselines: targets.map(([kind, target]) => ({ id: port.id, kind, target, result: "passed" })),
+    mutations: targets.map(([kind, target]) => ({ id: port.id, kind, target, result: "red" })),
+  };
+  assert.deepEqual(witnessExecutionErrors(scopedRegistry, result), []);
+  const withoutPhysicalBaseline = { ...result, baselines: result.baselines.slice(0, -1) };
+  assert.match(
+    witnessExecutionErrors(scopedRegistry, withoutPhysicalBaseline).join("\n"),
+    /baselines: missing queued-upload-evidence:physical:physicalWrite/,
+  );
+  for (const status of ["invalid", "unexecuted", "nonAssertion", "stayedGreen"]) {
+    const invalidPhysical = structuredClone(result);
+    invalidPhysical.mutations[2].result = status;
+    assert.match(
+      witnessExecutionErrors(scopedRegistry, invalidPhysical).join("\n"),
+      new RegExp(`physical:physicalWrite = ${status}`),
+    );
+  }
+  assert.match(
+    witnessExecutionErrors(scopedRegistry, { ...result, physicalInvalid: 1 }).join("\n"),
+    /witness execution: physicalInvalid=1/,
+  );
 });
 
 test("rejects a marker attached to a const instead of a declaration", () => {
@@ -330,24 +565,25 @@ test("requires physical witnesses and rejects duplicate witness anchors", () => 
   );
 
   const operationMissing = structuredClone(registry);
-  delete operationMissing.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWitness
-    .operation;
+  delete operationMissing.writePorts.find((port) => port.id === "queued-upload-evidence")
+    .physicalWitness.operation;
   assert.match(
     validateCompatWriteRegistry(operationMissing, root).join("\n"),
     /physicalWrite requires physicalWitness/,
   );
 
   const callPointMissing = structuredClone(registry);
-  delete callPointMissing.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWitness
-    .callPoint;
+  delete callPointMissing.writePorts.find((port) => port.id === "queued-upload-evidence")
+    .physicalWitness.callPoint;
   assert.match(
     validateCompatWriteRegistry(callPointMissing, root).join("\n"),
     /physicalWrite requires physicalWitness/,
   );
 
   const operationDrift = structuredClone(registry);
-  operationDrift.writePorts.find((port) => port.id === "queued-upload-evidence").physicalWitness
-    .operation = "otherWrite";
+  operationDrift.writePorts.find(
+    (port) => port.id === "queued-upload-evidence",
+  ).physicalWitness.operation = "otherWrite";
   assert.match(
     validateCompatWriteRegistry(operationDrift, root).join("\n"),
     /physicalWitness: anchor drift/,
@@ -381,4 +617,75 @@ test("rejects a test-only call point", () => {
   bad.writePorts[0].callPoint.file = bad.writePorts[0].allow.witness.file;
   const errors = validateCompatWriteRegistry(bad, root).join("\n");
   assert.match(errors, /callPoint drift from source|callPoint must be production code/);
+});
+
+test("requires the natural Antigravity terminal to produce its allow and withheld observations", () => {
+  const port = registry.writePorts.find(({ id }) => id === "antigravity-prompt-terminal");
+  const report = executeCompatWitnesses({ ...registry, writePorts: [port] });
+  assert.deepEqual(
+    report.baselines.map(({ kind, result }) => [kind, result]),
+    [
+      ["allow", "passed"],
+      ["withhold", "passed"],
+    ],
+  );
+  assert.deepEqual(
+    report.mutations.map(({ kind, result }) => [kind, result]),
+    [
+      ["allow", "red"],
+      ["withhold", "red"],
+    ],
+  );
+  assert.ok(report.mutations.every(({ detail }) => detail.includes("to match object")));
+  assert.equal(report.completed, true);
+});
+
+test("executes the physical queued upload witness before requiring its permit-removal assertion", () => {
+  const port = registry.writePorts.find(({ id }) => id === "queued-upload-evidence");
+  const report = executeCompatWitnesses({ ...registry, writePorts: [port] });
+  assert.deepEqual(report.expected, { callPoint: 2, physicalWrite: 1 });
+  assert.equal(report.physicalBaselines, 1);
+  assert.equal(report.physicalRed, 1);
+  assert.equal(report.physicalInvalid, 0);
+  assert.equal(report.missing, 0);
+  const mutation = report.mutations.find(({ kind }) => kind === "physical");
+  assert.equal(mutation?.target, "physicalWrite");
+  assert.match(mutation.detail, /expected undefined to be defined/);
+  assert.equal(report.completed, true);
+});
+
+test("does not score a broken transform, skipped witness, or ordinary throw as detection", async () => {
+  const { classifyWitnessRun } = await import("./run-compat-write-witnesses.mjs");
+  const title = "checks the original terminal";
+  const file = "test/antigravity-shared-worker-host.test.ts";
+  const pattern = /^checks the original terminal$/;
+  const completed = { status: 1 };
+  const report = (status, failureMessages = [], message = "") => ({
+    success: false,
+    numFailedTests: Number(status === "failed"),
+    testResults: [
+      {
+        name: `/workspace/apps/desktop/${file}`,
+        message,
+        assertionResults: [{ title, fullName: title, status, failureMessages }],
+      },
+    ],
+  });
+  const result = (data) => classifyWitnessRun(completed, data, file, pattern, [title]).result;
+  assert.equal(result(report("skipped")), "unexecuted");
+  assert.equal(result(report("failed", [], "Unexpected token")), "invalid");
+  assert.equal(result(report("failed", ["Error: compat witness mutation"])), "nonAssertion");
+  const witnessStack = `    at /workspace/apps/desktop/${file}:99:10`;
+  assert.equal(
+    result(
+      report("failed", [
+        `AssertionError: producer threw\n    at /workspace/packages/backend/src/ledger.ts:15:10\n${witnessStack}`,
+      ]),
+    ),
+    "nonAssertion",
+  );
+  assert.equal(
+    result(report("failed", [`AssertionError: expected one terminal\n${witnessStack}`])),
+    "red",
+  );
 });

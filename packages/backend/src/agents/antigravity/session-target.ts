@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { within } from "../../files";
@@ -11,6 +12,7 @@ import type { SessionReaders } from "../../session-readers";
 import {
   managedBindingHostId,
   readManagedBinding,
+  readManagedBindingFrom,
   type ManagedBinding,
 } from "../../sessions/managed-bindings";
 import type { BackendStore } from "../../store";
@@ -161,7 +163,7 @@ export class AntigravityTargets {
     },
     private readonly checks: {
       enabled(): boolean;
-      verifyUnbound?(sessionId: string, nativeId?: string): void;
+      verifyUnbound?(sessionId: string, nativeId?: string, database?: DatabaseSync): void;
       runner(id: string): AntigravityRunnerRecord | undefined;
       checkWritable(
         binding: ManagedBinding | undefined,
@@ -451,16 +453,20 @@ export class AntigravityTargets {
     sessionId: string,
     check?: AntigravityAdmissionCheck,
     nativeId?: string,
+    database?: DatabaseSync,
   ): ManagedBinding | undefined {
     let evidence: "changed" | "unverified" = "unverified";
     try {
-      const result = readManagedBinding(this.host.dataDir, {
+      const scope = {
         sessionId,
-        provider: "antigravity",
+        provider: "antigravity" as const,
         hostId: managedBindingHostId(this.host.store.sessions.identitySalt()),
-      });
+      };
+      const result = database
+        ? readManagedBindingFrom(database, scope)
+        : readManagedBinding(this.host.dataDir, scope);
       if (result.status === "missing") {
-        this.checks.verifyUnbound?.(sessionId, nativeId);
+        this.checks.verifyUnbound?.(sessionId, nativeId, database);
         return undefined;
       }
       if (result.status === "active" && eligibleAntigravityBinding(result.binding))
@@ -518,9 +524,10 @@ export class AntigravityTargets {
     sessionId: string,
     target: AntigravityTarget,
     check: AntigravityAdmissionCheck = "dispatch-check",
+    database?: DatabaseSync,
   ): void {
     const { sessions, workspaces } = this.host.store;
-    const binding = this.#managedBinding(sessionId, check, target.nativeId);
+    const binding = this.#managedBinding(sessionId, check, target.nativeId, database);
     if (!sameManagedBinding(binding, target.binding)) {
       this.#traceBinding(check, "changed");
       throw new AcpUndispatchedError("session-unavailable");

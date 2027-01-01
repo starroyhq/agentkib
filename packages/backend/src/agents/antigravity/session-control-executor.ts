@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import {
   captureAntigravityQuotaAuthority,
   type AntigravityQuotaAuthority,
@@ -22,6 +23,7 @@ import {
   type ScheduledQueueTerminalSource,
 } from "../../sessions/control-claim-observation";
 import { assertActivityAllows } from "../../session-activity";
+import { sharedSlotLeaseMatches } from "../../sessions/shared-slot-leases";
 import { assertAntigravityBeforeWrite, antigravityControlFailure } from "./dispatch-refusal";
 
 function requireInteractiveMode(runner: { option(name: string): string | undefined }) {
@@ -241,13 +243,18 @@ export async function executeControl(
     record.controlStarted = true;
     return opened || settings ? now.revision : revision;
   };
-  const verifyDispatchTarget = () => {
+  const verifyDispatchTarget = (database?: DatabaseSync) => {
     if (!context.acpEnabled) throw new Error("session-unavailable");
     if (context.deletion.active(request.sessionId)) throw new Error("session-busy");
     if (context.attachments.get(request.sessionId) !== record)
       throw new Error("stale-or-disabled-control");
-    if (request.operation === "send" || record.binding) {
-      context.targets.verifyBinding(request.sessionId, record);
+    if (request.operation === "send" || request.operation === "settings" || record.binding) {
+      context.targets.verifyBinding(request.sessionId, record, "dispatch-check", database);
+      if (database && record.binding?.storageScope === "shared-slot") {
+        const lease = record.runner.sharedLease;
+        if (!lease || !sharedSlotLeaseMatches(database, lease))
+          throw new AcpUndispatchedError("session-unavailable");
+      }
       if (record.launchRevision !== context.host.launchRevision?.())
         throw new AcpUndispatchedError("stale-or-disabled-control");
       if (record.binding) {
@@ -256,6 +263,8 @@ export async function executeControl(
           false,
           record.binding,
           "dispatch-check",
+          false,
+          database,
         );
         if (current.cliDatabaseIdentity !== record.idleCliVersion.cliDatabaseIdentity) {
           traceAntigravityStoreCheck(record.idleCliVersion, current, "dispatch-check");
@@ -264,37 +273,60 @@ export async function executeControl(
       }
     }
   };
+  const verifyTargetAuthority = (database?: DatabaseSync) => {
+    verifyDispatchTarget(database);
+    if (request.operation === "send")
+      assertAntigravityQuotaAllowsSend(
+        context.host.dataDir,
+        request.sessionId,
+        record,
+        record.idleCliVersion.cliDatabaseIdentity,
+        database,
+      );
+    if (request.operation === "send" || request.operation === "settings")
+      context.settings.saved(record.nativeId);
+  };
   const beforeDispatch = (
-    verifySource?: () => void,
+    verifySource?: (database?: DatabaseSync) => void,
     originalControl = false,
     target?: EffectSourceCheck,
   ) => {
+    const verifyClaimAndSource = (database?: DatabaseSync) => {
+      if (!originalControl)
+        assertAntigravityIdleControl(
+          context.host,
+          request.sessionId,
+          record.binding,
+          identity,
+          database,
+        );
+      verifySource?.(database);
+    };
     assertActivityAllows(record.runner.snapshot(), request.operation);
     assertAntigravityBeforeWrite(() => {
-      verifyDispatchTarget();
-      if (request.operation === "send")
-        assertAntigravityQuotaAllowsSend(
-          context.host.dataDir,
-          request.sessionId,
-          record,
-          record.idleCliVersion.cliDatabaseIdentity,
-        );
-      if (request.operation === "send" || request.operation === "settings")
-        context.settings.saved(record.nativeId);
+      verifyTargetAuthority();
       queued?.verify(request.input ?? []);
       beforeNativeDispatch?.();
-      if (!originalControl)
-        assertAntigravityIdleControl(context.host, request.sessionId, record.binding, identity);
-      verifySource?.();
-      observeFinalSendRoot(context.host, context.host.runtimeBootId, request, record);
+      verifyClaimAndSource();
     });
     record.controlStarted = true;
-    if (!dispatched)
+    if (!dispatched) {
+      // The writer slot can block while another connection changes the evidence.
+      // Read the current authority on the connection that will advance the claim.
+      const verifyAuthority = (database: DatabaseSync) =>
+        assertAntigravityBeforeWrite(() => {
+          assertActivityAllows(record.runner.snapshot(), request.operation);
+          verifyTargetAuthority(database);
+          verifyClaimAndSource(database);
+        });
       commitAcpDispatch(
-        (check) => dispatchManagedCommand(context.host.dataDir, request.requestId, check),
+        (check) =>
+          dispatchManagedCommand(context.host.dataDir, request.requestId, check, verifyAuthority),
         combineEffectSources(controlSource, target),
       );
+    }
     dispatched = true;
+    observeFinalSendRoot(context.host, context.host.runtimeBootId, request, record);
   };
   const controlOriginalTurn = (original: boolean) => beforeDispatch(undefined, original);
   try {

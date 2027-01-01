@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
 import { activityBlocks } from "../../session-activity";
 import { antigravityControlFailure } from "./dispatch-refusal";
@@ -244,20 +245,22 @@ function claimParameters({
 export function canContinueAntigravityDefaultControl(
   dataDir: string,
   claim: AntigravityControlClaim,
+  dispatchDatabase?: DatabaseSync,
 ): boolean {
-  return (
-    withManagedLedgerReader(dataDir, (database) => {
-      // Later setters share the original claim. Every other dispatched command still blocks.
-      const row = database
-        .prepare(`SELECT
+  const read = (database: DatabaseSync) => {
+    // Later setters share the original claim. Every other dispatched command still blocks.
+    const row = database
+      .prepare(`SELECT
         EXISTS(SELECT 1 FROM managed_commands WHERE ${claimKey}
           AND phase IN ('prepared','dispatched') AND result IS NULL) AND
         NOT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND request_id<>?
           AND phase='dispatched') AS allowed`)
-        .get(...claimParameters(claim), claim.sessionId, claim.requestId);
-      return row?.allowed === 1;
-    }) ?? false
-  );
+      .get(...claimParameters(claim), claim.sessionId, claim.requestId);
+    return row?.allowed === 1;
+  };
+  return dispatchDatabase
+    ? read(dispatchDatabase)
+    : (withManagedLedgerReader(dataDir, read) ?? false);
 }
 
 /** Settle a refusal only while the original command claim is still intact. */

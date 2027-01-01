@@ -32,7 +32,7 @@ import {
 } from "./worker-restart";
 import type { LeadToolRegistration } from "../../orchestration-endpoint";
 import { observeRoleChanges } from "../../orchestration/role-changes";
-import { canonicalize } from "../../paths";
+import { canonicalize, pathIdentity } from "../../paths";
 import {
   sessionResultProjectors,
   type SessionProviderRequest,
@@ -198,16 +198,17 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       forgetRunner: (id, record) => this.#attachments.retire(id, record),
     });
     this.#acpEnabled = antigravityAcpEnabled(host.environment);
+    const localStore = new AntigravityLocalStore(host.environment);
     this.#dispatchStore = new AntigravityDispatchStore(
-      new AntigravityLocalStore(host.environment),
+      localStore,
       (binding) => this.#shared.source(binding),
       (shared, check) => this.#checkWritable(true, shared, check),
-      (binding, version) => verifyPrivateCreateOrigin(host, binding, version),
+      (binding, version, database) => verifyPrivateCreateOrigin(host, binding, version, database),
     );
     this.#targets = new AntigravityTargets(host, {
       enabled: () => this.acpEnabled,
       runner: (id) => this.#attachments.get(id),
-      verifyUnbound: (id, nativeId) =>
+      verifyUnbound: (id, nativeId, database) =>
         assertNoUnboundPrivateCreate(
           host.dataDir,
           { sessionId: id, nativeId, workspaceId: host.store.sessions.get(id)?.workspace_id },
@@ -216,6 +217,21 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
             this.#dispatchStore.version(native, true, undefined, undefined, true)
               .cliDatabaseIdentity,
           (native) => host.store.sessions.id("antigravity", native),
+          {
+            runtimeBootId: host.runtimeBootId,
+            workspaceRoot: (workspaceId) => {
+              const registered = host.store.workspaces.scopeRegistration(workspaceId);
+              if (!registered) return null;
+              try {
+                return pathIdentity(canonicalize(registered));
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+                throw error;
+              }
+            },
+            trajectory: (native) => localStore.defaultTrajectory(native),
+          },
+          database,
         ),
       checkWritable: (binding, check) =>
         this.#checkWritable(false, binding?.storageScope === "shared-slot", check),

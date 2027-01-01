@@ -1,15 +1,17 @@
 // @vitest-environment node
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
-import { renameSync } from "node:fs";
+import { renameSync, statSync } from "node:fs";
 import {
   AcpSessionCommandQueue,
   AcpSharedSessions,
 } from "../../../../packages/backend/src/agents/antigravity/acp-shared-sessions";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmod,
   copyFile,
+  link,
   mkdir,
   mkdtemp,
   readFile,
@@ -23,16 +25,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { PassThrough } from "node:stream";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { prepareAntigravityControlLaunch } from "../../../../packages/backend/src/agents/acp/native-launch";
-import { AntigravityAcp } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import * as antigravityAdmission from "../../../../packages/backend/src/agents/antigravity/admission-trace";
+import {
+  AntigravityAcp,
+  type AcpEvent,
+} from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityDispatchStore } from "../../../../packages/backend/src/agents/antigravity/dispatch-store";
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
 import { AntigravitySharedProcess } from "../../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { ClaudeManagedReadOwner } from "../../../../packages/backend/src/agents/claude/claude-managed-read";
 import { openManagedLedger } from "../../../../packages/backend/src/managed-ledger";
+import { Commands } from "../../../../packages/backend/src/commands";
+import { inspectWorkspace } from "../../../../packages/backend/src/asset-scanner";
+import { LeadReportPumps } from "../../../../packages/backend/src/orchestration/lead-report-pumps";
+import { ensureWorkerDispatchTable } from "../../../../packages/backend/src/orchestration/worker-dispatch-types";
 import { OrchestrationService } from "../../../../packages/backend/src/orchestration-service";
 import {
   sessionResultProjectors,
@@ -44,13 +55,16 @@ import {
   managedBindingHostId,
   registerManagedBinding,
 } from "../../../../packages/backend/src/sessions/managed-bindings";
+import * as controlAdmission from "../../../../packages/backend/src/sessions/control-admission";
 import { SerialSessionQueue } from "../../../../packages/backend/src/sessions/serial-session-queue";
 import {
   beginSharedSlotLease,
   readSharedSlotLease,
   retireSharedSlotLease,
 } from "../../../../packages/backend/src/sessions/shared-slot-leases";
+import { observeSqliteLockAcquisition } from "../../../../packages/backend/src/sqlite-lock-timing";
 import { BackendStore } from "../../../../packages/backend/src/store";
+import { WebReadRequests } from "../../../../packages/backend/src/web-read";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
 import { startBackend, startHost } from "./harness";
 
@@ -91,6 +105,14 @@ function fakeAcp(nativeMode = "default") {
   let createNativeSession: (() => string) | undefined;
   let onPrompt: (() => void) | undefined;
   let listedSessions: { sessionId: string; cwd: string }[] | undefined;
+  let pendingEvent: { matches(event: AcpEvent): boolean; consumed(): void } | undefined;
+  const receive = (frame: Omit<Frame, "jsonrpc">, matches: (event: AcpEvent) => boolean) => {
+    if (pendingEvent) throw new Error("Already waiting for an ACP event");
+    const event = Promise.withResolvers<void>();
+    pendingEvent = { matches, consumed: event.resolve };
+    notify(frame);
+    return event.promise;
+  };
   const promptReplies = new WeakMap<
     Frame,
     {
@@ -177,22 +199,31 @@ function fakeAcp(nativeMode = "default") {
       });
       const client = new AntigravityAcp(fromAgent, toAgent, options);
       const nextEvent = client.nextEvent.bind(client);
-      let consumed: string | undefined;
+      let consumedPrompt: string | undefined;
+      let consumed: (() => void) | undefined;
       client.nextEvent = async (timeout) => {
-        if (consumed) {
-          awaiting.get(consumed)?.complete?.();
-          awaiting.delete(consumed);
-          consumed = undefined;
+        if (consumedPrompt) {
+          awaiting.get(consumedPrompt)?.complete?.();
+          awaiting.delete(consumedPrompt);
+          consumedPrompt = undefined;
         }
+        // Asking for the next event proves the reader applied the previous one.
+        consumed?.();
+        consumed = undefined;
         const event = await nextEvent(timeout);
         if (event?.type === "response" && event.method === "session/prompt")
-          consumed = String(event.id);
+          consumedPrompt = String(event.id);
+        if (event && pendingEvent?.matches(event)) {
+          consumed = pendingEvent.consumed;
+          pendingEvent = undefined;
+        }
         return event;
       };
       return client;
     });
   return {
     frames,
+    receive,
     finish: (frame: Frame) => {
       const completed = Promise.withResolvers<void>();
       const prompt = promptReplies.get(frame);
@@ -233,7 +264,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     reuseData = false,
     enableAcp = true,
     privateRoot?: string,
-    support?: "shared" | "shallow",
+    support?: "shared" | "shallow" | "ordinary",
   ) => {
     const home = join(privateRoot ?? root, "home");
     return startBackend({
@@ -332,7 +363,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   async function openPrivateBackend(
     restart = false,
-    support?: "shared" | "shallow",
+    support?: "shared" | "shallow" | "ordinary",
     keepDevice = false,
   ) {
     if (!keepDevice) await host.dispose();
@@ -340,7 +371,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     // The configuration must select the private path even on shared-capable hosts.
     vi.spyOn(AntigravitySharedBindings.prototype, "supportsCreate", "get").mockReturnValue(true);
     const privateRoot = join(root, "private");
-    if (!restart) await mkdir(privateRoot, { mode: 0o700 });
+    if (!restart) await mkdir(privateRoot, { mode: 0o700, recursive: true });
     workspace = join(privateRoot, "workspace");
     if (!restart) {
       await mkdir(workspace);
@@ -410,13 +441,34 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     vi.spyOn(ClaudeManagedReadOwner.prototype, "managedWorkspace").mockImplementation((id) =>
       id === leadId ? "workspace" : null,
     );
-    return (operation: string, fields: Record<string, unknown>) =>
-      backend.rpc("claude.managed", {
-        operation,
-        sessionId: leadId,
-        deviceId: "agentkib-local-owner",
-        ...fields,
-      });
+    const queueReport = vi
+      .spyOn(ClaudeManagedReadOwner.prototype, "queueReport")
+      .mockImplementation(() => true);
+    let service: OrchestrationService | undefined;
+    const assign = OrchestrationService.prototype.assignWorkers;
+    vi.spyOn(OrchestrationService.prototype, "assignWorkers").mockImplementation(
+      function (this: OrchestrationService, input) {
+        service = this;
+        return assign.call(this, input);
+      },
+    );
+    return {
+      lead: (operation: string, fields: Record<string, unknown>) =>
+        backend.rpc("claude.managed", {
+          operation,
+          sessionId: leadId,
+          deviceId: "agentkib-local-owner",
+          ...fields,
+        }),
+      call: async (name: string, fields: Record<string, unknown> = {}) => {
+        expect(service).toBeDefined();
+        return JSON.parse(
+          (await service!.call(leadId, name, { worker: "worker-1", ...fields })).text,
+        );
+      },
+      leadId,
+      queueReport,
+    };
   }
 
   const promptFrames = () => acp.frames.filter(({ method }) => method === "session/prompt");
@@ -507,7 +559,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         body: { status: "running", turnId: String(prompt?.id) },
       });
       await finishPrivateCreate(newSessionId, prompt!);
-      const lead = privateLead();
+      const { lead } = privateLead();
       expect(await lead("lead-assignment-options", { candidateIds: [newSessionId] })).toMatchObject(
         { candidates: [{ sessionId: newSessionId, reason: null }] },
       );
@@ -534,6 +586,599 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       });
       expect(promptFrames()).toHaveLength(1);
       expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  function privateRowCount(database: DatabaseSync, table: string) {
+    const exists = database
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")
+      .get(table);
+    return exists
+      ? Number(database.prepare(`SELECT count(*) AS count FROM ${table}`).get()?.count)
+      : 0;
+  }
+
+  async function createAndAssignPrivateWorker() {
+    await openPrivateBackend();
+    const native = randomUUID();
+    acp.onCreate(() => newPrivateNativeSession(native));
+    const request = privateRequest();
+    const result = await host.http("/managed/create", request);
+    expect(result).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+    const session = result.body.sessionId;
+    expect(session).toEqual(expect.any(String));
+    const [createFrame] = promptFrames();
+    expect(promptFrames()).toHaveLength(1);
+    expect(createFrame?.params).toEqual({
+      sessionId: native,
+      prompt: [{ type: "text", text: request.prompt }],
+    });
+    const physicalFile = join(
+      root,
+      "private",
+      "home",
+      ".gemini",
+      "antigravity-cli",
+      "conversations",
+      native + ".db",
+    );
+    const stat = statSync(physicalFile, { bigint: true });
+    const physicalIdentity = `${stat.dev}:${stat.ino}`;
+    const db = privateLedger();
+    try {
+      // Verify the publication came from the original create transaction.
+      expect(
+        db
+          .prepare(`
+        SELECT c.session_id AS claim_id, c.phase, c.settlement_state, b.native_id,
+          b.storage_scope, b.ownership_mode, b.slot_id, o.cli_database_identity
+        FROM managed_commands c
+        JOIN managed_session_origins o ON o.create_request_id=c.request_id AND o.claim_id=c.session_id
+        JOIN managed_bindings b ON b.session_id=o.session_id AND b.origin_request_id=c.request_id
+        WHERE c.request_id=? AND o.session_id=? AND b.retired_at IS NULL
+      `)
+          .all(request.requestId, session),
+      ).toEqual([
+        {
+          claim_id: `antigravity-create:${request.requestId}`,
+          phase: "resolved",
+          settlement_state: "completed",
+          native_id: native,
+          storage_scope: "provider-default",
+          ownership_mode: "agentkib-managed",
+          slot_id: null,
+          cli_database_identity: physicalIdentity,
+        },
+      ]);
+    } finally {
+      db.close();
+    }
+    await finishPrivateCreate(session, createFrame!);
+    const { lead, call, leadId, queueReport } = privateLead();
+    expect(await lead("lead-assignment-options", { candidateIds: [session] })).toMatchObject({
+      candidates: [{ sessionId: session, reason: null }],
+    });
+    await lead("lead-assign-workers", { workers: [session] });
+    const ledger = privateLedger();
+    let lane: string;
+    try {
+      const row = ledger
+        .prepare("SELECT record FROM orchestration_leads WHERE session_id=?")
+        .get(leadId);
+      const { lanes } = JSON.parse(String(row?.record)) as {
+        lanes: { id: string; sessionId: string }[];
+      };
+      expect(lanes).toEqual([
+        expect.objectContaining({ id: expect.any(String), sessionId: session }),
+      ]);
+      lane = lanes[0]!.id;
+    } finally {
+      ledger.close();
+    }
+    expect(promptFrames()).toHaveLength(1);
+    return {
+      call,
+      createFrame,
+      request,
+      session,
+      native,
+      physicalIdentity,
+      leadId,
+      lane,
+      queueReport,
+    };
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "dispatches the first strict-private Worker send from a production-created binding",
+    async () => {
+      const worker = await createAndAssignPrivateWorker();
+      const admission = vi.spyOn(controlAdmission, "admitAcpSend");
+      const dispatch = vi.spyOn(antigravityAdmission, "antigravityWorkerDispatch");
+      const control = vi.spyOn(WebReadRequests.prototype, "managedControl");
+      const cold = privateLedger();
+      try {
+        expect(
+          cold.prepare("SELECT name FROM sqlite_schema WHERE name='worker_dispatches'").get(),
+        ).toBeUndefined();
+      } finally {
+        cold.close();
+      }
+      const text = "M5 strict-private first assignment";
+      const before = await live(worker.session);
+      expect(before).toMatchObject({
+        status: 200,
+        body: { runtimeBootId: expect.any(String), status: "idle", sendEnabled: true },
+      });
+      const result = await worker.call("worker_send", { text });
+      expect(result).toMatchObject({
+        accepted: true,
+        controlOutcome: "accepted",
+        requestId: expect.any(String),
+      });
+      expect(result.requestId).not.toBe(worker.request.requestId);
+      const sendIdentity = {
+        sessionId: worker.session,
+        requestId: result.requestId,
+        deviceId: "agentkib-local-owner",
+        runtimeBootId: before.body.runtimeBootId,
+      };
+      expect(control.mock.calls.map(([request]) => request)).toEqual([
+        expect.objectContaining(sendIdentity),
+      ]);
+      expect(admission.mock.calls.map(([request]) => request)).toEqual([
+        expect.objectContaining(sendIdentity),
+      ]);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+
+      const [create, prompt] = promptFrames();
+      expect(create).toEqual(worker.createFrame);
+      expect(promptFrames()).toHaveLength(2);
+      expect(prompt?.params).toEqual({
+        sessionId: worker.native,
+        prompt: [{ type: "text", text }],
+      });
+      const db = privateLedger();
+      try {
+        expect(
+          db.prepare("SELECT name FROM sqlite_schema WHERE name='worker_dispatches'").get(),
+        ).toEqual({ name: "worker_dispatches" });
+        expect(
+          db
+            .prepare(`
+          SELECT request_id,lead_id,lane_id,worker_id,workspace_id,device_id,operation,source
+          FROM worker_dispatches
+        `)
+            .all(),
+        ).toEqual([
+          {
+            request_id: result.requestId,
+            lead_id: worker.leadId,
+            lane_id: worker.lane,
+            worker_id: worker.session,
+            workspace_id: "workspace",
+            device_id: "agentkib-local-owner",
+            operation: "send",
+            source: "worker-send",
+          },
+        ]);
+        const [command] = db
+          .prepare(
+            `SELECT request_id,evidence,result,ledger_row_state,preservation_state,settlement_state
+             FROM managed_commands WHERE session_id=?`,
+          )
+          .all(worker.session);
+        expect(db.prepare("SELECT COUNT(*) AS count FROM managed_commands").get()).toEqual({
+          count: 2,
+        });
+        expect(command).toMatchObject({
+          request_id: result.requestId,
+          ledger_row_state: "resolved",
+          preservation_state: "unknown-unproven",
+          settlement_state: "withheld",
+        });
+        expect(JSON.parse(String(command?.result))).toMatchObject({
+          requestId: result.requestId,
+          sessionId: worker.session,
+          accepted: true,
+          completed: false,
+        });
+        expect(privateRowCount(db, "worker_report_deliveries")).toBe(0);
+        expect(privateRowCount(db, "worker_report_lane_bindings")).toBe(0);
+        expect(JSON.parse(String(command?.evidence))).toMatchObject({
+          sessionId: worker.session,
+          nativeId: worker.native,
+          workspaceId: "workspace",
+          runtimeBootId: before.body.runtimeBootId,
+          cliDatabaseIdentity: worker.physicalIdentity,
+        });
+      } finally {
+        db.close();
+      }
+      expect(await worker.call("worker_read", { requestId: result.requestId })).toMatchObject({
+        receipt: { requestId: result.requestId, controlOutcome: "accepted" },
+      });
+
+      expect(worker.queueReport).not.toHaveBeenCalled();
+      const reportFinished = Promise.withResolvers<void>();
+      const finish = LeadReportPumps.prototype.finish;
+      vi.spyOn(LeadReportPumps.prototype, "finish").mockImplementation(
+        function (this: LeadReportPumps, leadId) {
+          finish.call(this, leadId);
+          if (leadId === worker.leadId) reportFinished.resolve();
+        },
+      );
+      const reply = "Private Worker first task completed.";
+      const messageId = "m5-first-reply";
+      await acp.receive(
+        {
+          method: "session/update",
+          params: {
+            sessionId: worker.native,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId,
+              content: { type: "text", text: reply },
+            },
+          },
+        },
+        (event) =>
+          event.type === "session-update" &&
+          event.sessionId === worker.native &&
+          event.update.sessionUpdate === "agent_message_chunk" &&
+          event.update.messageId === messageId,
+      );
+      expect(await live(worker.session)).toMatchObject({
+        status: 200,
+        body: { status: "running", turnId: String(prompt?.id) },
+      });
+      const inFlight = privateLedger();
+      try {
+        const command = inFlight
+          .prepare(
+            `SELECT result,ledger_row_state,preservation_state,settlement_state
+             FROM managed_commands WHERE request_id=? AND session_id=?`,
+          )
+          .get(result.requestId, worker.session);
+        expect(command?.settlement_state, "reply fragments cannot complete the command").toBe(
+          "withheld",
+        );
+        expect(command).toMatchObject({
+          ledger_row_state: "resolved",
+          preservation_state: "unknown-unproven",
+        });
+        expect(JSON.parse(String(command?.result))).toMatchObject({
+          requestId: result.requestId,
+          sessionId: worker.session,
+          accepted: true,
+          completed: false,
+        });
+        expect(privateRowCount(inFlight, "worker_report_deliveries")).toBe(0);
+        expect(privateRowCount(inFlight, "worker_report_lane_bindings")).toBe(0);
+      } finally {
+        inFlight.close();
+      }
+      expect(worker.queueReport).not.toHaveBeenCalled();
+      await finishPrivateCreate(worker.session, prompt!);
+      await reportFinished.promise;
+      expect(worker.queueReport).toHaveBeenCalledTimes(1);
+      const [recipient, device, report, reportId] = worker.queueReport.mock.calls[0]!;
+      expect({ recipient, device, reportId }).toEqual({
+        recipient: worker.leadId,
+        device: sendIdentity.deviceId,
+        reportId: expect.any(String),
+      });
+      expect(report).toContain(reply);
+      expect(report).toContain("worker-1");
+      expect(report).toContain("turn ended: completed");
+      const settledLedger = privateLedger();
+      try {
+        expect(
+          settledLedger.prepare("SELECT COUNT(*) AS count FROM worker_dispatches").get(),
+        ).toEqual({ count: 1 });
+        expect(
+          settledLedger.prepare("SELECT COUNT(*) AS count FROM managed_commands").get(),
+        ).toEqual({ count: 2 });
+        const settled = settledLedger
+          .prepare(`
+          SELECT result, ledger_row_state, preservation_state, settlement_state
+          FROM managed_commands WHERE request_id=? AND session_id=?
+        `)
+          .get(result.requestId, worker.session);
+        expect(settled).toMatchObject({
+          ledger_row_state: "resolved",
+          preservation_state: "not-applicable",
+          settlement_state: "completed",
+        });
+        expect(JSON.parse(String(settled?.result))).toMatchObject({
+          requestId: result.requestId,
+          sessionId: worker.session,
+          accepted: true,
+          completed: true,
+          completionObserved: true,
+          controlOutcome: "accepted",
+        });
+        const tasks = settledLedger
+          .prepare(
+            "SELECT lead_id,lane_id,request_id,source,turn_id FROM orchestration_worker_tasks",
+          )
+          .all();
+        expect(tasks).toEqual([
+          {
+            lead_id: worker.leadId,
+            lane_id: worker.lane,
+            request_id: result.requestId,
+            source: "worker-send",
+            turn_id: expect.any(String),
+          },
+        ]);
+        const turnId = tasks[0]!.turn_id;
+        expect(turnId).toBe(result.requestId);
+        const eventId = createHash("sha256")
+          .update(JSON.stringify([worker.lane, turnId, "turn-ended"]))
+          .digest("hex");
+        expect(privateRowCount(settledLedger, "worker_report_deliveries")).toBe(1);
+        const reports = settledLedger
+          .prepare("SELECT session_id,report_id,view FROM worker_report_deliveries")
+          .all();
+        expect(reports).toEqual([
+          { session_id: worker.leadId, report_id: reportId, view: expect.any(String) },
+        ]);
+        expect(JSON.parse(String(reports[0]!.view))).toMatchObject({
+          reportId,
+          parts: [
+            {
+              eventId,
+              workerTurnId: turnId,
+              workerSessionId: worker.session,
+              workerName: "worker-1",
+              kind: "turn-ended",
+              outcome: "completed",
+              taskRequestIds: [result.requestId],
+            },
+          ],
+        });
+        expect(
+          settledLedger
+            .prepare("SELECT session_id,report_id,lane_id FROM worker_report_lane_bindings")
+            .all(),
+        ).toEqual([{ session_id: worker.leadId, report_id: reportId, lane_id: worker.lane }]);
+      } finally {
+        settledLedger.close();
+      }
+      expect(promptFrames()).toHaveLength(2);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "does not read the create number or a contradictory strict-private Worker receipt as accepted",
+    async () => {
+      const worker = await createAndAssignPrivateWorker();
+      const result = await worker.call("worker_send", { text: "Read this exact dispatch" });
+      expect(result).toMatchObject({ accepted: true, requestId: expect.any(String) });
+      expect(result.requestId).not.toBe(worker.request.requestId);
+      const read = (requestId: string) => worker.call("worker_read", { requestId });
+      const noDispatch = await read(worker.request.requestId);
+      expect(noDispatch).toEqual({
+        accepted: false,
+        reason: "session-unavailable",
+        controlOutcome: "not-dispatched",
+      });
+      expect(await read(result.requestId)).toEqual({
+        worker: "worker-1",
+        receipt: { requestId: result.requestId, controlOutcome: "accepted" },
+      });
+      const db = privateLedger(false);
+      try {
+        expect(
+          db
+            .prepare(
+              "UPDATE managed_commands SET result=json_set(result,'$.runtimeBootId',?) WHERE request_id=? AND session_id=?",
+            )
+            .run(randomUUID(), result.requestId, worker.session).changes,
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+      expect(await read(result.requestId)).toEqual({
+        worker: "worker-1",
+        receipt: { requestId: result.requestId, controlOutcome: "unknown" },
+      });
+      expect(promptFrames()).toHaveLength(2);
+      expect(worker.queueReport).not.toHaveBeenCalled();
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each([
+    ["writer appears after draft admission", "session-open-elsewhere"],
+    ["queue backlog after draft admission", "session-busy"],
+  ] as const)("refuses the first strict-private Worker send when %s", async (scenario, reason) => {
+    const worker = await createAndAssignPrivateWorker();
+    let enteredControl = false;
+    let enteredPromptAdmission = false;
+    let processSamplesAtPromptAdmission = 0;
+    const admitPrompt = AntigravityDispatchStore.prototype.admitPrompt;
+    const promptAdmission = vi
+      .spyOn(AntigravityDispatchStore.prototype, "admitPrompt")
+      .mockImplementation(function (this: AntigravityDispatchStore, ...args) {
+        if (enteredControl && args[0] === worker.native) enteredPromptAdmission = true;
+        return admitPrompt.apply(this, args);
+      });
+    vi.mocked(AntigravityWriter.prototype.refusal).mockRestore();
+    vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+    const run = Commands.prototype.run;
+    vi.spyOn(Commands.prototype, "run").mockImplementation(
+      function (this: Commands, program, args, options) {
+        if (program !== "/bin/ps") return run.call(this, program, args, options);
+        if (enteredPromptAdmission) processSamplesAtPromptAdmission++;
+        const rows =
+          enteredPromptAdmission && scenario.startsWith("writer")
+            ? "80001 1 /Applications/Antigravity.app/Contents/MacOS/Antigravity"
+            : "1 0 /sbin/launchd";
+        return Promise.resolve({
+          bytes: Buffer.from(rows),
+          error: "",
+          success: true,
+          truncated: false,
+          exitCode: 0,
+        });
+      },
+    );
+    const observeQueue = SerialSessionQueue.prototype.acpWorkerAdmission;
+    const queue = vi
+      .spyOn(SerialSessionQueue.prototype, "acpWorkerAdmission")
+      .mockImplementation(function (this: SerialSessionQueue, id) {
+        const observed = observeQueue.call(this, id);
+        if (!observed || !enteredControl || !scenario.startsWith("queue")) return observed;
+        return { ...observed, workerQueueBacklog: true };
+      });
+    const managedControl = WebReadRequests.prototype.managedControl;
+    const control = vi
+      .spyOn(WebReadRequests.prototype, "managedControl")
+      .mockImplementation(function (this: WebReadRequests, ...args) {
+        enteredControl = true;
+        return managedControl.apply(this, args);
+      });
+    const result = await worker.call("worker_send", { text: "Must not reach the native owner" });
+    expect(promptFrames(), "only the create prompt reaches ACP").toHaveLength(1);
+    expect(promptFrames()[0]).toEqual(worker.createFrame);
+    expect(result).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason,
+      requestId: expect.any(String),
+    });
+    expect(control.mock.calls.map(([request]) => request)).toEqual([
+      expect.objectContaining({ sessionId: worker.session, requestId: result.requestId }),
+    ]);
+    expect(promptAdmission).toHaveBeenCalledExactlyOnceWith(
+      worker.native,
+      false,
+      expect.objectContaining({ sessionId: worker.session }),
+    );
+    expect(processSamplesAtPromptAdmission).toBeGreaterThan(0);
+    if (scenario.startsWith("queue"))
+      expect(queue.mock.results.some(({ value }) => value?.workerQueueBacklog === true)).toBe(true);
+    const db = privateLedger();
+    try {
+      expect(db.prepare("SELECT request_id,status,reason FROM worker_dispatches").all()).toEqual([
+        { request_id: result.requestId, status: "not-dispatched", reason },
+      ]);
+      expect(
+        db
+          .prepare(
+            "SELECT request_id,ledger_row_state,settlement_state FROM managed_commands WHERE request_id=?",
+          )
+          .get(result.requestId),
+      ).toEqual({
+        request_id: result.requestId,
+        ledger_row_state: "resolved",
+        settlement_state: "rejected",
+      });
+      expect(privateRowCount(db, "managed_commands")).toBe(2);
+      expect(privateRowCount(db, "orchestration_worker_tasks")).toBe(0);
+      expect(privateRowCount(db, "worker_report_deliveries")).toBe(0);
+      expect(privateRowCount(db, "worker_report_lane_bindings")).toBe(0);
+    } finally {
+      db.close();
+    }
+    expect(worker.queueReport).not.toHaveBeenCalled();
+    expect(acp.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "keeps the first strict-private Worker receipt fenced when its recorded lane mismatches",
+    async () => {
+      const worker = await createAndAssignPrivateWorker();
+      const result = await worker.call("worker_send", { text: "Retain by request and lane" });
+      expect(result).toMatchObject({ accepted: true, requestId: expect.any(String) });
+      expect(await worker.call("worker_read", { requestId: result.requestId })).toMatchObject({
+        receipt: { requestId: result.requestId, controlOutcome: "accepted" },
+      });
+      const db = privateLedger(false);
+      try {
+        // Change only the stored dispatch lane after the real send. The live
+        // assignment, native frame, command, receipt, and other columns stay intact.
+        expect(
+          db
+            .prepare("UPDATE worker_dispatches SET lane_id=? WHERE request_id=? AND lane_id=?")
+            .run(randomUUID(), result.requestId, worker.lane).changes,
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+      expect(await worker.call("worker_read", { requestId: result.requestId })).toMatchObject({
+        receipt: { requestId: result.requestId, controlOutcome: "unknown" },
+      });
+      expect(promptFrames()).toHaveLength(2);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each(["lost origin", "unproven receipt"])(
+    "rechecks %s after assignment at the first strict-private Worker send",
+    async (defect) => {
+      const worker = await createAndAssignPrivateWorker();
+      const db = privateLedger(false);
+      try {
+        const changed =
+          defect === "lost origin"
+            ? db
+                .prepare("UPDATE managed_bindings SET origin_request_id=NULL WHERE session_id=?")
+                .run(worker.session)
+            : db
+                .prepare(
+                  "UPDATE managed_commands SET result=json_remove(result,'$.fingerprint') WHERE request_id=?",
+                )
+                .run(worker.request.requestId);
+        expect(changed.changes).toBe(1);
+      } finally {
+        db.close();
+      }
+      expect(
+        await worker.call("worker_send", { text: "Must not reach the native owner" }),
+      ).toMatchObject({ accepted: false });
+      expect(promptFrames()).toEqual([worker.createFrame]);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "rejects the first strict-private Worker send when the writer changes after assignment",
+    async () => {
+      const worker = await createAndAssignPrivateWorker();
+      const prepared = privateLedger(false);
+      try {
+        expect(ensureWorkerDispatchTable(prepared)).toBe(true);
+      } finally {
+        prepared.close();
+      }
+      vi.mocked(AntigravityWriter.prototype.refusal).mockResolvedValue("session-open-elsewhere");
+      expect(
+        await worker.call("worker_send", { text: "Must not reach the native owner" }),
+      ).toMatchObject({
+        accepted: false,
+        controlOutcome: "not-dispatched",
+        reason: "session-open-elsewhere",
+      });
+      expect(promptFrames()).toEqual([worker.createFrame]);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+      const db = privateLedger();
+      try {
+        expect(db.prepare("SELECT COUNT(*) AS count FROM worker_dispatches").get()).toEqual({
+          count: 0,
+        });
+        expect(privateRowCount(db, "orchestration_worker_tasks")).toBe(0);
+        expect(privateRowCount(db, "worker_report_deliveries")).toBe(0);
+        expect(privateRowCount(db, "worker_report_lane_bindings")).toBe(0);
+        expect(worker.queueReport).not.toHaveBeenCalled();
+        expect(db.prepare("SELECT request_id FROM managed_commands").all()).toEqual([
+          { request_id: worker.request.requestId },
+        ]);
+      } finally {
+        db.close();
+      }
     },
   );
 
@@ -758,7 +1403,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     ])("does not assign or send from a private binding with %s", async (defect) => {
     await openPrivateBackend();
     const { native, session, requestId } = await createPrivateSession();
-    const lead = privateLead();
+    const { lead } = privateLead();
     expect(await lead("lead-assignment-options", { candidateIds: [session] })).toMatchObject({
       candidates: [{ sessionId: session, reason: null }],
     });
@@ -1088,17 +1733,18 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   async function rediscoverPrivateSession(
     native: string,
     session: string,
-    support?: "shallow",
+    support?: "shallow" | "ordinary",
     keepDevice = false,
+    target = { workspaceId: "workspace", cwd: workspace },
   ) {
     const originalBoot = keepDevice ? (await live(session)).body.runtimeBootId : host.bootId;
     vi.mocked(SessionReaders.prototype.list).mockRestore();
     vi.mocked(SessionReaders.prototype.antigravityControlExecutable).mockRestore();
     await writeFile(join(root, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-    acp.listSessions([{ sessionId: native, cwd: workspace }]);
+    acp.listSessions([{ sessionId: native, cwd: target.cwd }]);
     await openPrivateBackend(true, support, keepDevice);
     const indexed = await backend.rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
-      workspaceId: "workspace",
+      workspaceId: target.workspaceId,
       force: true,
     });
     expect(indexed).toEqual(expect.arrayContaining([expect.objectContaining({ id: session })]));
@@ -1686,7 +2332,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           await finishPrivateCreate(session, promptFrames().at(-1)!);
           putOtherSlotOnOrigin(next.requestId);
           if (action.startsWith("private assignment")) {
-            const lead = privateLead();
+            const { lead } = privateLead();
             const assignment = await lead("lead-assign-workers", { workers: [session] }).catch(
               (error: unknown) => error,
             );
@@ -2246,16 +2892,627 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
-  async function openReleasedLedger(shape: string) {
-    await openPrivateBackend(false, "shallow");
-    await backend.close();
-    const fixture = new URL(`./fixtures/agy-v0.42.3-${shape}-create.sqlite`, import.meta.url);
+  async function openReleasedLedger(shape: string, support: "shallow" | "ordinary" = "shallow") {
     const data = join(root, "private", "backend");
     const managed = join(data, "codex-managed");
+    // Install before starting the backend. Replacing an initialized database
+    // would leave its WAL and retained readers attached to a different image.
     await mkdir(managed, { recursive: true });
-    await copyFile(fixture, join(managed, "executions.sqlite"));
+    const fixture = new URL(`./fixtures/agy-v0.42.3-${shape}-create.sqlite`, import.meta.url);
+    const destination = join(managed, "executions.sqlite");
+    await copyFile(fixture, destination);
+    await openPrivateBackend(false, support);
     return data;
   }
+
+  function registerNeighborWorkspace(data: string, path: string, knownId?: string) {
+    const store = new BackendStore(join(data, "agentkib.db"));
+    try {
+      const plan = store.workspaces.prepareWorkspace("add", path, {
+        agent_homes: [],
+        agentkib_home: null,
+      });
+      const registration = knownId ? { ...plan, id: knownId } : plan;
+      const workspaceId = store.workspaces.addWorkspace(
+        registration,
+        inspectWorkspace(registration.id, path),
+      );
+      expect(store.workspacePath(workspaceId)).toBe(path);
+      return workspaceId;
+    } finally {
+      store.close();
+    }
+  }
+
+  function alterOriginSource() {
+    const db = privateLedger(false);
+    try {
+      expect(db.prepare("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+      expect(db.prepare("SELECT count(*) AS total FROM managed_session_origins").get()).toEqual({
+        total: 0,
+      });
+      db.exec("DROP TABLE managed_session_origins");
+    } finally {
+      db.close();
+    }
+  }
+
+  const dispatchLockCases = (["send", "settings"] as const).flatMap((operation) =>
+    (
+      [
+        ["pending", "intact", true],
+        ["pending", "disappears", false],
+        ["pending", "aliases", false],
+        ["pending", "missing source", false],
+        ["prepared", "missing source", false],
+      ] as const
+    ).map(([shape, fault, allowed]) => [shape, fault, operation, allowed, true] as const),
+  );
+
+  type DispatchLockWitness = {
+    changeAt: number;
+    phases: object[];
+    sameFile: boolean | null;
+  };
+
+  function holdDispatchLock(
+    data: string,
+    requestId: string,
+    fault: string,
+    target: string,
+    previous?: string,
+  ) {
+    const worker = spawn(
+      process.execPath,
+      [
+        fileURLToPath(new URL("./fixtures/agy-dispatch-lock.mjs", import.meta.url)),
+        join(data, "codex-managed", "executions.sqlite"),
+        requestId,
+        fault,
+        target,
+        previous ?? "",
+      ],
+      { stdio: ["ignore", "ignore", "pipe", "ipc"] },
+    );
+    let diagnostics = "";
+    worker.stderr.setEncoding("utf8").on("data", (chunk: string) => (diagnostics += chunk));
+    const finished = new Promise<DispatchLockWitness>((resolve, reject) => {
+      worker.on("message", (event: object) => {
+        if ("witness" in event) resolve(event.witness as DispatchLockWitness);
+      });
+      worker.on("error", reject);
+      worker.on("exit", (code) =>
+        reject(new Error(`Dispatch lock fixture exit ${code}: ${diagnostics}`)),
+      );
+    });
+    const locked = Promise.race([
+      new Promise<void>((resolve) => {
+        worker.on("message", (event: object) => {
+          if ("locked" in event) resolve();
+        });
+      }),
+      finished.then(() => {
+        throw new Error("The fixture released its writer lock before the request was resumed");
+      }),
+    ]);
+    return { locked, finished, stop: () => worker.kill() };
+  }
+
+  it
+    .skipIf(process.platform === "win32")
+    .each([
+      ["prepared", "missing source before restart", "send", false, false],
+      ["pending", "missing source before restart", "send", false, false],
+      ["prepared", "missing source before frame", "send", false, false],
+      ["pending", "missing source before frame", "send", false, false],
+      ["pending", "intact", "settings", true, false],
+      ["pending", "disappears before frame", "settings", false, false],
+      ["pending", "aliases before frame", "settings", false, false],
+      ["pending", "disappears before frame", "send", false, false],
+      ...dispatchLockCases,
+    ] as const)(
+    "rechecks released %s with %s before %s (allowed %s, dispatch lock %s)",
+    async (shape, fault, operation, allowed, duringLock) => {
+      const support = operation === "settings" ? "ordinary" : "shallow";
+      const data = await openReleasedLedger(shape, support);
+      const old = privateLedger();
+      const original = (() => {
+        try {
+          return old.prepare("SELECT * FROM managed_commands").get()!;
+        } finally {
+          old.close();
+        }
+      })();
+      const previousId = String(original.request_id);
+      const previousNative: string | undefined = JSON.parse(String(original.evidence)).nativeId;
+      if (previousNative) newPrivateNativeSession(previousNative);
+      const targetWorkspace = join(root, "private", "other-project");
+      await mkdir(targetWorkspace);
+      const targetWorkspaceId = registerNeighborWorkspace(data, targetWorkspace);
+      const native = newPrivateNativeSession(randomUUID(), targetWorkspace);
+      const store = new BackendStore(join(data, "agentkib.db"));
+      const session = store.sessions.id("antigravity", native);
+      store.close();
+      if (fault === "missing source before restart") alterOriginSource();
+      await rediscoverPrivateSession(native, session, support, false, {
+        workspaceId: targetWorkspaceId,
+        cwd: targetWorkspace,
+      });
+      const ready = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+        operation: "live",
+        sessionId: session,
+        experimentalEnabled: true,
+      })) as SessionProviderResponse<"live">;
+      const requestId = randomUUID();
+      const writes = () =>
+        acp.frames.filter(
+          ({ method }) => method === "session/prompt" || method === "session/set_config_option",
+        );
+      let injected = false;
+      let worker: ReturnType<typeof holdDispatchLock> | undefined;
+      let dispatchLock: { waitMs: number; acquiredAt: number } | undefined;
+      if (duringLock || fault.endsWith("before frame")) {
+        vi.mocked(AntigravityWriter.prototype.refusal).mockRestore();
+        vi.spyOn(AntigravityWriter, "supported").mockReturnValue(true);
+        const run = Commands.prototype.run;
+        vi.spyOn(Commands.prototype, "run").mockImplementation(
+          async function (this: Commands, program, args, options) {
+            if (program !== "/bin/ps") return run.call(this, program, args, options);
+            if (!injected && privateClaimRow(requestId)?.phase === "prepared") {
+              expect(writes()).toHaveLength(0);
+              injected = true;
+              if (duringLock) {
+                worker = holdDispatchLock(
+                  data,
+                  requestId,
+                  fault,
+                  privateTrajectory(native),
+                  previousNative && privateTrajectory(previousNative),
+                );
+                await worker.locked;
+              } else if (fault === "missing source before frame") alterOriginSource();
+              else {
+                expect(previousNative).toBeDefined();
+                const old = privateTrajectory(previousNative!);
+                await rename(old, old + ".offline");
+                if (fault === "aliases before frame") await link(privateTrajectory(native), old);
+              }
+            }
+            return {
+              bytes: Buffer.from("1 0 /sbin/launchd"),
+              error: "",
+              success: true,
+              truncated: false,
+              exitCode: 0,
+            };
+          },
+        );
+      }
+      const stopObservingLock = duringLock
+        ? observeSqliteLockAcquisition((event) => {
+            if (
+              event.database === "managed-ledger" &&
+              event.outcome === "acquired" &&
+              new Error().stack?.includes("dispatchManagedCommand")
+            )
+              dispatchLock = { waitMs: event.waitMs, acquiredAt: Date.now() };
+          })
+        : undefined;
+      let sent: SessionProviderResponse<"send" | "settings">;
+      try {
+        sent = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+          operation,
+          requestId,
+          sessionId: session,
+          deviceId: host.deviceId,
+          runtimeBootId: ready.result.runtimeBootId,
+          expectedRevision: ready.result.revision,
+          experimentalEnabled: true,
+          ...(operation === "settings" ? { permissionMode: "plan" } : { text: "Continue B" }),
+        })) as SessionProviderResponse<"send" | "settings">;
+        if (duringLock) {
+          expect(worker).toBeDefined();
+          const witness = await worker!.finished;
+          expect(witness.phases).toEqual(
+            Array.from({ length: 3 }, () => ({
+              phase: "prepared",
+              ledger_row_state: "prepared",
+            })),
+          );
+          if (fault === "aliases" || fault === "intact")
+            expect(witness.sameFile).toBe(fault === "aliases");
+          expect(dispatchLock).toBeDefined();
+          expect(witness.changeAt).toBeGreaterThan(dispatchLock!.acquiredAt - dispatchLock!.waitMs);
+          expect(witness.changeAt).toBeLessThan(dispatchLock!.acquiredAt);
+        }
+      } finally {
+        stopObservingLock?.();
+        worker?.stop();
+      }
+      expect(injected).toBe(duringLock || fault.endsWith("before frame"));
+      const check = privateLedger();
+      try {
+        expect(
+          check.prepare("SELECT * FROM managed_commands WHERE request_id=?").get(previousId),
+        ).toEqual(original);
+        if (fault.startsWith("missing source"))
+          expect(
+            check
+              .prepare("SELECT name FROM sqlite_schema WHERE name='managed_session_origins'")
+              .get(),
+          ).toBeUndefined();
+      } finally {
+        check.close();
+      }
+      expect(writes()).toHaveLength(Number(allowed));
+      if (allowed) {
+        expect(writes()[0]).toMatchObject({
+          method: operation === "settings" ? "session/set_config_option" : "session/prompt",
+          params:
+            operation === "settings"
+              ? { sessionId: native, configId: "mode", value: "plan" }
+              : { sessionId: native },
+        });
+        expect(sent.result).toMatchObject({ accepted: true, requestId });
+      } else {
+        expect(sent.result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        if (duringLock)
+          expect(privateClaimRow(requestId)).toMatchObject({
+            phase: "resolved",
+            ledger_row_state: "resolved",
+            settlement_state: "rejected",
+          });
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32").each([
+    ["independent files", true],
+    ["same file", false],
+    ["same file without summary", false],
+    ["retired directory", true],
+    ["unlocated trajectory", true],
+  ] as const)("honors the settled released origin with %s", async (variant, allowed) => {
+    await openPrivateBackend(false, "shallow");
+    const data = join(root, "private", "backend");
+    const oldWorkspace = join(root, "private", "old-project");
+    await mkdir(oldWorkspace);
+    const fixture = new URL(
+      "./fixtures/agy-v0.42.3-settled-and-late-create.sqlite",
+      import.meta.url,
+    );
+    const source = new DatabaseSync(fixture, { readOnly: true });
+    const origin = source.prepare("SELECT * FROM managed_session_origins").get()!;
+    const resolved = source.prepare("SELECT * FROM managed_commands WHERE phase='resolved'").get()!;
+    const pending = source
+      .prepare("SELECT * FROM managed_commands WHERE phase='dispatched'")
+      .get()!;
+    source.close();
+    const native = String(origin.native_id);
+    const previous = String(JSON.parse(String(pending.evidence)).nativeId);
+    newPrivateNativeSession(native);
+    const store = new BackendStore(join(data, "agentkib.db"));
+    const session = store.sessions.id("antigravity", native);
+    store.close();
+    expect(native).not.toBe(previous);
+    if (variant !== "unlocated trajectory") newPrivateNativeSession(previous, oldWorkspace);
+    if (variant.startsWith("same file")) {
+      await rm(privateTrajectory(previous));
+      await link(privateTrajectory(native), privateTrajectory(previous));
+      expect((await stat(privateTrajectory(previous))).ino).toBe(
+        (await stat(privateTrajectory(native))).ino,
+      );
+      if (variant === "same file without summary") {
+        const summary = new DatabaseSync(
+          join(root, "private", "home", ".gemini", "antigravity-cli", "conversation_summaries.db"),
+        );
+        try {
+          expect(
+            summary
+              .prepare("DELETE FROM conversation_summaries WHERE conversation_id=?")
+              .run(previous.toLowerCase()).changes,
+          ).toBe(1);
+        } finally {
+          summary.close();
+        }
+      }
+    }
+    const { dev, ino } = statSync(privateTrajectory(native), { bigint: true });
+    const physical = `${dev}:${ino}`;
+    const db = openManagedLedger(data, true)!;
+    try {
+      const insert = (
+        table: "managed_commands" | "managed_session_origins",
+        row: typeof origin,
+      ) => {
+        const columns = Object.keys(row);
+        expect(
+          db
+            .prepare(
+              `INSERT INTO ${table}(${columns.join(",")}) VALUES(${columns.map(() => "?").join(",")})`,
+            )
+            .run(...Object.values(row)).changes,
+        ).toBe(1);
+      };
+      // Relocate only B's machine-local session key and physical identity.
+      const previousEvidence = JSON.parse(String(pending.evidence));
+      const previousWorkspace = previousEvidence.workspaceId;
+      expect(previousWorkspace).not.toBe(origin.workspace_id);
+      const snapshot = JSON.parse(String(pending.submitted_intent_snapshot));
+      expect(snapshot.workspaceId).toBe(previousWorkspace);
+      expect(previousEvidence).not.toHaveProperty("cliDatabaseIdentity");
+      // Keep A's request and fingerprint intact, including the released workspace key.
+      registerNeighborWorkspace(data, oldWorkspace, previousWorkspace);
+      insert("managed_commands", pending);
+      insert("managed_commands", {
+        ...resolved,
+        evidence: JSON.stringify({
+          ...JSON.parse(String(resolved.evidence)),
+          cliDatabaseIdentity: physical,
+        }),
+        result: JSON.stringify({
+          ...JSON.parse(String(resolved.result)),
+          sessionId: session,
+          cliDatabaseIdentity: physical,
+        }),
+      });
+      insert("managed_session_origins", {
+        ...origin,
+        session_id: session,
+        cli_database_identity: physical,
+      });
+    } finally {
+      db.close();
+    }
+    if (variant === "retired directory") await rename(oldWorkspace, oldWorkspace + ".retired");
+    const before = [
+      privateClaimRow(String(resolved.request_id)),
+      privateClaimRow(String(pending.request_id)),
+    ];
+    await rediscoverPrivateSession(native, session, "shallow");
+    const ready = await live(session);
+    const response = await host.http("/send", {
+      sessionId: session,
+      bootId: host.bootId,
+      requestId: randomUUID(),
+      expectedRevision: ready.body.revision,
+      text: "Continue the settled B",
+    });
+    expect([
+      privateClaimRow(String(resolved.request_id)),
+      privateClaimRow(String(pending.request_id)),
+    ]).toEqual(before);
+    expect(promptFrames()).toHaveLength(Number(allowed));
+    expect(response.status).toBe(allowed ? 200 : 409);
+    if (allowed) {
+      expect(promptFrames()[0]?.params).toMatchObject({ sessionId: native });
+      await acp.finish(promptFrames()[0]!);
+    }
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    ["prepared", "independent", true],
+    ["prepared", "old binding columns", true],
+    ["prepared", "unlocated target", false],
+    ["prepared", "conflicting fingerprint", false],
+    ["prepared", "conflicting draft", false],
+    ["prepared", "cached workspace disagrees", false],
+    ["prepared", "overlapping workspaces", false],
+    ["prepared", "linked origin", false],
+    ["prepared", "isolated marker", false],
+    ["pending", "independent", true],
+    ["pending", "old binding columns", true],
+    ["pending", "same native", false],
+    ["pending", "unlocated neighbor", false],
+    ["pending", "same physical file", false],
+    ["pending", "conflicting fingerprint", false],
+  ] as const)("checks released %s create history against %s", async (shape, variant, allowed) => {
+    const data = await openReleasedLedger(shape);
+    const db = privateLedger(false);
+    let requestId: string;
+    let native: string;
+    const sameWorkspace = variant === "unlocated target" || variant === "same native";
+    const neighborWorkspace =
+      variant === "overlapping workspaces"
+        ? join(workspace, "nested")
+        : join(root, "private", "other-workspace");
+    await mkdir(neighborWorkspace);
+    try {
+      const original = db.prepare("SELECT * FROM managed_commands").get()!;
+      requestId = String(original.request_id);
+      const evidence = JSON.parse(String(original.evidence));
+      const previous = typeof evidence.nativeId === "string" ? evidence.nativeId : undefined;
+      expect(original).toMatchObject({
+        phase: shape === "prepared" ? "prepared" : "dispatched",
+        claim_version: 1,
+        settlement_state: "pending",
+        result: null,
+      });
+      expect(evidence).not.toHaveProperty("agyCreateSessionId");
+      expect(evidence).not.toHaveProperty("cliDatabaseIdentity");
+      expect(JSON.parse(String(original.submitted_intent_snapshot)).fingerprint).toBe(
+        original.fingerprint,
+      );
+
+      native = variant === "same native" ? previous! : randomUUID();
+      expect(native).toBeTruthy();
+      newPrivateNativeSession(
+        native,
+        sameWorkspace || variant === "cached workspace disagrees" ? workspace : neighborWorkspace,
+      );
+      if (previous && previous !== native && variant !== "unlocated neighbor") {
+        if (variant === "same physical file") {
+          await link(privateTrajectory(native), privateTrajectory(previous));
+          const summary = new DatabaseSync(
+            join(
+              root,
+              "private",
+              "home",
+              ".gemini",
+              "antigravity-cli",
+              "conversation_summaries.db",
+            ),
+          );
+          try {
+            summary
+              .prepare("INSERT INTO conversation_summaries VALUES(?,?)")
+              .run(previous, JSON.stringify([pathToFileURL(workspace).href]));
+          } finally {
+            summary.close();
+          }
+        } else newPrivateNativeSession(previous);
+      }
+      if (variant === "conflicting fingerprint") {
+        expect(
+          db
+            .prepare(`UPDATE managed_commands SET evidence=json_set(evidence,'$.fingerprint',?)
+            WHERE request_id=?`)
+            .run("f".repeat(64), requestId).changes,
+        ).toBe(1);
+      }
+      if (variant === "conflicting draft") {
+        db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
+        expect(
+          db
+            .prepare(`UPDATE managed_commands SET submitted_intent_snapshot=
+          json_set(submitted_intent_snapshot,'$.text','different draft') WHERE request_id=?`)
+            .run(requestId).changes,
+        ).toBe(1);
+      }
+      if (variant === "linked origin") {
+        expect(
+          db
+            .prepare(`INSERT INTO managed_session_origins(
+          session_id,create_request_id,native_id,device_id,workspace_id,runtime_boot_id,
+          cli_database_identity,request_fingerprint,claim_id,created_at,origin_state
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,'accepted-completed')`)
+            .run(
+              "separate-origin",
+              requestId,
+              randomUUID(),
+              original.device_id,
+              "workspace",
+              evidence.runtimeBootId,
+              "1:1",
+              original.fingerprint,
+              original.session_id,
+              evidence.claimedAt,
+            ).changes,
+        ).toBe(1);
+      }
+      if (variant === "isolated marker") {
+        const synthetic = randomUUID();
+        expect(
+          db
+            .prepare(`INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,evidence)
+          VALUES(?,?,?,'resolved',?)`)
+            .run(
+              synthetic,
+              `antigravity-create:${synthetic}`,
+              "f".repeat(64),
+              JSON.stringify({ operation: "create", agyCreateSessionId: "f".repeat(64) }),
+            ).changes,
+        ).toBe(1);
+      }
+    } finally {
+      db.close();
+    }
+    const store = new BackendStore(join(data, "agentkib.db"));
+    const session = store.sessions.id("antigravity", native);
+    if (!sameWorkspace) {
+      store.sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES(?,?,?,?,?)",
+        "target-workspace",
+        neighborWorkspace,
+        "Independent workspace",
+        "healthy",
+        new Date().toISOString(),
+      );
+    }
+    if (variant === "old binding columns") {
+      const unrelated = randomUUID();
+      expect(
+        registerManagedBinding(data, {
+          provider: "antigravity",
+          sessionId: store.sessions.id("antigravity", unrelated),
+          nativeId: unrelated,
+          slotId: null,
+          workspaceId: "workspace",
+          workspaceRoot: workspace,
+          verifiedCwd: workspace,
+          hostId: managedBindingHostId(store.sessions.identitySalt()),
+          storageScope: "provider-default",
+          ownershipMode: "agentkib-managed",
+        }).status,
+      ).toBe("created");
+      const ledger = privateLedger(false);
+      try {
+        ledger.exec("ALTER TABLE managed_bindings DROP COLUMN origin_request_id");
+      } finally {
+        ledger.close();
+      }
+    }
+    store.close();
+    const before = privateClaimRow(requestId);
+    await rediscoverPrivateSession(
+      native,
+      session,
+      "shallow",
+      false,
+      sameWorkspace ? undefined : { workspaceId: "target-workspace", cwd: neighborWorkspace },
+    );
+    const sendId = randomUUID();
+    const state = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+      operation: "live",
+      sessionId: session,
+      experimentalEnabled: true,
+    })) as SessionProviderResponse<"live">;
+    const sent = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {
+      operation: "send",
+      sessionId: session,
+      deviceId: host.deviceId,
+      requestId: sendId,
+      runtimeBootId: state.result.runtimeBootId,
+      expectedRevision: state.result.revision,
+      text: "Continue the established CLI session",
+      experimentalEnabled: true,
+    })) as SessionProviderResponse<"send">;
+
+    console.info("released create upgrade", {
+      shape,
+      variant,
+      frames: promptFrames().length,
+      reason: sent.result.reason,
+    });
+    expect(privateClaimRow(requestId)).toEqual(before);
+    if (allowed) {
+      expect(promptFrames().map(({ params }) => params)).toMatchObject([{ sessionId: native }]);
+      expect(sent.result).toMatchObject({ accepted: true, requestId: sendId });
+      await acp.finish(promptFrames()[0]!);
+      if (variant === "old binding columns") {
+        const ledger = privateLedger();
+        try {
+          expect(
+            ledger
+              .prepare(
+                "SELECT name FROM pragma_table_info('managed_bindings') WHERE name='origin_request_id'",
+              )
+              .get(),
+          ).toBeUndefined();
+        } finally {
+          ledger.close();
+        }
+      }
+    } else {
+      expect(promptFrames()).toHaveLength(0);
+      expect(sent.result).toMatchObject({
+        accepted: false,
+        reason: "control-outcome-unconfirmed",
+        controlOutcome: "not-dispatched",
+      });
+      expect(privateClaimRow(sendId)?.phase).toBe("resolved");
+    }
+  });
 
   it.skipIf(process.platform === "win32").each(
     (["late file", "same file", "replaced file"] as const).flatMap((physical) =>
@@ -2941,7 +4198,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     async () => {
       await openPrivateBackend();
       const { session, requestId } = await createPrivateSession();
-      const lead = privateLead();
+      const { lead } = privateLead();
       const before = privateClaimRow(requestId)!;
       const db = privateLedger(false);
       try {

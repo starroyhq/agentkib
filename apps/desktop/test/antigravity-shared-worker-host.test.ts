@@ -17190,7 +17190,8 @@ it.each(["stable", "late unreadable evidence"])(
     const scopeCheck = vi
       .spyOn(quotaWrite, "assertAntigravityQuotaAllowsSend")
       .mockImplementation((...args) => {
-        if (insidePrompt && args[1] === sessionId) seen.push("quota");
+        if (insidePrompt && args[1] === sessionId)
+          seen.push(args[4]?.isTransaction ? "locked-quota" : "quota");
         verify(...args);
       });
     const promptSpy = vi.spyOn(AntigravityAcp.prototype, "prompt").mockImplementation(function (
@@ -17224,7 +17225,9 @@ it.each(["stable", "late unreadable evidence"])(
     const initial = f.writes.length;
     try {
       const reply = await permit.submit();
-      expect.soft(seen).toEqual(["prompt", "quota"]);
+      expect
+        .soft(seen)
+        .toEqual(mode === "stable" ? ["prompt", "quota", "locked-quota"] : ["prompt", "quota"]);
       if (mode === "stable") {
         expect(reply).toMatchObject({ accepted: true });
         expect(f.writes.slice(initial).map(({ method }) => method)).toEqual(["session/prompt"]);

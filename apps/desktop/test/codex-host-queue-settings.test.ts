@@ -108,6 +108,34 @@ describe("managed Codex queue native settings", () => {
     expect(f.beforeWrite).not.toHaveBeenCalled();
   });
 
+  it("compares implicit Default to the actual native mode without treating a missing field as Plan", () => {
+    const native = confirmed();
+    const current = { ...record(native), mode: null };
+    expect(codexHostQueueSettingsMatch(current, root)).toBe(false);
+    expect(
+      codexHostQueueSettingsMatch(current, root, {
+        ...native,
+        collaborationMode: { ...native.collaborationMode, mode: "default" },
+      }),
+    ).toBe(true);
+  });
+
+  it("accepts an equivalent effort alias in an explicitly selected native mode", () => {
+    const native = confirmed();
+    expect(
+      codexHostQueueSettingsMatch(
+        record({
+          ...native,
+          collaborationMode: {
+            mode: "plan",
+            settings: { model: native.model, reasoningEffort: native.effort },
+          },
+        }),
+        root,
+      ),
+    ).toBe(true);
+  });
+
   it("writes only supported native fields and waits past the empty response for its thread", async () => {
     const f = fixture();
     const old = { ...confirmed(), model: "old-model", serviceTier: "priority" };
@@ -224,6 +252,15 @@ describe("managed Codex queue native settings", () => {
     {
       name: "a different mode",
       update: () => ({ collaborationMode: { ...confirmed().collaborationMode, mode: "default" } }),
+    },
+    {
+      name: "contradictory effort aliases",
+      update: () => ({
+        collaborationMode: {
+          ...confirmed().collaborationMode,
+          settings: { ...confirmed().collaborationMode.settings, reasoningEffort: "low" },
+        },
+      }),
     },
   ])("will not confirm a notification with $name", async ({ update }) => {
     vi.useFakeTimers();

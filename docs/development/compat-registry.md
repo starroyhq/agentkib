@@ -6,6 +6,14 @@
 
 ## Tracked branches
 
+| `packages/backend/src/agents/codex/codex-turn-error.ts` | `legacyText` | 没有更具体的结构化分类时，仅接受完整字段等于固定目录限制标记。同步 RPC 另需错误码 400、−32600 或 −32602。标准 TurnError 的 `modelNotFound` 本身为宽分类，仍须核对独立的完整标记。 | 使用固定标记的受支持 Codex CLI 0.147.0 及以后版本。新版本优先使用结构化原因。 | 所有受支持版本都在同步拒绝、终态通知和历史中提供结构化原因后，删除文本分支并复跑实际 RPC 和终态测试。 |
+| `packages/backend/src/agents/codex/codex-turn-error.ts` | `Compatibility: Some App Server releases carry the catalog marker only in the failure text.` | 同一固定文本兼容分支的代码注释。 | 同上。 | 与上条一并移除。 |
+| `packages/backend/src/agents/codex/codex-host-queue-settings.ts` | `Compatibility: Some App Server versions report reasoningEffort.` | 受管队列核验原生协作模式设置时，接受仅带驼峰强度字段的等价值；两种拼写同时存在且冲突时保持拒绝。 | 返回 settings.reasoningEffort 的受支持 Codex App Server 协议形状。 | 各受支持 App Server 版本实测均只返回 settings.reasoning_effort，且队列启动前的同值和矛盾对照仍通过后移除。 |
+| `apps/desktop/test/fixtures/codex-quit-work-v1.ts` | `legacyManualQuitWork` | 保存 0.42.3 后端真实生成的无来源见证手动中断项，供首次启动回归读取。 | 仍存在该形状的受支持 V1 中断文件。 | 旧形状不再受支持且已验完新旧版本往返时移除。 |
+| `apps/desktop/test/codex-auto-continue.test.ts` | `legacy` | Codex 宿主队列由真实调度入口验证原生单帧派发，同样核验设置通知的同期证据。 | 缺原生队列写接口的受支持 Codex CLI 0.147.0。 | 最低受支持版本均具备原生 add/start 接口，且宿主单帧派发退役后移除。 |
+| `apps/desktop/test/quit-work-downgrade.test.ts` | `legacyManualQuitWork` | 从旧检查点实物验证同批首启、原号保留和健康项续接。 | 仍存在无来源见证的 V1 中断检查点。 | 与该夹具一并移除。 |
+| `apps/desktop/test/quit-work-downgrade.test.ts` | `legacy` | 旧检查点与同批健康项的对照，亦验证并发读取不阻塞。 | 仍存在无来源见证的 V1 中断检查点。 | 与该夹具一并移除。 |
+
 | `apps/desktop/test/session-scope-routes.test.ts` | `legacy` | 验证 `active-workers` 只走 canonical `session.request`，原 Claude、Codex 和 Web 方法继续拒绝。 | 仍保留这三个旧方法的受支持宿主。 | 三个旧方法均下线后，随旧方法拒绝用例一并移除。 |
 | `apps/desktop/test/antigravity-a3.test.ts` | `restoreLegacyAssignment` | 将旧版已登记的无绑定 Worker lane 写入测试账本，继续通过生产派工和原生接管入口核对目录、写者、停止及回执行为。 | M2 资格探针上线前已登记的 AGY Worker lane。 | 旧 lane 的迁移和回退窗口结束且已无受支持的无绑定 lane 后，随原生目录兼容路径移除此夹具。 |
 | `packages/backend/src/orchestration/worker-send-admission.ts` | `Compatibility: Older Worker lanes omit the Codex provider.` | 早于逐 Worker Provider 登记的车道可缺 `agent`。当前目录仍须明确识别为 Codex，其他来源拒绝。 | 引入逐 Worker Provider 之前写入的车道，含受支持升级后仍留存的记录。 | 停止支持这类旧记录，或在已授权的登记事务中回填并核验 Provider 后，移除缺省分支。 |
@@ -407,3 +415,9 @@ CI 读取下表。每条记录写在一行，前两列用反引号包裹仓库�
 ## V1 interrupted-work records
 
 AgentKib 0.37.6 can write an optional `nativeQueueCount` to `quit-work.json` for DSH work interrupted during an update. It is a manual entry that opens the session. The entry contains a count and no native turn proof or message body. Older versions ignore the count and cannot resume the entry. If 0.37.5 rewrites it, it becomes an ordinary manual entry with no matching turn in the native log after upgrading again.
+
+Codex 退出续接沿用 V1 检查点。新检查点以旧版认识的 `phase: "manual"` 和 `evidence.manualOnly:true` 保存。现行 Codex 使用可选外层 `sourceWitness` 核对原本可自动续跑的项。内层严格对象保持原样。旧版（包括 0.42.3）读取时仍可打开原会话，并且正常改写检查点时会移除外层见证。之后升级回新版，缺证项保留原号和队列，转人工确认。已认领或待核的旧项仍查询原号回执。删除条件是最低支持旧版具备同等逐项来源核验，且已经复验双版本读写、原号和 FIFO。
+
+| 代码位置 | 标识符或注释片段 | 保留原因 | 支持版本 | 删除条件 |
+| --- | --- | --- | --- | --- |
+| `packages/backend/src/sessions/quit-work-source-witness.ts` | `supportsQuitWorkSourceWitness` | 识别需要 V1 手动外壳的宿主管理提供者。 | 仍可从 0.42.3 读写当前 V1 检查点的宿主。 | 与 V1 续接记录条目一并退出。 |

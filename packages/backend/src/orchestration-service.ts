@@ -1228,6 +1228,20 @@ export class OrchestrationService {
     );
   }
 
+  canContinueQuitWorker(sessionId: string, assignment?: { leadId: string; laneId: string }) {
+    const owner = this.registry.leadOfLane(sessionId);
+    if (!assignment) return !owner;
+    return (
+      !this.#closed &&
+      !!owner &&
+      owner.lead.sessionId === assignment.leadId &&
+      owner.lane.id === assignment.laneId &&
+      !owner.lead.paused &&
+      this.#enabledLead(assignment.leadId) &&
+      this.#inAssignedWorkspace(owner.lane)
+    );
+  }
+
   /** Report a verified quit interruption to the same Project Agent assignment. */
   workerInterruptedByQuit(
     sessionId: string,

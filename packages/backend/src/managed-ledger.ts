@@ -832,20 +832,30 @@ export function managedSessionHasPendingCommands(dataDir: string, sessionId: str
   return managedSessionHasCommand(dataDir, sessionId, true);
 }
 
+/** The passive Codex queue does not depend on a request that has only attempted to attach. */
+export function managedSessionHasUnknownQueueReadCommands(dataDir: string, sessionId: string) {
+  return managedSessionHasCommand(dataDir, sessionId, false, "no-wait", true);
+}
+
 function managedSessionHasCommand(
   dataDir: string,
   sessionId: string,
   includePrepared: boolean,
   mode?: "no-wait",
+  excludeAttachmentOnly = false,
 ) {
   const database = openManagedLedgerForRead(dataDir, mode);
   if (!database) return false;
   try {
     if (!hasLedgerTable(database, "managed_commands")) return false;
     const phase = includePrepared ? "phase IN ('prepared','dispatched')" : "phase='dispatched'";
+    const business =
+      excludeAttachmentOnly && commandColumns(database).has("evidence")
+        ? " AND CASE WHEN json_valid(evidence) THEN json_extract(evidence,'$.executionMode') IS NOT 'codex-managed' OR json_type(evidence,'$.attachmentOnly') IS NOT 'true' ELSE 1 END"
+        : "";
     const row = database
       .prepare(
-        `SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND ${phase}) AS found`,
+        `SELECT EXISTS(SELECT 1 FROM managed_commands WHERE session_id=? AND ${phase}${business}) AS found`,
       )
       .get(sessionId) as { found: number };
     return row.found === 1;

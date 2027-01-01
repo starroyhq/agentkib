@@ -121,7 +121,10 @@ export function noticeHandledExternally({
       notice === "interactionHandledElsewhere" ||
       !!(live?.approvals.length || live?.questions?.length));
   const modelRejected =
-    noticeReason === "unsupported-model" || noticeReason === "unsupported-effort";
+    noticeReason === "unsupported-model" ||
+    noticeReason === "account-restricted" ||
+    noticeReason === "model-unverified" ||
+    noticeReason === "unsupported-effort";
   const handledBySettings =
     notice === "notDispatched" &&
     ((agent === "codex" && modelRejected) ||

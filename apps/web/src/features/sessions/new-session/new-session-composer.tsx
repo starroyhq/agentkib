@@ -299,6 +299,7 @@ export function NewSessionComposer({
     !locked &&
     !session.unknown &&
     !permissionUnavailable &&
+    !sessionModel.selectionUnavailable &&
     (!resources.length ||
       (resourcesAllowed && !resourceNeedsMessage && !resourceNeedsReselection)) &&
     (!goal || goalsAllowed) &&
@@ -709,6 +710,13 @@ export function NewSessionComposer({
                   icon={<Cpu className="size-3.5 shrink-0" aria-hidden />}
                 />
               ) : undefined
+            }
+            modelFeedback={
+              sessionModel.selectionUnavailable && (
+                <span role="status" className="text-xs text-destructive-text">
+                  {sessionReason(locale, "model-unverified", "web").text}
+                </span>
+              )
             }
             action={
               <ComposerPrimaryAction label={sendLabel} disabled={!canSend} loading={locked} />

@@ -24,7 +24,12 @@ import * as readRequestErrors from "./read-request-errors";
 import { approvalAuditEvidence } from "@agentkib/backend/approval-audit-decisions";
 import { realpath, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { hasPendingRows, interactionFor, refusedReceiptReason } from "./session-control-reasons";
+import {
+  hasPendingRows,
+  interactionFor,
+  refusedReceiptReason,
+  sendModelReceiptRefusal,
+} from "./session-control-reasons";
 import { HttpError } from "./http-error";
 import type { QueueEntry } from "./session-capability-projection";
 import {
@@ -673,13 +678,16 @@ export function replayHistoryRequest(
     return prior.ack;
   }
   control.priorUncertain = prior.status !== REMOTE_CONTROL_OUTCOMES.notDispatched;
+  const reason = refusedReceiptReason(prior, body.requestId, body.sessionId);
+  const modelRefusal = sendModelReceiptRefusal(operation, reason);
+  if (modelRefusal) throw modelRefusal;
   throw new HttpError(
     409,
     control.priorUncertain
       ? REMOTE_ERROR_CODES.outcomeUnknown
       : REMOTE_ERROR_CODES.controlPreflightRejected,
     undefined,
-    refusedReceiptReason(prior, body.requestId, body.sessionId),
+    reason,
   );
 }
 

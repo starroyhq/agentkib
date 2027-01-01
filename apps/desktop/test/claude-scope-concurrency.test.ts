@@ -57,6 +57,7 @@ const io = vi.hoisted(() => ({
     | ((call: StatCall, sample: Stats | BigIntStats) => void | Promise<void>)
     | undefined,
   beforeRead: undefined as ((call: ReadRange) => void | Promise<void>) | undefined,
+  readLimit: undefined as ((call: ReadRange) => number | undefined) | undefined,
   afterRead: undefined as ((call: ReadCall) => void | Promise<void>) | undefined,
   afterClose: undefined as ((file: string) => void | Promise<void>) | undefined,
   opens: [] as string[],
@@ -102,9 +103,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         const requestName = request.getStore()?.name;
         const openingRecord =
           !!io.afterRead && new Error().stack?.includes("nativeSource") === true;
-        if (io.beforeRead)
-          await io.beforeRead({ file, request: requestName, size: length, position });
-        const result = await read(buffer, offset, length, position);
+        const range = { file, request: requestName, size: length, position };
+        if (io.beforeRead) await io.beforeRead(range);
+        const result = await read(buffer, offset, io.readLimit?.(range) ?? length, position);
         await io.afterRead?.({
           file,
           request: requestName,
@@ -133,6 +134,7 @@ const stale = REMOTE_ERROR_CODES.transcriptCursorStale;
 
 afterEach(() => {
   io.beforeStat = io.afterStat = io.beforeRead = io.afterRead = io.afterClose = undefined;
+  io.readLimit = undefined;
   io.opens.length = 0;
   for (const paging of pagers.splice(0)) paging.clear();
   for (const close of cleanupReaders.splice(0).reverse()) close();
@@ -849,12 +851,12 @@ it.each([
   { timestamps: "same timestamps", edit: "before short verification" },
   { timestamps: "new timestamps", edit: "before short verification" },
 ])(
-  "delivers the verified short ticket when the longer snapshot is disproved ($timestamps, $edit)",
+  "retires the verified short ticket with its source page generation ($timestamps, $edit)",
   async ({ timestamps, edit }) => {
     const { file, entry, page, evict } = nativeFixture();
     const stable = entry(1, "Opening row") + entry(2, "Second row");
     writeFileSync(file, stable);
-    const independent = await page("unaffected shorter ticket");
+    const independent = await page("same-source shorter ticket");
     const scope = scopeOf(independent);
 
     const beforeEdit =
@@ -899,19 +901,23 @@ it.each([
     try {
       if (edit === "after short verification") editLongPrefix();
       await expect(page("disproved longer ticket", affected.next_cursor)).rejects.toThrow(stale);
-      expect.soft(await delivery()).toMatchObject({
-        value: { block_source_scope: scope, events: [{ content: "Opening row" }] },
-      });
+      expect.soft(await delivery()).toMatchObject({ error: new Error(stale) });
       if (edit === "before short verification") {
         const afterDelivery = lstatSync(file, { bigint: true });
         for (const field of ["dev", "ino", "size", "mtimeNs", "ctimeNs"] as const)
           expect(afterDelivery[field]).toBe(beforeVerification[field]);
       }
-      await expect(
-        page("retry verified short ticket", independent.next_cursor),
-      ).resolves.toMatchObject({
+      await expect(page("retry verified short ticket", independent.next_cursor)).rejects.toThrow(
+        stale,
+      );
+      await expect(page("independent page after the edit", null, 6)).resolves.toMatchObject({
         block_source_scope: scope,
-        events: [{ content: "Opening row" }],
+        events: [
+          { content: "Opening row" },
+          { content: "Second row" },
+          { content: "Synthetic edit" },
+          { content: "Added after edit" },
+        ],
       });
     } finally {
       await delivery();
@@ -925,21 +931,30 @@ it.each([
       .soft(page("alias of the disproved snapshot", alias.next_cursor))
       .rejects.toThrow(stale);
     await expect(
-      page("independent shorter ticket", independent.next_cursor),
-    ).resolves.toMatchObject({
+      page("same source shorter ticket after restoration", independent.next_cursor),
+    ).rejects.toThrow(stale);
+    // Reopen the stable bytes: this restoration is outside the append probes.
+    await evict();
+    await expect(page("independent page after restoration", null, 6)).resolves.toMatchObject({
       block_source_scope: scope,
-      events: [{ content: "Opening row" }],
+      events: [
+        { content: "Opening row" },
+        { content: "Second row" },
+        { content: "Synthetic note" },
+        { content: "Added after edit" },
+        { content: "Added after restoration" },
+      ],
     });
   },
 );
 
 it.each([
-  { range: "head", first: "compatible" },
-  { range: "head", first: "disproves short" },
-  { range: "tail", first: "compatible" },
-  { range: "tail", first: "disproves short" },
+  { range: "head", first: "long-only conflict" },
+  { range: "head", first: "short overlap conflict" },
+  { range: "tail", first: "long-only conflict" },
+  { range: "tail", first: "short overlap conflict" },
 ])(
-  "keeps a $range overlap contradiction when $first is the first longer snapshot result",
+  "retires each page generation after a $range contradiction with $first first",
   async ({ range, first }) => {
     const { file, entry, page, evict } = nativeFixture();
     const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
@@ -994,23 +1009,49 @@ it.each([
         const previous = conflictsWithShort ? text : "Long-only row";
         const next = conflictsWithShort ? "Edited part" : "Long-only cut";
         expect(previous).toHaveLength(next.length);
-        overwriteNativeText(file, position, next);
         appendFileSync(file, entry(rowNumber, `Append to mark ${actor}`));
         const physicalWindows: number[] = [];
+        let edited = false;
+        io.beforeRead = (call) => {
+          if (
+            !edited &&
+            call.file === file &&
+            call.request === actor &&
+            call.size === 4096 &&
+            call.position === (conflictsWithShort && range === "head" ? 0 : eof - 4096)
+          ) {
+            edited = true;
+            overwriteNativeText(file, position, next);
+          }
+        };
         io.afterRead = (call) => {
           if (call.file === file && call.request === actor && call.size === 4096)
             physicalWindows.push(call.position);
         };
         try {
           await expect(page(actor, cursor)).rejects.toThrow(stale);
+          expect(edited).toBe(true);
           expect(physicalWindows).toEqual([0, eof - 4096]);
         } finally {
-          io.afterRead = undefined;
+          io.beforeRead = io.afterRead = undefined;
           overwriteNativeText(file, position, previous);
         }
       };
-      await observe("first disproof", longer.next_cursor, firstEOF, first !== "compatible", 7);
-      await observe("second disproof", longest.next_cursor, secondEOF, first === "compatible", 8);
+      const firstOverlapsShort = first === "short overlap conflict";
+      await observe("first disproof", longer.next_cursor, firstEOF, firstOverlapsShort, 7);
+      await expect(page("second old-generation ticket", longest.next_cursor)).rejects.toThrow(
+        stale,
+      );
+      const secondGeneration = await page("independent second-generation ticket");
+      expect(secondGeneration.next_cursor).toEqual(expect.any(String));
+      expect(scopeOf(secondGeneration)).toBe(scope);
+      await observe(
+        "second disproof",
+        secondGeneration.next_cursor,
+        lstatSync(file).size,
+        !firstOverlapsShort,
+        8,
+      );
       appendFileSync(file, entry(9, "Append after restoring both edits"));
       expect(readFileSync(file).subarray(0, short.length)).toEqual(short);
       expect.soft(await delivery()).toMatchObject({ error: new Error(stale) });
@@ -1168,19 +1209,21 @@ it("preserves the source when an older descriptor sample returns after synchrono
   }
 });
 
-it("requires the original ticket to remain live even for the last verified page", async () => {
+it("protects an in-use ticket during front-page eviction until its last page is delivered", async () => {
   const { file, entry, page, evict } = nativeFixture();
   writeFileSync(file, entry(1, "Opening row") + entry(2, "Second row"));
   const original = await page("first ticket");
   const scope = scopeOf(original);
   expect(original.next_cursor).toEqual(expect.any(String));
+  const firstIdle = await page("oldest idle ticket");
+  expect(firstIdle.next_cursor).toEqual(expect.any(String));
   const delivery = await holdAfterNativeClose(file, "last page from first ticket", evict, () =>
     page("last page from first ticket", original.next_cursor),
   );
   try {
     let latest: ConversationEventPage = original;
-    for (let i = 0; i < 32; i++) latest = await page(`retained page ${i}`);
-    await expect(page("first ticket evicted from retention", original.next_cursor)).rejects.toThrow(
+    for (let i = 0; i < 31; i++) latest = await page(`retained page ${i}`);
+    await expect(page("idle ticket evicted from retention", firstIdle.next_cursor)).rejects.toThrow(
       stale,
     );
     await expect(page("last page from current ticket", latest.next_cursor)).resolves.toMatchObject({
@@ -1188,7 +1231,13 @@ it("requires the original ticket to remain live even for the last verified page"
       events: [{ content: "Opening row" }],
       next_cursor: null,
     });
-    expect(await delivery()).toMatchObject({ error: new Error(stale) });
+    expect(await delivery()).toMatchObject({
+      value: {
+        block_source_scope: scope,
+        events: [{ content: "Opening row" }],
+        next_cursor: null,
+      },
+    });
   } finally {
     await delivery();
   }
@@ -1233,6 +1282,9 @@ it.each([
       page("verified short page", shortCursor),
     );
     const overlaps = edit === "overlap";
+    // A long ticket already sampled the edited tail. EIO stops before that second window arrives.
+    const disproofAtHandoff = overlaps || tail === "complete";
+    const disproofAtRetry = overlaps || tail !== "EIO";
     const position = overlaps ? overlap : outside;
     const original = overlaps ? "Shared head" : "Long-only row";
     const replacement = overlaps ? "Edited part" : "Long-only cut";
@@ -1270,7 +1322,7 @@ it.each([
       expect(windows).toEqual(tail === "complete" ? [0, tailPosition] : [0]);
       expect
         .soft(await deliver())
-        .toMatchObject(overlaps ? { error: new Error(stale) } : shortPage);
+        .toMatchObject(disproofAtHandoff ? { error: new Error(stale) } : shortPage);
       expect(unexpectedReads).toEqual([]);
       waitForTail.release();
       expect(await inspect).toMatchObject({
@@ -1287,7 +1339,7 @@ it.each([
       ] as const) {
         expect
           .soft(await outcome(page(`retry ${name} after restoration`, cursor)))
-          .toMatchObject(overlaps ? { error: new Error(stale) } : shortPage);
+          .toMatchObject(disproofAtRetry ? { error: new Error(stale) } : shortPage);
       }
       expect(scopeOf(await page("refreshed newest page"))).toBe(scope);
     } finally {
@@ -1350,6 +1402,8 @@ it.each([
     page("verified short page", shortCursor),
   );
   const overlaps = edit === "overlap";
+  const disproofAtHandoff = overlaps || tail === "complete";
+  const disproofAtRetry = overlaps || tail !== "EIO";
   const position = overlaps ? overlap : outside;
   const original = overlaps ? "Shared head" : "Long-only row";
   const replacement = overlaps ? "Edited part" : "Long-only cut";
@@ -1386,7 +1440,9 @@ it.each([
     expect(tailAttempts).toBe(1);
     expect(windows).toEqual(tail === "complete" ? [0, tailPosition] : [0]);
     const result = order === "peer first" ? await late() : undefined;
-    expect.soft(await deliver()).toMatchObject(overlaps ? { error: new Error(stale) } : shortPage);
+    expect
+      .soft(await deliver())
+      .toMatchObject(disproofAtHandoff ? { error: new Error(stale) } : shortPage);
     const peer = result ?? (await late());
     const ticket = peer.value?.next_cursor;
     expect(unexpectedReads).toEqual([]);
@@ -1405,9 +1461,9 @@ it.each([
     ] as const) {
       expect
         .soft(await outcome(page(`retry ${name} after restoration`, cursor)))
-        .toMatchObject(overlaps ? { error: new Error(stale) } : shortPage);
+        .toMatchObject(disproofAtRetry ? { error: new Error(stale) } : shortPage);
     }
-    if (overlaps) {
+    if (disproofAtHandoff) {
       expect.soft(peer).toMatchObject({ error: new Error(stale) });
       expect.soft(ticket).toBeUndefined();
     } else {
@@ -1418,9 +1474,9 @@ it.each([
       );
       if (useNextPage) {
         expect(ticket).toEqual(expect.any(String));
-        await expect(page("retry issued ticket", ticket)).resolves.toMatchObject({
-          events: [{ content: "Opening row" }],
-        });
+        const next = page("retry issued ticket", ticket);
+        if (disproofAtRetry) await expect(next).rejects.toThrow(stale);
+        else await expect(next).resolves.toMatchObject({ events: [{ content: "Opening row" }] });
       } else {
         expect(ticket).toBeNull();
       }
@@ -1673,7 +1729,6 @@ it("R7 peer preserves a disproof acquired before a first-page fingerprint binds"
     const { next_cursor: longCursor } = await page("long ticket ready");
     expect(longCursor).toEqual(expect.any(String));
     const tailPosition = lstatSync(file).size - 4096;
-    overwriteNativeText(file, position, "Edited part");
     appendFileSync(file, entry(5, "Show the later version"));
     let disproved = false;
     io.afterRead = (call) => {
@@ -1690,12 +1745,10 @@ it("R7 peer preserves a disproof acquired before a first-page fingerprint binds"
       disproved = true;
     };
     io.beforeRead = (call) => {
-      if (
-        call.file === file &&
-        call.request === "prove before association" &&
-        call.position === tailPosition &&
-        call.size === 4096
-      )
+      if (call.file !== file || call.request !== "prove before association" || call.size !== 4096)
+        return;
+      if (call.position === 0) overwriteNativeText(file, position, "Edited part");
+      if (call.position === tailPosition)
         throw Object.assign(new Error("Tail unavailable"), { code: "EIO" });
     };
     await expect(page("prove before association", longCursor)).rejects.toMatchObject({
@@ -1719,7 +1772,7 @@ it("R7 peer preserves a disproof acquired before a first-page fingerprint binds"
   }
 });
 
-it("R7 peer leaves the observing ticket live when its own newer fingerprint agrees", async () => {
+it("R7 peer retires the observing ticket in the old page generation before a fresh read", async () => {
   const { file, entry, page, evict } = nativeFixture();
   const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
   const older = Buffer.from(
@@ -1734,15 +1787,24 @@ it("R7 peer leaves the observing ticket live when its own newer fingerprint agre
   );
   try {
     const position = older.indexOf("Shared head");
-    overwriteNativeText(file, position, "Edited part");
-    appendFileSync(file, entry(4, "First append after edit"));
-    const newer = await page("snapshot that agrees with the edit");
+    appendFileSync(file, entry(4, "First append before the edit"));
+    const newer = await page("newer snapshot in the same generation");
     const newCursor = newer.next_cursor;
     expect(newCursor).toEqual(expect.any(String));
     expect(scopeOf(newer)).toBe(scope);
     const eof = lstatSync(file).size;
     appendFileSync(file, entry(5, "Further append"));
     const windows: number[] = [];
+    io.beforeRead = (call) => {
+      if (
+        call.file === file &&
+        call.request === "continue newer ticket" &&
+        call.size === 4096 &&
+        call.position === 0 &&
+        !windows.length
+      )
+        overwriteNativeText(file, position, "Edited part");
+    };
     io.afterRead = (call) => {
       if (call.file !== file || call.request !== "continue newer ticket" || call.size !== 4096)
         return;
@@ -1752,18 +1814,29 @@ it("R7 peer leaves the observing ticket live when its own newer fingerprint agre
           "Edited part",
         );
     };
-    const current = await page("continue newer ticket", newCursor, 3);
-    expect(windows).toEqual([0, eof - 4096, 0, eof - 4096]);
+    await expect.soft(page("continue newer ticket", newCursor, 3)).rejects.toThrow(stale);
+    expect(windows[0]).toBe(0);
+    expect(windows.every((position) => position === 0 || position === eof - 4096)).toBe(true);
+    const firstFresh = await page("independent page after the conflict", null, 2);
+    const freshCursor = firstFresh.next_cursor;
+    expect(freshCursor).toEqual(expect.any(String));
+    expect(scopeOf(firstFresh)).toBe(scope);
+    expect(firstFresh.events.map(({ content }) => content)).toEqual([
+      "First append before the edit",
+      "Further append",
+    ]);
+    expect(await receive()).toMatchObject({ error: new Error(stale) });
+    await expect(page("old ticket still retired", oldTicket.next_cursor)).rejects.toThrow(stale);
+    await expect(page("newer ticket still retired", newCursor)).rejects.toThrow(stale);
+    const current = await page("continue only with the independent new ticket", freshCursor, 3);
     expect(current.events.map(({ content }) => content)).toEqual([
       "Opening row",
       "Edited part",
       "Shared tail",
     ]);
     expect(scopeOf(current)).toBe(scope);
-    expect(await receive()).toMatchObject({ error: new Error(stale) });
-    await expect(page("old ticket still retired", oldTicket.next_cursor)).rejects.toThrow(stale);
   } finally {
-    io.afterRead = undefined;
+    io.beforeRead = io.afterRead = undefined;
     await receive();
   }
 });
@@ -1841,7 +1914,6 @@ it.each([true, false])(
       const tailPosition = lstatSync(file).size - 4096;
       appendFileSync(file, entry(5, "Extend long snapshot"));
       const changedAt = initial.indexOf("Shared head");
-      if (overlap) overwriteNativeText(file, changedAt, "Edited part");
       appendFileSync(file, entry(6, "Show the later version"));
 
       let sampledHead: string | undefined;
@@ -1852,12 +1924,10 @@ it.each([true, false])(
           sampledHead = call.bytes.subarray(changedAt, changedAt + "Edited part".length).toString();
       };
       io.beforeRead = (call) => {
-        if (
-          call.file === file &&
-          call.request === "prove amended head" &&
-          call.position === tailPosition &&
-          call.size === 4096
-        )
+        if (call.file !== file || call.request !== "prove amended head" || call.size !== 4096)
+          return;
+        if (overlap && call.position === 0) overwriteNativeText(file, changedAt, "Edited part");
+        if (call.position === tailPosition)
           throw Object.assign(new Error("Tail unavailable"), { code: "EIO" });
       };
       await expect(page("prove amended head", longCursor)).rejects.toMatchObject({ code: "EIO" });
@@ -2183,10 +2253,12 @@ for (const route of [
 }
 
 // Reader B can disprove A while A holds only its first fingerprint window.
-for (const source of ["first", "tickets", "witness"] as const) {
+for (const { round, source } of (["R10", "R11"] as const).flatMap((round) =>
+  (["first", "tickets", "witness"] as const).map((source) => ({ round, source })),
+)) {
   for (const fault of ["EIO", "pending"] as const) {
     it.each(["changed", "stable", "unrelated"] as const)(
-      "R10 between windows source=" + source + " " + fault + " %s",
+      round + " between windows source=" + source + " " + fault + " %s",
       async (mode) => {
         const { file, entry, page, evict } = nativeFixture();
         const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
@@ -2227,6 +2299,7 @@ for (const source of ["first", "tickets", "witness"] as const) {
         let observedBPrefix = false;
         let atShortTail = false;
         let atLongTail = false;
+        let editedBHead = false;
         let issuedByA = 0;
         const recordSet = Map.prototype.set;
         let pendingA: Promise<{ value: ConversationEventPage } | { error: unknown }> | undefined;
@@ -2247,6 +2320,10 @@ for (const source of ["first", "tickets", "witness"] as const) {
               atShortTail = true;
               return pauseA.hold();
             }
+            if (reader === "B" && position === 0 && mode === "changed" && !editedBHead) {
+              editedBHead = true;
+              overwriteNativeText(file, headPosition, "Edited part");
+            }
             if (reader === "B" && position === longTail && !atLongTail) {
               atLongTail = true;
               if (fault === "pending") return pauseB.hold();
@@ -2259,6 +2336,7 @@ for (const source of ["first", "tickets", "witness"] as const) {
               request.getStore()?.name === "A" &&
               typeof key === "string" &&
               key.startsWith("history-v1-") &&
+              !tickets.includes(key) &&
               value &&
               typeof value === "object" &&
               "state" in value &&
@@ -2268,11 +2346,13 @@ for (const source of ["first", "tickets", "witness"] as const) {
             return result;
           } as typeof Map.prototype.set;
 
-          pendingA = outcome(page("A", null, 2, true));
+          const inputTicket = round === "R11" ? tickets[0] : undefined;
+          pendingA = outcome(page("A", inputTicket ?? null, inputTicket ? 1 : 2, true));
           await waitForIo(pauseA.waiting, pendingA);
           expect(observedWindows).toEqual([{ reader: "A", text: "Shared head" }]);
 
-          if (mode === "changed") overwriteNativeText(file, headPosition, "Edited part");
+          // Clear reusable blocks without closing A's in-use descriptor or releasing its page.
+          if (mode === "changed") await evict();
           appendFileSync(file, extension);
           if (mode === "unrelated") overwriteNativeText(file, extensionPosition, "Long-only cut");
           pendingB = outcome(page("B", null, 2, true));
@@ -2304,8 +2384,31 @@ for (const source of ["first", "tickets", "witness"] as const) {
           );
           const next = issued ? await outcome(page("next page", issued)) : undefined;
 
+          const afterConflict =
+            mode === "changed" && fault === "pending"
+              ? await page("new generation while B is still waiting", null, 2)
+              : undefined;
+          if (afterConflict) {
+            expect(afterConflict.next_cursor).toEqual(expect.any(String));
+            if (scope !== undefined) expect(scopeOf(afterConflict)).toBe(scope);
+          }
           pauseB.release();
-          await pendingB;
+          const observation = await pendingB;
+          if (mode === "changed" && fault === "pending") {
+            expect
+              .soft(observation)
+              .toEqual({ error: expect.objectContaining({ message: stale }) });
+            await expect(
+              page("new generation ticket after old B returns", afterConflict?.next_cursor, 3),
+            ).resolves.toMatchObject({
+              ...(scope !== undefined && { block_source_scope: scope }),
+              events: [
+                { content: "Opening row" },
+                { content: "Shared head" },
+                { content: "Shared tail" },
+              ],
+            });
+          }
           const fresh = await page("new healthy page", null, 6);
           expect(fresh.events.map(({ content }) => content)).toContain("Shared head");
           if (scope !== undefined) expect(scopeOf(fresh)).toBe(scope);
@@ -2343,3 +2446,121 @@ for (const source of ["first", "tickets", "witness"] as const) {
     );
   }
 }
+
+it("R11 retains the physical part of an opening window while waiting for the rest", async () => {
+  const { file, entry, page, evict } = nativeFixture();
+  const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
+  const short = Buffer.from(
+    entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Shared tail"),
+  );
+  const extension = entry(4, "Long-only row");
+  const changedAt = short.indexOf("Shared head");
+  writeFileSync(file, short);
+  const waiting = latch();
+  const actual: string[] = [];
+  const shortened = new Set<string>();
+  io.readLimit = (call) => {
+    if (
+      call.request &&
+      ["A", "B"].includes(call.request) &&
+      !shortened.has(call.request) &&
+      call.file === file &&
+      call.position === 0 &&
+      call.size === 4096
+    ) {
+      shortened.add(call.request);
+      return 2048;
+    }
+  };
+  io.beforeRead = (call) => {
+    if (call.file !== file) return;
+    if (call.request === "A" && call.position === 2048 && call.size === 2048) return waiting.hold();
+    if (call.request === "B" && call.position === 0 && call.size === 4096)
+      overwriteNativeText(file, changedAt, "Edited part");
+    if (call.request === "B" && call.position === 2048 && call.size === 2048)
+      throw Object.assign(new Error("B opening window EIO"), { code: "EIO" });
+  };
+  io.afterRead = ({ file: path, request: actor, position, bytes }) => {
+    if (path !== file || position !== 0 || ![2048, 4096].includes(bytes.length)) return;
+    actual.push(
+      `${actor}:${bytes.subarray(changedAt, changedAt + "Shared head".length).toString()}`,
+    );
+  };
+  const inFlight = outcome(page("A", null, 2));
+  try {
+    await waitForIo(waiting.waiting, inFlight);
+    expect(actual).toEqual(["A:Shared head"]);
+    await evict();
+    appendFileSync(file, extension);
+    await expect(page("B", null, 2)).rejects.toMatchObject({ code: "EIO" });
+    expect(actual).toEqual(["A:Shared head", "B:Edited part"]);
+    overwriteNativeText(file, changedAt, "Shared head");
+    appendFileSync(file, entry(5, "Restored and appended"));
+    waiting.release();
+    expect(await inFlight).toMatchObject({ error: { message: stale } });
+    const fresh = await page("new generation", null, 5);
+    expect(fresh.events.map(({ content }) => content)).toContain("Shared head");
+  } finally {
+    waiting.release();
+    await inFlight;
+    io.beforeRead = io.afterRead = io.readLimit = undefined;
+  }
+});
+
+it("R11 rejects the original page epoch as soon as the append probe reads different bytes", async () => {
+  const { file, entry, page, evict } = nativeFixture();
+  const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
+  const short = Buffer.from(
+    entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Shared tail"),
+  );
+  const changedAt = short.indexOf("Shared head");
+  expect(changedAt + "Shared head".length).toBeLessThan(1024);
+  writeFileSync(file, short);
+  const ticket = await page("first page");
+  const scope = scopeOf(ticket);
+  await evict();
+  const waiting = latch();
+  let paused = false;
+  const observer = "append observer";
+  const observedHeads: Array<{ length: number; text: string }> = [];
+  io.beforeRead = (call) => {
+    if (
+      !paused &&
+      call.file === file &&
+      call.request === "A" &&
+      call.size === 4096 &&
+      call.position === short.length - 4096
+    ) {
+      paused = true;
+      return waiting.hold();
+    }
+  };
+  io.afterRead = (call) => {
+    if (call.file !== file || call.request !== observer || call.position !== 0) return;
+    if (call.size === 1024 || call.size === 4096)
+      observedHeads.push({
+        length: call.size,
+        text: call.bytes.subarray(changedAt, changedAt + "Shared head".length).toString(),
+      });
+  };
+  const inFlight = outcome(page("A", ticket.next_cursor));
+  try {
+    await waitForIo(waiting.waiting, inFlight);
+    overwriteNativeText(file, changedAt, "Edited part");
+    appendFileSync(file, entry(4, "Appended row"));
+    await expect(page(observer, null, 2)).rejects.toThrow(stale);
+    expect(observedHeads).toEqual([{ length: 1024, text: "Edited part" }]);
+    overwriteNativeText(file, changedAt, "Shared head");
+    appendFileSync(file, entry(5, "Restored and appended"));
+    waiting.release();
+    expect(await inFlight).toMatchObject({ error: { message: stale } });
+    await expect(page("original ticket", ticket.next_cursor)).rejects.toThrow(stale);
+    const fresh = await page("independent epoch after the append probe", null, 5);
+    expect(scopeOf(fresh)).toBe(scope);
+    expect(fresh.events.map(({ content }) => content)).toContain("Shared head");
+  } finally {
+    waiting.release();
+    await inFlight;
+    io.beforeRead = io.afterRead = undefined;
+  }
+});

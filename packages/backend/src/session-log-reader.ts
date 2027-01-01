@@ -21,6 +21,7 @@ type Version = {
   blocks: Map<number, Block>;
   ready: Promise<void>;
   reads: Map<string, Promise<Buffer>>;
+  discardedBlocks: Set<number>;
   first?: Block;
   last?: Block;
 };
@@ -32,6 +33,7 @@ export type SessionLogObserver = {
   ): Promise<BigIntStats>;
   assertCurrent(): void;
   observeOpeningBytes(position: number, prefix: Buffer): void;
+  observeContentConflict?(): void;
 };
 
 type GenerationObservation = { generation: SessionLogGeneration; observed: BigIntStats };
@@ -39,8 +41,7 @@ type GenerationObservation = { generation: SessionLogGeneration; observed: BigIn
 export interface SessionLogSnapshot {
   readonly opened: BigIntStats;
   bytesCurrent(): boolean;
-  invalidateBytes(force?: boolean): void;
-  invalidateReusableBytes(): void;
+  invalidateBytes(): void;
   generation(): Promise<SessionLogGeneration>;
   currentGeneration(): Promise<SessionLogGeneration | undefined>;
   observeGeneration(): Promise<GenerationObservation | undefined>;
@@ -61,6 +62,7 @@ export interface SessionLogSnapshot {
     length: number,
     position: number,
   ): Promise<{ bytesRead: number }>;
+  compareCachedRead(): ObserveLogRead;
   close(): Promise<void>;
 }
 
@@ -189,6 +191,8 @@ class SessionLog {
   }
 
   invalidateVersion(): void {
+    this.#epochs.version = {};
+    this.#epochs.reuse = {};
     this.#version?.blocks.clear();
     this.#version?.reads.clear();
     this.#version = undefined;
@@ -241,16 +245,7 @@ class SessionLog {
       return {
         opened,
         bytesCurrent,
-        invalidateBytes: (force = false) => {
-          if (!force && !bytesCurrent()) return;
-          this.#epochs.version = {};
-          this.invalidateVersion();
-        },
-        invalidateReusableBytes: () => {
-          // A peer can disprove shared bytes while its own direct fingerprint stays independent.
-          this.#epochs.reuse = {};
-          this.invalidateVersion();
-        },
+        invalidateBytes: () => this.invalidateVersion(),
         generation: async () => {
           await version.ready;
           return version.generation;
@@ -292,6 +287,13 @@ class SessionLog {
           if (released) throw new Error("transcript read after close");
           return fd.read(buffer, offset, length, position);
         },
+        compareCachedRead: () => {
+          const compared = this.#version;
+          return (position, bytes) => {
+            if (compared && this.#version === compared)
+              this.#discardDisprovedBlocks(compared, position, bytes);
+          };
+        },
         close: release,
       };
     } catch (error) {
@@ -328,6 +330,7 @@ class SessionLog {
       reuse: this.#epochs.reuse,
       blocks: new Map(),
       reads: new Map(),
+      discardedBlocks: new Set(),
       ready: Promise.resolve(),
     };
     if (previous && stat.ctimeNs < previous.stat.ctimeNs) return version;
@@ -342,9 +345,16 @@ class SessionLog {
         // An in-place append can retain bytes after checking the old head and tail.
         const { first, last } = previous;
         if (!first || !last) return;
+        const compareProbe =
+          (expected: Block): ObserveLogRead =>
+          (position, bytes) => {
+            const offset = position - expected.position;
+            if (!bytes.equals(expected.bytes.subarray(offset, offset + bytes.length)))
+              observer?.observeContentConflict?.();
+          };
         const [headNow, tailNow] = await Promise.all([
-          readBytes(fd, first.position, first.bytes.length, observer),
-          readBytes(fd, last.position, last.bytes.length, observer),
+          readBytes(fd, first.position, first.bytes.length, observer, compareProbe(first)),
+          readBytes(fd, last.position, last.bytes.length, observer, compareProbe(last)),
         ]);
         if (first.bytes.equals(headNow) && last.bytes.equals(tailNow)) {
           version.first = first;
@@ -357,6 +367,24 @@ class SessionLog {
       });
     }
     return version;
+  }
+
+  // A newly started physical read can disprove a cached range. Its callback
+  // must never touch a replacement version selected while it was in flight.
+  #discardDisprovedBlocks(version: Version, position: number, sampled: Buffer): void {
+    for (const [key, block] of version.blocks) {
+      const start = Math.max(position, block.position);
+      const end = Math.min(position + sampled.length, block.position + block.bytes.length);
+      if (end <= start) continue;
+      if (
+        sampled
+          .subarray(start - position, end - position)
+          .equals(block.bytes.subarray(start - block.position, end - block.position))
+      )
+        continue;
+      version.discardedBlocks.add(key);
+      version.blocks.delete(key);
+    }
   }
 
   async #block(
@@ -373,6 +401,8 @@ class SessionLog {
     if (version.reuse !== this.#epochs.reuse || BigInt(position + length) > version.stat.size)
       return readBytes(fd, position, length, observer, observeRead);
     const key = Math.floor(position / SESSION_LOG_BLOCK_BYTES);
+    if (version.discardedBlocks.has(key))
+      return readBytes(fd, position, length, observer, observeRead);
     const cached = version.blocks.get(key);
     if (cached && cached.position <= position) {
       const index = position - cached.position;
@@ -414,7 +444,7 @@ class SessionLog {
           const tail = Buffer.from(bytes.subarray(-APPEND_PROBE_BYTES));
           version.last = { position: end - tail.length, bytes: tail };
         }
-        if (this.cached) {
+        if (this.cached && !version.discardedBlocks.has(key)) {
           version.blocks.delete(key);
           if (version.blocks.size >= MAX_LOG_BLOCKS)
             version.blocks.delete(version.blocks.keys().next().value!);

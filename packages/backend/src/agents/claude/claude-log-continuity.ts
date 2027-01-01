@@ -270,9 +270,14 @@ export class ClaudeLogRead implements SessionLogObserver {
 
   /** A disproved page prefix invalidates derived pages, while the opening witness survives. */
   invalidatePages(): boolean {
-    if (!this.current()) return false;
+    if (!this.pagesCurrent()) return false;
     this.#lineage.pageVersion++;
+    if (this.#lineage.observed) invalidateSessionLogVersion(this.file, this.#lineage.observed);
     return true;
+  }
+
+  observeContentConflict(): void {
+    this.invalidatePages();
   }
 
   retainCursor(): () => void {

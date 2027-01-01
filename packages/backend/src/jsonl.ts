@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import {
   observeClaudeTranscriptDescriptor,
-  observeClaudeTranscriptOpening,
+  observeClaudeTranscriptBytes,
   openObservedClaudeTranscript,
   sampleClaudeTranscriptPath,
 } from "./sessions/claude-source-observation";
@@ -43,9 +43,9 @@ export function* jsonLines(
       if (options.observeTranscript) observeClaudeTranscriptDescriptor(file, observed);
       options.onOpen?.(observed);
     }
-    const opening =
+    const observe =
       observed && options.observeTranscript
-        ? observeClaudeTranscriptOpening(file, observed)
+        ? observeClaudeTranscriptBytes(file, observed, 0)
         : undefined;
     if (!metadata.isFile()) throw new Error("Transcript must be a regular file");
     if (options.rejectOversized && metadata.size > options.bytes)
@@ -61,9 +61,9 @@ export function* jsonLines(
       const allowed = Math.min(block.length, length - position, options.readLimit?.() ?? Infinity);
       if (allowed <= 0) return;
       const count = readSync(fd, block, 0, allowed, position);
+      observe?.(position, block.subarray(0, count));
       options.onRead?.(count);
       if (!count) break;
-      opening?.(position, block.subarray(0, count));
       position += count;
       let start = 0;
       for (let i = 0; i < count; i++)

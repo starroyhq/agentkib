@@ -71,7 +71,7 @@ import {
 } from "./sessions/claude-read-scope";
 import {
   observeClaudeTranscriptDescriptor,
-  observeClaudeTranscriptOpening,
+  observeClaudeTranscriptBytes,
   openObservedClaudeTranscript,
   sampleClaudeTranscriptPath,
   withClaudeSourceObservation,
@@ -648,10 +648,10 @@ export class SessionReaders {
       if (claudeBridgeFileVersion(opened) !== version) fail();
       const size = Math.min(Number(metadata.size), 512 * 1024),
         start = Number(metadata.size) - size,
-        buffer = Buffer.alloc(size),
-        count = readSync(fd, buffer, 0, buffer.length, start);
-      if (start === 0)
-        observeClaudeTranscriptOpening(transcript, opened)?.(start, buffer.subarray(0, count));
+        buffer = Buffer.alloc(size);
+      const observe = observeClaudeTranscriptBytes(transcript, opened, start);
+      const count = readSync(fd, buffer, 0, buffer.length, start);
+      observe?.(start, buffer.subarray(0, count));
       if (count !== size) fail();
       const text = buffer.toString("utf8"),
         lines = (start ? text.slice(text.indexOf("\n") + 1) : text).split("\n");
@@ -904,9 +904,10 @@ export class SessionReaders {
         if (!info.isFile()) throw new Error("unverified-session-identity");
         if (allowUnwrittenTranscript && info.size === 0n) return false;
         const buffer = Buffer.alloc(CLAUDE_OWNER_HEADER_BYTES);
+        const observe = observeClaudeTranscriptBytes(transcript, info, 0);
         const size = readSync(fd, buffer, 0, buffer.length, 0);
+        observe?.(0, buffer.subarray(0, size));
         chargeClaudeTranscriptRead(transcript)?.(size);
-        observeClaudeTranscriptOpening(transcript, info)?.(0, buffer.subarray(0, size));
         for (const line of buffer.subarray(0, size).toString("utf8").split("\n")) {
           let row: unknown;
           try {

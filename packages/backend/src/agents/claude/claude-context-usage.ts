@@ -1,7 +1,7 @@
 import { closeSync, fstatSync, lstatSync, readSync } from "node:fs";
 import {
   observeClaudeTranscriptDescriptor,
-  observeClaudeTranscriptOpening,
+  observeClaudeTranscriptBytes,
   openObservedClaudeTranscript,
   sampleClaudeTranscriptPath,
 } from "../../sessions/claude-source-observation";
@@ -113,13 +113,12 @@ function readClaudeTranscriptTail(
     const size = Number(before.size);
     const start = Math.max(0, size - bytes);
     const buffer = Buffer.allocUnsafe(size - start);
-    const observeOpening =
-      start === 0 ? observeClaudeTranscriptOpening(transcript, before) : undefined;
+    const observe = observeClaudeTranscriptBytes(transcript, before, start);
     let filled = 0;
     while (filled < buffer.length) {
       const size = readSync(fd, buffer, filled, buffer.length - filled, start + filled);
       if (!size) break;
-      observeOpening?.(filled, buffer.subarray(filled, filled + size));
+      observe?.(start + filled, buffer.subarray(filled, filled + size));
       filled += size;
     }
     const after = sampleDescriptor();

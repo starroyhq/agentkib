@@ -4,6 +4,8 @@ import { isFile } from "../files";
 import { lexicalPathIdentity } from "../paths";
 import type { SessionLogObserver } from "../session-log-reader";
 
+type ObservePageBytes = (position: number, bytes: Buffer) => void;
+
 export type ClaudeSourceObservation = {
   owner: object;
   key: string;
@@ -13,6 +15,7 @@ export type ClaudeSourceObservation = {
   stat(location: "path" | "descriptor", stat: BigIntStats | undefined): void;
   pathFailed(error: unknown): void;
   opening(stat: BigIntStats, prefix: Buffer): boolean;
+  capturePageByteObserver(stat: BigIntStats): ObservePageBytes | undefined;
 };
 
 type BoundSource = { source: ClaudeSourceObservation; sampled: boolean };
@@ -156,35 +159,52 @@ export function observeClaudeTranscriptLog(file: string): SessionLogObserver | u
     observeOpeningBytes(position, prefix) {
       for (const observer of observers) observer.observeOpeningBytes(position, prefix);
     },
+    capturePageByteObserver() {
+      return combinePageByteObservers(
+        observers.map((observer) => observer.capturePageByteObserver?.()),
+      );
+    },
   };
 }
 
 export const CLAUDE_SOURCE_HEAD_BYTES = 16 * 1024;
 
-/** Keep pieces from a single descriptor read sequence; never combine independent samples. */
-export function observeClaudeTranscriptOpening(file: string, stat: BigIntStats) {
+function combinePageByteObservers(
+  observers: (ObservePageBytes | undefined)[],
+): ObservePageBytes | undefined {
+  const listeners = observers.filter((observer) => observer !== undefined);
+  if (!listeners.length) return;
+  return (position, bytes) => {
+    for (const observe of listeners) observe(position, bytes);
+  };
+}
+
+/** Attribute each physical chunk to the source captured for this descriptor. */
+export function observeClaudeTranscriptBytes(file: string, stat: BigIntStats, start: number) {
   const entry = lookup.getStore()?.get(lexicalPathIdentity(file));
   if (!entry) return;
-  let pending = entry.map(({ source }) => source);
-  const observe = (bytes: Buffer) =>
+  const sources = entry.map(({ source }) => source);
+  const compare = combinePageByteObservers(
+    sources.map((source) => source.capturePageByteObserver(stat)),
+  );
+  let pending = start === 0 ? sources : [];
+  const observeOpening = (bytes: Buffer) =>
     (pending = pending.filter((source) => !source.opening(stat, bytes)));
   let prefix: Buffer | undefined;
   let filled = 0;
   return (position: number, bytes: Buffer) => {
-    if (
-      !pending.length ||
-      position !== filled ||
-      filled >= CLAUDE_SOURCE_HEAD_BYTES ||
-      !bytes.length
-    )
-      return;
-    if (!prefix && bytes.length >= CLAUDE_SOURCE_HEAD_BYTES) {
-      filled = CLAUDE_SOURCE_HEAD_BYTES;
-      observe(bytes.subarray(0, filled));
-      return;
+    if (!bytes.length) return;
+    // Complete the opening from this read sequence before comparing any other bytes.
+    if (pending.length && position === filled && filled < CLAUDE_SOURCE_HEAD_BYTES) {
+      if (!prefix && bytes.length >= CLAUDE_SOURCE_HEAD_BYTES) {
+        filled = CLAUDE_SOURCE_HEAD_BYTES;
+        observeOpening(bytes.subarray(0, filled));
+      } else {
+        prefix ??= Buffer.allocUnsafe(CLAUDE_SOURCE_HEAD_BYTES);
+        filled += bytes.copy(prefix, filled, 0, CLAUDE_SOURCE_HEAD_BYTES - filled);
+        observeOpening(prefix.subarray(0, filled));
+      }
     }
-    prefix ??= Buffer.allocUnsafe(CLAUDE_SOURCE_HEAD_BYTES);
-    filled += bytes.copy(prefix, filled, 0, CLAUDE_SOURCE_HEAD_BYTES - filled);
-    observe(prefix.subarray(0, filled));
+    compare?.(position, bytes);
   };
 }

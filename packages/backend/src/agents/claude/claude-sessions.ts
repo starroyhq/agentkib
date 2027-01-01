@@ -26,7 +26,7 @@ import { SESSION_LOG_BLOCK_BYTES } from "../../session-log-reader";
 import {
   isObservedClaudeTranscriptFile,
   observeClaudeTranscriptDescriptor,
-  observeClaudeTranscriptOpening,
+  observeClaudeTranscriptBytes,
   openObservedClaudeTranscript,
   sampleClaudeTranscriptPath,
 } from "../../sessions/claude-source-observation";
@@ -236,7 +236,7 @@ function tailLines(
     if (!metadata.isFile() || size === 0) return [];
     const start = Math.max(0, size - TAIL_BYTES),
       buffer = Buffer.allocUnsafe(size - start);
-    const observe = start === 0 ? observeClaudeTranscriptOpening(file, metadata) : undefined;
+    const observe = observeClaudeTranscriptBytes(file, metadata, start);
     let filled = 0;
     while (filled < buffer.length) {
       const count = readSync(fd, buffer, filled, buffer.length - filled, start + filled);

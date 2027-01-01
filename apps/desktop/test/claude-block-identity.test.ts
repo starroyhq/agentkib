@@ -87,7 +87,8 @@ const io = vi.hoisted(() => ({
     | {
         file: string;
         beforeDescriptor?(): void;
-        read(position: number, length: number, bytesRead: number): void;
+        beforeRead?(position: number, length: number): void;
+        read(position: number, length: number, bytesRead: number, bytes: Buffer): void;
       }
     | undefined,
 }));
@@ -154,10 +155,21 @@ vi.mock("node:fs", async (importOriginal) => {
       return withMatchingMetadata(file, Reflect.apply(fs.fstatSync, fs, args));
     }) as typeof fs.fstatSync,
     readSync: ((...args: unknown[]) => {
-      const bytesRead: number = Reflect.apply(fs.readSync, fs, args);
       const probe = io.ownership;
-      if (probe && files.get(Number(args[0])) === probe.file)
-        probe.read(Number(args[4]), Number(args[3]), bytesRead);
+      const matches = probe && files.get(Number(args[0])) === probe.file;
+      const position = Number(args[4]);
+      const requested = Number(args[3]);
+      if (matches) probe.beforeRead?.(position, requested);
+      const bytesRead: number = Reflect.apply(fs.readSync, fs, args);
+      if (matches) {
+        const offset = Number(args[2]);
+        probe.read(
+          position,
+          requested,
+          bytesRead,
+          (args[1] as Buffer).subarray(offset, offset + bytesRead),
+        );
+      }
       return bytesRead;
     }) as typeof fs.readSync,
   };
@@ -2335,3 +2347,79 @@ it.each(["earlier", "later"] as const)("R12 same-length replacement %s", async (
     block_identity: expect.any(Object),
   });
 });
+
+it.each(["stable", "temporary"] as const)(
+  "R13 bound synchronous ownership compares the original page windows (%s)",
+  async (mode) => {
+    const f = createFakeClaude("agentkib-claude-owner-physical-window-");
+    directories.push(f.root);
+    const project = join(f.config, "projects", "fixture");
+    mkdirSync(project, { recursive: true });
+    const nativeRef = "A1234567-8BCD-4000-8000-A123456789BC";
+    const file = join(project, `${nativeRef}.jsonl`);
+    const row = (id: number, body: string) =>
+      encode({
+        ...assistant(uuid(id), { ...text, text: body }, id - 2),
+        sessionId: nativeRef,
+        cwd: f.workspace,
+        timestamp: "2026-10-01T00:00:00.000Z",
+      });
+    const original = row(2, "Opening row") + row(3, "Shared head") + row(4, "Shared tail");
+    const changed = original.replace("Shared head", "Edited part");
+    const appended = row(5, "Later row");
+    const offset = Buffer.byteLength(original.slice(0, original.indexOf("Shared head")));
+    writeFileSync(file, original);
+    const store = new BackendStore(join(f.root, "backend.db"));
+    const commands = new Commands();
+    const readers = new SessionReaders(store.sessions, commands, f.environment, {
+      profiles: () => [],
+    });
+    try {
+      const read = (cursor: string | null = null) =>
+        readers.eventsForNative("claude-code", nativeRef, f.workspace, cursor, 1);
+      const initial = await read();
+      const alias = await read();
+      expect(initial.next_cursor).toEqual(expect.any(String));
+      expect(alias.next_cursor).toEqual(expect.any(String));
+      expect(alias.next_cursor).not.toBe(initial.next_cursor);
+      let openForProof = false;
+      let observed: string | undefined;
+      io.ownership = {
+        file,
+        beforeRead(position, requested) {
+          if (position !== 0 || requested !== 256 * 1024 || openForProof) return;
+          openForProof = true;
+          if (mode === "temporary") writeFileSync(file, changed);
+        },
+        read(position, requested, count, bytes) {
+          if (!openForProof || observed !== undefined || position !== 0 || requested !== 256 * 1024)
+            return;
+          expect(count).toBe(Buffer.byteLength(original));
+          observed = bytes.subarray(offset, offset + 11).toString();
+          if (mode === "temporary") writeFileSync(file, original);
+          appendFileSync(file, appended);
+        },
+      };
+      expect(readers.verifiedClaudeControlTarget(nativeRef, f.workspace)).toBe(file);
+      io.ownership = undefined;
+      expect(observed).toBe(mode === "temporary" ? "Edited part" : "Shared head");
+      expect(readFileSync(file, "utf8")).toBe(original + appended);
+      for (const cursor of [initial.next_cursor, alias.next_cursor]) {
+        if (mode === "temporary")
+          await expect.soft(read(cursor)).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+        else
+          await expect(read(cursor)).resolves.toMatchObject({
+            events: [{ content: "Shared head" }],
+          });
+      }
+      const refreshed = await read();
+      expect(refreshed.events[0]?.content).toBe("Later row");
+      expect(refreshed.block_source_scope).toBe(initial.block_source_scope);
+    } finally {
+      io.ownership = undefined;
+      readers.close();
+      commands.close();
+      store.close();
+    }
+  },
+);

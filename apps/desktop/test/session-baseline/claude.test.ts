@@ -665,6 +665,7 @@ describe.skipIf(process.platform === "win32")(
         running.turnId,
         expect.any(Number),
         expect.any(Function),
+        undefined,
       );
       expect((stop.mock.contexts[0] as ClaudeManagedRunnerProcess).hasWorker).toBe(false);
       expect(commands()).toEqual([{ subtype: "initialize", hooks: null }]);

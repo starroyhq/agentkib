@@ -883,7 +883,7 @@ export class WebReadRequests {
               restrictNativePolicy,
               report,
               beforeWorkerDispatch,
-              options.codexFollowerApproval,
+              options.codexFollowerSelection,
             ),
           ),
         );

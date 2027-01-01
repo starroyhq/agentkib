@@ -28,6 +28,11 @@ import {
 import { auditWorkerEffectPorts } from "./fixtures/worker-effect-obligations.mjs";
 import { workerEffectPorts } from "./fixtures/worker-effect-ports.mjs";
 import {
+  auditSharedWorkerEffects,
+  auditWorkerEffectTransfers,
+  workerEffectTransferRoutes,
+} from "./fixtures/worker-effect-transfers.mjs";
+import {
   independentPhysicalPortOwners,
   workerEffectAnchors,
   workerEffectPhases,
@@ -77,6 +82,181 @@ it("matches observed Worker effect ports with their concrete declarations in bot
   expect(inventory.unregistered).toEqual([]);
   expect(inventory.stale).toEqual([]);
 });
+
+it("classifies each shared primitive call by its supported permission sources", () => {
+  const inventory = auditWorkerEffectPorts();
+  const routes = auditSharedWorkerEffects(inventory.actual);
+  expect(routes.unclassified).toEqual([]);
+  expect(routes.stale).toEqual([]);
+  expect(new Set(routes.actual.flatMap(({ sources }) => sources))).toEqual(
+    new Set(["L", "R", "G", "Q", "person", "system", "read", "report", "settlement"]),
+  );
+  const duplicate = { ...routes.actual[0], owner: "unclassifiedEffect" };
+  expect(auditSharedWorkerEffects([...inventory.actual, duplicate]).unclassified).toEqual([
+    duplicate,
+  ]);
+});
+
+it("matches independently required Worker source and target transfers against production AST", () => {
+  const result = auditWorkerEffectTransfers({ routes: workerEffectTransferRoutes });
+  expect(result.missing).toEqual([]);
+  expect(result.mismatched).toEqual([]);
+  expect(result.extra).toEqual([]);
+  const dimensions = result.matches.map(({ origin, admission, action, target, stage, identity }) =>
+    JSON.stringify([origin, admission, action, target, stage, identity]),
+  );
+  expect(new Set(dimensions).size).toBe(Object.keys(workerEffectTransferRoutes).length);
+});
+
+it.each([
+  {
+    file: "agents/codex/session-provider.ts",
+    old: "ownerWaitDispatch?.source,",
+    replacement: "undefined,",
+    route: "RWaitSource",
+    slot: "effectSource",
+  },
+  {
+    file: "agents/codex/session-provider.ts",
+    old: "ownerWaitDispatch?.markBusinessDispatch(effectSource)",
+    replacement: "ownerWaitDispatch?.markBusinessDispatch(undefined)",
+    route: "RWaitBusinessCommit",
+    slot: "markBusinessDispatch",
+  },
+  {
+    file: "orchestration-service.ts",
+    old: "this.#restart(lead, input, options.callerWait)",
+    replacement: "this.#restart(lead, input)",
+    route: "LRestartIngress",
+    slot: "restart",
+  },
+  {
+    file: "orchestration-registry.ts",
+    old: "if (source) stageEffectPermission(database, source);",
+    replacement: "void source;",
+    route: "LRestartCommit",
+    slot: "stageEffectPermission",
+    absent: true,
+  },
+  {
+    file: "agents/codex/session-provider.ts",
+    old: "source: workerRestart.source,",
+    replacement: "source: undefined,",
+    route: "LRestartReattach",
+    slot: "resume",
+  },
+  {
+    file: "orchestration-service.ts",
+    old: "captureCodexFollowerStop(lane.sessionId, live)",
+    replacement: "captureCodexFollowerStop(lane.sessionId, current)",
+    route: "LStopFollowerSelection",
+    slot: "captureCodexFollowerStop",
+  },
+  {
+    file: "agents/codex/follower-approval-selection.ts",
+    old: "state.settingsWriteScope !== selection.generation",
+    replacement: "state.settingsWriteScope !== state.settingsWriteScope",
+    route: "LStopFollowerSelection",
+    slot: "state.settingsWriteScope",
+  },
+])("detects an altered production transfer for $route/$slot", (mutation) => {
+  const original = readBackendTransitionFile(mutation.file);
+  expect(original.split(mutation.old)).toHaveLength(2);
+  const result = auditWorkerEffectTransfers({
+    routes: workerEffectTransferRoutes,
+    read: (file) =>
+      file === mutation.file
+        ? original.replace(mutation.old, mutation.replacement)
+        : readBackendTransitionFile(file),
+  });
+  const findings = mutation.absent ? result.missing : result.mismatched;
+  expect(findings).toContainEqual(
+    expect.objectContaining({
+      id: mutation.route,
+      step: expect.objectContaining({ method: mutation.slot }),
+    }),
+  );
+});
+
+const sampleTransfer = `
+function route(snapshot: Snapshot, current: Snapshot) {
+  const original = capture(snapshot);
+  deliver(command, original);
+}
+`;
+const sampleRoute = {
+  LStop: {
+    evidence: {
+      origin: "terminal",
+      admission: "L",
+      action: "stop",
+      target: "follower",
+      stage: "wire",
+      identity: "original endpoint",
+    },
+    steps: [
+      {
+        file: "test.ts",
+        owner: "route",
+        kind: "call",
+        method: "capture",
+        slots: [{ path: [0], expression: "snapshot" }],
+      },
+      {
+        file: "test.ts",
+        owner: "route",
+        kind: "call",
+        method: "deliver",
+        closed: true,
+        afterPrevious: true,
+        slots: [{ path: [1], expression: "original", initializer: "capture(snapshot)" }],
+      },
+    ],
+  },
+};
+
+it("accepts a Worker transfer only with the original local binding", () => {
+  const scan = auditWorkerEffectTransfers({ routes: sampleRoute, read: () => sampleTransfer });
+  expect(scan.missing).toEqual([]);
+  expect(scan.mismatched).toEqual([]);
+  expect(scan.extra).toEqual([]);
+  expect(scan.matches).toHaveLength(2);
+});
+
+it.each([
+  ["drops the evidence argument", "deliver(command, original)", "deliver(command)", "mismatched"],
+  ["reselects the target", "capture(snapshot)", "capture(current)", "mismatched"],
+  [
+    "moves capture until after the handoff",
+    "const original = capture(snapshot);\n  deliver(command, original);",
+    "deliver(command, original);\n  const original = capture(snapshot);",
+    "mismatched",
+  ],
+  ["loses the independent stage", "deliver(command, original);", "", "missing"],
+  [
+    "adds a second effect on the same route",
+    "deliver(command, original);",
+    "deliver(command, original); deliver(command, original);",
+    "extra",
+  ],
+  [
+    "adds another caller of the closed handoff",
+    "}\n",
+    "}\nfunction elsewhere() { const send = deliver; send(command, current); }\n",
+    "extra",
+  ],
+] as const)(
+  "reports transfer drift when a route %s",
+  (_description, original, replacement, failure) => {
+    expect(sampleTransfer).toContain(original);
+    expect(
+      auditWorkerEffectTransfers({
+        routes: sampleRoute,
+        read: () => sampleTransfer.replace(original, replacement),
+      })[failure].length,
+    ).toBeGreaterThan(0);
+  },
+);
 
 it("reports new physical writers while following local receiver and bound method aliases", () => {
   const scan = auditWorkerEffectPorts({

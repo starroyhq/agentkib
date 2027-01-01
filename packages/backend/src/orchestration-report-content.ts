@@ -5,7 +5,11 @@ import type { Lane, LaneAgent } from "./orchestration-registry";
 import type { LaneEndedTurn, LaneHost } from "./orchestration-service";
 import { traceWorkerFailure, workerToolReason } from "./orchestration-tool-results";
 import { elapsed, workerLimit } from "./orchestration-worker-state";
-import { projectReportReply, workerReportPart } from "./worker-report-parts";
+import {
+  projectReportReply,
+  workerReportPart,
+  type WorkerReportDetails,
+} from "./worker-report-parts";
 import { readWorkerReviewReply, type WorkerReviewReply } from "./worker-review/messages";
 import { selectWorkerTurnReply, workerTurnCompleted } from "./worker-turn-reply";
 
@@ -44,6 +48,32 @@ export type LaneReport = {
   meta?: WorkerReportPart;
   residentTerminal?: true;
 };
+
+export function workerRestartAttention(retryAt?: number): {
+  key: string;
+  message: string;
+  details: WorkerReportDetails & { reasonCode: string };
+} {
+  if (retryAt === undefined) {
+    const reason = "worker-restart-user-only";
+    return {
+      key: "restart:user-only",
+      message: "requires user action to reconnect or restart this session.",
+      details: { kind: "restart-user-only", requiresUser: true, reasonCode: reason },
+    };
+  }
+  const reason = "worker-restart-rate-limit";
+  return {
+    key: `restart:limit:${retryAt}`,
+    message: "reached three restart attempts in the last hour. Requires user action.",
+    details: {
+      kind: "restart-rate-limit",
+      requiresUser: true,
+      reasonCode: reason,
+      meta: { retryAt: new Date(retryAt).toISOString() },
+    },
+  };
+}
 
 export function hasLaterTurn(
   turn: LaneEndedTurn,

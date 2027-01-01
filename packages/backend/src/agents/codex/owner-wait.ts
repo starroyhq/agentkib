@@ -1,4 +1,6 @@
-import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import { LeadCallerAbandonedError } from "../../orchestration/lead-caller-abandoned";
+import { captureQueuedWorkerEffect } from "../../orchestration/worker-effect";
 import { applyManagedEffect } from "../../managed/managed-write-epoch";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -12,12 +14,10 @@ import {
   withManagedLedgerReader,
 } from "../../managed-ledger";
 import { queueReadFactsChanged } from "../../sessions/queue-read-world";
-import {
-  commitReadDeliveryFacts,
-  writeReadDeliveryFacts,
-} from "../../sessions/read-delivery-write";
+import { commitReadDeliveryFacts } from "../../sessions/read-delivery-write";
 import { existingFileLeaseBusy } from "../../managed-session-lock";
 import { pathIdentity } from "../../paths";
+import { CODEX_AUTH_UNAVAILABLE } from "./codex-send-auth";
 import type { ManagedRecord } from "./managed-records";
 import type { DeferredCodexSendOwner, DeferredCodexSendResult } from "../../orchestration-service";
 import { stableJson, type managedControlSchema } from "../../sessions/control-admission";
@@ -65,7 +65,39 @@ export function ownerWaitBindingReason(
 }
 
 type StoredWait = OwnerWaitEntry & { bootId: string; delivering: boolean };
-type Delivery = DeferredCodexSendResult | { status: "retry" | "paused" };
+type Delivery = DeferredCodexSendResult | { status: "retry" | "paused" | "held" };
+
+export type OwnerWaitDispatch = {
+  source: EffectSourceCheck | undefined;
+  markBusinessDispatch(targetSource: EffectSourceCheck | undefined): void;
+};
+
+export function isOwnerWaitHeld(reason: unknown): boolean {
+  return (
+    reason === REMOTE_ERROR_CODES.delegationPaused ||
+    reason === REMOTE_ERROR_CODES.workerNotAssigned
+  );
+}
+
+export function classifyOwnerWaitDelivery(
+  result: unknown,
+  guarded: boolean,
+  interveningExternalTurns: boolean,
+): Delivery {
+  const receipt =
+    result && typeof result === "object" && !Array.isArray(result)
+      ? (result as Record<string, unknown>)
+      : null;
+  if (receipt?.accepted === true) return { status: "sent", interveningExternalTurns };
+  const detail = receipt?.reason ?? receipt?.error;
+  const reason = typeof detail === "string" ? detail : "control-outcome-unconfirmed";
+  const notDispatched = receipt?.controlOutcome === "not-dispatched";
+  if (guarded && notDispatched && isOwnerWaitHeld(reason)) return { status: "held" };
+  if ([OWNER_WAIT_PAUSED, "schedule-permit-unavailable", CODEX_AUTH_UNAVAILABLE].includes(reason))
+    return { status: "paused" };
+  if (reason === "codex-owner-busy" && notDispatched) return { status: "retry" };
+  return { status: "refused", reason };
+}
 
 export type CodexOwnerWaitSchedule = {
   operation: string;
@@ -116,7 +148,7 @@ export class CodexOwnerWait {
     private readonly deps: {
       dataDir: string;
       bootId: string;
-      deliver(entry: OwnerWaitEntry, beforeDispatch: () => void): Promise<Delivery>;
+      deliver(entry: OwnerWaitEntry, attempt: OwnerWaitDispatch): Promise<Delivery>;
       canDeliver(entry: OwnerWaitEntry): "ready" | "paused" | "revoked";
       changed(sessionId: string): void;
       report(entry: OwnerWaitEntry, result: DeferredCodexSendResult): void;
@@ -489,33 +521,47 @@ export class CodexOwnerWait {
       this.#changed(request.sessionId);
       return;
     }
-    const beforeDispatch = () => {
-      if (remote && !authorizedByHost?.()) throw new Error("schedule-permit-unavailable");
-      const access = this.deps.canDeliver(entry);
-      if (this.#stopped || access === "paused") throw new Error(OWNER_WAIT_PAUSED);
-      if (this.#timers.get(request.sessionId) !== timer) {
-        const waiting = this.read(request.sessionId);
-        throw new Error(
-          waiting?.request.requestId === request.requestId
-            ? OWNER_WAIT_PAUSED
-            : "codex-owner-wait-cancelled",
-        );
-      }
-      if (access !== "ready") throw new Error("codex-owner-wait-not-authorized");
-      const started = this.#withTable(false, (db) =>
-        this.#writeQueueFact(
-          request.sessionId,
-          () =>
-            db
-              .prepare(
-                "UPDATE codex_owner_wait SET delivering=1 WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=0",
-              )
-              .run(request.sessionId, request.requestId, this.deps.bootId).changes === 1,
-        ),
+    const source =
+      entry.worker &&
+      combineEffectSources(
+        captureQueuedWorkerEffect(this.deps.dataDir, entry.worker.leadId, entry.worker.laneId),
+        () => {
+          const waiting = this.observe(request.sessionId);
+          if (
+            this.#stopped ||
+            this.#timers.get(request.sessionId) !== timer ||
+            waiting?.request.requestId !== request.requestId ||
+            waiting.bootId !== this.deps.bootId
+          )
+            throw new LeadCallerAbandonedError(REMOTE_ERROR_CODES.workerNotAssigned);
+          const current = this.deps.canDeliver(entry);
+          if (current !== "ready")
+            throw new LeadCallerAbandonedError(
+              current === "paused"
+                ? REMOTE_ERROR_CODES.delegationPaused
+                : REMOTE_ERROR_CODES.workerNotAssigned,
+            );
+        },
       );
+    const markBusinessDispatch = (targetSource: EffectSourceCheck | undefined) => {
+      if (!source) {
+        if (remote && !authorizedByHost?.()) throw new Error("schedule-permit-unavailable");
+        const access = this.deps.canDeliver(entry);
+        if (this.#stopped || access === "paused") throw new Error(OWNER_WAIT_PAUSED);
+        if (this.#timers.get(request.sessionId) !== timer) {
+          const waiting = this.read(request.sessionId);
+          throw new Error(
+            waiting?.request.requestId === request.requestId
+              ? OWNER_WAIT_PAUSED
+              : "codex-owner-wait-cancelled",
+          );
+        }
+        if (access !== "ready") throw new Error("codex-owner-wait-not-authorized");
+      }
+      const started = this.#setDelivering(entry, true, targetSource ?? source);
       if (!started) throw new Error("codex-owner-wait-cancelled");
     };
-    const result = await this.deps.deliver(entry, beforeDispatch);
+    const result = await this.deps.deliver(entry, { source, markBusinessDispatch });
     // Another authenticated action may have replaced or removed this row during preflight.
     const latest = this.read(request.sessionId);
     if (
@@ -524,6 +570,17 @@ export class CodexOwnerWait {
       (!latest.delivering && this.#timers.get(request.sessionId) !== timer)
     )
       return;
+    if (result.status === "held") {
+      // A guarded write refused before handoff. Rearm the same accepted request.
+      if (
+        this.#timers.get(request.sessionId) !== timer ||
+        (latest.delivering && !this.#setDelivering(entry, false))
+      )
+        return;
+      this.#clear(request.sessionId);
+      this.#arm(entry, next);
+      return;
+    }
     this.#clear(request.sessionId);
     if (!latest.delivering && (result.status === "retry" || result.status === "paused")) {
       this.#arm(entry, next);
@@ -628,12 +685,25 @@ export class CodexOwnerWait {
     queueReadFactsChanged(this.deps.dataDir, "queue", [sessionId]);
   }
 
-  #writeQueueFact(sessionId: string, operation: () => boolean): boolean {
-    return writeReadDeliveryFacts(this.deps.dataDir, () => {
-      const changed = operation();
-      if (changed) this.#queueReadChanged(sessionId);
-      return changed;
-    });
+  #setDelivering(entry: OwnerWaitEntry, delivering: boolean, source?: EffectSourceCheck): boolean {
+    const { sessionId, requestId } = entry.request;
+    return (
+      this.#withTable(false, (db) =>
+        this.#writeAdmission(db, sessionId, source, () => {
+          const update = db.prepare(
+            "UPDATE codex_owner_wait SET delivering=? WHERE session_id=? AND request_id=? AND boot_id=? AND delivering=?",
+          );
+          return () =>
+            update.run(
+              Number(delivering),
+              sessionId,
+              requestId,
+              this.deps.bootId,
+              Number(!delivering),
+            ).changes === 1;
+        }),
+      ) === true
+    );
   }
 
   #changed(sessionId: string): void {

@@ -189,8 +189,8 @@ import {
   type CodexFollowerRecord,
   type WorkerLiveRead,
 } from "./desktop-follower";
-import type { CodexFollowerApprovalSelection } from "../../sessions/follower-approval-selection";
-import { codexFollowerApprovalSource } from "./follower-approval-selection";
+import type { CodexFollowerControlSelection } from "../../sessions/follower-approval-selection";
+import { codexFollowerSelectionSource } from "./follower-approval-selection";
 import {
   parseFollowerModelSettings,
   sameFollowerModelSettings,
@@ -326,10 +326,12 @@ import type {
 import {
   CodexOwnerWait,
   isLocalCodexSender,
-  OWNER_WAIT_PAUSED,
+  classifyOwnerWaitDelivery,
+  isOwnerWaitHeld,
   OWNER_WAIT_REASON,
   ownerWaitBindingReason,
   type OwnerWaitEntry,
+  type OwnerWaitDispatch,
   type CodexOwnerWaitSchedule,
 } from "./owner-wait";
 import {
@@ -971,7 +973,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     restrictNativePolicy = false,
     report?: LeadReportDispatch,
     beforeControlDispatch?: () => void,
-    codexFollowerApproval?: CodexFollowerApprovalSelection,
+    codexFollowerSelection?: CodexFollowerControlSelection,
   ) {
     return this.host.runOperation(async () => {
       const enqueue = () =>
@@ -982,7 +984,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         this.#codexControl(request, fingerprint, {
           restrictNativePolicy,
           report,
-          codexFollowerApproval,
+          codexFollowerSelection,
           ...(value.operation === "approve" || value.operation === "answer"
             ? { beforeDecisionDispatch: beforeControlDispatch }
             : { beforeWorkerDispatch: beforeControlDispatch }),
@@ -1692,7 +1694,11 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       .finally(() => this.#accountModels.clearQuitSource(sessionId));
   }
 
-  restartWorker(input: WorkerRestartRequest, beforeDispatch: () => void) {
+  restartWorker(
+    input: WorkerRestartRequest,
+    beforeDispatch: () => void,
+    source?: EffectSourceCheck,
+  ) {
     return restartCodexWorker(input, beforeDispatch, (control, begin) =>
       this.host.runOperation(() =>
         this.host.admitControl(control, (request, fingerprint) =>
@@ -1702,7 +1708,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
             this.host.controlSessions,
             () =>
               this.#codexControl(request, fingerprint, {
-                workerRestart: { workspaceId: input.workspaceId, beforeDispatch: begin },
+                workerRestart: { workspaceId: input.workspaceId, beforeDispatch: begin, source },
               }),
           ),
         ),
@@ -3778,12 +3784,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       modelSource?: CodexQuitModelSource;
       restartTransfer?: CodexRestartTransfer;
       attachment?: CodexNativeAttachment;
+      source?: EffectSourceCheck;
     },
     ticket?: WorkspaceResumeTicket,
     report?: LeadReportDispatch,
     workerAuth?: { startupProbe?: CodexAccountStartupProbe; recheck: () => void },
     attachment = resume?.attachment,
-    effectSource?: EffectSourceCheck,
+    effectSource = resume?.source,
   ) {
     const lease = await this.#coldQueueReads.acquireWriterLease(this.host.dataDir, source.id);
     const release = lease.release;
@@ -4022,14 +4029,18 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       report,
       beforeDecisionDispatch,
       beforeWorkerDispatch,
-      codexFollowerApproval,
+      codexFollowerSelection,
     }: CodexWorkerSendOptions & {
       restrictNativePolicy?: boolean;
       desktopOwnerHandoff?: boolean;
       workerTurn?: boolean;
-      workerRestart?: { workspaceId: string; beforeDispatch: () => void };
+      workerRestart?: {
+        workspaceId: string;
+        beforeDispatch: () => void;
+        source?: EffectSourceCheck;
+      };
       workerOwner?: DeferredCodexSendOwner;
-      ownerWaitDispatch?: () => void;
+      ownerWaitDispatch?: OwnerWaitDispatch;
       quitResume?: {
         runner: ManagedRunner;
         evidence: CodexQuitEvidence;
@@ -4039,11 +4050,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       };
       report?: LeadReportDispatch;
       beforeDecisionDispatch?: () => void;
-      codexFollowerApproval?: CodexFollowerApprovalSelection;
+      codexFollowerSelection?: CodexFollowerControlSelection;
     } = {},
   ) {
     if (report && desktopOwnerHandoff) throw new Error("incompatible-report-control-options");
     const effectSource = combineEffectSources(
+      workerRestart?.source,
+      ownerWaitDispatch?.source,
       beforeWorkerDispatch ?? beforeDecisionDispatch ?? callerWait?.assertSource,
       callerWait?.assertSource ? undefined : callerWait?.assertWaiting,
     );
@@ -4234,6 +4247,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       if (!runner.session.connected || runner.retiring)
         throw new Error("worker-restart-unsupported");
     }
+    let restartInterrupted = false;
     let resumedControlState: string | undefined;
     // Settings and same-turn Worker controls may cross observations, never mutations.
     const matchesObservedControl = (state: ManagedCodexState, live: Record<string, unknown>) =>
@@ -4256,7 +4270,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         control: SettingsControl,
         follower: CodexFollowerRecord,
         claimed: boolean,
-        approvalSource?: EffectSourceCheck,
+        selectionSource?: EffectSourceCheck,
       ) => {
         if (checkAuth && control.operation === "send") {
           try {
@@ -4274,7 +4288,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           inactive.workspace_id,
           claimed,
           waitAfterFollower,
-          combineEffectSources(effectSource, approvalSource),
+          combineEffectSources(effectSource, selectionSource),
           attachment.refused ? attachment : undefined,
         );
       };
@@ -4327,7 +4341,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           : this.#desktopFollower.attached(inactive);
       const owner = observedFollower ? this.#codexWriterOwnership(inactive, true) : null;
       const follower = owner === "codex-owner-busy" ? observedFollower : undefined;
-      if (codexFollowerApproval && !follower)
+      if (codexFollowerSelection && !follower)
         return rejectInactive(REMOTE_ERROR_CODES.workerStaleOrDisabledControl);
       if (request.operation === "rename" && observedFollower)
         return this.#followerRename.run(request, fingerprint, inactive, observedFollower);
@@ -4340,18 +4354,20 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         if (request.operation === "send" && inactive.snapshot?.settingsStaged === true)
           return rejectInactive("codex-owner-busy");
         const selectionRequired =
-          request.operation === "approve" && (beforeDecisionDispatch || codexFollowerApproval);
-        const approvalSource = selectionRequired
-          ? codexFollowerApprovalSource(
-              codexFollowerApproval,
+          codexFollowerSelection ||
+          (request.operation === "approve" && beforeDecisionDispatch) ||
+          (request.operation === "stop" && beforeWorkerDispatch);
+        const selectionSource = selectionRequired
+          ? codexFollowerSelectionSource(
+              codexFollowerSelection,
               request,
               follower,
               inactive.workspace_id,
             )
           : undefined;
-        if (selectionRequired && !approvalSource)
+        if (selectionRequired && !selectionSource)
           return rejectInactive(REMOTE_ERROR_CODES.workerStaleOrDisabledControl);
-        return follow(request, follower, false, approvalSource);
+        return follow(request, follower, false, selectionSource);
       }
       if (request.expectedSettingsScope !== undefined)
         return rejectInactive("stale-or-disabled-control");
@@ -4457,7 +4473,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       }
     }
     if (!record || !runner) throw new Error("session-unavailable");
-    if (codexFollowerApproval)
+    if (codexFollowerSelection)
       return reject(REMOTE_ERROR_CODES.workerStaleOrDisabledControl, record.workspace_id);
     if ((hasConsent && !prepared) || request.expectedSettingsScope !== undefined)
       return reject("stale-or-disabled-control", record.workspace_id);
@@ -4876,7 +4892,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           dispatchRunner.modelTurns.assertTurnPosition(request.turnId ?? null);
           workerRestart.beforeDispatch();
         }
-        ownerWaitDispatch?.();
+        ownerWaitDispatch?.markBusinessDispatch(effectSource);
         if (report) this.#hostQueue.beforeReportDispatch(request, report);
         consumeModelPermission?.();
         attachment.businessDispatch(
@@ -5090,6 +5106,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       await runner.bridge.flush();
       if (runner.state.reason) throw new Error("control-outcome-unconfirmed");
       if (workerRestart) {
+        restartInterrupted = true;
         await confirmCodexWorkerInterrupted(
           runner.bridge,
           request.turnId!,
@@ -5101,11 +5118,13 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
           (nativeId) => this.#externalTurns.endedTurns(nativeId),
           Boolean(restartQueue?.length),
         );
+        workerRestart.source?.();
         await this.#closeManagedRunner(request.sessionId, runner);
         const baseline = { ...request, expectedRevision: runner.state.revision };
         const resume = {
           requestId: request.requestId,
           restartTransfer: restart?.transfer,
+          source: workerRestart.source,
           beforeResume: () => {
             if (!restart?.current())
               throw new CodexControlError(REMOTE_ERROR_CODES.controlOutcomeUnconfirmed);
@@ -5215,8 +5234,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
       }
       if (quitResume && attachment.hasWritePrefix)
         return attachment.pendingReceipt(request, this.host.runtimeBootId);
-      if (error instanceof LeadCallerAbandonedError) {
+      if (error instanceof LeadCallerAbandonedError && !restartInterrupted) {
         runner.state.settleTurnDispatch(request.requestId);
+        if (ownerWaitDispatch && resumedControlState && isOwnerWaitHeld(error.reason))
+          await this.#closeManagedRunner(request.sessionId, runner);
         return refuse(error.reason);
       }
       if (attachment.unresolved(request.sessionId, false, !!workerRestart)) {
@@ -7168,7 +7189,7 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
     return live;
   }
 
-  async #deliverOwnerWait(entry: OwnerWaitEntry, dispatch: () => void) {
+  async #deliverOwnerWait(entry: OwnerWaitEntry, dispatch: OwnerWaitDispatch) {
     const refused = (reason: string) => ({ status: "refused" as const, reason });
     try {
       const record = await this.#inactiveRecord(entry.request.sessionId);
@@ -7198,6 +7219,16 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         (await this.#externalTurns.endedTurns(entry.nativeId, Date.now(), transcript)).some(
           (turn) => Date.parse(turn.startedAt ?? turn.endedAt ?? "") >= entry.acceptedAt,
         );
+      const source =
+        dispatch.source &&
+        combineEffectSources(dispatch.source, () => {
+          const latest = managedRecordInWorkspace(this.host.dataDir, this.host.store, record.id);
+          if (
+            !latest ||
+            ownerWaitBindingReason(entry, latest, (value) => this.#assertManagedHome(value))
+          )
+            throw new LeadCallerAbandonedError(REMOTE_ERROR_CODES.workerNotAssigned);
+        });
       const result = await this.host.admitControl(
         {
           ...entry.request,
@@ -7208,24 +7239,10 @@ export class CodexSessionProvider implements CodexExecutor, TypedSessionProvider
         (request, fingerprint) =>
           this.#codexControl(request, fingerprint, {
             restrictNativePolicy: entry.restrictNativePolicy,
-            ownerWaitDispatch: dispatch,
+            ownerWaitDispatch: { ...dispatch, source },
           }),
       );
-      if (isObject(result) && result.accepted === true)
-        return { status: "sent" as const, interveningExternalTurns };
-      const detail = isObject(result) ? (result.reason ?? result.error) : null;
-      const reason = typeof detail === "string" ? detail : "control-outcome-unconfirmed";
-      if (
-        [OWNER_WAIT_PAUSED, "schedule-permit-unavailable", CODEX_AUTH_UNAVAILABLE].includes(reason)
-      )
-        return { status: "paused" as const };
-      if (
-        reason === "codex-owner-busy" &&
-        isObject(result) &&
-        result.controlOutcome === "not-dispatched"
-      )
-        return { status: "retry" as const };
-      return refused(reason);
+      return classifyOwnerWaitDelivery(result, Boolean(dispatch.source), interveningExternalTurns);
     } catch (error) {
       return refused(error instanceof Error ? error.message : "control-outcome-unconfirmed");
     }

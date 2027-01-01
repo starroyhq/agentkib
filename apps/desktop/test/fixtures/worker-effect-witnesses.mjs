@@ -20,6 +20,54 @@ const nativeWindow = "handoff";
 export const workerEffectWitnesses = [
   ...cases(
     follower,
+    "RWaitDrain",
+    "attachment-and-business",
+    "uses its own permission to drain an accepted Worker owner wait (%s)",
+    [
+      ["never", "allow"],
+      ["account read", "withhold"],
+      ["attachment commit", "withhold"],
+      ["before business mark", "withhold"],
+      ["business commit", "withhold"],
+      ["pause and resume at business commit", "withhold"],
+      ["native input", "settle"],
+    ],
+    "darwin",
+  ),
+  ...cases(
+    cancelled,
+    "LRestart",
+    "first-change-and-handoff",
+    "R17 restart keeps MCP evidence through native stdio (%s)",
+    [
+      ["cancel preflight", "withhold"],
+      ["cancel before commit", "withhold"],
+      ["cancel before interrupt write", "withhold"],
+      ["cancel after interrupt", "settle"],
+      ["cancel before resume write", "withhold"],
+      ["cancel after resume", "settle"],
+      ["valid", "allow"],
+    ],
+    ["darwin", "linux"],
+  ),
+  ...cases(
+    follower,
+    "LStopFollowerOriginal",
+    "target-selection-and-handoff",
+    "keeps the first Codex follower selection for Worker stop (%s)",
+    [
+      ["stable", "allow"],
+      ["new connection", "withhold"],
+      ["new owner", "withhold"],
+      ["before selection", "allow"],
+      ["reselected before dispatch", "withhold"],
+      ["disconnected after dispatch", "withhold"],
+      ["person after pause", "allow"],
+    ],
+    "darwin",
+  ),
+  ...cases(
+    follower,
     "LStopFirst",
     "first-change",
     "keeps an accepted owner wait when the terminal Worker stop expires %s",
@@ -378,7 +426,7 @@ const followerDecision = [
   ["index.ts", "control", "delegatedWorkerControlOptions"],
   [worker, "delegatedWorkerControlOptions", "return"],
   ["web-read.ts", "managedControl", "control", "this.#codex"],
-  ["agents/codex/session-provider.ts", "codexControl", "codexFollowerApprovalSource"],
+  ["agents/codex/session-provider.ts", "codexControl", "codexFollowerSelectionSource"],
   ["agents/codex/codex-follower-connection.ts", "write", "write", "this.#socket"],
 ];
 
@@ -398,6 +446,38 @@ const dshIdleDelivery = [
 ];
 
 export const workerEffectPhases = {
+  RWaitDrain: [
+    ["agents/codex/owner-wait.ts", "tick", "captureQueuedWorkerEffect"],
+    ["agents/codex/owner-wait.ts", "tick", "deliver", "this.deps"],
+    [codexProvider, "attachManagedRunner", "requestCodexModelWrite", null, [7, "effectSource"]],
+    [codexProvider, "codexControl", "businessDispatch", "attachment", [1, "writeSource"]],
+    ...codexStdin,
+  ],
+  LRestart: [
+    ["orchestration-service.ts", "call", "restart", "this", [2, "options.callerWait"]],
+    ["orchestration-service.ts", "restart", "reserveWorkerRestart", "this.registry", [4, "source"]],
+    [
+      "orchestration-registry.ts",
+      "reserveWorkerRestart",
+      "stageEffectPermission",
+      null,
+      [1, "source"],
+    ],
+    [managedWrite, "tracked", "assertEffectSources"],
+    ...codexStdin,
+  ],
+  LStopFollowerOriginal: [
+    ["orchestration-service.ts", "stopLane", "captureCodexFollowerStop", null, [1, "live"]],
+    ["orchestration-service.ts", "stopLane", "control", "this.lanes", [4, "selection"]],
+    [
+      codexProvider,
+      "codexControl",
+      "codexFollowerSelectionSource",
+      null,
+      [0, "codexFollowerSelection"],
+    ],
+    ["agents/codex/codex-follower-connection.ts", "write", "write", "this.#socket"],
+  ],
   LStopFirst: [
     ["orchestration-service.ts", "call", "stop", "this"],
     ["orchestration-service.ts", "stop", "stopLane", "this"],

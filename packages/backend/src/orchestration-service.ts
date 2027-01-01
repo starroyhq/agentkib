@@ -21,6 +21,7 @@ import {
 } from "./orchestration/lane-host";
 import {
   captureCodexFollowerApproval,
+  captureCodexFollowerStop,
   type CodexFollowerApprovalSelection,
 } from "./sessions/follower-approval-selection";
 import {
@@ -177,6 +178,7 @@ import {
   MAX_REPLY,
   turnReport,
   workerReport,
+  workerRestartAttention,
   type LaneReport,
 } from "./orchestration-report-content";
 export { workerReport } from "./orchestration-report-content";
@@ -1097,7 +1099,7 @@ export class OrchestrationService {
     return findDeferredCodexAssignment(owner, {
       closed: this.#closed,
       enabledLead: (leadId) => this.#enabledLead(leadId),
-      lead: (leadId) => this.registry.get(leadId),
+      lead: (leadId) => this.registry.observeLead(leadId),
       inAssignedWorkspace: (lane) => this.#inAssignedWorkspace(lane),
       isCodexLane: (lane) => (lane.agent ?? "codex") === "codex",
     });
@@ -2192,7 +2194,7 @@ export class OrchestrationService {
         case "worker_stop":
           return await this.#stop(lead, input, options.callerWait);
         case "worker_restart":
-          return await this.#restart(lead, input);
+          return await this.#restart(lead, input, options.callerWait);
         case "worker_approve":
           return await this.#approve(lead, input, options.callerWait);
         case "worker_answer":
@@ -2861,7 +2863,7 @@ export class OrchestrationService {
     fields: Record<string, unknown>,
     interaction: Record<string, unknown>,
     beforeDispatch: () => void,
-    codexFollowerApproval?: CodexFollowerApprovalSelection,
+    codexFollowerSelection?: CodexFollowerApprovalSelection,
   ): Promise<EndpointResult> {
     const request = {
       operation,
@@ -2872,7 +2874,7 @@ export class OrchestrationService {
       ...fields,
     };
     return workerDecisionResult(this.registry, lead.sessionId, lane.id, request, () =>
-      this.lanes.control(request, undefined, interaction, beforeDispatch, codexFollowerApproval),
+      this.lanes.control(request, undefined, interaction, beforeDispatch, codexFollowerSelection),
     );
   }
 
@@ -2885,40 +2887,21 @@ export class OrchestrationService {
     });
   }
 
-  #restartUserOnly(lead: Lead, lane: Lane): EndpointResult {
-    this.#report(
-      lead.sessionId,
-      lane,
-      "restart:user-only",
-      workerReport(lane, "requires user action to reconnect or restart this session."),
-      { kind: "restart-user-only", requiresUser: true, reasonCode: "worker-restart-user-only" },
-    );
-    return refuse("worker-restart-user-only");
+  #restartAttention(lead: Lead, lane: Lane, retryAt?: number): EndpointResult {
+    const { key, message, details } = workerRestartAttention(retryAt);
+    this.#report(lead.sessionId, lane, key, workerReport(lane, message), details);
+    return refuse(details.reasonCode, retryAt === undefined ? undefined : { retryAt });
   }
 
-  #restartRateLimit(lead: Lead, lane: Lane, retryAt: number): EndpointResult {
-    this.#report(
-      lead.sessionId,
-      lane,
-      `restart:limit:${retryAt}`,
-      workerReport(lane, "reached three restart attempts in the last hour. Requires user action."),
-      {
-        kind: "restart-rate-limit",
-        requiresUser: true,
-        reasonCode: "worker-restart-rate-limit",
-        meta: { retryAt: new Date(retryAt).toISOString() },
-      },
-    );
-    return refuse("worker-restart-rate-limit", { retryAt });
-  }
-
-  async #restart(lead: Lead, input: Record<string, unknown>): Promise<EndpointResult> {
+  async #restart(lead: Lead, input: Record<string, unknown>, callerWait?: LeadCallerWait) {
     const lane = this.#lane(lead, input);
+    const source = prepareWorkerStop(this.registry.dataDir, lead, lane, this.lanes, callerWait);
     const { live, reason: stateReason } = await this.#readState(lane.sessionId);
-    this.#currentAssignment(lead, lane, true);
+    source();
+    this.#currentAssignment(lead, lane, true, false, true);
     if (!this.#inAssignedWorkspace(lane, live)) return refuse("workspace-not-allowed");
     if (externalWorker(live) || (!live && this.#workerWatch.get(lane.id)?.terminal))
-      return this.#restartUserOnly(lead, lane);
+      return this.#restartAttention(lead, lane);
     if (
       !sessionProviderDeclaration(lane.agent ?? "codex")?.projectAgentWorkerActions?.includes(
         "restart",
@@ -2951,7 +2934,7 @@ export class OrchestrationService {
     const retryAt = pending
       ? this.registry.workerRestartWindow(lane.sessionId).retryAt
       : initialRetryAt;
-    if (retryAt !== null) return this.#restartRateLimit(lead, lane, retryAt);
+    if (retryAt !== null) return this.#restartAttention(lead, lane, retryAt);
 
     const request: WorkerRestartRequest = {
       sessionId: lane.sessionId,
@@ -2969,28 +2952,34 @@ export class OrchestrationService {
     let pendingRequestId: string | undefined;
     let outcome: WorkerRestartResult;
     try {
-      outcome = await this.lanes.restart(request, () => {
-        if (this.#closed) throw new Error(REMOTE_ERROR_CODES.workerNotControllable);
-        this.#currentAssignment(lead, lane, true);
-        if (!this.#inAssignedWorkspace(lane)) throw new Error("workspace-not-allowed");
-        if (reserved) return;
-        const window = this.registry.reserveWorkerRestart(
-          lead.sessionId,
-          lane,
-          lead.deviceId,
-          request.requestId,
-        );
-        if (window.repairPending) throw new Error("control-outcome-unconfirmed");
-        if (window.pending) {
-          pendingRequestId = window.pending.requestId;
-          throw new Error("worker-restart-outcome-unknown");
-        }
-        if (window.retryAt !== null) {
-          laterRetry = window.retryAt;
-          throw new Error("worker-restart-rate-limit");
-        }
-        reserved = true;
-      });
+      outcome = await this.lanes.restart(
+        request,
+        () => {
+          source();
+          if (this.#closed) throw new Error(REMOTE_ERROR_CODES.workerNotControllable);
+          this.#currentAssignment(lead, lane, true, false, true);
+          if (!this.#inAssignedWorkspace(lane)) throw new Error("workspace-not-allowed");
+          if (reserved) return;
+          const window = this.registry.reserveWorkerRestart(
+            lead.sessionId,
+            lane,
+            lead.deviceId,
+            request.requestId,
+            source,
+          );
+          if (window.repairPending) throw new Error("control-outcome-unconfirmed");
+          if (window.pending) {
+            pendingRequestId = window.pending.requestId;
+            throw new Error("worker-restart-outcome-unknown");
+          }
+          if (window.retryAt !== null) {
+            laterRetry = window.retryAt;
+            throw new Error("worker-restart-rate-limit");
+          }
+          reserved = true;
+        },
+        source,
+      );
     } catch (error) {
       outcome = {
         accepted: false,
@@ -3000,9 +2989,9 @@ export class OrchestrationService {
     } finally {
       this.#workerRestarts.delete(lane.sessionId);
     }
-    if (laterRetry !== null) return this.#restartRateLimit(lead, lane, laterRetry);
+    if (laterRetry !== null) return this.#restartAttention(lead, lane, laterRetry);
     if (pendingRequestId) return unknownWorkerRestart(pendingRequestId);
-    if (outcome.reason === "worker-restart-user-only") return this.#restartUserOnly(lead, lane);
+    if (outcome.reason === "worker-restart-user-only") return this.#restartAttention(lead, lane);
     if (outcome.controlOutcome === "accepted") this.workerAdmission.forget(lead, lane);
     const result = outcome.controlOutcome;
     const reason = workerToolReason(outcome.reason);
@@ -3097,15 +3086,9 @@ export class OrchestrationService {
           REMOTE_ERROR_CODES.projectAgentFailed,
           delegated,
         );
-      recordWorkerControl(
-        this.registry,
-        lead.sessionId,
-        lane.id,
-        "stop",
-        wait.requestId,
-        "cancelled",
-      );
-      return { accepted: true, requestId: wait.requestId, cancelled: true };
+      const { requestId } = wait;
+      recordWorkerControl(this.registry, lead.sessionId, lane.id, "stop", requestId, "cancelled");
+      return { accepted: true, requestId, cancelled: true };
     }
     if (!live || typeof live.turnId !== "string" || live.stopEnabled !== true) {
       const { availability } = await readWorkerEligibility(
@@ -3135,9 +3118,10 @@ export class OrchestrationService {
       experimentalEnabled: true,
       turnId: live.turnId,
     };
+    const selection = source && captureCodexFollowerStop(lane.sessionId, live);
     const { raw, result } = await workerControl(this.registry.dataDir, request, () =>
       source
-        ? this.lanes.control(request, undefined, undefined, source)
+        ? this.lanes.control(request, undefined, undefined, source, selection)
         : this.lanes.control(request),
     );
     recordWorkerControl(

@@ -2747,7 +2747,7 @@ export class TypeScriptBackend {
           (state !== null && claudeScheduleNeedsUser(state))
         );
       },
-      control: (value, intent, interaction, beforeDispatch, codexFollowerApproval) => {
+      control: (value, intent, interaction, beforeDispatch, codexFollowerSelection) => {
         if (typeof value.sessionId !== "string") throw new Error("session-unavailable");
         const sessionId = value.sessionId;
         const enter = <T>(invoke: () => T) => enterWorkerProvider(beforeDispatch, invoke);
@@ -2769,7 +2769,7 @@ export class TypeScriptBackend {
             const request = claudeWorkerControlInput(value);
             return enter(() => this.#claudeSessionProvider!.native(request, beforeDispatch));
           }
-          const options = delegatedWorkerControlOptions(beforeDispatch, codexFollowerApproval);
+          const options = delegatedWorkerControlOptions(beforeDispatch, codexFollowerSelection);
           return this.#withWebRead((owner) => owner.managedControl(value, false, options));
         };
         const source = { kind: "project-agent" as const };
@@ -2787,7 +2787,7 @@ export class TypeScriptBackend {
           });
         return settled;
       },
-      restart: async (request, beforeDispatch) => {
+      restart: async (request, beforeDispatch, source) => {
         const target = session(request.sessionId);
         if (!target || target.workspaceId !== request.workspaceId)
           return {
@@ -2795,10 +2795,13 @@ export class TypeScriptBackend {
             controlOutcome: "not-dispatched",
             reason: "workspace-not-allowed",
           };
-        if (target.agent === "claude-code" && this.#claudeSessionProvider)
-          return this.#claudeSessionProvider.restartWorker(request, beforeDispatch);
+        const claude = target.agent === "claude-code" ? this.#claudeSessionProvider : undefined;
+        if (claude)
+          return enterWorkerProvider(source, () => claude.restartWorker(request, beforeDispatch));
         return this.#withWebRead((owner) =>
-          owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch),
+          enterWorkerProvider(source, () =>
+            owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch, source),
+          ),
         );
       },
       events: async (sessionId, limit) => {

@@ -1266,12 +1266,14 @@ export class LeadRegistry {
     lane: Pick<Lane, "id" | "sessionId">,
     deviceId: string,
     requestId: string,
+    source?: EffectSourceCheck,
     now = Date.now(),
   ): WorkerRestartWindow {
     return this.#transaction(leadId, (lead, database) => {
       if (!lead?.lanes.some((item) => item.id === lane.id && item.sessionId === lane.sessionId))
         throw new Error(REMOTE_ERROR_CODES.workerUnavailable);
       if (lead.paused || lead.deviceId !== deviceId) throw new Error("delegation-paused");
+      if (source) stageEffectPermission(database, source);
       database.exec(RESTART_TABLE);
       const window = readWorkerRestartWindow(database, lane.sessionId, now);
       if (window.pending || window.repairPending || window.retryAt !== null)

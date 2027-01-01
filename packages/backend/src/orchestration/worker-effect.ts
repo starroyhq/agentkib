@@ -13,7 +13,7 @@ import type { Lane, Lead } from "../orchestration-registry";
 import { pathIdentity } from "../paths";
 import { stableJson } from "../sessions/control-fingerprint";
 import { managedLedgerPath } from "../sessions/read-delivery-database";
-import type { CodexFollowerApprovalSelection } from "../sessions/follower-approval-selection";
+import type { CodexFollowerControlSelection } from "../sessions/follower-approval-selection";
 import type { LaneHost } from "./lane-host";
 import type { LeadCallerWait } from "./caller-wait";
 import { LeadCallerAbandonedError } from "./lead-caller-abandoned";
@@ -206,13 +206,13 @@ export function prepareWorkerDecision(
 
 export function delegatedWorkerControlOptions(
   source?: EffectSourceCheck,
-  codexFollowerApproval?: CodexFollowerApprovalSelection,
+  codexFollowerSelection?: CodexFollowerControlSelection,
 ) {
   return {
     delegated: true,
     beforeProviderEntry: source,
     beforeWorkerDispatch: source,
-    codexFollowerApproval,
+    codexFollowerSelection,
   };
 }
 

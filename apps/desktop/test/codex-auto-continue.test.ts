@@ -4419,8 +4419,8 @@ describe("a Codex Project Agent's thread", () => {
         control: (value) => f.web.managedControl(value),
         live: (id) => provider.workerLive(id, true),
         projectAgentPlatform: "darwin",
-        restart: (request, beforeDispatch) =>
-          f.web.sessionProviders.restartWorker("codex", request, beforeDispatch),
+        restart: (request, beforeDispatch, source) =>
+          f.web.sessionProviders.restartWorker("codex", request, beforeDispatch, source),
         ...(deferredSend && {
           deferCodexSend: (...args: Parameters<typeof provider.deferCodexSend>) =>
             provider.deferCodexSend(...args),
@@ -4735,6 +4735,269 @@ describe("a Codex Project Agent's thread", () => {
         status: "accepted",
       });
     },
+  );
+
+  async function openRestartMcp(service: OrchestrationService, leadId: string) {
+    const requireBackend = createRequire(
+      new URL("../../../packages/backend/package.json", import.meta.url),
+    );
+    const { Client } = requireBackend("@modelcontextprotocol/sdk/client/index.js");
+    const { StreamableHTTPClientTransport } = requireBackend(
+      "@modelcontextprotocol/sdk/client/streamableHttp.js",
+    );
+    const endpoint = await service.leadEndpoint(leadId);
+    const client = new Client({ name: "worker-restart-evidence", version: "0" });
+    const transport = new StreamableHTTPClientTransport(new URL(endpoint!.url));
+    cleanups.push(() => client.close());
+    await client.connect(transport);
+    return { client, transport };
+  }
+
+  it
+    .skipIf(process.platform === "win32")
+    .each([
+      "cancel preflight",
+      "cancel before commit",
+      "cancel before interrupt write",
+      "cancel after interrupt",
+      "cancel before resume write",
+      "cancel after resume",
+      "valid",
+    ] as const)(
+    "R17 restart keeps MCP evidence through native stdio (%s)",
+    async (timing) => {
+      const requestId = randomUUID();
+      const turnId = randomUUID();
+      const otherClient = randomUUID();
+      const otherThread = randomUUID();
+      const f = fixture(true);
+      const frames = path.join(f.root, "restart-frames.jsonl");
+      const release = path.join(f.root, "release-start-notification");
+      const server = {
+        account: chatgptAccount("account-a", "restart-workspace"),
+        model: { ...listedCodexModel("model-a"), serviceTiers: [{ id: "priority" }] },
+        workspace: f.workspace,
+        threadId: nativeId,
+        turnId,
+        otherClient,
+        otherThread,
+        mode: "healthy",
+        frames,
+        release,
+      };
+      const script = fileURLToPath(
+        new URL("./fixtures/codex-worker-restart-server.cjs", import.meta.url),
+      );
+      writeFileSync(
+        path.join(f.bin, "codex"),
+        [
+          `#!${process.execPath}`,
+          `process.env.AGENTKIB_RESTART_TEST_SERVER = ${JSON.stringify(JSON.stringify(server))};`,
+          `require(${JSON.stringify(script)});`,
+          "",
+        ].join("\n"),
+      );
+      writeFileSync(frames, "");
+      f.start.mockRestore();
+      const readFrames = () =>
+        readFileSync(frames, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(
+            (line) =>
+              JSON.parse(line) as {
+                method: string;
+                params: { threadId?: string; turnId?: string };
+              },
+          );
+      const writes = (since: number) =>
+        readFrames()
+          .slice(since)
+          .filter(({ method }) =>
+            ["turn/interrupt", "thread/resume", "turn/start"].includes(method),
+          );
+      const receipt = (id: string) => readControlReceipt(f.root, { requestId: id, deviceId });
+
+      expect(await f.send({ requestId })).toMatchObject({ accepted: true });
+      const { lead, leadId, deviceId } = await workerSettingsFixture(f);
+      expect(await f.live()).toMatchObject({ status: "running", turnId, stopEnabled: true });
+      const beforeRestart = readFrames().length;
+
+      const { client, transport } = await openRestartMcp(lead, leadId);
+      const spec = (await client.listTools()).tools.find(
+        (tool: { name: string }) => tool.name === "worker_restart",
+      );
+      expect(spec?.annotations?.readOnlyHint).toBe(false);
+      const notification = Promise.withResolvers<void>();
+      const send = transport.send.bind(transport);
+      vi.spyOn(transport, "send").mockImplementation(async (message: unknown) => {
+        await send(message);
+        if (
+          message &&
+          typeof message === "object" &&
+          "method" in message &&
+          message.method === "notifications/cancelled"
+        )
+          notification.resolve();
+      });
+      const finished = Promise.withResolvers<Awaited<ReturnType<typeof lead.call>>>();
+      const through = lead.call.bind(lead);
+      let activeWait: ReturnType<typeof createLeadCallerWait> | undefined;
+      vi.spyOn(lead, "call").mockImplementation(async (...args) => {
+        if (args[1] === "worker_restart") activeWait = args[3]?.callerWait;
+        const result = await through(...args);
+        if (args[1] === "worker_restart") finished.resolve(result);
+        return result;
+      });
+      const sqlOwners = new WeakMap<StatementSync, DatabaseSync>();
+      const staged = new Map<DatabaseSync, string>();
+      const changes: Array<[string, number, boolean | undefined]> = [];
+      const committed: string[] = [];
+      const prepare = DatabaseSync.prototype.prepare;
+      vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+        function (this: DatabaseSync, sql) {
+          const stmt = prepare.call(this, sql);
+          if (/INSERT INTO orchestration_worker_restarts/.test(sql)) sqlOwners.set(stmt, this);
+          return stmt;
+        },
+      );
+      const run = StatementSync.prototype.run;
+      vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+        this: StatementSync,
+        ...args
+      ) {
+        const result = Reflect.apply(run, this, args);
+        const owner = sqlOwners.get(this);
+        if (owner) {
+          changes.push([String(args[0]), Number(result.changes), activeWait?.abandoned()]);
+          staged.set(owner, String(args[0]));
+          if (timing === "cancel before commit") activeWait?.settle();
+        }
+        return result;
+      });
+      const exec = DatabaseSync.prototype.exec;
+      vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+        function (this: DatabaseSync, sql) {
+          exec.call(this, sql);
+          if (sql === "COMMIT" && staged.has(this)) committed.push(staged.get(this)!);
+          if (sql === "COMMIT" || sql === "ROLLBACK") staged.delete(this);
+        },
+      );
+      const blocked = Promise.withResolvers<void>();
+      const proceed = Promise.withResolvers<void>();
+      const realRequest = CodexAppServerSession.prototype.request;
+      const afterInterrupt = timing === "cancel after interrupt";
+      const afterResume = timing === "cancel after resume";
+      const target = afterResume
+        ? "thread/resume"
+        : afterInterrupt
+          ? "turn/interrupt"
+          : "thread/queue/list";
+      let held = false;
+      vi.spyOn(CodexAppServerSession.prototype, "request").mockImplementation(async function (
+        this: CodexAppServerSession,
+        ...args
+      ) {
+        if (
+          activeWait &&
+          ((timing === "cancel before interrupt write" && args[0] === "turn/interrupt") ||
+            (timing === "cancel before resume write" && args[0] === "thread/resume"))
+        ) {
+          const dispatch = args[2];
+          args[2] = () => {
+            dispatch?.();
+            activeWait?.settle();
+          };
+        }
+        const result = await realRequest.apply(this, args);
+        if (args[0] === target && !held && activeWait) {
+          held = true;
+          blocked.resolve();
+          await proceed.promise;
+        }
+        return result;
+      });
+      const controller = new AbortController();
+      const resultPromise = client
+        .callTool({ name: "worker_restart", arguments: { worker: "worker-1" } }, undefined, {
+          timeout: 10000,
+          signal: controller.signal,
+        })
+        .then(
+          () => "success",
+          (error: Error) => error.message,
+        );
+      try {
+        await Promise.race([
+          blocked.promise,
+          finished.promise.then((result) => {
+            throw new Error("Ended before native pause: " + JSON.stringify(result));
+          }),
+        ]);
+        expect(activeWait?.abandoned()).toBe(false);
+        const prior = writes(beforeRestart).map((x) => x.method);
+        if (timing === "cancel preflight" || afterInterrupt || afterResume) {
+          controller.abort(new Error("cancel restart"));
+          expect(await resultPromise).toContain("cancel restart");
+          await notification.promise;
+          await vi.waitFor(() => expect(activeWait?.abandoned()).toBe(true), {
+            timeout: 1500,
+            interval: 10,
+          });
+        }
+        expect(prior).toEqual(
+          afterResume
+            ? ["turn/interrupt", "thread/resume"]
+            : afterInterrupt
+              ? ["turn/interrupt"]
+              : [],
+        );
+        if (!afterResume && !afterInterrupt) {
+          expect(changes).toHaveLength(0);
+          expect(committed).toHaveLength(0);
+        }
+      } finally {
+        proceed.resolve();
+      }
+      const restart = JSON.parse((await finished.promise).text);
+      await resultPromise;
+      const restarts = lead.status(leadId)?.records.filter(({ kind }) => kind === "restart") ?? [];
+      const received = writes(beforeRestart);
+      const matching = received.filter(
+        (frame) =>
+          frame.method === "turn/interrupt" &&
+          frame.params.threadId === nativeId &&
+          frame.params.turnId === turnId,
+      );
+      const resumed = received.filter(
+        (frame) => frame.method === "thread/resume" && frame.params.threadId === nativeId,
+      );
+      const proof = restart.requestId ? receipt(restart.requestId) : undefined;
+      const preflight = timing === "cancel preflight";
+      const rolledBack = timing === "cancel before commit";
+      const beforeInterrupt = timing === "cancel before interrupt write";
+      const incomplete = afterInterrupt || timing === "cancel before resume write";
+      if (preflight || rolledBack) {
+        expect.soft(changes).toHaveLength(rolledBack ? 1 : 0);
+        expect.soft(committed).toEqual([]);
+        expect.soft(restarts).toEqual([]);
+        expect.soft(received).toEqual([]);
+        expect(restart).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+        expect(await f.live()).toMatchObject({ status: "running", turnId });
+      } else {
+        const status = beforeInterrupt ? "not-dispatched" : incomplete ? "unknown" : "accepted";
+        expect.soft(matching).toHaveLength(beforeInterrupt ? 0 : 1);
+        expect.soft(resumed).toHaveLength(status === "accepted" ? 1 : 0);
+        expect.soft(received).toHaveLength(status === "accepted" ? 2 : beforeInterrupt ? 0 : 1);
+        expect(changes).toEqual([[restart.requestId, 1, false]]);
+        expect(committed).toEqual([restart.requestId]);
+        expect(restarts).toMatchObject([{ requestId: restart.requestId, outcome: status }]);
+        expect(proof).toMatchObject({ status, operation: "worker-restart" });
+        expect(restart).toMatchObject({ accepted: status === "accepted", controlOutcome: status });
+      }
+    },
+    20000,
   );
 
   // The app-server fixture is a Node shebang launcher. This group exercises the real stdio parser.

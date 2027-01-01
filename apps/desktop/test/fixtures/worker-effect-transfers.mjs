@@ -1,0 +1,1073 @@
+import {
+  callName,
+  importedNames,
+  parseSync,
+  property,
+  readBackendTransitionFile,
+  unwrap,
+  walk,
+} from "./transition-write-port-inventory.mjs";
+import { workerEffectPrimitives } from "./worker-effect-obligations.mjs";
+
+// One physical transaction or transport can serve several permission regimes.
+// Keep the regimes explicit even where the AST has just one consumer.
+const sharedCalls = [
+  ["agents/acp/frame-write.ts", "writeAcpFrame", "deliverEffect", "wire", "ACP", "L/R/person"],
+  [
+    "agents/claude/claude-bridge-input-receipts.ts",
+    "writeClaudePoll",
+    "deliverEffect",
+    "offer",
+    "Claude terminal",
+    "L/person/system",
+  ],
+  [
+    "agents/claude/claude-bridge-reports.ts",
+    "writeQueue",
+    "assertEffectSources",
+    "first-change",
+    "Claude terminal report queue",
+    "L/report",
+  ],
+  [
+    "agents/claude/claude-bridge-reports.ts",
+    "push",
+    "assertEffectSources",
+    "first-change",
+    "Claude terminal report batch",
+    "L/report",
+  ],
+  [
+    "agents/claude/claude-managed-stop.ts",
+    "stopClaudeManagedTurn",
+    "deliverEffect",
+    "signal",
+    "Claude managed",
+    "L/person",
+  ],
+  [
+    "agents/claude/claude-send-trace.ts",
+    "writeClaudeStdin",
+    "deliverEffect",
+    "wire",
+    "Claude managed",
+    "L/R/person/report",
+  ],
+  [
+    "agents/codex/codex-app-server.ts",
+    "write",
+    "deliverEffect",
+    "wire",
+    "Codex App Server",
+    "L/R/person/system/read",
+  ],
+  [
+    "agents/codex/codex-follower-connection.ts",
+    "write",
+    "deliverEffect",
+    "wire",
+    "Codex follower",
+    "L/person/system/read",
+  ],
+  [
+    "agents/codex/codex-native-attachment.ts",
+    "dispatched",
+    "stageEffectPermission",
+    "first-change",
+    "Codex attachment ledger",
+    "L/R/person/system",
+  ],
+  [
+    "agents/codex/owner-wait.ts",
+    "writeAdmission",
+    "applyManagedEffect",
+    "first-change",
+    "Codex owner wait admission",
+    "L/person",
+  ],
+  [
+    "agents/codex/owner-wait.ts",
+    "settle",
+    "applyManagedEffect",
+    "first-change",
+    "Codex owner wait removal",
+    "L/person/settlement",
+  ],
+  [
+    "agents/dsh/dsh-command-delivery.ts",
+    "offerDshCommands",
+    "deliverEffect",
+    "offer",
+    "DSH command batch",
+    "L/R/person/system/read",
+  ],
+  [
+    "agents/dsh/dsh-idle-admission.ts",
+    "authorize",
+    "assertEffectSources",
+    "admission",
+    "DSH idle permit",
+    "R/person",
+  ],
+  [
+    "agents/dsh/dsh-idle-admission.ts",
+    "authorize",
+    "deliverEffect",
+    "offer",
+    "DSH idle permit",
+    "R/person",
+  ],
+  [
+    "index.ts",
+    "deferCodexSend",
+    "enterWorkerProvider",
+    "provider-entry",
+    "Codex queued admission",
+    "L",
+  ],
+  [
+    "index.ts",
+    "control",
+    "enterWorkerProvider",
+    "provider-entry",
+    "Codex/Claude/DSH Worker",
+    "L/person",
+  ],
+  [
+    "index.ts",
+    "restart",
+    "enterWorkerProvider",
+    "provider-entry",
+    "Worker restart providers",
+    "L",
+    2,
+  ],
+  [
+    "managed/effect-permission.ts",
+    "deliverEffect",
+    "assertEffectSources",
+    "wire",
+    "shared handoff",
+    "L/R/person/system/report/read",
+  ],
+  [
+    "managed/managed-write-epoch.ts",
+    "tracked",
+    "assertEffectSources",
+    "root-commit",
+    "shared ledger",
+    "L/R/G/Q/person/report/settlement",
+  ],
+  [
+    "managed/managed-write-epoch.ts",
+    "stageEffectPermission",
+    "assertEffectSources",
+    "first-change",
+    "shared ledger",
+    "L/R/G/Q/person/report/settlement",
+  ],
+  [
+    "managed/managed-write-epoch.ts",
+    "applyManagedEffect",
+    "stageEffectPermission",
+    "first-change",
+    "shared ledger",
+    "L/R/G/Q/person/report/settlement",
+  ],
+  [
+    "managed-ledger.ts",
+    "acknowledgeDispatchedManagedCommand",
+    "stageEffectPermission",
+    "first-change",
+    "same-request Codex business ledger",
+    "L/R/person/system",
+  ],
+  [
+    "orchestration/lead-resume-guard.ts",
+    "require",
+    "stageEffectPermission",
+    "root-commit",
+    "guarded Lead recovery",
+    "G",
+  ],
+  [
+    "orchestration/lead-usage-cycles.ts",
+    "write",
+    "stageEffectPermission",
+    "root-commit",
+    "automatic quota recovery",
+    "Q",
+  ],
+  [
+    "orchestration/worker-effect.ts",
+    "stageWorkerAuthorityChange",
+    "stageEffectEpochChanges",
+    "retire",
+    "Lead/Lane authority",
+    "L/R/G/Q",
+  ],
+  [
+    "orchestration/worker-effect.ts",
+    "enterWorkerProvider",
+    "deliverEffect",
+    "provider-entry",
+    "shared Worker Provider",
+    "L",
+  ],
+  [
+    "orchestration-registry.ts",
+    "update",
+    "stageEffectPermission",
+    "root-commit",
+    "Lead registry",
+    "L/G/report",
+  ],
+  [
+    "orchestration-registry.ts",
+    "reserveWorkerRestart",
+    "stageEffectPermission",
+    "first-change",
+    "Worker restart registry",
+    "L",
+  ],
+  [
+    "orchestration-turn-sources.ts",
+    "rememberWorkerTask",
+    "applyManagedEffect",
+    "first-change",
+    "Worker task registry",
+    "L",
+  ],
+  [
+    "sessions/acp-dispatch-routing.ts",
+    "dispatchAcpSend",
+    "enterWorkerProvider",
+    "provider-entry",
+    "AGY/Devin sends",
+    "L/person/report",
+  ],
+  [
+    "sessions/control-admission.ts",
+    "controlManagedSerialQueue",
+    "enterWorkerProvider",
+    "provider-entry",
+    "managed serial queue",
+    "L/person/report",
+  ],
+  [
+    "sessions/dsh-queue-pause-epoch.ts",
+    "observeDshQueuePauseWrite",
+    "stageEffectEpochChanges",
+    "retire",
+    "DSH queue pause",
+    "R/person",
+  ],
+  [
+    "sessions/provider-policy.ts",
+    "change",
+    "stageEffectEpochChanges",
+    "retire",
+    "Provider policy",
+    "L/R/G/Q/person",
+  ],
+  [
+    "sessions/queue-evidence-commit.ts",
+    "dispatchManagedCommandInTransaction",
+    "stageEffectPermission",
+    "root-commit",
+    "shared command ledger",
+    "L/R/person/report/system",
+  ],
+  [
+    "sessions/queue-personal-send.ts",
+    "authorizeQueueInsertion",
+    "stageEffectPermission",
+    "first-change",
+    "personal and Worker queue",
+    "L/person",
+  ],
+  [
+    "sessions/queue-personal-send.ts",
+    "enqueueLeadReport",
+    "stageEffectPermission",
+    "first-change",
+    "Lead report queue",
+    "report",
+    2,
+  ],
+  [
+    "web-read.ts",
+    "managedControl",
+    "enterWorkerProvider",
+    "provider-entry",
+    "managed native controls",
+    "L/person",
+  ],
+  [
+    "worker-review/ledger.ts",
+    "create",
+    "stageEffectPermission",
+    "first-change",
+    "Worker review ledger",
+    "L",
+  ],
+];
+
+const sharedKey = ({ file, owner, method }) => JSON.stringify([file, owner, method]);
+
+export function auditSharedWorkerEffects(ports, expected = sharedCalls) {
+  const declared = new Map(
+    expected.map(([file, owner, method, stage, target, sources, count = 1]) => [
+      sharedKey({ file, owner, method }),
+      { file, owner, method, stage, target, sources: sources.split("/"), count },
+    ]),
+  );
+  const actual = [];
+  const unclassified = [];
+  for (const port of ports) {
+    if (!workerEffectPrimitives.has(port.method)) continue;
+    const classification = declared.get(sharedKey(port));
+    if (!classification || classification.count === 0) {
+      unclassified.push(port);
+      continue;
+    }
+    const { stage, target, sources } = classification;
+    actual.push({ ...port, stage, target, sources });
+    classification.count--;
+  }
+  return {
+    actual,
+    unclassified,
+    stale: [...declared.values()].filter(({ count }) => count > 0),
+  };
+}
+
+const normalize = (source) => source.replace(/\s+/gu, " ").trim();
+const nodeName = (node) => node?.name ?? node?.value;
+const scopeName = (node) => {
+  if (node.type === "MethodDefinition") return nodeName(node.key);
+  if (node.type === "FunctionDeclaration" || node.type === "FunctionExpression")
+    return nodeName(node.id);
+  if (node.type === "VariableDeclarator" && /Function/u.test(node.init?.type ?? ""))
+    return nodeName(node.id);
+  if (
+    (node.type === "Property" || node.type === "PropertyDefinition") &&
+    /Function/u.test(node.value?.type ?? "")
+  )
+    return nodeName(node.key);
+};
+const lexicalScope = (node) =>
+  node.type === "Program" || node.type === "BlockStatement" || /Function/u.test(node.type);
+const portKey = ({ file, owner, kind, method }) => JSON.stringify([file, owner, kind, method]);
+
+function project(node, path) {
+  for (const slot of path) {
+    node = unwrap(node);
+    if (typeof slot === "number") node = node?.arguments?.[slot] ?? node?.elements?.[slot];
+    else if (slot === "initializer") node = node?.init;
+    else if (slot === "receiver") node = node?.callee?.object;
+    else if (node?.type === "ObjectExpression") {
+      node = node.properties.find(({ key }) => nodeName(key) === slot)?.value;
+    } else node = node?.[slot];
+  }
+  return unwrap(node);
+}
+
+function scanTransfers(file, source, selectors) {
+  const { program, errors } = parseSync(file, source);
+  if (errors.length) throw new Error(`${file}: ${errors[0].message}`);
+  const imports = importedNames(program);
+  const bindings = new Map();
+  const rows = [];
+  const closed = new Set(
+    [...selectors.values()]
+      .filter(({ closed }) => closed)
+      .map(({ kind, method }) => `${kind}:${method}`),
+  );
+  const scopes = (ancestors) => ancestors.filter(lexicalScope).reverse();
+  const code = (node) =>
+    typeof node === "string" ? node : node ? normalize(source.slice(node.start, node.end)) : null;
+  walk(program, (node, ancestors) => {
+    if (node.type !== "VariableDeclarator" || node.id.type !== "Identifier" || !node.init) return;
+    const [scope] = scopes(ancestors);
+    if (!bindings.has(scope)) bindings.set(scope, new Map());
+    bindings.get(scope).set(node.id.name, node);
+  });
+
+  const bind = (node, ancestors) =>
+    node?.type === "Identifier" &&
+    scopes(ancestors)
+      .map((scope) => bindings.get(scope)?.get(node.name))
+      .find((binding) => binding && binding.start < node.start);
+  const call = (node, ancestors, seen = new Set()) => {
+    node = unwrap(node);
+    if (!node || seen.has(node)) return;
+    seen.add(node);
+    if (node.type === "Identifier") {
+      const alias = bind(node, ancestors);
+      return alias ? call(alias.init, ancestors, seen) : (imports.get(node.name) ?? node.name);
+    }
+    if (node.type === "MemberExpression") {
+      if (property(node) === "bind") return call(node.object, ancestors, seen);
+      return property(node)?.replace(/^#/u, "");
+    }
+    if (node.type === "CallExpression" && property(node.callee) === "bind")
+      return call(node.callee.object, ancestors, seen);
+  };
+
+  walk(program, (node, ancestors) => {
+    const owner = [...ancestors].reverse().map(scopeName).find(Boolean) ?? "<module>";
+    let kind;
+    let method;
+    if (node.type === "CallExpression") {
+      kind = "call";
+      method = call(node.callee, ancestors) ?? callName(node);
+    } else if (node.type === "VariableDeclarator") {
+      kind = "binding";
+      method = node.id.name;
+    } else if (node.type === "ReturnStatement") {
+      kind = "return";
+      method = "return";
+    } else if (node.type === "BinaryExpression") {
+      kind = "condition";
+      method = code(node.left);
+    } else if (node.type === "AssignmentPattern" && ancestors.at(-1)?.params?.includes(node)) {
+      kind = "parameter";
+      method = nodeName(node.left);
+    } else return;
+    const row = { file, owner, kind, method };
+    const sought = selectors.get(portKey(row));
+    if (!sought && !closed.has(`${kind}:${method}`)) return;
+    const receivers = sought?.slots
+      .filter(({ path }) => path.length === 1 && path[0] === "receiver")
+      .map(({ expression }) => expression);
+    if (receivers?.length && !receivers.includes(code(project(node, ["receiver"])))) return;
+
+    const branch = [...ancestors].reverse().find(({ type }) => type === "SwitchCase");
+    const line = source.slice(0, node.start).split("\n").length;
+    rows.push({
+      ...row,
+      start: node.start,
+      line,
+      branch: branch?.test?.value ?? null,
+      slots: (sought?.slots ?? []).map(({ path }) => {
+        const value = project(node, path);
+        return { expression: code(value), initializer: code(bind(value, ancestors)?.init) };
+      }),
+    });
+  });
+  return rows;
+}
+
+export function auditWorkerEffectTransfers({ routes, read = readBackendTransitionFile }) {
+  const selectorsByFile = new Map();
+  for (const [id, { steps }] of Object.entries(routes)) {
+    for (const step of steps) {
+      if (!selectorsByFile.has(step.file)) selectorsByFile.set(step.file, new Map());
+      const selectors = selectorsByFile.get(step.file);
+      const key = portKey(step);
+      if (!selectors.has(key)) selectors.set(key, { ...step, slots: [] });
+      const selector = selectors.get(key);
+      selector.slots.push(...step.slots);
+      if (step.closed) selector.closed = true;
+    }
+  }
+  const actual = new Map();
+  for (const [file, selectors] of selectorsByFile) {
+    // Closed method names are inspected throughout their file.
+    for (const row of scanTransfers(file, read(file), selectors)) {
+      const key = portKey(row);
+      if (!actual.has(key)) actual.set(key, []);
+      actual.get(key).push(row);
+    }
+  }
+
+  const missing = [];
+  const mismatched = [];
+  const extra = [];
+  const matches = [];
+  const consumed = new Set();
+  const inSameScope = (step, other) => step.file === other?.file && step.owner === other?.owner;
+  const slotOffset = new Map();
+  for (const [id, route] of Object.entries(routes)) {
+    let previous;
+    for (const step of route.steps) {
+      const key = portKey(step);
+      const offset = slotOffset.get(key) ?? 0;
+      slotOffset.set(key, offset + step.slots.length);
+      const candidates = (actual.get(key) ?? []).filter(
+        (row) => step.branch === undefined || row.branch === step.branch,
+      );
+      const matching = candidates.filter((row) =>
+        step.slots.every(({ expression, initializer }, index) => {
+          const value = row.slots[offset + index];
+          return (
+            value.expression === expression &&
+            (initializer === undefined || value.initializer === initializer)
+          );
+        }),
+      );
+      if (matching.length === 1) {
+        const [found] = matching;
+        consumed.add(found);
+        if (step.afterPrevious && (!inSameScope(step, previous) || previous.start >= found.start))
+          mismatched.push({ id, step, reason: "capture order", actual: found });
+        else
+          matches.push({
+            id,
+            ...route.evidence,
+            file: found.file,
+            owner: found.owner,
+            line: found.line,
+          });
+        previous = found;
+      } else if (matching.length > 1) {
+        matching.forEach((row) => consumed.add(row));
+        extra.push({ id, step, reason: "duplicate", actual: matching });
+      } else if (!candidates.length) missing.push({ id, step });
+      else mismatched.push({ id, step, reason: "evidence slot", actual: candidates });
+    }
+  }
+  for (const row of [...actual.values()].flat())
+    if (!consumed.has(row)) extra.push({ reason: "unclassified call", actual: row });
+  return { matches, missing, mismatched, extra };
+}
+
+const orch = "orchestration-service.ts";
+const endpoint = "orchestration-endpoint.ts";
+const registry = "orchestration-registry.ts";
+const worker = "orchestration/worker-effect.ts";
+const codex = "agents/codex/session-provider.ts";
+const attachment = "agents/codex/codex-native-attachment.ts";
+const wait = "agents/codex/owner-wait.ts";
+const native = "agents/codex/codex-app-server.ts";
+const socket = "agents/codex/codex-follower-connection.ts";
+const modelWrite = "agents/codex/codex-account-model-access.ts";
+const ledger = "managed-ledger.ts";
+const epoch = "managed/managed-write-epoch.ts";
+const selected = "sessions/follower-approval-selection.ts";
+const followerChecks = "agents/codex/follower-approval-selection.ts";
+
+const slot = (path, expression, initializer) => ({ path: [path].flat(), expression, initializer });
+const at = (file, owner, kind, method, ...slots) => ({ file, owner, kind, method, slots });
+const call = (file, owner, method, ...slots) => at(file, owner, "call", method, ...slots);
+const binding = (file, owner, name, ...slots) => at(file, owner, "binding", name, ...slots);
+const closed = (step) => ({ ...step, closed: true });
+const after = (step) => ({ ...step, afterPrevious: true });
+const inCase = (branch, step) => ({ ...step, branch });
+const evidence = (origin, admission, action, target, stage, identity, steps) => ({
+  evidence: { origin, admission, action, target, stage, identity },
+  steps,
+});
+
+// Terminal and MCP L are separate origins even though all Worker actions share
+// the service dispatcher. A restart must carry the actual per-request signal.
+const ingress = [
+  call(endpoint, "openLeadEndpoint", "createLeadCallerWait", slot(0, "() => signal.aborted")),
+  call(endpoint, "openLeadEndpoint", "call", slot("receiver", "options"), slot(2, "callerWait")),
+  call(orch, "call", "call", slot("receiver", "this"), slot([3, "callerWait"], "callerWait")),
+  call(orch, "call", "call", slot(["callee", "property"], "#call"), slot(3, "options")),
+  closed(
+    inCase(
+      "worker_restart",
+      call(
+        orch,
+        "call",
+        "restart",
+        slot(0, "lead"),
+        slot(1, "input"),
+        slot(2, "options.callerWait"),
+      ),
+    ),
+  ),
+  closed(
+    call(
+      orch,
+      "restart",
+      "prepareWorkerStop",
+      slot(1, "lead"),
+      slot(2, "lane"),
+      slot(4, "callerWait"),
+    ),
+  ),
+  after(call(orch, "restart", "readState", slot(0, "lane.sessionId"))),
+];
+const rootCommit = [
+  call(epoch, "tracked", "assertEffectSources", slot(0, "effects.map((effect) => effect.source)")),
+];
+const appServer = [
+  call(modelWrite, "requestCodexModelWrite", "request", slot(4, "source"), slot(5, "onResult")),
+  call(native, "request", "write", slot(0, "frame"), slot(1, "beforeWrite")),
+  call(native, "write", "deliverEffect", slot(0, "beforeWrite ? [beforeWrite] : []")),
+];
+const attachmentMark = [
+  call(codex, "connectCodexForControl", "dispatched", slot(1, "effectSource")),
+  call(attachment, "dispatched", "stageEffectPermission", slot(1, "source")),
+  call(
+    attachment,
+    "dispatched",
+    "updateCommandEvidencePreservingQueue",
+    slot(2, "{ ...evidence, attachmentOnly: true }"),
+    slot(3, '"prepared"'),
+  ),
+  call(
+    attachment,
+    "dispatched",
+    "dispatchManagedCommand",
+    slot(1, "this.requestId"),
+    slot(2, "source"),
+  ),
+  ...rootCommit,
+];
+const attachmentWire = [
+  call(codex, "attachManagedRunner", "requestCodexModelWrite", slot(7, "effectSource")),
+  ...appServer,
+];
+const businessMark = [
+  call(codex, "beforeDispatch", "businessDispatch", slot(1, "writeSource")),
+  call(attachment, "businessDispatch", "acknowledgeDispatchedManagedCommand", slot(3, "source")),
+  call(ledger, "acknowledgeDispatchedManagedCommand", "stageEffectPermission", slot(1, "source")),
+  ...rootCommit,
+];
+const businessWire = [
+  call(codex, "codexControl", "requestCodexModelWrite", slot(7, "writeSource")),
+  ...appServer,
+];
+const followWire = [
+  call(codex, "codexFollowerControl", "mutate", slot(4, "source")),
+  call("agents/codex/codex-follower-bridge.ts", "mutate", "mutate", slot(4, "beforeWrite")),
+  call(
+    "agents/codex/codex-follower-bridge.ts",
+    "mutate",
+    "request",
+    slot("receiver", "this.connection"),
+    slot(2, "state.ownerClientId"),
+    slot([5, "left"], "beforeWrite"),
+    slot([5, "right", 0], "beforeWrite"),
+  ),
+  call(socket, "request", "write", slot(2, "beforeWrite")),
+  call(socket, "write", "deliverEffect", slot(0, "beforeWrite ? [beforeWrite] : []")),
+];
+const originalWait = [
+  closed(
+    call(
+      wait,
+      "tick",
+      "captureQueuedWorkerEffect",
+      slot(0, "this.deps.dataDir"),
+      slot(1, "entry.worker.leadId"),
+      slot(2, "entry.worker.laneId"),
+    ),
+  ),
+  after(
+    call(
+      wait,
+      "tick",
+      "deliver",
+      slot("receiver", "this.deps"),
+      slot(0, "entry"),
+      slot([1, "source"], "source"),
+      slot([1, "markBusinessDispatch"], "markBusinessDispatch"),
+    ),
+  ),
+  call(codex, "deliver", "deliverOwnerWait", slot(0, "entry"), slot(1, "beforeDispatch")),
+  call(codex, "deliverOwnerWait", "combineEffectSources", slot(0, "dispatch.source")),
+  call(
+    codex,
+    "deliverOwnerWait",
+    "codexControl",
+    slot([2, "ownerWaitDispatch"], "{ ...dispatch, source }"),
+    slot([2, "callerWait"], null),
+  ),
+  binding(
+    codex,
+    "codexControl",
+    "effectSource",
+    slot(["initializer", 1], "ownerWaitDispatch?.source"),
+  ),
+  call(codex, "codexControl", "connectCodexForControl", slot(9, "effectSource")),
+];
+
+export const workerEffectTransferRoutes = {
+  LRestartIngress: evidence("MCP", "L", "restart", "Worker", "ingress", "original callerWait", [
+    ...ingress,
+    call(
+      worker,
+      "prepareWorkerStop",
+      "combineEffectSources",
+      slot(1, "caller?.assertSource"),
+      slot(2, "caller?.assertWaiting"),
+    ),
+  ]),
+  LRestartFirst: evidence(
+    "MCP",
+    "L",
+    "restart",
+    "Worker restart registry",
+    "first-change",
+    "same attempt",
+    [
+      closed(
+        call(
+          orch,
+          "restart",
+          "reserveWorkerRestart",
+          slot(0, "lead.sessionId"),
+          slot(1, "lane"),
+          slot(3, "request.requestId"),
+          slot(4, "source"),
+        ),
+      ),
+      call(registry, "reserveWorkerRestart", "stageEffectPermission", slot(1, "source")),
+    ],
+  ),
+  LRestartCommit: evidence(
+    "MCP",
+    "L",
+    "restart",
+    "Worker restart registry",
+    "root-commit",
+    "same attempt",
+    [
+      call(registry, "reserveWorkerRestart", "stageEffectPermission", slot(1, "source")),
+      ...rootCommit,
+    ],
+  ),
+  LRestartProvider: evidence(
+    "MCP",
+    "L",
+    "restart",
+    "Codex managed",
+    "provider-entry",
+    "same attempt",
+    [
+      call(orch, "restart", "restart", slot("receiver", "this.lanes"), slot(2, "source")),
+      call(
+        "index.ts",
+        "restart",
+        "restartWorker",
+        slot("receiver", "owner.sessionProviders"),
+        slot(0, "target.agent"),
+        slot(3, "source"),
+      ),
+      call(
+        "index.ts",
+        "restart",
+        "enterWorkerProvider",
+        slot(0, "source"),
+        slot(
+          1,
+          "() => owner.sessionProviders.restartWorker(target.agent, request, beforeDispatch, source)",
+        ),
+      ),
+      call(
+        "session-provider.ts",
+        "restartWorker",
+        "restartWorker",
+        slot(0, "request"),
+        slot(2, "source"),
+      ),
+    ],
+  ),
+  LRestartClaudeProvider: evidence(
+    "MCP",
+    "L",
+    "restart",
+    "Claude managed",
+    "provider-entry",
+    "same attempt",
+    [
+      call(
+        "index.ts",
+        "restart",
+        "restartWorker",
+        slot("receiver", "claude"),
+        slot(0, "request"),
+        slot(1, "beforeDispatch"),
+      ),
+      call(
+        "index.ts",
+        "restart",
+        "enterWorkerProvider",
+        slot(0, "source"),
+        slot(1, "() => claude.restartWorker(request, beforeDispatch)"),
+      ),
+    ],
+  ),
+  LRestartInterrupt: evidence(
+    "MCP",
+    "L",
+    "restart",
+    "Codex managed",
+    "interrupt-wire",
+    "original turn",
+    [
+      call(codex, "restartWorker", "codexControl", slot([2, "workerRestart", "source"], "source")),
+      binding(
+        codex,
+        "codexControl",
+        "effectSource",
+        slot(["initializer", 0], "workerRestart?.source"),
+      ),
+      ...businessWire,
+    ],
+  ),
+  LRestartReattach: evidence(
+    "MCP",
+    "L",
+    "restart",
+    "Codex managed",
+    "reattach-wire",
+    "original attempt and native thread",
+    [
+      binding(
+        codex,
+        "codexControl",
+        "resume",
+        slot(["initializer", "source"], "workerRestart.source"),
+      ),
+      call(codex, "codexControl", "connectCodexForControl", slot(1, "baseline"), slot(4, "resume")),
+      at(
+        codex,
+        "connectCodexForControl",
+        "parameter",
+        "effectSource",
+        slot("right", "resume?.source"),
+      ),
+      call(
+        codex,
+        "connectCodexForControl",
+        "attachManagedRunner",
+        slot([6, "effectSource"], "effectSource"),
+      ),
+      ...attachmentWire,
+    ],
+  ),
+  RWaitSource: evidence(
+    "accepted owner wait",
+    "R",
+    "send",
+    "Codex cold",
+    "drain-admission",
+    "queue attempt and pause generation",
+    originalWait,
+  ),
+  RWaitAttachCommit: evidence(
+    "accepted owner wait",
+    "R",
+    "send",
+    "Codex cold",
+    "attachment-commit",
+    "queue attempt and attachment witness",
+    attachmentMark,
+  ),
+  RWaitAttachWire: evidence(
+    "accepted owner wait",
+    "R",
+    "send",
+    "Codex cold",
+    "attachment-wire",
+    "queue attempt and native thread",
+    attachmentWire,
+  ),
+  RWaitBusinessCommit: evidence(
+    "accepted owner wait",
+    "R",
+    "send",
+    "Codex cold",
+    "business-commit",
+    "queue attempt and original message",
+    [
+      call(
+        codex,
+        "beforeDispatch",
+        "markBusinessDispatch",
+        slot("receiver", "ownerWaitDispatch"),
+        slot(0, "effectSource"),
+      ),
+      call(
+        wait,
+        "markBusinessDispatch",
+        "setDelivering",
+        slot(0, "entry"),
+        slot(1, "true"),
+        slot(2, "targetSource ?? source"),
+      ),
+      call(wait, "setDelivering", "writeAdmission", slot(2, "source")),
+      call(wait, "writeAdmission", "applyManagedEffect", slot(1, "assertCaller")),
+      ...businessMark,
+    ],
+  ),
+  RWaitBusinessWire: evidence(
+    "accepted owner wait",
+    "R",
+    "send",
+    "Codex cold",
+    "business-wire",
+    "queue attempt and original message",
+    businessWire,
+  ),
+  LStopSource: evidence("terminal", "L", "stop", "Worker", "ingress", "original callerWait", [
+    call(
+      orch,
+      "stopLane",
+      "prepareWorkerStop",
+      slot(1, "lead"),
+      slot(2, "lane"),
+      slot(4, "callerWait"),
+    ),
+  ]),
+  LStopFollowerSelection: evidence(
+    "terminal",
+    "L",
+    "stop",
+    "Codex follower",
+    "target-selection",
+    "original live follower selection",
+    [
+      closed(
+        call(
+          orch,
+          "stopLane",
+          "captureCodexFollowerStop",
+          slot(0, "lane.sessionId"),
+          slot(1, "live"),
+        ),
+      ),
+      after(
+        call(
+          orch,
+          "stopLane",
+          "control",
+          slot("receiver", "this.lanes"),
+          slot(3, "source"),
+          slot(4, "selection", "source && captureCodexFollowerStop(lane.sessionId, live)"),
+        ),
+      ),
+      call(
+        selected,
+        "captureCodexFollowerStop",
+        "captureFollowerTarget",
+        slot(0, "sessionId"),
+        slot(1, "live"),
+      ),
+      at(
+        selected,
+        "captureFollowerTarget",
+        "return",
+        "return",
+        slot(["argument", "generation"], "connectionGeneration"),
+        slot(["argument", "turnId"], "turnId"),
+      ),
+      at(selected, "captureFollowerTarget", "return", "return", slot("argument", null)),
+      call(
+        "index.ts",
+        "dispatchWorkerControl",
+        "delegatedWorkerControlOptions",
+        slot(0, "beforeDispatch"),
+        slot(1, "codexFollowerSelection"),
+      ),
+      at(
+        worker,
+        "delegatedWorkerControlOptions",
+        "return",
+        "return",
+        slot(["argument", "codexFollowerSelection"], "codexFollowerSelection"),
+      ),
+      call(
+        "web-read.ts",
+        "managedControl",
+        "control",
+        slot("receiver", "this.#codex"),
+        slot(3, "beforeWorkerDispatch"),
+        slot(4, "options.codexFollowerSelection"),
+      ),
+      call(
+        codex,
+        "codexControl",
+        "codexFollowerSelectionSource",
+        slot(0, "codexFollowerSelection"),
+        slot(1, "request"),
+        slot(2, "follower"),
+      ),
+      call(
+        followerChecks,
+        "codexFollowerSelectionSource",
+        "followerTarget",
+        slot(0, "selection"),
+        slot(1, "request"),
+        slot(2, "follower"),
+      ),
+      at(
+        followerChecks,
+        "followerTarget",
+        "condition",
+        "state.settingsWriteScope",
+        slot("operator", "!=="),
+        slot("right", "selection.generation"),
+      ),
+    ],
+  ),
+  LStopFollowerWire: evidence(
+    "terminal",
+    "L",
+    "stop",
+    "Codex follower",
+    "wire",
+    "original connection generation",
+    [
+      call(
+        codex,
+        "follow",
+        "codexFollowerControl",
+        slot(6, "combineEffectSources(effectSource, selectionSource)"),
+      ),
+      ...followWire,
+    ],
+  ),
+  PersonalStopRoute: evidence(
+    "person",
+    "independent",
+    "stop",
+    "Worker",
+    "wire",
+    "explicit independent control",
+    [
+      call(
+        orch,
+        "stopLane",
+        "control",
+        slot("receiver", "this.lanes"),
+        slot(3, null),
+        slot(4, null),
+      ),
+    ],
+  ),
+  NativeUnprotectedModelWrite: evidence(
+    "person/system",
+    "independent",
+    "native control",
+    "Codex App Server",
+    "wire",
+    "no delegated source and no native reply observer",
+    [call(modelWrite, "requestCodexModelWrite", "request", slot(4, null), slot(5, null))],
+  ),
+  FollowerDiscoveryReply: evidence(
+    "protocol",
+    "independent",
+    "discovery reply",
+    "Codex follower",
+    "wire",
+    "response to the current client discovery request",
+    [
+      call(
+        socket,
+        "request",
+        "write",
+        slot([0, "type"], '"client-discovery-response"'),
+        slot([0, "requestId"], "message.requestId"),
+        slot(2, null),
+      ),
+    ],
+  ),
+};

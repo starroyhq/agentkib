@@ -1,3 +1,4 @@
+import { OrchestrationService } from "../../../packages/backend/src/orchestration-service";
 import { SessionStreamHub } from "../../../packages/backend/src/session-stream";
 // @vitest-environment node
 import { createHash, randomUUID } from "node:crypto";
@@ -37,12 +38,13 @@ import {
 } from "../../../packages/backend/src/agents/codex/codex-app-server";
 import { CodexDesktopFollower } from "../../../packages/backend/src/agents/codex/desktop-follower";
 import { ManagedCodexEventBridge } from "../../../packages/backend/src/agents/codex/managed-codex-event-bridge";
+import { CodexNativeAttachment } from "../../../packages/backend/src/agents/codex/codex-native-attachment";
 import { CodexHostQueue } from "../../../packages/backend/src/agents/codex/codex-host-queue";
 import { CodexOwnerWait } from "../../../packages/backend/src/agents/codex/owner-wait";
 import { CodexDesktopApp } from "../../../packages/backend/src/agents/codex/codex-desktop-app";
 import { CodexFollowerBridge } from "../../../packages/backend/src/agents/codex/codex-follower-bridge";
 import { CodexFollowerConnection } from "../../../packages/backend/src/agents/codex/codex-follower-connection";
-import type { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
+import { CodexSessionProvider } from "../../../packages/backend/src/agents/codex/session-provider";
 import { CodexRuntimePreflight } from "../../../packages/backend/src/agents/codex/codex-runtime-preflight";
 import { CodexQuitRecovery } from "../../../packages/backend/src/agents/codex/codex-quit-work";
 import { readControlReceipt } from "../../../packages/backend/src/control-receipt";
@@ -1109,6 +1111,258 @@ describe("Codex quit continuation through the backend runtime", () => {
     "terminal Lead dispatch against a Codex Worker",
     () => {
       it.each([
+        "stable",
+        "new connection",
+        "new owner",
+        "before selection",
+        "reselected before dispatch",
+        "disconnected after dispatch",
+        "person after pause",
+      ] as const)(
+        "keeps the first Codex follower selection for Worker stop (%s)",
+        async (timing) => {
+          const f = await fixture({ affiliationOwner: true });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          await host.restart();
+          f.takeOver();
+          f.follower.mockRestore();
+          vi.mocked(CodexDesktopApp.prototype.running).mockResolvedValue(true);
+
+          const turnId = "followed-turn";
+          const interrupt = "thread-follower-interrupt-turn";
+          const first = new FixtureSocket();
+          let socket = first;
+          const peers = [first];
+          const frames = (peer: FixtureSocket) =>
+            peer.sent.filter(({ method }) => method === interrupt);
+          const current = () =>
+            host.runtime.session({
+              operation: "live",
+              sessionId: f.sessionId,
+              experimentalEnabled: true,
+            });
+          const ownerOf = (peer: FixtureSocket) =>
+            peer !== first && timing === "new owner" ? "replacement-owner" : "owner";
+          vi.spyOn(CodexFollowerConnection, "connectInstalled").mockImplementation(async () => {
+            const peer = socket;
+            const owner = ownerOf(peer);
+            peer.onFrame = (frame) => {
+              if (frame.type === "request") {
+                peer.push({
+                  type: "response",
+                  requestId: frame.requestId,
+                  resultType: "success",
+                  handledByClientId: owner,
+                  method: frame.method,
+                  result: frame.method === interrupt ? { ok: true, interruptedTurnId: turnId } : {},
+                });
+              } else if (
+                frame.method === "thread-stream-following-changed" &&
+                (frame.params as Body).following === true
+              ) {
+                peer.push({
+                  type: "broadcast",
+                  method: "thread-stream-state-changed",
+                  sourceClientId: owner,
+                  version: 11,
+                  params: {
+                    conversationId: threadId,
+                    hostId: "local",
+                    change: {
+                      type: "snapshot",
+                      revision: 4,
+                      conversationState: {
+                        id: threadId,
+                        hostId: "local",
+                        threadRuntimeStatus: { type: "active" },
+                        turns: [{ turnId, status: "inProgress", items: [] }],
+                        requests: [],
+                      },
+                    },
+                  },
+                });
+              }
+            };
+            return Reflect.construct(CodexFollowerConnection, [
+              peer,
+              "26.930.51102",
+              join(f.workspace, "codex-follower.sock"),
+            ]) as CodexFollowerConnection;
+          });
+
+          const liveState = {
+            executionMode: "codex-follower",
+            sessionId: f.sessionId,
+            revision: 4,
+            turnId,
+            stopEnabled: true,
+            connectionGeneration: expect.any(String),
+          };
+          const initial = await current();
+          expect(initial).toMatchObject(liveState);
+          const replace = async () => {
+            socket.destroy();
+            socket = new FixtureSocket();
+            peers.push(socket);
+            const next = await current();
+            expect(next).toMatchObject(liveState);
+            expect(next.connectionGeneration).not.toBe(initial.connectionGeneration);
+            return next.connectionGeneration;
+          };
+          const swappedAfterSelection = timing === "new connection" || timing === "new owner";
+          const expectedGeneration =
+            timing === "before selection" ? await replace() : initial.connectionGeneration;
+          let picked = false;
+          const original = CodexSessionProvider.prototype.workerLive;
+          vi.spyOn(CodexSessionProvider.prototype, "workerLive").mockImplementation(async function (
+            this: CodexSessionProvider,
+            ...args
+          ) {
+            const selected = await original.apply(this, args);
+            if (!picked && args[0] === f.sessionId && args[1] === true) {
+              picked = true;
+              expect(selected).toMatchObject({
+                ...liveState,
+                connectionGeneration: expectedGeneration,
+              });
+              if (swappedAfterSelection) await replace();
+            }
+            return selected;
+          });
+          const reselected = timing === "reselected before dispatch";
+          const disconnected = timing === "disconnected after dispatch";
+          let changedDuringControl = false;
+          if (reselected) {
+            const mutate = CodexFollowerBridge.prototype.mutate;
+            vi.spyOn(CodexFollowerBridge.prototype, "mutate").mockImplementation(async function (
+              this: CodexFollowerBridge,
+              ...args
+            ) {
+              if (!changedDuringControl && args[0] === interrupt) {
+                const previous = this.selectedState;
+                expect(previous?.settingsWriteScope).toBe(expectedGeneration);
+                await this.select(threadId);
+                expect(this.selectedState?.settingsWriteScope).not.toBe(expectedGeneration);
+                expect(this.selectedState?.revision).toBe(4);
+                expect(this.selectedState?.activeTurn()).toBe(turnId);
+                changedDuringControl = true;
+              }
+              return mutate.apply(this, args);
+            });
+          }
+          const commits: string[] = [];
+          if (reselected || disconnected) {
+            const marks = new WeakMap<StatementSync, DatabaseSync>();
+            const staged = new WeakMap<DatabaseSync, string>();
+            const prepare = DatabaseSync.prototype.prepare;
+            vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                const statement = prepare.call(this, sql);
+                if (
+                  sql.startsWith(
+                    "UPDATE managed_commands SET phase='dispatched',ledger_row_state='dispatched'",
+                  )
+                )
+                  marks.set(statement, this);
+                return statement;
+              },
+            );
+            const run = StatementSync.prototype.run;
+            vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+              this: StatementSync,
+              ...args
+            ) {
+              const result = run.apply(this, args);
+              const database = marks.get(this);
+              if (database && typeof args[0] === "string" && Number(result.changes) === 1)
+                staged.set(database, args[0]);
+              return result;
+            });
+            const exec = DatabaseSync.prototype.exec;
+            vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(
+              function (this: DatabaseSync, sql) {
+                exec.call(this, sql);
+                const requestId = staged.get(this);
+                if (sql !== "COMMIT" || !requestId) return;
+                staged.delete(this);
+                commits.push(requestId);
+                if (disconnected && !changedDuringControl) {
+                  changedDuringControl = true;
+                  socket.destroy();
+                }
+              },
+            );
+          }
+          const stop = async () => {
+            const { text } = await host.terminal.post("/v1/lead-call", {
+              name: "worker_stop",
+              input: { worker: "worker-1" },
+            });
+            return JSON.parse(String(text)) as {
+              accepted: boolean;
+              requestId: string;
+              reason?: string;
+              controlOutcome: string;
+            };
+          };
+          const receipt = (requestId: string) =>
+            readControlReceipt(f.data, { deviceId: "agentkib-local-owner", requestId });
+          const assertFrame = () => {
+            expect(peers.flatMap(frames)).toHaveLength(1);
+            expect(frames(socket)).toMatchObject([
+              {
+                targetClientId: ownerOf(socket),
+                params: { conversationId: threadId, mode: "user-stop", expectedTurnId: turnId },
+              },
+            ]);
+          };
+          if (timing === "person after pause") {
+            await host.terminal.local("lead-pause");
+            expect((await host.terminal.local("lead-status")).lead).toMatchObject({ paused: true });
+            await host.terminal.local("lead-worker-stop", { worker: f.sessionId });
+            expect(picked).toBe(true);
+            assertFrame();
+            return;
+          }
+          const result = await stop();
+          expect(picked).toBe(true);
+          expect(result.requestId).toEqual(expect.any(String));
+          if (swappedAfterSelection || reselected || disconnected) {
+            expect.soft(peers.map((peer) => frames(peer).length)).toEqual(peers.map(() => 0));
+            if (reselected || disconnected) {
+              expect(changedDuringControl).toBe(true);
+              expect.soft(commits).toEqual(disconnected ? [result.requestId] : []);
+            }
+            expect.soft(result).toMatchObject({
+              accepted: false,
+              reason: "stale-or-disabled-control",
+              controlOutcome: "not-dispatched",
+            });
+            expect
+              .soft(receipt(result.requestId))
+              .toMatchObject({ sessionId: f.sessionId, status: "not-dispatched" });
+            if (peers.some((peer) => frames(peer).length)) return;
+            if (disconnected) await replace();
+            const next = await stop();
+            expect(next.requestId).not.toBe(result.requestId);
+            expect(next).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+            expect(receipt(next.requestId)).toMatchObject({
+              sessionId: f.sessionId,
+              status: "accepted",
+            });
+          } else {
+            expect(result).toMatchObject({ accepted: true, controlOutcome: "accepted" });
+            expect(receipt(result.requestId)).toMatchObject({
+              sessionId: f.sessionId,
+              status: "accepted",
+            });
+          }
+          assertFrame();
+        },
+      );
+
+      it.each([
         ["command", "stable", true],
         ["command", "before selection", true],
         ["command", "new connection", false],
@@ -1642,6 +1896,221 @@ describe("Codex quit continuation through the backend runtime", () => {
             clock.mockRestore();
           }
         },
+      );
+
+      it.each([
+        {
+          pause: "never",
+          methods: ["thread/resume", "turn/start"],
+          marks: ["attachment", "business"],
+        },
+        { pause: "account read", methods: [], marks: [] },
+        { pause: "attachment commit", methods: [], marks: ["attachment"] },
+        { pause: "before business mark", methods: ["thread/resume"], marks: ["attachment"] },
+        { pause: "business commit", methods: ["thread/resume"], marks: ["attachment", "business"] },
+        {
+          pause: "pause and resume at business commit",
+          methods: ["thread/resume"],
+          marks: ["attachment", "business"],
+        },
+        {
+          pause: "native input",
+          methods: ["thread/resume", "turn/start"],
+          marks: ["attachment", "business"],
+        },
+      ] as const)(
+        "uses its own permission to drain an accepted Worker owner wait ($pause)",
+        async ({ pause, methods, marks }) => {
+          const owner = "agentkib-local-owner";
+          const text = "Send the accepted owner-wait input";
+          const frames: { method: string; params: Body; paused: boolean | undefined }[] = [];
+          let tracking = false;
+          const f = await fixture({
+            affiliationOwner: true,
+            useAppServerPipe: true,
+            observeNativeRequest(method, params) {
+              if (!tracking) return;
+              frames.push({ method, params, paused: lead()?.paused });
+              if (method === "turn/start" && pause === "native input") pauseLead();
+            },
+          });
+          const host = await codexWorkerTerminalLead(f);
+          f.finish();
+          await host.restart();
+          const registry = new LeadRegistry(f.data, "observe");
+          const lead = () => registry.observeLead(host.leadId);
+          const release = acquirePortableFileLease(f.lock);
+          cleanups.push(release);
+          const original = await host.send(text);
+          expect(original).toMatchObject({ accepted: true, status: "waiting-for-owner" });
+          release();
+          expect(
+            await host.runtime.control(f.sessionId, "settings", { model, effort }),
+          ).toMatchObject({
+            accepted: true,
+          });
+
+          const firstAccount = Promise.withResolvers<void>();
+          const releaseAccount = Promise.withResolvers<void>();
+          const attemptReceipt = Promise.withResolvers<string>();
+          const receipt = (requestId: string) =>
+            readControlReceipt(f.data, { deviceId: owner, requestId });
+          const wait = () =>
+            withManagedLedgerReader(f.data, (db) =>
+              db
+                .prepare("SELECT request_id,delivering FROM codex_owner_wait WHERE session_id=?")
+                .get(f.sessionId),
+            );
+          cleanups.push(
+            observeManagedCommandResolutions(f.data, (requestId) => {
+              if (requestId !== original.requestId && receipt(requestId)?.sessionId === f.sessionId)
+                attemptReceipt.resolve(requestId);
+            }),
+          );
+          const overview = vi.spyOn(OrchestrationService.prototype, "overview");
+          expect((await host.terminal.local("lead-status")).lead).toMatchObject({ paused: false });
+          const orchestration = overview.mock.contexts.at(-1)!;
+          overview.mockRestore();
+          let pauseCount = 0;
+          const pauseLead = () => {
+            if (pauseCount) return;
+            pauseCount++;
+            expect(orchestration.pause(host.leadId).paused).toBe(true);
+            expect(lead()?.paused).toBe(true);
+            if (pause === "pause and resume at business commit") {
+              expect(orchestration.resume(host.leadId, owner).paused).toBe(false);
+              expect(lead()?.paused).toBe(false);
+            }
+          };
+
+          const attachment = CodexNativeAttachment.prototype.dispatched;
+          vi.spyOn(CodexNativeAttachment.prototype, "dispatched").mockImplementation(function (
+            this: CodexNativeAttachment,
+            ...args
+          ) {
+            attachment.apply(this, args);
+            if (tracking && pause === "attachment commit") {
+              expect(nativeWrites(frames)).toEqual([]);
+              expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 0 });
+              pauseLead();
+            }
+          });
+          const business = CodexNativeAttachment.prototype.businessDispatch;
+          vi.spyOn(CodexNativeAttachment.prototype, "businessDispatch").mockImplementation(
+            function (this: CodexNativeAttachment, ...args) {
+              if (tracking && pause === "before business mark") pauseLead();
+              business.apply(this, args);
+              if (
+                tracking &&
+                (pause === "business commit" || pause === "pause and resume at business commit")
+              ) {
+                expect(nativeWrites(frames).map(({ method }) => method)).toEqual(["thread/resume"]);
+                expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 1 });
+                pauseLead();
+              }
+            },
+          );
+
+          const statements = new WeakSet<StatementSync>();
+          const evidenceWrites: Array<{ kind: string; requestId: unknown }> = [];
+          const prepare = DatabaseSync.prototype.prepare;
+          vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(
+            function (this: DatabaseSync, sql) {
+              const statement = prepare.call(this, sql);
+              if (sql.startsWith("UPDATE managed_commands SET evidence="))
+                statements.add(statement);
+              return statement;
+            },
+          );
+          const run = StatementSync.prototype.run;
+          vi.spyOn(StatementSync.prototype, "run").mockImplementation(function (
+            this: StatementSync,
+            ...args
+          ) {
+            const result = Reflect.apply(run, this, args);
+            if (tracking && statements.has(this) && Number(result.changes) === 1) {
+              const [evidence, , requestId, phase] = args;
+              if (phase === "prepared" && String(evidence).includes('"attachmentOnly":true'))
+                evidenceWrites.push({ kind: "attachment", requestId });
+              if (phase === "dispatched") evidenceWrites.push({ kind: "business", requestId });
+            }
+            return result;
+          });
+
+          tracking = true;
+          let accountReads = 0;
+          f.setAccountRead(async () => {
+            if (++accountReads === 1) {
+              firstAccount.resolve();
+              await releaseAccount.promise;
+            }
+            return chatgptAccount("quit-fixture");
+          });
+          try {
+            await firstAccount.promise;
+            expect(nativeWrites(frames)).toEqual([]);
+            expect(wait()).toMatchObject({ request_id: original.requestId, delivering: 0 });
+            if (pause === "account read") {
+              await host.runtime.session(
+                { operation: "lead-pause", sessionId: host.leadId, deviceId: owner },
+                "claude-code",
+              );
+              expect(lead()?.paused).toBe(true);
+            }
+          } finally {
+            releaseAccount.resolve();
+          }
+          const attemptId = await attemptReceipt.promise;
+          const delivered = pause === "never" || pause === "native input";
+          if (delivered) {
+            await expect.poll(wait).toBeUndefined();
+            expect(receipt(attemptId)).toMatchObject({ status: "accepted" });
+          } else {
+            await expect
+              .poll(wait)
+              .toMatchObject({ request_id: original.requestId, delivering: 0 });
+            expect(receipt(attemptId)).toMatchObject({
+              status: "not-dispatched",
+              ack: { reason: REMOTE_ERROR_CODES.delegationPaused },
+            });
+          }
+          expect(receipt(original.requestId)).toMatchObject({
+            status: "accepted",
+            ack: { status: delivered ? "sent" : "waiting-for-owner" },
+          });
+          const writes = nativeWrites(frames);
+          expect(writes.map(({ method }) => method)).toEqual(methods);
+          expect(writes).toEqual(
+            methods.map((method) =>
+              expect.objectContaining({
+                method,
+                paused: false,
+                params: expect.objectContaining({
+                  threadId,
+                  ...(method === "turn/start"
+                    ? { input: [expect.objectContaining({ text })] }
+                    : {}),
+                }),
+              }),
+            ),
+          );
+          expect(evidenceWrites).toEqual(marks.map((kind) => ({ kind, requestId: attemptId })));
+          expect(pauseCount).toBe(pause === "never" || pause === "account read" ? 0 : 1);
+
+          if (pause === "pause and resume at business commit") {
+            frames.length = 0;
+            await expect
+              .poll(() => receipt(original.requestId)?.ack?.status, { timeout: 9_000 })
+              .toBe("sent");
+            expect(nativeWrites(frames)).toMatchObject([
+              { method: "thread/resume", paused: false, params: { threadId } },
+              { method: "turn/start", paused: false, params: { threadId, input: [{ text }] } },
+            ]);
+            expect(wait()).toBeUndefined();
+          }
+          tracking = false;
+        },
+        16_000,
       );
 
       it.each(["before delete", "after delete"])(

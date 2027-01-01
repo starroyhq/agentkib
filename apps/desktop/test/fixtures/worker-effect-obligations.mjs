@@ -11,7 +11,7 @@ import {
 import { workerEffectPorts } from "./worker-effect-ports.mjs";
 
 // All entry/consumption/commit primitives are scanned across backend modules.
-const permissionCalls = new Set([
+export const workerEffectPrimitives = new Set([
   "applyManagedEffect",
   "assertEffectSources",
   "deliverEffect",
@@ -25,9 +25,12 @@ const trackedCalls = new Map([
     [
       "registerTask",
       "captureCodexFollowerApproval",
+      "captureCodexFollowerStop",
       "tool",
       "stop",
       "stopLane",
+      "restart",
+      "reserveWorkerRestart",
       "prepareWorkerStop",
       "cancelDeferredCodexSend",
     ],
@@ -84,7 +87,7 @@ const trackedCalls = new Map([
   [
     "agents/codex/session-provider.ts",
     [
-      "codexFollowerApprovalSource",
+      "codexFollowerSelectionSource",
       "dismissInterrupted",
       "cancel",
       "requestCodexModelWrite",
@@ -94,7 +97,10 @@ const trackedCalls = new Map([
       "dispatched",
     ],
   ],
-  ["agents/codex/owner-wait.ts", ["settle"]],
+  [
+    "agents/codex/owner-wait.ts",
+    ["settle", "captureQueuedWorkerEffect", "setDelivering", "deliver"],
+  ],
   ["agents/antigravity/antigravity-managed-runner.ts", ["cancel"]],
   ["agents/antigravity/antigravity-acp.ts", ["write"]],
   ["agents/antigravity/shared-process.ts", ["cancel"]],
@@ -126,13 +132,16 @@ const trackedBindings = new Map([
   ["agents/dsh/dsh-bridge.ts", ["selectedTurn", "target", "source"]],
   [
     "agents/codex/session-provider.ts",
-    ["selectionRequired", "approvalSource", "effectSource", "writeSource"],
+    ["selectionRequired", "selectionSource", "effectSource", "writeSource"],
   ],
 ]);
 const trackedReturns = new Map([
   ["orchestration/worker-effect.ts", ["delegatedWorkerControlOptions"]],
-  ["agents/codex/follower-approval-selection.ts", ["codexFollowerApprovalSource"]],
-  ["sessions/follower-approval-selection.ts", ["captureCodexFollowerApproval"]],
+  ["agents/codex/follower-approval-selection.ts", ["codexFollowerSelectionSource"]],
+  [
+    "sessions/follower-approval-selection.ts",
+    ["captureCodexFollowerApproval", "captureCodexFollowerStop"],
+  ],
 ]);
 const nativeWriters = new Set(["stdin", "writer", "socket", "#socket"]);
 const scopedCallOwners = new Map([
@@ -223,7 +232,7 @@ export function findWorkerEffectPorts(file, source) {
     const aliases = bindings(callee, ancestors);
     for (const name of aliases) {
       const canonical = imports.get(name) ?? stripPrivateName(name);
-      if (permissionCalls.has(canonical) || trackedCalls.get(file)?.includes(canonical))
+      if (workerEffectPrimitives.has(canonical) || trackedCalls.get(file)?.includes(canonical))
         return canonical;
     }
     return stripPrivateName(callName(node));
@@ -330,7 +339,7 @@ export function findWorkerEffectPorts(file, source) {
       !physical &&
       !producer &&
       !forward &&
-      !permissionCalls.has(method) &&
+      !workerEffectPrimitives.has(method) &&
       !(trackedCalls.get(file)?.includes(method) && (!owners || owners.includes(owner())))
     )
       return;
@@ -398,5 +407,5 @@ export function auditWorkerEffectPorts({
       if (!occurrences.length) declared.delete(key);
     }
   }
-  return { total: actual.length, unregistered, stale: [...declared.values()].flat() };
+  return { total: actual.length, actual, unregistered, stale: [...declared.values()].flat() };
 }

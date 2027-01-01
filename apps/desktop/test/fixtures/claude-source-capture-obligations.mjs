@@ -48,7 +48,20 @@ const requiredBridgeSlots = [
   [P, "readTranscript", "open", 2],
   [P, "readTranscript", "preparePageSource", 3],
   [B, "preparePageSource", "nativeSource"],
+  [R, "#verifyClaudeBridgeWorktree", "observeClaudeTranscriptBytes"],
+  [R, "verifiedClaudeControlSource", "observeClaudeTranscriptBytes"],
+  [X, "readClaudeTranscriptTail", "observeClaudeTranscriptBytes"],
+  [S, "tailLines", "observeClaudeTranscriptBytes"],
+  [J, "jsonLines", "observeClaudeTranscriptBytes"],
+  [O, "observeClaudeTranscriptBytes", "capturePageByteObserver"],
 ];
+
+const synchronousByteConsumers = new Map([
+  [R, new Set(["#verifyClaudeBridgeWorktree", "verifiedClaudeControlSource"])],
+  [X, new Set(["readClaudeTranscriptTail"])],
+  [S, new Set(["tailLines"])],
+  [J, new Set(["jsonLines"])],
+]);
 
 const fsSamples = new Set([
   "lstatSync",
@@ -76,7 +89,7 @@ const observationCalls = new Set([
   "sampleBoundPath",
   "openObservedClaudeTranscript",
   "observeClaudeTranscriptDescriptor",
-  "observeClaudeTranscriptOpening",
+  "observeClaudeTranscriptBytes",
   "observeClaudeTranscriptLog",
   "asyncObserver",
   "isObservedClaudeTranscriptFile",
@@ -303,6 +316,11 @@ function inventory(file, input) {
         ((owner === "observe" && name === "read") ||
           (owner === "read" &&
             ["verifiedTranscript", "readClaudeTerminalTurnEvidence"].includes(name))));
+    const synchronousBytes =
+      (name === "observe" && synchronousByteConsumers.get(file)?.has(owner)) ||
+      (file === O &&
+        owner === "observeClaudeTranscriptBytes" &&
+        ["capturePageByteObserver", "compare"].includes(name));
     const physical =
       dynamicFs ||
       (fsSamples.has(name) &&
@@ -317,7 +335,8 @@ function inventory(file, input) {
       !asyncSample &&
       !asyncRoute &&
       !entry &&
-      !bridgeRoute
+      !bridgeRoute &&
+      !synchronousBytes
     )
       return;
     const args = node.arguments.map((argument) =>
@@ -498,8 +517,9 @@ export const claudeSourceCaptureRegistrations = new Map([
         ...openAndStat("transcript", "sample"),
         "sampleDescriptor()",
         "sampleDescriptor()",
+        "observeClaudeTranscriptBytes(transcript,opened,start)",
         "readSync(fd,buffer,0,buffer.length,start)",
-        "observeClaudeTranscriptOpening(transcript,opened)",
+        "observe(start,buffer.subarray(0,count))",
       ),
       ...at(
         "observeClaudeLookup",
@@ -520,8 +540,9 @@ export const claudeSourceCaptureRegistrations = new Map([
         "list(null)",
         ...pathSample("transcript"),
         ...openAndStat("transcript", "info"),
+        "observeClaudeTranscriptBytes(transcript,info,0)",
         "readSync(fd,buffer,0,buffer.length,0)",
-        "observeClaudeTranscriptOpening(transcript,info)",
+        "observe(0,buffer.subarray(0,size))",
       ),
       ...at(
         "verifiedClaudeBridgeTranscript",
@@ -609,8 +630,9 @@ export const claudeSourceCaptureRegistrations = new Map([
         "observeClaudeTranscriptDescriptor(transcript,stat)",
         "sampleDescriptor()",
         "sampleDescriptor()",
-        "observeClaudeTranscriptOpening(transcript,before)",
+        "observeClaudeTranscriptBytes(transcript,before,start)",
         "readSync(fd,buffer,filled,buffer.length-filled,start+filled)",
+        "observe(start+filled,buffer.subarray(filled,filled+size))",
       ),
       ...at(
         "bindClaudeSavedTranscriptReads.observation",
@@ -686,6 +708,11 @@ export const claudeSourceCaptureRegistrations = new Map([
     O,
     [
       ...at("observeClaudeTranscriptLog", "asyncObserver()"),
+      ...at(
+        "observeClaudeTranscriptBytes",
+        "capturePageByteObserver(stat)",
+        "compare(position,bytes)",
+      ),
       ...at("observeClaudeTranscriptLog.sample", "sample(location,next)", "sample()"),
       ...at(
         "observeClaudeTranscriptLog.observeOpeningBytes",
@@ -739,8 +766,9 @@ export const claudeSourceCaptureRegistrations = new Map([
       ...at(
         "tailLines",
         ...openAndStat("file", "metadata"),
-        "observeClaudeTranscriptOpening(file,metadata)",
+        "observeClaudeTranscriptBytes(file,metadata,start)",
         "readSync(fd,buffer,filled,buffer.length-filled,start+filled)",
+        "observe(start+filled,buffer.subarray(filled,filled+count))",
       ),
       ...at("scanTranscript", ...pathSample("file")),
       ...at(
@@ -810,8 +838,9 @@ export const claudeSourceCaptureRegistrations = new Map([
         "openObservedClaudeTranscript(file)",
         "fstatSync(fd,{bigint:true})",
         "observeClaudeTranscriptDescriptor(file,observed)",
-        "observeClaudeTranscriptOpening(file,observed)",
+        "observeClaudeTranscriptBytes(file,observed,0)",
         "readSync(fd,block,0,allowed,position)",
+        "observe(position,block.subarray(0,count))",
       ),
     ],
   ],
@@ -1003,8 +1032,9 @@ const shapes = [
       "observeClaudeTranscriptDescriptor(transcript,info);",
       'if(!info.isFile())thrownewError("unverified-session-identity");',
       "if(allowUnwrittenTranscript&&info.size===0n)returnfalse;",
+      "constobserve=observeClaudeTranscriptBytes(transcript,info,0);",
       "constsize=readSync(fd,buffer,0,buffer.length,0);",
-      "observeClaudeTranscriptOpening(transcript,info)?.(0,buffer.subarray(0,size));",
+      "observe?.(0,buffer.subarray(0,size));",
       "JSON.parse(line)",
     ],
   ],
@@ -1072,8 +1102,9 @@ const shapes = [
       "observeClaudeTranscriptDescriptor(transcript,sample);",
       "returnsample;",
       "constopened=sampleDescriptor();",
+      "constobserve=observeClaudeTranscriptBytes(transcript,opened,start);",
       "count=readSync(fd,buffer,0,buffer.length,start);",
-      "if(start===0)observeClaudeTranscriptOpening(transcript,opened)?.(start,buffer.subarray(0,count));",
+      "observe?.(start,buffer.subarray(0,count));",
       "if(count!==size)fail();",
       "claudeBridgeFileVersion(sampleDescriptor())!==version",
       "claudeBridgeFileVersion(samplePath())!==version",
@@ -1130,9 +1161,9 @@ const shapes = [
       "observeClaudeTranscriptDescriptor(transcript,stat);",
       "returnstat;",
       "constbefore=sampleDescriptor();",
-      "start===0?observeClaudeTranscriptOpening(transcript,before):undefined;",
+      "constobserve=observeClaudeTranscriptBytes(transcript,before,start);",
       "constsize=readSync(fd,buffer,filled,buffer.length-filled,start+filled);",
-      "observeOpening?.(filled,buffer.subarray(filled,filled+size));",
+      "observe?.(start+filled,buffer.subarray(filled,filled+size));",
       "constafter=sampleDescriptor();",
       "constcurrent=samplePath();",
     ],
@@ -1238,7 +1269,7 @@ const shapes = [
     [
       "constmetadata=fstatSync(fd,{bigint:true});",
       "observeClaudeTranscriptDescriptor(file,metadata);",
-      "constobserve=start===0?observeClaudeTranscriptOpening(file,metadata):undefined;",
+      "constobserve=observeClaudeTranscriptBytes(file,metadata,start);",
       "constcount=readSync(",
       "observe?.(start+filled,buffer.subarray(filled,filled+count));",
       "if(!count){onShortRead();",
@@ -1250,9 +1281,9 @@ const shapes = [
     [
       "constobserved=options.observeTranscript||options.onOpen?fstatSync(fd,{bigint:true}):undefined;",
       "if(options.observeTranscript)observeClaudeTranscriptDescriptor(file,observed);",
-      "observed&&options.observeTranscript?observeClaudeTranscriptOpening(file,observed):undefined;",
+      "observed&&options.observeTranscript?observeClaudeTranscriptBytes(file,observed,0):undefined;",
       "constcount=readSync(fd,block,0,allowed,position);",
-      "opening?.(position,block.subarray(0,count));",
+      "observe?.(position,block.subarray(0,count));",
       "JSON.parse(",
     ],
   ],
@@ -1326,13 +1357,16 @@ const shapes = [
   ],
   [
     O,
-    "observeClaudeTranscriptOpening",
+    "observeClaudeTranscriptBytes",
     [
       "lookup.getStore()?.get(lexicalPathIdentity(file))",
-      "letpending=entry.map(({source})=>source);",
+      "constsources=entry.map(({source})=>source);",
+      "constcompare=combinePageByteObservers(sources.map((source)=>source.capturePageByteObserver(stat)));",
+      "letpending=start===0?sources:[];",
       "pending=pending.filter((source)=>!source.opening(stat,bytes))",
-      "position!==filled",
-      "observe(prefix.subarray(0,filled));",
+      "if(pending.length&&position===filled&&filled<CLAUDE_SOURCE_HEAD_BYTES){",
+      "observeOpening(prefix.subarray(0,filled));",
+      "compare?.(position,bytes);",
     ],
   ],
   [

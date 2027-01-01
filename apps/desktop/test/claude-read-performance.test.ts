@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -28,7 +29,11 @@ const io = vi.hoisted(() => ({
   headers: new Map<string, number>(),
   syncProbe: undefined as ((file: string, bytes: number, position: number) => void) | undefined,
   pageProbe: undefined as
-    | { file: string; afterRead: (position: number, bytes: number) => void }
+    | {
+        file: string;
+        afterRead: (position: number, bytes: number) => void;
+        beforeRead?: (position: number, bytes: number) => void | Promise<void>;
+      }
     | undefined,
 }));
 vi.mock("node:fs", async (importOriginal) => {
@@ -76,6 +81,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       const handle = await actual.open(...args);
       const read = handle.read.bind(handle);
       handle.read = (async (buffer: Buffer, offset: number, length: number, position: number) => {
+        const beforeRead = io.pageProbe;
+        if (beforeRead?.file === args[0]) await beforeRead.beforeRead?.(position, length);
         const result = await read(buffer, offset, length, position);
         const probe = io.pageProbe;
         if (probe?.file === args[0]) probe.afterRead(position, result.bytesRead);
@@ -92,6 +99,7 @@ import { ClaudeSessions } from "../../../packages/backend/src/agents/claude/clau
 import { ClaudeSessionOwnerProbe } from "../../../packages/backend/src/agents/claude/claude-session-owner";
 import { Commands } from "../../../packages/backend/src/commands";
 import type { CursorBridge } from "../../../packages/backend/src/cursor-bridge";
+import { UNRETAINED_CURSOR } from "../../../packages/backend/src/session-paging";
 import { openSessionLog } from "../../../packages/backend/src/session-log-reader";
 import { SessionReaders } from "../../../packages/backend/src/session-readers";
 import { BackendStore } from "../../../packages/backend/src/store";
@@ -477,6 +485,267 @@ it.each(
     expect(older.block_source_scope).toBe(first.block_source_scope);
   },
 );
+
+function historyCapacityFixture(extraTailBytes = 0, compact = false) {
+  const root = realpathSync(
+    mkdtempSync(path.join(tmpdir(), "agentkib-native-claude-concurrency-")),
+  );
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace");
+  const config = path.join(root, "claude");
+  const project = path.join(config, "projects", "fixture");
+  mkdirSync(workspace);
+  mkdirSync(project, { recursive: true });
+  const nativeId = "00000000-4000-4000-8000-000000000005";
+  const file = path.join(project, `${nativeId}.jsonl`);
+  const nativeEntry = (sourceId: string, number: number, text: string) =>
+    JSON.stringify({
+      type: "assistant",
+      entrypoint: "sdk-cli",
+      sessionId: sourceId,
+      cwd: workspace,
+      timestamp: "2026-10-01T00:00:00.000Z",
+      uuid: `00000000-4000-4000-8000-${String(number).padStart(12, "0")}`,
+      apiBlockIndex: number,
+      message: {
+        role: "assistant",
+        id: `msg_fixture_${number}`,
+        content: [{ type: "text", text }],
+      },
+    }) + "\n";
+  const progress = (bytes: number) => {
+    const overhead = Buffer.byteLength(JSON.stringify({ type: "progress", data: "" }) + "\n");
+    return JSON.stringify({ type: "progress", data: "p".repeat(bytes - overhead) }) + "\n";
+  };
+  const entry = (number: number, text: string) => nativeEntry(nativeId, number, text);
+  const latest = entry(2, "Newest row");
+  const suffix = 177_780 + extraTailBytes - Buffer.byteLength(latest);
+  const padding = compact ? progress(6 * 1024) : progress(3900 * 1024) + progress(suffix);
+  writeFileSync(file, entry(1, "Opening row") + padding + latest);
+
+  const store = new BackendStore(path.join(root, "backend.db"));
+  const commands = new Commands();
+  const sessions = new SessionReaders(
+    store.sessions,
+    commands,
+    { HOME: root, CLAUDE_CONFIG_DIR: config },
+    { profiles: () => [] } as unknown as CursorBridge,
+  );
+  cleanups.push(
+    () => store.close(),
+    () => commands.close(),
+    () => sessions.close(),
+  );
+  const read = (cursor: string | null = null, retain = true, limit = 5) =>
+    sessions.eventsForNative("claude-code", nativeId, workspace, cursor, limit, undefined, retain);
+  const otherId = "00000000-4000-4000-8000-000000000006";
+  const otherFile = path.join(project, `${otherId}.jsonl`);
+  const readOtherPage = (retain: boolean) =>
+    sessions.eventsForNative("claude-code", otherId, workspace, null, 1, undefined, retain);
+  const readOther = (retain: boolean) => {
+    writeFileSync(
+      otherFile,
+      nativeEntry(otherId, 1, "Other opening") +
+        progress(8192) +
+        nativeEntry(otherId, 2, "Other newest"),
+      { flag: "wx" },
+    );
+    return readOtherPage(retain);
+  };
+  const appendOther = (index: number, text: string) => {
+    appendFileSync(otherFile, progress(4096) + nativeEntry(otherId, index, text));
+    return readOtherPage(false);
+  };
+  return { file, read, entry, readOther, appendOther };
+}
+
+async function retainFirstPages(
+  read: ReturnType<typeof historyCapacityFixture>["read"],
+  count: number,
+  limit?: number,
+) {
+  const tickets: string[] = [];
+  for (let attempt = 0; attempt < count; attempt++) {
+    const page = await read(null, true, limit);
+    expect(page.events.map(({ content }) => content)).toEqual(["Newest row"]);
+    expect(page.next_cursor).toEqual(expect.any(String));
+    tickets.push(page.next_cursor!);
+  }
+  expect(new Set(tickets).size).toBe(count);
+  return tickets;
+}
+
+async function fullCursorSlots() {
+  const source = historyCapacityFixture(0, true);
+  return { ...source, tickets: await retainFirstPages(source.read, 32, 1) };
+}
+
+it.each([0, 1024])(
+  "R11 capacity reclaims an idle cursor before the twentieth stable open (tail extra=%i)",
+  async (extraTailBytes) => {
+    const { read } = historyCapacityFixture(extraTailBytes);
+    const tickets = new Set<string>();
+    let scope: string | undefined;
+    for (let attempt = 1; attempt <= 21; attempt++) {
+      const result = await read().then(
+        (page) => ({ page }),
+        (error: unknown) => ({ error }),
+      );
+      expect.soft(result, `stable open ${attempt}`).toHaveProperty("page");
+      if (!("page" in result)) continue;
+      const { page } = result;
+      expect(page.events.map(({ content }) => content)).toEqual(["Newest row"]);
+      expect(page.next_cursor).toEqual(expect.any(String));
+      expect(tickets.has(page.next_cursor!)).toBe(false);
+      tickets.add(page.next_cursor!);
+      scope ??= page.block_source_scope;
+      expect(page.block_source_scope).toEqual(scope);
+    }
+    expect(tickets.size).toBe(21);
+    await expect(read([...tickets].at(-1))).resolves.toMatchObject({
+      events: [{ content: "Opening row" }],
+      block_source_scope: scope,
+    });
+  },
+);
+
+it("R11 capacity keeps frontend tickets and LRU order across a background read", async () => {
+  const { read, tickets } = await fullCursorSlots();
+  const lastIssued = tickets.at(-1)!;
+  const refreshed = tickets[0]!;
+  // A no-ticket read can reuse this source without consuming a cursor slot.
+  await expect(read(null, false, 1)).resolves.toMatchObject({
+    events: [{ content: "Newest row" }],
+    next_cursor: UNRETAINED_CURSOR,
+  });
+  for (const cursor of [lastIssued, refreshed]) {
+    await expect(read(cursor, false)).resolves.toMatchObject({
+      events: [{ content: "Opening row" }],
+    });
+  }
+
+  const reopened = await read(null, true, 1);
+  expect(reopened.events.map(({ content }) => content)).toEqual(["Newest row"]);
+  expect(reopened.next_cursor).toEqual(expect.any(String));
+  // The accessed cursors remain available; an idle predecessor is reclaimed.
+  await expect(read(refreshed, false)).resolves.toMatchObject({
+    events: [{ content: "Opening row" }],
+  });
+  await expect(read(tickets[1]!, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+});
+
+it("R11 capacity refuses background reservation without evicting a frontend ticket", async () => {
+  // This tail geometry leaves less room than an unrelated source's two proof windows.
+  const { read, readOther } = historyCapacityFixture(512);
+  const tickets = await retainFirstPages(read, 19);
+  const expectTicketsUsable = async () => {
+    for (const cursor of tickets)
+      await expect(read(cursor, false)).resolves.toMatchObject({
+        events: [{ content: "Opening row" }],
+      });
+  };
+  await expectTicketsUsable();
+  await expect(readOther(false)).rejects.toThrow("TRANSCRIPT_SCAN_STATE_LIMIT");
+  await expectTicketsUsable();
+});
+
+it("R11 capacity releases obsolete tail windows as a growing background page is replaced", async () => {
+  const { read, readOther, appendOther } = historyCapacityFixture(1024);
+  const tickets = await retainFirstPages(read, 19);
+
+  const original = await readOther(false);
+  expect(original).toMatchObject({
+    events: [{ content: "Other newest" }],
+    next_cursor: UNRETAINED_CURSOR,
+    block_source_scope: expect.any(String),
+  });
+  // Each append moves the EOF window beyond the preceding one without changing the source.
+  for (let index = 3; index <= 8; index++) {
+    const text = `Other append ${index}`;
+    await expect(appendOther(index, text)).resolves.toMatchObject({
+      events: [{ content: text }],
+      next_cursor: UNRETAINED_CURSOR,
+      block_source_scope: original.block_source_scope,
+    });
+  }
+
+  for (const cursor of tickets)
+    await expect(read(cursor, false)).resolves.toMatchObject({
+      events: [{ content: "Opening row" }],
+    });
+});
+
+it("R11 capacity protects input tickets in flight and recovers after the oldest reader releases", async () => {
+  const { file, read, entry, tickets } = await fullCursorSlots();
+  appendFileSync(file, entry(3, "Appended row"));
+
+  const readers = new AsyncLocalStorage<number>();
+  const gates = tickets.map(() => ({
+    reached: Promise.withResolvers<void>(),
+    release: Promise.withResolvers<void>(),
+    held: false,
+  }));
+  io.pageProbe = {
+    file,
+    afterRead() {},
+    beforeRead(position, bytes) {
+      const index = readers.getStore();
+      if (index === undefined || position !== 0 || bytes !== 4096) return;
+      const gate = gates[index]!;
+      if (gate.held) return;
+      gate.held = true;
+      gate.reached.resolve();
+      return gate.release.promise;
+    },
+  };
+  const pending = tickets.map((cursor, index) =>
+    readers.run(index, () =>
+      read(cursor, false).then(
+        (page) => ({ page }),
+        (error: unknown) => ({ error }),
+      ),
+    ),
+  );
+  try {
+    await Promise.all(
+      gates.map((gate, index) =>
+        Promise.race([
+          gate.reached.promise,
+          pending[index]!.then((result) => {
+            throw new Error(`Input ticket ${index + 1} finished before it reached the read gate`, {
+              cause: result,
+            });
+          }),
+        ]),
+      ),
+    );
+    await expect(read(null, true, 1)).rejects.toThrow("TRANSCRIPT_SCAN_STATE_LIMIT");
+
+    gates[0]!.release.resolve();
+    const oldest = await pending[0]!;
+    expect(oldest).toMatchObject({ page: { events: [{ content: "Opening row" }] } });
+    const recovered = await read(null, true, 1);
+    expect(recovered.events.map(({ content }) => content)).toEqual(["Appended row"]);
+    expect(recovered.next_cursor).toEqual(expect.any(String));
+    expect(recovered.block_source_scope).toBe(
+      "page" in oldest ? oldest.page.block_source_scope : undefined,
+    );
+    await expect(read(tickets[0]!, false)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+
+    for (const gate of gates) gate.release.resolve();
+    for (const result of await Promise.all(pending.slice(1)))
+      expect(result).toMatchObject({
+        page: {
+          events: [{ content: "Opening row" }],
+          block_source_scope: recovered.block_source_scope,
+        },
+      });
+  } finally {
+    for (const gate of gates) gate.release.resolve();
+    await Promise.all(pending);
+    io.pageProbe = undefined;
+  }
+});
 
 const directoryReadCases = (["catalog", "unmanaged"] as const).flatMap((entry) =>
   [0, 70, 100].map((prefixKiB) => ({ entry, prefixKiB })),

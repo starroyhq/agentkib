@@ -1189,6 +1189,12 @@ export class SessionPaging {
       if (fits()) break;
       if (dependency && !dependency.page.readers.size) this.#evictCachedPage(key);
     }
+    if (foreground && cursor !== "generic") {
+      for (const [key, record] of [...this.#states].sort((a, b) => a[1].lastUsed - b[1].lastUsed)) {
+        if (fits()) break;
+        if (!record.pins) this.#forgetCursor(key);
+      }
+    }
     if (!fits()) throw new TranscriptCacheLimitError();
     if (!cursor) this.#pageBytes += bytes;
   }

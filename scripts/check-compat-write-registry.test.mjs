@@ -453,7 +453,7 @@ test("blocks a new unmarked physical write and a synchronized marker and registr
   });
 });
 
-test("the CLI accounts for accessor writes and passes proved read and configuration uses", () => {
+function withDispatchWriteFixture(verify) {
   const directory = "packages/backend/src/agents/antigravity";
   const file = `${directory}/create-first-write.ts`;
   withCliFixture([file, `${directory}/create-registration.ts`], (fixture, run) => {
@@ -466,7 +466,23 @@ test("the CLI accounts for accessor writes and passes proved read and configurat
     const args = "{ ...key, association }";
     const dispatch = `const updated = ${prepare}.get(${args});`;
     assert.equal(source.split(dispatch).length, 2);
+    const replaceDispatch = (replacement) => {
+      writeFileSync(path, source.replace(dispatch, replacement));
+      return run();
+    };
+    verify({ baseline, prepare, args, dispatch, replaceDispatch });
+
+    const restored = replaceDispatch(dispatch);
+    assert.equal(restored.status, 0, restored.stderr);
+    assert.deepEqual(restored.report, baseline.report);
+  });
+}
+
+test("the CLI accounts for accessor writes and passes proved read and configuration uses", () => {
+  withDispatchWriteFixture(({ baseline, prepare, args, dispatch, replaceDispatch }) => {
     const record = `const writes = { stmt: ${prepare}, get extra() { return this.stmt; } };`;
+    const thenable = `const writes = [{ stmt: ${prepare}, get then() { this.stmt.get(${args}); return undefined; } }];`;
+    const mixed = `const writes = [${prepare}, database.prepare("SELECT 1")];`;
 
     for (const [name, replacement, confidence, rowDelta] of [
       ["getter write", `${record} writes.extra.get(${args}); ${dispatch}`, "suspected-write", 1],
@@ -477,21 +493,30 @@ test("the CLI accounts for accessor writes and passes proved read and configurat
         "suspected-write",
         0,
       ],
-      [
-        "fixed read",
-        `const writes = [${prepare}, database.prepare("SELECT 1")]; writes.at(1)?.get(); ${dispatch}`,
-        null,
-        0,
-      ],
+      ["fixed read", `${mixed} writes.at(1)?.get(); ${dispatch}`, null, 0],
       [
         "statement configuration",
         `const writes = [${prepare}]; writes.at(0)?.setReadBigInts(false); ${dispatch}`,
         null,
         0,
       ],
+      ["unread accessor", `${thenable} void writes.at(0); ${dispatch}`, null, 0],
+      [
+        "explicit accessor consumption",
+        `${thenable} void writes.at(0)?.then; ${dispatch}`,
+        "suspected-write",
+        1,
+      ],
+      [
+        "implicit accessor consumption",
+        `${thenable} void (async () => { await writes.at(0); })(); ${dispatch}`,
+        "suspected-write",
+        1,
+      ],
+      ["empty bracket position", `${mixed} writes[2]?.get(); ${dispatch}`, null, 0],
+      ["empty at position", `${mixed} writes.at(2)?.get(); ${dispatch}`, null, 0],
     ]) {
-      writeFileSync(path, source.replace(dispatch, replacement));
-      const result = run();
+      const result = replaceDispatch(replacement);
       assert.equal(result.status, confidence ? 1 : 0, `${name}: ${result.stderr}`);
       assert.equal(result.report.canonicalRows, baseline.report.canonicalRows + rowDelta, name);
       if (confidence) {
@@ -505,11 +530,55 @@ test("the CLI accounts for accessor writes and passes proved read and configurat
         assert.deepEqual(result.report, baseline.report, name);
       }
     }
+  });
+});
 
-    writeFileSync(path, source);
-    const restored = run();
-    assert.equal(restored.status, 0, restored.stderr);
-    assert.deepEqual(restored.report, baseline.report);
+test("the CLI classifies the SQL field at preparation time", () => {
+  withDispatchWriteFixture(({ baseline, args, dispatch, replaceDispatch }) => {
+    const sql = "dispatchCreateSql(pending)";
+    const queries = 'const queries = { first: "SELECT 1", other: "SELECT 3" };';
+    const select = "database.prepare(queries.first)";
+    const write = `queries.first = ${sql};`;
+
+    for (const [name, addition, confidence] of [
+      ["direct write", `${queries} ${write} ${select}.get(${args});`, "confirmed-write"],
+      ["array write", `${queries} ${write} [${select}].at(0)?.get(${args});`, "confirmed-write"],
+      [
+        "conditional write",
+        `${queries} if (privateDispatch) ${write} ${select}.get(${args});`,
+        "unproven",
+      ],
+      [
+        "aliased write",
+        `${queries} const alias = queries; alias.first = ${sql}; ${select}.get(${args});`,
+        "unproven",
+      ],
+      [
+        "last value is read",
+        `${queries} ${write} queries.first = "SELECT 1"; ${select}.get();`,
+        null,
+      ],
+      ["unrelated field", `${queries} queries.other = ${sql}; ${select}.get();`, null],
+      ["late change", `${queries} const statement = ${select}; ${write} statement.get();`, null],
+    ]) {
+      const result = replaceDispatch(`${addition} ${dispatch}`);
+      assert.equal(result.status, confidence ? 1 : 0, `${name}: ${result.stderr}`);
+      if (!confidence) {
+        assert.deepEqual(result.report, baseline.report, name);
+        continue;
+      }
+      assert.equal(
+        result.report.sqlWriteConfidence[confidence],
+        baseline.report.sqlWriteConfidence[confidence] + 1,
+        name,
+      );
+      assert.equal(result.report.canonicalRows, baseline.report.canonicalRows + 1, name);
+      assert.match(result.stderr, /new write-port debt: .* dispatchAntigravityFirstWrite /, name);
+    }
+
+    const sole = replaceDispatch(`${queries} ${write} const updated = ${select}.get(${args});`);
+    assert.equal(sole.report.canonicalRows, baseline.report.canonicalRows);
+    assert.deepEqual(sole.report.sqlWriteConfidence, baseline.report.sqlWriteConfidence);
   });
 });
 

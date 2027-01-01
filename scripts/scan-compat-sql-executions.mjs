@@ -286,14 +286,21 @@ function resolver(nodeModules, modules) {
       case "MemberExpression": {
         const name = memberName(node);
         const names = name === undefined ? value(node.property) : [name];
+        const object = definition(node.object);
+        const module = nodeModules.get(node);
+        let initial;
         return alternatives(
-          value(node.object).flatMap((object) => {
-            if (!object?.fields) return [unknown];
-            return names.flatMap((key) =>
-              key === unknown
-                ? [...object.fields.values()].flat()
-                : (object.fields.get(key) ?? [unknown]),
-            );
+          names.flatMap((key) => {
+            const assigned = localFieldAssignment(object, key, node, module);
+            if (assigned === null) return [unknown];
+            if (assigned) return value(assigned);
+            initial ??= value(node.object);
+            return initial.flatMap((entry) => {
+              if (!entry?.fields) return [unknown];
+              return key === unknown
+                ? [...entry.fields.values()].flat()
+                : (entry.fields.get(key) ?? [unknown]);
+            });
           }),
         );
       }
@@ -425,6 +432,11 @@ function propertyReference(node, parent) {
   );
 }
 
+function withWrappers(node, parentOf) {
+  while (wrappers.has(parentOf(node)?.type)) node = parentOf(node);
+  return node;
+}
+
 // Only literal own data fields participate in precise projection.
 function containerShape(node) {
   if (
@@ -435,6 +447,7 @@ function containerShape(node) {
   if (node.type === "ObjectExpression") {
     const names = new Set();
     const fields = new Set();
+    let thenAccessor = false;
     for (const property of node.properties) {
       if (property.type !== "Property" || property.computed)
         return { kind: "opaque", start: node.start };
@@ -442,8 +455,15 @@ function containerShape(node) {
       if (key === "__proto__" || names.has(key)) return { kind: "opaque", start: node.start };
       names.add(key);
       if (property.kind === "init") fields.add(key);
+      if (key === "then" && property.kind === "get") thenAccessor = true;
     }
-    return { kind: "record", start: node.start, fields, dataOnly: fields.size === names.size };
+    return {
+      kind: "record",
+      start: node.start,
+      fields,
+      dataOnly: fields.size === names.size,
+      thenAccessor,
+    };
   }
   return { kind: "opaque", start: node.start };
 }
@@ -465,8 +485,16 @@ function arrayAt(call, length) {
   if (call.arguments.length !== 1) return;
   const index = literalIndex(call.arguments[0]);
   if (index === undefined) return;
-  const absolute = index < 0 ? index + length : index;
-  return absolute < 0 || absolute >= length ? null : String(absolute);
+  return arrayPosition(index < 0 ? index + length : index, length);
+}
+
+function arrayPosition(index, length) {
+  return index < 0 || index >= length ? null : String(index);
+}
+
+function arrayProperty(name, length) {
+  if (/^(?:0|[1-9][0-9]*)$/.test(String(name)) && Number.isSafeInteger(Number(name)))
+    return arrayPosition(Number(name), length);
 }
 
 function writesProjection(node, parentOf) {
@@ -498,6 +526,76 @@ function writesProjection(node, parentOf) {
       return false;
   }
   return false;
+}
+
+function statementSite(node, parentOf) {
+  for (let parent = parentOf(node); parent; node = parent, parent = parentOf(node)) {
+    if (parent.type === "BlockStatement" || parent.type === "Program")
+      return { block: parent, statement: node };
+    if (functions.has(parent.type)) return;
+  }
+}
+
+// Return a proven replacement, null for lost evidence, or undefined to keep
+// the initializer. Proof is limited to an ordinary local literal and a simple
+// assignment completed in the declaration's block before the field read.
+function localFieldAssignment(object, key, read, module) {
+  if (object?.type !== "ObjectExpression") return;
+  const shape = containerShape(object);
+  if (!shape.dataOnly || (key !== unknown && !shape.fields.has(String(key)))) return;
+  const parentOf = (node) => module.parents.get(node);
+  const init = withWrappers(object, parentOf);
+  const declaration = parentOf(init);
+  if (declaration?.type !== "VariableDeclarator" || declaration.id.type !== "Identifier") return;
+  const site = statementSite(declaration, parentOf);
+  if (site?.block.type !== "BlockStatement") return;
+  const id = declaration.id;
+  const binding = scopeBinding(id, module);
+  const readSite = statementSite(read, parentOf);
+  const readInBlock = readSite?.block === site.block;
+  let latest;
+  for (const reference of module.references.get(id.name) ?? []) {
+    if (reference === id || propertyReference(reference, parentOf(reference))) continue;
+    if (scopeBinding(reference, module) !== binding) continue;
+    const target = withWrappers(reference, parentOf);
+    const member = parentOf(target);
+    const useSite = statementSite(reference, parentOf);
+    const sameBlock = readInBlock && useSite?.block === site.block;
+    if (sameBlock && useSite.statement.start >= readSite.statement.end) continue;
+    const memberRead = member?.type === "MemberExpression" && member.object === target;
+    if (memberRead) {
+      const selection = withWrappers(member, parentOf);
+      const use = parentOf(selection);
+      const writes = writesProjection(member, parentOf);
+      const method =
+        (use?.type === "CallExpression" && use.callee === selection) ||
+        (use?.type === "TaggedTemplateExpression" && use.tag === selection);
+      if (!writes && !method) continue;
+      const field = memberName(member);
+      if (writes && field !== undefined && key !== unknown && String(field) !== String(key))
+        continue;
+      if (
+        sameBlock &&
+        field !== undefined &&
+        key !== unknown &&
+        useSite.statement.type === "ExpressionStatement" &&
+        unwrap(useSite.statement.expression) === use &&
+        use?.type === "AssignmentExpression" &&
+        use.operator === "=" &&
+        use.left === selection
+      ) {
+        if (use.end <= read.start) {
+          if (!latest || use.end > latest.end) latest = use;
+          continue;
+        }
+        // The property still holds its previous value while the RHS is evaluated.
+        if (read.start >= use.right.start && read.end <= use.right.end) continue;
+      }
+    }
+    // A nonlocal write or escape can invalidate the literal before the read.
+    return null;
+  }
+  return latest?.right;
 }
 
 // Follow the statement capability, not just the SQL text. If any use can
@@ -533,6 +631,11 @@ function preparedUses(prepared, module) {
       previous.add(state);
       visited.set(node, previous);
 
+      if (parent.type === "AwaitExpression") {
+        const shape = path[0]?.shape;
+        // Await reads the selected value's `then` property before discarding it.
+        if (shape?.thenAccessor || shape?.kind === "opaque") return escape(parent, path);
+      }
       if (wrappers.has(parent.type) || parent.type === "AwaitExpression")
         return follow(parent, path);
       if (
@@ -614,15 +717,16 @@ function preparedUses(prepared, module) {
           escapes.add(site);
           return;
         }
-        const ownData =
+        const selected =
           shape.kind === "array"
-            ? typeof name !== "undefined" &&
-              /^(?:0|[1-9][0-9]*)$/.test(String(name)) &&
-              Number(name) < shape.length
-            : shape.fields.has(String(name));
-        if (!ownData || ((call || tag) && String(name) !== key)) return escape(site, path);
+            ? arrayProperty(name, shape.length)
+            : shape.fields.has(String(name))
+              ? String(name)
+              : undefined;
+        if (selected === undefined || ((call || tag) && selected !== key))
+          return escape(site, path);
         projections.add(shape);
-        if (String(name) === key) follow(parent, rest);
+        if (selected === key) follow(parent, rest);
         return;
       }
       escape(parent, path);

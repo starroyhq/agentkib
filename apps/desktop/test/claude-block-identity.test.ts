@@ -929,6 +929,10 @@ it.each([
       : opening;
     replaceWithMatchingMetadata(dir, file, newOpening, latest);
 
+    // The first read discovers the changed bytes after selecting the original metadata.
+    await expect(read("fixture", file, 1)).rejects.toThrow(
+      REMOTE_ERROR_CODES.transcriptCursorStale,
+    );
     const first = await read("fixture", file, 1);
     expect(first.events[0]?.content).toBe(text.text);
     expect(first.next_cursor).toEqual(expect.any(String));
@@ -1542,6 +1546,8 @@ it
         await expect
           .soft(read(initial.next_cursor))
           .rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+      if (replacedLater)
+        await expect(read()).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
       const refreshed = await read();
       expect
         .soft(liveIdentity, JSON.stringify({ reads, samples }))

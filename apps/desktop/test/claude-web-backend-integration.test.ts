@@ -9199,6 +9199,7 @@ describe.skipIf(!["darwin", "linux"].includes(process.platform))(
         expect(await live(sessionId)).toMatchObject({ status: "idle", lastOutcome: "cancelled" });
         expect(frames().filter((row) => row.type === "user")).toHaveLength(1);
 
+        await rpc("claude.managed", { operation: "lead-designate", sessionId, deviceId });
         const host = new ClaudeHostStateStore(data, state.runtimeBootId);
         host.addReport(sessionId, deviceId, reportText, reportId);
         writeFileSync(modeFile, "ordinary");

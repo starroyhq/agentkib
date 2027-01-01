@@ -1100,10 +1100,20 @@ export class SessionPaging {
     const bytes = uncovered.reduce((total, part) => total + part.bytes.length, 0);
     if (!bytes) return;
     this.#reservePageBytes(bytes, foreground);
-    for (const part of uncovered) {
-      const saved = { position: part.position, bytes: Buffer.from(part.bytes), holders: 0 };
-      page.windows.add(saved);
-      this.#holdWindow(dependency, saved);
+    let saved: RetainedWindow[];
+    try {
+      saved = uncovered.map((part) => ({
+        position: part.position,
+        bytes: Buffer.from(part.bytes),
+        holders: 0,
+      }));
+    } catch (error) {
+      this.#pageBytes -= bytes;
+      throw error;
+    }
+    for (const part of saved) {
+      page.windows.add(part);
+      this.#holdWindow(dependency, part);
     }
   }
 

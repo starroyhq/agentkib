@@ -956,7 +956,6 @@ export class SerialSessionQueue {
     if (mutated) diagnostic?.(result);
     return result;
   }
-
   tryQueuePersonalSend(
     scope: QueueScope,
     admission: PersonalSendAdmission,
@@ -1448,7 +1447,8 @@ export class SerialSessionQueue {
       this.#quotaRetries.delete(scope.key);
     let schedulePaused = false;
     const reason = result.reason ?? result.error;
-    let rejection = scheduleRejection(reason, result.controlOutcome);
+    let rejection: ReturnType<typeof scheduleRejection>;
+    rejection = scheduleRejection(reason, result.controlOutcome);
     if (!codex) {
       const settlement = this.#store.settleSerialDispatch({
         original: permit.item,

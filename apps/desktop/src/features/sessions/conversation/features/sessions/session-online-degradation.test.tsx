@@ -269,7 +269,7 @@ it("renders the selected desktop session's ACP plan and replaces it on live upda
   expect(panel).not.toHaveAttribute("open");
   await user.click(screen.getByText("1/1"));
   expect(screen.getByText(completed.text)).toBeVisible();
-  host.emit(3, "state", { revision: 4, status: "idle", turnId: null });
+  host.emit(3, "state", { revision: 4, status: "idle", turnId: null, completedTurnId: turnId });
   expect(screen.getByText(completed.text)).toBeVisible();
   await user.click(screen.getByText("1/1"));
   expect(panel).not.toHaveAttribute("open");
@@ -362,6 +362,92 @@ it.each(["directory only", "live then directory", "reader remount"])(
     });
     expect(screen.getByText("Verified new task")).toBeVisible();
     expect(screen.queryByText("Earlier managed task")).toBeNull();
+  },
+);
+
+it.each(["away", "reattach only", "already observed", "same turn"])(
+  "uses the authoritative idle turn when reattaching a Claude plan (%s)",
+  async (window) => {
+    const host = await mountDesktopConversation(["first", "second"], {}, "claude-code", true);
+    const oldTask = "Work from the earlier Claude turn";
+    const oldPlan: NonNullable<Live["planProgress"]> = {
+      turnId: "first-turn",
+      currentStepId: "first-step",
+      steps: [{ id: "first-step", text: oldTask, status: "in_progress" }],
+    };
+    const oldTerminal = { ...live("first", 2), turnId: oldPlan.turnId, planProgress: oldPlan };
+    const takenOver = {
+      ...oldTerminal,
+      revision: 3,
+      turnId: null,
+      executionLocation: "external",
+      ownershipReason: "owner-opened-elsewhere",
+    };
+    const publishRunning = () =>
+      host.publishExternalTurn({ status: "running", startedAt: "2027-01-01T00:00:00.000Z" });
+    await host.openFirstOnline();
+    host.emit(1, "state", oldTerminal);
+    expect(screen.getByText(oldTask).closest("li")).toHaveAttribute("aria-current", "step");
+
+    if (window === "already observed") {
+      host.emit(2, "state", takenOver);
+      publishRunning();
+      expect(screen.queryByText(oldTask)).toBeNull();
+    }
+    await act(async () => host.controller().choose("second"));
+    const otherPlan: NonNullable<Live["planProgress"]> = {
+      turnId: "second-turn",
+      currentStepId: null,
+      steps: [{ id: "second-step", text: "Independent work in B", status: "pending" }],
+    };
+    host.emit(
+      0,
+      "snapshot",
+      { live: { ...live("second"), turnId: otherPlan.turnId, planProgress: otherPlan } },
+      "second",
+    );
+    host.ready(0, "second");
+    expect(screen.getByText("Independent work in B")).toBeVisible();
+    expect(screen.queryByText(oldTask)).toBeNull();
+    if (window === "away") publishRunning();
+    if (window === "away" || window === "already observed") host.publishExternalTurn(null);
+    expect(screen.getByText("Independent work in B")).toBeVisible();
+
+    await act(async () => host.controller().choose("first"));
+    host.emit(3, "snapshot", {
+      live:
+        window === "same turn"
+          ? oldTerminal
+          : { ...takenOver, revision: 4, ownershipReason: "claude-owner-busy" },
+    });
+    host.ready(3);
+    expect(host.controller().online).toBe(true);
+    expect(host.controller().live?.planProgress).toEqual(oldPlan);
+    expect(host.controller().live?.turnId).toBe(window === "same turn" ? oldPlan.turnId : null);
+    expect(screen.queryByText("Independent work in B")).toBeNull();
+    const assertPlan = () => {
+      if (window === "same turn") expect(screen.getByText(oldTask)).toBeVisible();
+      else expect(screen.queryByText(oldTask)).toBeNull();
+    };
+    assertPlan();
+    host.remountReader();
+    assertPlan();
+
+    host.emit(4, "state", {
+      ...live("first", 5),
+      status: "running",
+      turnId: "new-turn",
+      planProgress: {
+        turnId: "new-turn",
+        currentStepId: "new-step",
+        steps: [{ id: "new-step", text: "Plan for the new Claude turn", status: "in_progress" }],
+      },
+    });
+    expect(screen.queryByText(oldTask)).toBeNull();
+    expect(screen.getByText("Plan for the new Claude turn").closest("li")).toHaveAttribute(
+      "aria-current",
+      "step",
+    );
   },
 );
 

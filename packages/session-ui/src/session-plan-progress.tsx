@@ -1,13 +1,7 @@
 import { ChevronRight, CircleCheck, CircleDashed, CircleDot, ListTodo } from "lucide-react";
-import { useLayoutEffect } from "react";
-import type { Live, WebClient } from "@agentkib/web-client";
+import type { Live } from "@agentkib/web-client";
 import type { ComposerModelLocale } from "./composer-model-copy";
-import {
-  isExternalSessionOwnershipReason,
-  type SessionExternalTurn,
-  type SessionTurnLive,
-  type sessionTurnStatus,
-} from "./session-turn-status";
+import type { SessionTurnLive, sessionTurnStatus } from "./session-turn-status";
 
 const planCopy = {
   "zh-CN": {
@@ -41,40 +35,20 @@ const planCopy = {
 };
 
 const stepIcon = { completed: CircleCheck, in_progress: CircleDot, pending: CircleDashed };
-const withdrawnPlans = new WeakMap<WebClient, Map<string, string>>();
 
-export function useSessionPlanProgress(
-  client: WebClient | undefined,
+export function sessionPlanProgress(
   live: (SessionTurnLive & Pick<Live, "planProgress">) | undefined,
   active: ReturnType<typeof sessionTurnStatus>,
-  external: SessionExternalTurn | null | undefined,
 ) {
   const plan = live?.planProgress;
-  const sessionId = live?.sessionId;
-  const externalTakeover =
-    active?.kind === "running" &&
-    external?.status === "running" &&
-    (live?.status === "idle" || live?.status === "unsupported") &&
-    isExternalSessionOwnershipReason(live.ownershipReason ?? live.reason);
-  const supersededTurn =
-    plan && (active?.turnId ? active.turnId !== plan.turnId : externalTakeover)
-      ? plan.turnId
-      : undefined;
-  useLayoutEffect(() => {
-    if (!client || !sessionId || !supersededTurn) return;
-    let sessions = withdrawnPlans.get(client);
-    if (!sessions) withdrawnPlans.set(client, (sessions = new Map()));
-    sessions.set(sessionId, supersededTurn);
-  }, [client, sessionId, supersededTurn]);
-
   if (!live || !plan?.steps.length) return;
-  // Keep recorded replacements across reader remounts for the same client.
-  if (supersededTurn || (client && withdrawnPlans.get(client)?.get(live.sessionId) === plan.turnId))
-    return;
   if (live.status === "idle") {
-    if (active || (live.turnId && live.turnId !== plan.turnId)) return;
-  } else if (active?.turnId !== plan.turnId || live.turnId !== plan.turnId) return;
-  return plan;
+    // ACP separates completion from the active turn. Claude keeps its last turn
+    // in turnId and clears that binding when an external writer takes over.
+    const completedTurn = "completedTurnId" in live ? live.completedTurnId : live.turnId;
+    return !active && completedTurn === plan.turnId ? plan : undefined;
+  }
+  return active?.turnId === plan.turnId && live.turnId === plan.turnId ? plan : undefined;
 }
 
 export function SessionPlanProgressPanel({

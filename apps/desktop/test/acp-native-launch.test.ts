@@ -548,7 +548,7 @@ describe("ACP launch boundary", () => {
       const closed = Promise.withResolvers<void>();
       const client = AntigravityAcp.spawn(ticket, [], cwd, environment, {
         sharedSessions: {},
-        onSpawn: (_client, child) => child.once("close", () => closed.resolve()),
+        afterExit: () => closed.resolve(),
       });
       try {
         const pid = client.childPid;

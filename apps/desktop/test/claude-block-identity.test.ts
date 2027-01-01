@@ -63,7 +63,49 @@ const io = vi.hoisted(() => ({
       }
     | undefined,
   retirement: undefined as { file: string; complete: () => void } | undefined,
+  ownership: undefined as
+    | {
+        file: string;
+        beforeDescriptor?(): void;
+        read(position: number, length: number, bytesRead: number): void;
+      }
+    | undefined,
 }));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const files = new Map<number, unknown>();
+  return {
+    ...fs,
+    lstatSync: ((...args: unknown[]) => {
+      const stat = Reflect.apply(fs.lstatSync, fs, args) as Stats | BigIntStats | undefined;
+      return withMatchingMetadata(args[0], stat);
+    }) as typeof fs.lstatSync,
+    openSync: ((...args: Parameters<typeof fs.openSync>) => {
+      const fd = fs.openSync(...args);
+      if (args[0] === io.ownership?.file || args[0] === io.matchingMetadata?.file)
+        files.set(fd, args[0]);
+      return fd;
+    }) as typeof fs.openSync,
+    closeSync: (fd: number) => {
+      files.delete(fd);
+      return fs.closeSync(fd);
+    },
+    fstatSync: ((...args: unknown[]) => {
+      const probe = io.ownership;
+      const file = files.get(Number(args[0]));
+      if (probe && file === probe.file) probe.beforeDescriptor?.();
+      return withMatchingMetadata(file, Reflect.apply(fs.fstatSync, fs, args));
+    }) as typeof fs.fstatSync,
+    readSync: ((...args: unknown[]) => {
+      const bytesRead: number = Reflect.apply(fs.readSync, fs, args);
+      const probe = io.ownership;
+      if (probe && files.get(Number(args[0])) === probe.file)
+        probe.read(Number(args[4]), Number(args[3]), bytesRead);
+      return bytesRead;
+    }) as typeof fs.readSync,
+  };
+});
 
 function withMatchingMetadata<T extends Stats | BigIntStats | undefined>(
   file: unknown,
@@ -152,6 +194,7 @@ afterEach(() => {
   io.matchingMetadata = undefined;
   io.retirement = undefined;
   io.witness = undefined;
+  io.ownership = undefined;
   for (const paging of pagers.splice(0)) paging.clear();
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -893,6 +936,14 @@ it
           "truncate and restore during descriptor open",
           "truncate after the second delta",
           "move and restore the path",
+          "ownership sees an empty file",
+          "ownership sees the bound path missing",
+          "ownership sees a short header",
+          "ownership descriptor alone sees shortening",
+          "ownership sees another transcript shorten",
+          "old EOF sees a changed first row",
+          "old EOF sees a changed second row",
+          "old EOF sees only an append",
         ] as const
       ).map((change) => ({ retirement, change })),
     ),
@@ -950,7 +1001,17 @@ it
     const openingReadError = change === "read changed opening before EIO";
     const readChangedOpening = openingReadError || change === "read changed opening before EOF";
     const shortOpeningRead = readChangedOpening || change === "read unchanged opening before EOF";
-    const checkConfirmations = shortOpeningRead || change === "append before";
+    const descriptorAlone = change === "ownership descriptor alone sees shortening";
+    const ownershipShort = change === "ownership sees a short header" || descriptorAlone;
+    const ownershipEmpty = change === "ownership sees an empty file";
+    const ownershipMissing = change === "ownership sees the bound path missing";
+    const unrelatedShort = change === "ownership sees another transcript shorten";
+    const eofFirst = change === "old EOF sees a changed first row";
+    const eofSecond = change === "old EOF sees a changed second row";
+    const eofAppend = change === "old EOF sees only an append";
+    const invalidatesIdentity = ownershipShort || ownershipEmpty || ownershipMissing || eofFirst;
+    const extraSourceProof = invalidatesIdentity || unrelatedShort || eofSecond || eofAppend;
+    const checkConfirmations = shortOpeningRead || change === "append before" || extraSourceProof;
     const confirmedTextId = uuid(71);
     const needsRetry = overflow || equalLengthChange;
     const failedAttempt = needsRetry || shortOpeningRead;
@@ -1040,6 +1101,114 @@ it
         appendFileSync(file, tail);
         expectedFile += tail;
       };
+      if (ownershipEmpty) {
+        truncateSync(file, 0);
+        await expect(read()).rejects.toThrow("session-workspace-mismatch");
+        writeFileSync(file, original);
+        append();
+      }
+      if (ownershipMissing) {
+        const outside = join(f.root, "outside-transcripts.jsonl");
+        renameSync(file, outside);
+        try {
+          await expect(read()).rejects.toThrow("session-workspace-mismatch");
+        } finally {
+          renameSync(outside, file);
+        }
+        append();
+      }
+      if (unrelatedShort) {
+        const otherId = uuid(5);
+        const otherFile = join(project, `${otherId}.jsonl`);
+        const otherFirst = encode({ ...first, sessionId: otherId });
+        writeFileSync(otherFile, otherFirst + encode({ ...latest, sessionId: otherId }));
+        expect(
+          (await readers.eventsForNative("claude-code", otherId, f.workspace, null, 1))
+            .block_source_scope,
+        ).toEqual(expect.any(String));
+        truncateSync(otherFile, Buffer.byteLength(otherFirst));
+        let observedShort = false;
+        io.ownership = {
+          file: otherFile,
+          read: (_position, _length, bytesRead) => {
+            observedShort ||= bytesRead === Buffer.byteLength(otherFirst);
+          },
+        };
+        try {
+          append();
+          const fresh = await read();
+          expect(fresh.block_source_scope).toBe(initial.block_source_scope);
+          expect(observedShort).toBe(true);
+        } finally {
+          io.ownership = undefined;
+        }
+      }
+      if (ownershipShort) {
+        const header = encode(first);
+        if (!descriptorAlone) writeFileSync(file, header);
+        const captured: number[] = [];
+        let descriptors = 0;
+        io.ownership = {
+          file,
+          beforeDescriptor: () => {
+            // The first descriptor is the stable catalog readability check.
+            // Shorten only at the separate ownership descriptor, after its path sample.
+            if (descriptorAlone && ++descriptors === 2) writeFileSync(file, header);
+          },
+          read: (position, length, bytesRead) => {
+            if (position || length !== 256 * 1024) return;
+            captured.push(bytesRead);
+            writeFileSync(file, original);
+            append();
+          },
+        };
+        try {
+          const restored = await read();
+          expect.soft(restored.block_source_scope).not.toBe(initial.block_source_scope);
+          expect.soft(restored.events[0]?.content).toBe("Newly appended");
+          expect(captured).toEqual([Buffer.byteLength(header)]);
+        } finally {
+          io.ownership = undefined;
+        }
+      }
+      if (eofFirst || eofSecond || eofAppend) {
+        append();
+        const edited = eofFirst
+          ? encode(row(2, changed), latest)
+          : eofSecond
+            ? encode(first, row(3, changed))
+            : original;
+        let observed: string | undefined;
+        io.witness = {
+          file,
+          opened: () => {},
+          descriptor: () => {},
+          path: () => {},
+          beforeRead: (position, length) => {
+            if (!eofAppend && !position && length === originalSize && observed === undefined)
+              writeFileSync(file, edited + suffix);
+          },
+          read: (_handle, position, length, bytesRead, sample) => {
+            if (position || length !== originalSize || observed !== undefined) return;
+            expect(bytesRead).toBe(originalSize);
+            observed = sample.toString("utf8");
+            if (!eofAppend) writeFileSync(file, expectedFile);
+            append(appends[1]!);
+          },
+        };
+        try {
+          const reread = read(initial.next_cursor);
+          if (eofAppend)
+            await expect(reread).resolves.toMatchObject({
+              block_source_scope: initial.block_source_scope,
+              events: [expect.objectContaining({ id: uuid(2), content: text.text })],
+            });
+          else await expect(reread).rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
+          expect(observed).toBe(edited);
+        } finally {
+          io.witness = undefined;
+        }
+      }
       if (change === "append before") append();
       if (change === "replace opening")
         replaceWithMatchingMetadata(project, file, row(2, changed), latest);
@@ -1163,7 +1332,7 @@ it
         ]);
         expect(toolItem).toMatchObject({ id: tool.id, kind: "tool-summary" });
         expect(textItem).toMatchObject({ id: confirmedTextId, content: "First second confirmed" });
-        if (shortOpeningRead) {
+        if (shortOpeningRead || invalidatesIdentity) {
           expect.soft(toolItem).not.toHaveProperty("block_identity");
           expect.soft(textItem).not.toHaveProperty("block_identity");
         } else {
@@ -1228,6 +1397,7 @@ it
         change === "rewrite opening during append" ||
         change === "move and restore the path" ||
         readChangedOpening ||
+        invalidatesIdentity ||
         truncated;
       const replacedLater = change === "replace later row" || equalLengthChange;
       if (fastCut || innerCut)
@@ -1242,14 +1412,16 @@ it
         );
       expect.soft(refreshed.block_source_scope === initial.block_source_scope).toBe(!rotation);
       if (replacedLater) expect.soft(refreshed.events[0]?.content).toBe(changed);
-      if (truncated || shortOpeningRead)
+      if (truncated || shortOpeningRead || ownershipEmpty || ownershipShort || ownershipMissing)
         expect.soft(refreshed.events[0]?.content).toBe(expectedNew);
-      if (rotation || replacedLater) {
+      if (eofFirst || eofSecond || eofAppend)
+        expect.soft(refreshed.events[0]?.content).toBe("A second append");
+      if (rotation || replacedLater || eofSecond) {
         await expect
           .soft(read(initial.next_cursor))
           .rejects.toThrow(REMOTE_ERROR_CODES.transcriptCursorStale);
       } else {
-        expect.soft(refreshed.events[0]?.content).toBe(expectedNew);
+        if (!eofAppend) expect.soft(refreshed.events[0]?.content).toBe(expectedNew);
         await expect.soft(read(initial.next_cursor)).resolves.toMatchObject({
           events: [expect.objectContaining({ id: uuid(2), content: text.text })],
           block_source_scope: initial.block_source_scope,

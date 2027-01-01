@@ -29,6 +29,7 @@ export type SessionLogObserver = {
     read: () => Promise<BigIntStats>,
   ): Promise<BigIntStats>;
   assertCurrent(): void;
+  observeOpeningBytes(position: number, prefix: Buffer): void;
 };
 
 type GenerationObservation = { generation: SessionLogGeneration; observed: BigIntStats };
@@ -36,7 +37,7 @@ type GenerationObservation = { generation: SessionLogGeneration; observed: BigIn
 export interface SessionLogSnapshot {
   readonly opened: BigIntStats;
   bytesCurrent(): boolean;
-  invalidateBytes(): void;
+  invalidateBytes(force?: boolean): void;
   generation(): Promise<SessionLogGeneration>;
   currentGeneration(): Promise<SessionLogGeneration | undefined>;
   observeGeneration(): Promise<GenerationObservation | undefined>;
@@ -131,13 +132,19 @@ export async function isSessionLogVersion(file: string, version: BigIntStats): P
   return sameSessionLogVersion(version, await logStat(file));
 }
 
-async function readBytes(fd: FileHandle, position: number, length: number): Promise<Buffer> {
+async function readBytes(
+  fd: FileHandle,
+  position: number,
+  length: number,
+  observer?: SessionLogObserver,
+): Promise<Buffer> {
   const bytes = Buffer.allocUnsafe(length);
   let filled = 0;
   while (filled < length) {
     const { bytesRead } = await fd.read(bytes, filled, length - filled, position + filled);
     if (!bytesRead) break;
     filled += bytesRead;
+    if (position === 0) observer?.observeOpeningBytes(position, bytes.subarray(0, filled));
   }
   return bytes.subarray(0, filled);
 }
@@ -197,14 +204,14 @@ class SessionLog {
         throw new Error("transcript replaced while opening");
       const epoch = this.#byteEpoch;
       const bytesCurrent = () => epoch === this.#byteEpoch;
-      const version = this.#select(fd, opened);
+      const version = this.#select(fd, opened, observer);
       const stat = (options?: { bigint: true }) => (options ? descriptorStat() : fd.stat());
       const observeGeneration = async () => {
         await version.ready;
         const current = await pathStat();
         observer?.assertCurrent();
         if (!bytesCurrent() || !sameSessionLogSource(opened, current)) return;
-        const selected = this.#select(fd, current);
+        const selected = this.#select(fd, current, observer);
         await selected.ready;
         // Keep the actual post-probe sample, even when it differs.
         const observed = selected === version ? current : await pathStat();
@@ -213,8 +220,8 @@ class SessionLog {
       return {
         opened,
         bytesCurrent,
-        invalidateBytes: () => {
-          if (!bytesCurrent()) return;
+        invalidateBytes: (force = false) => {
+          if (!force && !bytesCurrent()) return;
           this.#byteEpoch = {};
           this.invalidateVersion();
         },
@@ -240,7 +247,7 @@ class SessionLog {
               length - filled,
               SESSION_LOG_BLOCK_BYTES - (at % SESSION_LOG_BLOCK_BYTES),
             );
-            const part = await this.#block(fd, version, at, count);
+            const part = await this.#block(fd, version, at, count, observer);
             part.copy(buffer, offset + filled);
             filled += part.length;
             if (part.length < count) break;
@@ -276,7 +283,7 @@ class SessionLog {
     await handle?.then((fd) => fd.close()).catch(() => {});
   }
 
-  #select(fd: FileHandle, stat: BigIntStats): Version {
+  #select(fd: FileHandle, stat: BigIntStats, observer?: SessionLogObserver): Version {
     const previous = this.#version;
     if (previous && sameVersion(previous.stat, stat)) return previous;
     // A snapshot's file version can be checked after the byte reader is evicted.
@@ -301,8 +308,8 @@ class SessionLog {
         const { first, last } = previous;
         if (!first || !last) return;
         const [headNow, tailNow] = await Promise.all([
-          readBytes(fd, first.position, first.bytes.length),
-          readBytes(fd, last.position, last.bytes.length),
+          readBytes(fd, first.position, first.bytes.length, observer),
+          readBytes(fd, last.position, last.bytes.length, observer),
         ]);
         if (first.bytes.equals(headNow) && last.bytes.equals(tailNow)) {
           version.first = first;
@@ -322,10 +329,12 @@ class SessionLog {
     version: Version,
     position: number,
     length: number,
+    observer?: SessionLogObserver,
   ): Promise<Buffer> {
     // Appends racing this read can be observed by its caller, but never seed
     // this version with bytes that weren't in its opening snapshot.
-    if (BigInt(position + length) > version.stat.size) return readBytes(fd, position, length);
+    if (BigInt(position + length) > version.stat.size)
+      return readBytes(fd, position, length, observer);
     const key = Math.floor(position / SESSION_LOG_BLOCK_BYTES);
     const cached = version.blocks.get(key);
     if (cached && cached.position <= position) {
@@ -341,9 +350,9 @@ class SessionLog {
       const bytes = retained
         ? Buffer.concat([
             retained,
-            await readBytes(fd, position + retained.length, length - retained.length),
+            await readBytes(fd, position + retained.length, length - retained.length, observer),
           ])
-        : await readBytes(fd, position, length);
+        : await readBytes(fd, position, length, observer);
       if (bytes.length === length && this.#version === version) {
         if (!version.first || position < version.first.position)
           version.first = { position, bytes: Buffer.from(bytes.subarray(0, APPEND_PROBE_BYTES)) };

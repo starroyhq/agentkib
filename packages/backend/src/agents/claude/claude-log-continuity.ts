@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import {
@@ -9,6 +9,10 @@ import {
   type SessionLogGeneration,
   type SessionLogObserver,
 } from "../../session-log-reader";
+import {
+  CLAUDE_SOURCE_HEAD_BYTES,
+  type ClaudeSourceObservation,
+} from "../../sessions/claude-source-observation";
 
 const MAX_SOURCES = 128;
 
@@ -29,6 +33,7 @@ type Slot = {
   lineage?: Lineage;
   tail: Promise<void>;
   sequence: number;
+  synchronousThrough: number;
   readers: number;
 };
 
@@ -53,6 +58,43 @@ function pathLost(error: unknown): boolean {
     (error instanceof Error &&
       "code" in error &&
       ["ENOENT", "ENOTDIR", "ELOOP"].includes(String(error.code)))
+  );
+}
+
+function retire(slot: Slot, lineage: Lineage): void {
+  if (lineage.observed) invalidateSessionLogVersion(lineage.file, lineage.observed);
+  slot.lineage = undefined;
+}
+
+function breaksContinuity(previous: BigIntStats | undefined, stat: BigIntStats): boolean {
+  return !!previous && (!sameSessionLogSource(previous, stat) || stat.size < previous.size);
+}
+
+function recordStat(lineage: Lineage, stat: BigIntStats, sequence: number): void {
+  const previous = lineage.observed;
+  if (previous?.size === stat.size && !sameSessionLogVersion(previous, stat))
+    lineage.versionConflictThrough = sequence;
+  lineage.observed = stat;
+}
+
+export function completeClaudeOpening(bytes: Buffer): ClaudeOpeningRecord | undefined {
+  const prefix = bytes.subarray(0, CLAUDE_SOURCE_HEAD_BYTES);
+  for (let start = 0; start < prefix.length;) {
+    const end = prefix.indexOf(10, start);
+    if (end < 0) return;
+    const row = prefix.subarray(start, end);
+    start = end + 1;
+    if (row.some((byte) => byte !== 32 && byte !== 9 && byte !== 13))
+      return { fingerprint: createHash("sha256").update(row).digest("hex") };
+  }
+}
+
+function disprovesOpening(lineage: Lineage, opening: ClaudeOpeningRecord): boolean {
+  return (
+    !!lineage.opening &&
+    !lineage.opening.recordUnverified &&
+    !opening.recordUnverified &&
+    lineage.opening.fingerprint !== opening.fingerprint
   );
 }
 
@@ -100,6 +142,7 @@ export class ClaudeLogRead implements SessionLogObserver {
       const firstPath = location === "path" && this.#firstPath;
       if (firstPath) this.#firstPath = false;
       const sequence = ++this.slot.sequence;
+      const previous = this.#lineage.observed;
       let stat: BigIntStats;
       try {
         stat = await read();
@@ -108,20 +151,19 @@ export class ClaudeLogRead implements SessionLogObserver {
         throw error;
       }
       this.assertCurrent();
-      const previous = this.#lineage.observed;
-      if (
-        this.#lineage.file !== this.file ||
-        (previous && (!sameSessionLogSource(previous, stat) || stat.size < previous.size))
-      ) {
+      const overlaps = sequence < this.slot.synchronousThrough;
+      if (this.#lineage.file !== this.file || breaksContinuity(previous, stat)) {
         this.#retire();
-        if (!firstPath || !this.allowsNewLineage) throw staleClaudeLog();
+        if (overlaps || !firstPath || !this.allowsNewLineage) throw staleClaudeLog();
         this.#startLineage(stat);
       } else {
-        if (previous?.size === stat.size && !sameSessionLogVersion(previous, stat))
-          this.#lineage.versionConflictThrough = sequence;
-        this.#lineage.observed = stat;
+        // An ownership check can run while the asynchronous syscall is pending.
+        // Only equal samples can safely share the result across that overlap.
+        if (overlaps && !sameSessionLogVersion(this.#lineage.observed!, stat))
+          throw staleClaudeLog();
+        if (!overlaps) recordStat(this.#lineage, stat, sequence);
       }
-      this.#sequences.set(stat, sequence);
+      this.#sequences.set(stat, overlaps ? this.slot.synchronousThrough : sequence);
       return stat;
     });
     // Reduce this sample before the next one starts, even if its caller has already moved on.
@@ -138,25 +180,27 @@ export class ClaudeLogRead implements SessionLogObserver {
   }
 
   #retire(): void {
-    const { file, observed } = this.#lineage;
-    if (observed) invalidateSessionLogVersion(file, observed);
-    this.slot.lineage = undefined;
+    retire(this.slot, this.#lineage);
   }
 
   /** A complete first row can disprove the identity even if the rest of the read fails. */
   observePartialOpening(opening: ClaudeOpeningRecord): void {
     this.assertCurrent();
-    if (
-      this.opening &&
-      !this.opening.recordUnverified &&
-      this.opening.fingerprint !== opening.fingerprint
-    )
-      this.#retire();
+    if (disprovesOpening(this.#lineage, opening)) this.#retire();
+  }
+
+  /** Accept only actual, contiguous bytes from one read beginning at offset zero. */
+  observeOpeningBytes(position: number, prefix: Buffer): void {
+    if (position !== 0 || !this.current()) return;
+    const opening = completeClaudeOpening(prefix);
+    if (opening) this.observePartialOpening(opening);
   }
 
   observeOpening(opening: ClaudeOpeningRecord, preparingPage = false): void {
     this.assertCurrent();
-    if (this.opening && this.opening.fingerprint !== opening.fingerprint) {
+    if (opening.recordUnverified && this.opening && !this.opening.recordUnverified)
+      throw staleClaudeLog();
+    if (disprovesOpening(this.#lineage, opening)) {
       const observed = this.#lineage.observed;
       this.#retire();
       if (!preparingPage || !this.allowsNewLineage) throw staleClaudeLog();
@@ -209,7 +253,7 @@ export class ClaudeLogRead implements SessionLogObserver {
 
   /** A disproved page prefix invalidates derived pages, while the opening witness survives. */
   invalidatePages(): boolean {
-    if (!this.pagesCurrent()) return false;
+    if (!this.current()) return false;
     this.#lineage.pageVersion++;
     return true;
   }
@@ -234,7 +278,12 @@ export class ClaudeLogContinuity {
   }
 
   start(key: string, file: string, allowsNewLineage: boolean): ClaudeLogRead {
-    const slot = this.#slots.get(key) ?? { readers: 0, sequence: 0, tail: Promise.resolve() };
+    const slot = this.#slots.get(key) ?? {
+      readers: 0,
+      sequence: 0,
+      synchronousThrough: 0,
+      tail: Promise.resolve(),
+    };
     const lineage = (slot.lineage ??= newLineage(file));
     this.#slots.delete(key);
     this.#slots.set(key, slot);
@@ -249,6 +298,44 @@ export class ClaudeLogContinuity {
       lineage,
       reopen: () => this.#read(key, lineage.file, slot, lineage, false),
     };
+  }
+
+  observeBound(matches: (key: string) => boolean): ClaudeSourceObservation[] {
+    const sources: ClaudeSourceObservation[] = [];
+    for (const [key, slot] of this.#slots) {
+      const lineage = slot.lineage;
+      const bound = lineage?.observed;
+      if (!lineage || !bound || !matches(key)) continue;
+      const current = () => this.#slots.get(key) === slot && slot.lineage === lineage;
+      sources.push({
+        file: lineage.file,
+        stat(location, stat) {
+          if (!current()) return;
+          if (breaksContinuity(lineage.observed, stat) || (location === "path" && !stat.isFile())) {
+            retire(slot, lineage);
+            return;
+          }
+          slot.synchronousThrough = ++slot.sequence;
+          recordStat(lineage, stat, slot.sequence);
+        },
+        pathFailed(error) {
+          if (current() && pathLost(error)) retire(slot, lineage);
+        },
+        opening(stat, prefix) {
+          if (
+            !current() ||
+            !lineage.opening ||
+            lineage.opening.recordUnverified ||
+            !sameSessionLogSource(bound, stat)
+          )
+            return true;
+          const opening = completeClaudeOpening(prefix);
+          if (opening && disprovesOpening(lineage, opening)) retire(slot, lineage);
+          return opening !== undefined;
+        },
+      });
+    }
+    return sources;
   }
 
   #read(key: string, file: string, slot: Slot, lineage: Lineage, allowsNewLineage: boolean) {

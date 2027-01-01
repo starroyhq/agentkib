@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import type { ConversationBlockIdentity } from "@agentkib/runtime-protocol";
 import {
@@ -11,18 +11,19 @@ import {
 } from "../../session-log-reader";
 import {
   ClaudeLogContinuity,
+  completeClaudeOpening,
   staleClaudeLog,
   type ClaudeLogProof,
   type ClaudeLogRead,
   type ClaudeOpeningRecord,
 } from "./claude-log-continuity";
+import { CLAUDE_SOURCE_HEAD_BYTES } from "../../sessions/claude-source-observation";
 import { frameOrigin, isClaudeToolItemId } from "./claude-frame-policy";
 import type { JsonObject } from "./claude-managed-io";
 
 export type { ClaudeLogProof, ClaudeLogRead } from "./claude-log-continuity";
 
 const secret = randomBytes(32);
-const CLAUDE_SOURCE_HEAD_BYTES = 16 * 1024;
 const MAX_SCOPE_VERIFICATION_ATTEMPTS = 3;
 // One opening witness in prepare(), then at most one per verification attempt.
 const CLAUDE_SCOPE_READ_BUDGET = (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * CLAUDE_SOURCE_HEAD_BYTES;
@@ -116,24 +117,14 @@ async function nativeSource(
   const size = Math.min(Number(stat.size), CLAUDE_SOURCE_HEAD_BYTES);
   const buffer = Buffer.allocUnsafe(size);
   let filled = 0;
-  let start = 0;
-  let scanFrom = 0;
   let opening: ClaudeOpeningRecord | undefined;
   while (filled < size) {
     const { bytesRead } = await log.readCurrent(buffer, filled, size - filled, filled);
     if (!bytesRead) return;
     filled += bytesRead;
     if (opening) continue;
-    const bytes = buffer.subarray(0, filled);
-    for (let end = bytes.indexOf(10, scanFrom); end >= 0; end = bytes.indexOf(10, start)) {
-      const row = bytes.subarray(start, end);
-      start = end + 1;
-      if (!row.some((byte) => byte !== 32 && byte !== 9 && byte !== 13)) continue;
-      opening = { fingerprint: createHash("sha256").update(row).digest("hex") };
-      if (filled < size) read.observePartialOpening(opening);
-      break;
-    }
-    scanFrom = filled;
+    opening = completeClaudeOpening(buffer.subarray(0, filled));
+    if (opening && filled < size) read.observePartialOpening(opening);
   }
   return opening ?? { fingerprint: "record-unavailable", recordUnverified: true };
 }
@@ -148,6 +139,10 @@ export class ClaudeBlockSources {
 
   begin(key: string, file: string, firstPage: boolean): ClaudeLogRead {
     return this.#continuity.start(key, file, firstPage);
+  }
+
+  observeBound(matches: (key: string) => boolean) {
+    return this.#continuity.observeBound(matches);
   }
 
   async prepare(

@@ -478,9 +478,62 @@ it.each(
   },
 );
 
-it.each(["catalog", "unmanaged"] as const)(
-  "keeps the $0 Claude first page usable after the candidate's early workspace evidence changes",
-  async (entry) => {
+const directoryReadCases = (["catalog", "unmanaged"] as const).flatMap((entry) =>
+  [0, 70, 100].map((prefixKiB) => ({ entry, prefixKiB })),
+);
+
+type DirectoryReadEntry = (typeof directoryReadCases)[number]["entry"];
+
+function readDirectoryPage(
+  f: Awaited<ReturnType<typeof fixture>>,
+  entry: DirectoryReadEntry,
+  limit = 20,
+) {
+  return entry === "catalog"
+    ? f.sessions.events({ sessionId: f.id, limit })
+    : f.sessions.claudeEventsForSession(f.id, null, limit);
+}
+
+it.each(directoryReadCases)(
+  "reads the $entry cold fallback after a stable $prefixKiB KiB prefix without warming the list",
+  async ({ entry, prefixKiB }) => {
+    const f = await fixture();
+    const outside = path.join(f.root, "workspacX");
+    mkdirSync(outside);
+    writeFileSync(
+      path.join(path.dirname(f.file), "sessions-index.json"),
+      JSON.stringify({
+        version: 1,
+        entries: [{ sessionId: f.nativeId, projectPath: f.workspace, fullPath: f.file }],
+      }),
+    );
+    const prefix = JSON.stringify({ type: "progress", data: "x".repeat(prefixKiB * 1024) }) + "\n";
+    const unrelatedDirectory = JSON.stringify({ type: "progress", projectPath: outside }) + "\n";
+    const reply = "Synthetic current reply";
+    writeFileSync(f.file, prefix + unrelatedDirectory + f.head + f.message(reply, "assistant"));
+    const originalVersion = lstatSync(f.file, { bigint: true });
+    const listing = vi.spyOn(ClaudeSessions.prototype, "list");
+    const first = await readDirectoryPage(f, entry, 1);
+    expect(listing).toHaveBeenCalledTimes(1);
+    expect(first.events.map(({ content }) => content)).toContain(reply);
+    expect(first.block_source_scope).toEqual(expect.any(String));
+    expect(first.next_cursor).toEqual(expect.any(String));
+    expect(lstatSync(f.file, { bigint: true })).toMatchObject({
+      dev: originalVersion.dev,
+      ino: originalVersion.ino,
+      size: originalVersion.size,
+      mtimeNs: originalVersion.mtimeNs,
+      ctimeNs: originalVersion.ctimeNs,
+    });
+    const repeat = await readDirectoryPage(f, entry, 1);
+    expect(repeat.events.map(({ content }) => content)).toContain(reply);
+    expect(repeat.block_source_scope).toBe(first.block_source_scope);
+  },
+);
+
+it.each(directoryReadCases)(
+  "keeps the $entry Claude first page usable after the candidate's early workspace evidence changes ($prefixKiB KiB prefix)",
+  async ({ entry, prefixKiB }) => {
     const f = await fixture();
     const outside = path.join(f.root, "workspacX");
     mkdirSync(outside);
@@ -488,30 +541,34 @@ it.each(["catalog", "unmanaged"] as const)(
     expect(Buffer.byteLength(previous)).toBe(Buffer.byteLength(f.head));
     const padding =
       JSON.stringify({ type: "file-history-snapshot", data: "x".repeat(64 * 1024) }) + "\n";
+    const prefix = prefixKiB
+      ? JSON.stringify({ type: "progress", data: "x".repeat(prefixKiB * 1024) }) + "\n"
+      : "";
     const earlier = f.message("Synthetic earlier input");
     const latest = f.message("Synthetic latest reply", "assistant");
-    writeFileSync(f.file, previous + padding.repeat(52) + earlier + padding.repeat(76) + latest);
+    writeFileSync(
+      f.file,
+      prefix + previous + padding.repeat(52) + earlier + padding.repeat(76) + latest,
+    );
 
     const syncBefore = io.bytes.get(f.file) ?? 0;
     let pagingBytes = 0;
     let changed = 0;
     io.pageProbe = { file: f.file, afterRead: (_position, bytes) => (pagingBytes += bytes) };
+    const changedInBlock = prefixKiB ? 64 * 1024 : 0;
     io.syncProbe = (file, bytes, position) => {
-      if (file !== f.file || position !== 0 || !bytes || changed) return;
+      if (file !== f.file || position !== changedInBlock || !bytes || changed) return;
       changed++;
       const fd = openSync(file, "r+");
       try {
-        writeSync(fd, Buffer.from(f.head), 0, Buffer.byteLength(f.head), 0);
+        writeSync(fd, Buffer.from(f.head), 0, Buffer.byteLength(f.head), Buffer.byteLength(prefix));
       } finally {
         closeSync(fd);
       }
       appendFileSync(file, JSON.stringify({ type: "mode", mode: "normal" }) + "\n");
     };
     try {
-      const first =
-        entry === "catalog"
-          ? await f.sessions.events({ sessionId: f.id, limit: 20 })
-          : await f.sessions.claudeEventsForSession(f.id, null, 20);
+      const first = await readDirectoryPage(f, entry);
       expect(changed).toBe(1);
       expect(first.events.map(({ content }) => content)).toContain("Synthetic latest reply");
       expect(first.block_source_scope).toEqual(expect.any(String));
@@ -537,6 +594,52 @@ it.each(["catalog", "unmanaged"] as const)(
     }
   },
 );
+
+it("leaves room for a complete Claude fallback when the cold candidate would find its directory too late", async () => {
+  const f = await fixture();
+  const outside = path.join(f.root, "workspacX");
+  mkdirSync(outside);
+  writeFileSync(
+    path.join(path.dirname(f.file), "sessions-index.json"),
+    JSON.stringify({
+      version: 1,
+      entries: [{ sessionId: f.nativeId, projectPath: f.workspace, fullPath: f.file }],
+    }),
+  );
+  const opening = JSON.parse(f.head);
+  delete opening.cwd;
+  const lateDirectory = JSON.stringify({ type: "progress", projectPath: outside }) + "\n";
+  const paddedHead = JSON.stringify({ type: "progress", data: "x".repeat(1600 * 1024) }) + "\n";
+  const padding =
+    JSON.stringify({ type: "file-history-snapshot", data: "x".repeat(64 * 1024) }) + "\n";
+  const earlier = f.message("Synthetic earlier input");
+  const current = f.message("Synthetic latest reply", "assistant");
+  writeFileSync(
+    f.file,
+    JSON.stringify(opening) +
+      "\n" +
+      paddedHead +
+      lateDirectory +
+      earlier +
+      padding.repeat(100) +
+      current,
+  );
+
+  const syncBefore = io.bytes.get(f.file) ?? 0;
+  let pagingBytes = 0;
+  io.pageProbe = { file: f.file, afterRead: (_position, bytes) => (pagingBytes += bytes) };
+  const first = await readDirectoryPage(f, "catalog").finally(() => {
+    io.pageProbe = undefined;
+  });
+  const syncBytes = (io.bytes.get(f.file) ?? 0) - syncBefore;
+  expect(first.events.map(({ content }) => content)).toContain("Synthetic latest reply");
+  expect(first.block_source_scope).toEqual(expect.any(String));
+  expect(first.next_cursor).toEqual(expect.any(String));
+  expect(syncBytes + pagingBytes).toBeLessThanOrEqual(4 * 1024 ** 2);
+  const older = await f.sessions.events({ sessionId: f.id, cursor: first.next_cursor, limit: 20 });
+  expect(older.events.map(({ content }) => content)).toContain("Synthetic earlier input");
+  expect(older.block_source_scope).toBe(first.block_source_scope);
+});
 
 it.each(["ordinary", "sidechain", "other native ID"] as const)(
   "checks the original Claude directory evidence beyond the first block (%s)",
@@ -565,53 +668,63 @@ it.each(["ordinary", "sidechain", "other native ID"] as const)(
   },
 );
 
-it("refuses a superseded full directory scan for this page and recovers on a stable request", async () => {
-  const f = await fixture();
-  const padding = JSON.stringify({ type: "progress", data: "x".repeat(64 * 1024) }) + "\n";
-  writeFileSync(
-    path.join(path.dirname(f.file), "sessions-index.json"),
-    JSON.stringify({
-      version: 1,
-      entries: [{ sessionId: f.nativeId, projectPath: f.workspace, fullPath: f.file }],
-    }),
-  );
-  const current = f.message("Synthetic current reply", "assistant");
-  const latest = f.message("Synthetic latest reply", "assistant");
-  const anotherId = randomUUID();
-  const drifted = current.replace(f.nativeId, anotherId);
-  expect(Buffer.byteLength(drifted)).toBe(Buffer.byteLength(current));
-  const wrongAt = Buffer.byteLength(f.head + padding.repeat(2));
-  writeFileSync(f.file, f.head + padding.repeat(2) + drifted + padding.repeat(60));
-  const syncBefore = io.bytes.get(f.file) ?? 0;
-  let changed = 0;
-  let pagingBytes = 0;
-  io.pageProbe = { file: f.file, afterRead: (_position, bytes) => (pagingBytes += bytes) };
-  io.syncProbe = (file, bytes, position) => {
-    if (file !== f.file || position < 2 * 1024 ** 2 || !bytes || changed) return;
-    changed++;
-    const fd = openSync(file, "r+");
-    try {
-      writeSync(fd, Buffer.from(current), 0, Buffer.byteLength(current), wrongAt);
-    } finally {
-      closeSync(fd);
-    }
-    appendFileSync(file, latest);
-  };
-  try {
-    await expect(f.sessions.events({ sessionId: f.id, limit: 20 })).rejects.toThrow(
-      "TRANSCRIPT_CURSOR_STALE",
+it.each(
+  (["catalog", "unmanaged"] as const).flatMap((entry) =>
+    [false, true].map((nativeMatch) => ({ entry, nativeMatch })),
+  ),
+)(
+  "refuses a superseded full directory scan for the $entry page and recovers (native match=$nativeMatch)",
+  async ({ entry, nativeMatch }) => {
+    const f = await fixture();
+    const padding = JSON.stringify({ type: "progress", data: "x".repeat(64 * 1024) }) + "\n";
+    writeFileSync(
+      path.join(path.dirname(f.file), "sessions-index.json"),
+      JSON.stringify({
+        version: 1,
+        entries: [{ sessionId: f.nativeId, projectPath: f.workspace, fullPath: f.file }],
+      }),
     );
-    expect(changed).toBe(1);
-    expect((io.bytes.get(f.file) ?? 0) - syncBefore).toBe(2304 * 1024);
-    expect(pagingBytes).toBe(0);
-  } finally {
-    io.syncProbe = undefined;
-    io.pageProbe = undefined;
-  }
-  const stable = await f.sessions.events({ sessionId: f.id, limit: 20 });
-  expect(stable.events.map(({ content }) => content)).toContain("Synthetic latest reply");
-  expect(stable.next_cursor).toEqual(expect.any(String));
-});
+    const current = f.message("Synthetic current reply", "assistant");
+    const latest = f.message("Synthetic latest reply", "assistant");
+    const anotherId = randomUUID();
+    const drifted = current.replace(
+      nativeMatch ? "Synthetic current reply" : f.nativeId,
+      nativeMatch ? "Synthetic current draft" : anotherId,
+    );
+    expect(Buffer.byteLength(drifted)).toBe(Buffer.byteLength(current));
+    const wrongAt = Buffer.byteLength(f.head + padding.repeat(2));
+    writeFileSync(f.file, f.head + padding.repeat(2) + drifted + padding.repeat(60));
+    const syncBefore = io.bytes.get(f.file) ?? 0;
+    let changed = 0;
+    let pagingBytes = 0;
+    io.pageProbe = { file: f.file, afterRead: (_position, bytes) => (pagingBytes += bytes) };
+    io.syncProbe = (file, bytes, position) => {
+      if (file !== f.file || position < 2 * 1024 ** 2 || !bytes || changed) return;
+      changed++;
+      const fd = openSync(file, "r+");
+      try {
+        writeSync(fd, Buffer.from(current), 0, Buffer.byteLength(current), wrongAt);
+      } finally {
+        closeSync(fd);
+      }
+      appendFileSync(file, latest);
+    };
+    try {
+      await expect(readDirectoryPage(f, entry)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+      expect(changed).toBe(1);
+      const listingBytes = 2304 * 1024;
+      const ownerReadBytes = entry === "unmanaged" ? 256 * 1024 : 0;
+      expect((io.bytes.get(f.file) ?? 0) - syncBefore).toBe(listingBytes + ownerReadBytes);
+      expect(pagingBytes).toBe(0);
+    } finally {
+      io.syncProbe = undefined;
+      io.pageProbe = undefined;
+    }
+    const stable = await readDirectoryPage(f, entry);
+    expect(stable.events.map(({ content }) => content)).toContain("Synthetic latest reply");
+    expect(stable.next_cursor).toEqual(expect.any(String));
+  },
+);
 
 describe("Claude read observation cost and identity boundaries", () => {
   it.skipIf(process.platform === "win32")(

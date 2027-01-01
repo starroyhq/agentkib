@@ -32,9 +32,9 @@ interface Asset {
 export function hash(bytes: string | Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
-export function fileTime(value: string): string | null {
+export function fileTime(value: string, observedMtimeNs?: bigint): string | null {
   try {
-    const ns = statSync(value, { bigint: true }).mtimeNs;
+    const ns = observedMtimeNs ?? statSync(value, { bigint: true }).mtimeNs;
     let seconds = ns / 1000000000n,
       nanos = ns % 1000000000n;
     if (nanos < 0) {

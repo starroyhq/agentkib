@@ -49,7 +49,7 @@ import type { ConversationEventPage } from "./session-events";
 import type { DocumentOptions, SessionDocument } from "./session-model";
 import { readEventDocument } from "./session-document-providers";
 import { canonicalize, pathIdentity } from "./paths";
-import { within } from "./files";
+import { within, withinIdentity } from "./files";
 import { handoffActive, handoffCheckpoint, readHandoff } from "./handoff-work";
 import { readCheckout } from "./git-checkouts";
 import { isReparseOrSymlink } from "./native-files";
@@ -63,10 +63,17 @@ import {
 } from "./sessions/history-provider";
 import { createSessionSubagents, getSessionProviderReader } from "./sessions/providers";
 import {
+  CLAUDE_OWNER_HEADER_BYTES,
   chargeClaudeTranscriptRead,
   readClaudeSourceInScope,
   withClaudeTranscriptReadCost,
 } from "./sessions/claude-read-scope";
+import {
+  observeClaudeTranscriptDescriptor,
+  observeClaudeTranscriptOpening,
+  sampleClaudeTranscriptPath,
+  withClaudeSourceObservation,
+} from "./sessions/claude-source-observation";
 
 export type { DshSessionSource, NativeListing } from "./sessions/history-provider";
 
@@ -204,7 +211,15 @@ export class SessionReaders {
         this.verifiedCodexSubagentParent(sessionId, nativeId, workspace),
       verifiedClaudeImageSource: (id) => this.verifiedClaudeReadSource(id),
       verifiedClaudeNativeSource: (nativeRef, workspace) => {
-        const source = this.#verifiedClaudeControlSource(nativeRef, workspace);
+        const key = JSON.stringify([
+          "claude-code",
+          nativeRef.toLowerCase(),
+          pathIdentity(workspace),
+        ]);
+        const source = withClaudeSourceObservation(
+          this.#paging.claudeBlocks.observeBound((candidate) => candidate === key),
+          () => this.#verifiedClaudeControlSource(nativeRef, workspace),
+        );
         return { native: source.session, transcript: source.transcript };
       },
     };
@@ -681,7 +696,7 @@ export class SessionReaders {
     const { session } = this.#verifiedClaudeControlSource(nativeRef, workspace, share);
     return { title: session.title, created_at: session.created_at, updated_at: session.updated_at };
   }
-  /** Read-only resolution checks the indexed identity without parsing or hashing its history. */
+  /** Resolve the read-only source and record contradictions from its ownership checks. */
   verifiedClaudeReadSource(id: string) {
     return readClaudeSourceInScope(this, id, () => this.#locateClaudeReadSource(id));
   }
@@ -692,6 +707,28 @@ export class SessionReaders {
     if (summary.agent !== "claude-code" || summary.sidechain)
       throw new Error("session-not-controllable");
     const root = canonicalize(this.store.workspacePath(summary.workspace_id));
+    return this.#observeClaudeLookup(id, root, true, () =>
+      this.#locateClaudeReadSourceInWorkspace(id, summary.workspace_id, root),
+    );
+  }
+
+  #observeClaudeLookup<T>(id: string, workspace: string, nested: boolean, read: () => T): T {
+    const root = pathIdentity(workspace);
+    const sources = this.#paging.claudeBlocks.observeBound((key) => {
+      const [agent, nativeRef, directory] = JSON.parse(key) as [
+        NativeSession["agent"],
+        string,
+        string,
+      ];
+      return (
+        (directory === root || (nested && withinIdentity(directory, root))) &&
+        this.store.id(agent, nativeRef) === id
+      );
+    });
+    return withClaudeSourceObservation(sources, read);
+  }
+
+  #locateClaudeReadSourceInWorkspace(id: string, workspaceId: string, root: string) {
     const hint = this.store.nativeRefHint?.(id);
     const target = this.#claude.targetedSource(
       hint ?? ((nativeRef) => this.store.id("claude-code", nativeRef) === id),
@@ -718,7 +755,7 @@ export class SessionReaders {
       directory.missing,
     );
     return {
-      workspaceId: summary.workspace_id,
+      workspaceId,
       workspace,
       /** Reading still works; continuing needs the folder back. */
       directoryMissing: directory.missing,
@@ -797,17 +834,21 @@ export class SessionReaders {
       throw new Error("session-workspace-mismatch");
     const transcript = source.transcript;
     const verifyHeader = () => {
-      const pathInfo = lstatSync(transcript);
+      const pathInfo = sampleClaudeTranscriptPath(transcript, () =>
+        lstatSync(transcript, { bigint: true }),
+      );
       if (!pathInfo.isFile() || pathInfo.isSymbolicLink())
         throw new Error("Claude transcript symlink unsupported");
       const fd = openSync(transcript, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
       try {
-        const info = fstatSync(fd);
+        const info = fstatSync(fd, { bigint: true });
+        observeClaudeTranscriptDescriptor(transcript, info);
         if (!info.isFile()) throw new Error("unverified-session-identity");
-        if (allowUnwrittenTranscript && info.size === 0) return false;
-        const buffer = Buffer.alloc(256 * 1024);
+        if (allowUnwrittenTranscript && info.size === 0n) return false;
+        const buffer = Buffer.alloc(CLAUDE_OWNER_HEADER_BYTES);
         const size = readSync(fd, buffer, 0, buffer.length, 0);
         chargeClaudeTranscriptRead(transcript)?.(size);
+        observeClaudeTranscriptOpening(transcript, info)?.(0, buffer.subarray(0, size));
         for (const line of buffer.subarray(0, size).toString("utf8").split("\n")) {
           let row: unknown;
           try {
@@ -963,7 +1004,10 @@ export class SessionReaders {
     const workspace = this.store.workspacePath(summary.workspace_id);
     if (reader?.resolve) {
       // Resolve ownership and the transcript together for each request.
-      const source = await reader.resolve(id, workspace);
+      const lookup = reader.resolve.bind(reader, id, workspace);
+      const source = await (reader.nativeWorkspaceSource
+        ? this.#observeClaudeLookup(id, workspace, false, lookup)
+        : lookup());
       verifyIndexedBinding(workspace);
       if (source) return { summary, ...source, providerResolved: true as const };
       if (agent !== "antigravity")

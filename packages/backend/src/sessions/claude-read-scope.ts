@@ -52,35 +52,49 @@ export function readClaudeSourceInScope(
   }
 }
 
-const firstPageReads = new AsyncLocalStorage<{
-  bytes: Map<string, number>;
-  unstable: Set<string>;
+type DirectoryScanProgress =
+  | { state: "early" | "complete"; version: string }
+  | { state: "unstable" };
+
+type TranscriptReadCost = { bytes: number; directory?: DirectoryScanProgress };
+
+const transcriptReads = new AsyncLocalStorage<{
+  firstPage: boolean;
+  paths: Map<string, TranscriptReadCost>;
 }>();
 
-/** Count source discovery and ownership reads separately for each first-page request. */
+export const CLAUDE_FIRST_PAGE_BODY_BYTES = 4000 * 1024;
+export const CLAUDE_OWNER_HEADER_BYTES = 256 * 1024;
+
+/** Track directory scans per request and charge synchronous reads to the first page. */
 export function withClaudeTranscriptReadCost<T>(cursor: string | null, read: () => T): T {
-  return cursor === null
-    ? firstPageReads.run({ bytes: new Map(), unstable: new Set() }, read)
-    : read();
+  return transcriptReads.run({ firstPage: cursor === null, paths: new Map() }, read);
+}
+
+export function claudeTranscriptReadCost(file: string): TranscriptReadCost | undefined {
+  const paths = transcriptReads.getStore()?.paths;
+  if (!paths) return;
+  const key = lexicalPathIdentity(file);
+  let cost = paths.get(key);
+  if (!cost) paths.set(key, (cost = { bytes: 0 }));
+  return cost;
 }
 
 export function chargeClaudeTranscriptRead(file: string): ((bytes: number) => void) | undefined {
-  const reads = firstPageReads.getStore()?.bytes;
-  if (!reads) return;
-  const key = lexicalPathIdentity(file);
+  if (!transcriptReads.getStore()?.firstPage) return;
+  const cost = claudeTranscriptReadCost(file)!;
   return (bytes) => {
-    reads.set(key, (reads.get(key) ?? 0) + bytes);
+    cost.bytes += bytes;
   };
 }
 
 export function claudeTranscriptReadBytes(file: string): number | undefined {
-  return firstPageReads.getStore()?.bytes.get(lexicalPathIdentity(file));
-}
-
-export function markClaudeTranscriptReadUnstable(file: string): void {
-  firstPageReads.getStore()?.unstable.add(lexicalPathIdentity(file));
+  return transcriptReads.getStore()?.paths.get(lexicalPathIdentity(file))?.bytes;
 }
 
 export function claudeTranscriptReadUnstable(file: string): boolean {
-  return firstPageReads.getStore()?.unstable.has(lexicalPathIdentity(file)) ?? false;
+  return (
+    transcriptReads.getStore()?.paths.get(lexicalPathIdentity(file))?.directory?.state ===
+    "unstable"
+  );
 }

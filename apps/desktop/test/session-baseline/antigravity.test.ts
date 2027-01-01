@@ -1688,6 +1688,206 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     return { native, session, requestId: request.requestId };
   }
 
+  it.skipIf(process.platform === "win32").each(["present", "missing", "unproven intent"] as const)(
+    "reads the original strict-private continuation after a backend restart with its terminal witness %s",
+    async (witness) => {
+      await openPrivateBackend();
+      const { native, session } = await createPrivateSession();
+      const ready = await live(session);
+      const deviceId = host.deviceId;
+      const requestId = randomUUID();
+      const text = "Continue the original private session";
+      const sent = await host.http("/send", {
+        sessionId: session,
+        bootId: host.bootId,
+        requestId,
+        expectedRevision: ready.body.revision,
+        text,
+      });
+      expect(sent).toMatchObject({
+        status: 200,
+        body: { sessionId: session, requestId, accepted: true, completed: false },
+      });
+      expect(promptFrames()).toHaveLength(2);
+      const prompt = promptFrames()[1]!;
+      expect(prompt.params).toEqual({ sessionId: native, prompt: [{ type: "text", text }] });
+      if (witness === "unproven intent") {
+        const db = privateLedger(false);
+        try {
+          db.exec("DROP TRIGGER managed_commands_submitted_intent_snapshot_immutable");
+          expect(
+            db
+              .prepare(
+                "UPDATE managed_commands SET submitted_intent_snapshot=NULL WHERE request_id=?",
+              )
+              .run(requestId).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+        await finishPrivateCreate(session, prompt);
+        const row = privateClaimRow(requestId);
+        expect(row).toMatchObject({
+          phase: "resolved",
+          preservation_state: "unknown-unproven",
+          settlement_state: "withheld",
+        });
+        expect(JSON.parse(String(row?.evidence))).not.toHaveProperty("agyPromptTerminal");
+        expect(await host.http(`/requests/${requestId}`)).toMatchObject({
+          body: { found: true, requestId, status: "unknown", reason: "submitted-intent-unproven" },
+        });
+        expect(promptFrames()).toHaveLength(2);
+        return;
+      }
+      if (witness === "present") {
+        const beforeTerminal = privateClaimRow(requestId);
+        expect(beforeTerminal).toBeDefined();
+        expect(JSON.parse(String(beforeTerminal?.result))).toMatchObject({
+          requestId,
+          sessionId: session,
+          deviceId,
+          accepted: true,
+          completed: false,
+        });
+        expect(JSON.parse(String(beforeTerminal?.evidence))).not.toHaveProperty(
+          "agyPromptTerminal",
+        );
+        const prepare = DatabaseSync.prototype.prepare;
+        const exec = DatabaseSync.prototype.exec;
+        let writer: DatabaseSync | undefined;
+        const observations: {
+          step: string;
+          inside: ReturnType<typeof readPrivateClaimRow>;
+          outside: ReturnType<typeof privateClaimRow>;
+        }[] = [];
+        const capture = (step: string, database: DatabaseSync) => {
+          observations.push({
+            step,
+            inside: readPrivateClaimRow(database, requestId),
+            outside: privateClaimRow(requestId),
+          });
+        };
+        const beforeEvidenceWrite = vi
+          .spyOn(DatabaseSync.prototype, "prepare")
+          .mockImplementation(function (this: DatabaseSync, sql) {
+            if (
+              sql.startsWith(
+                "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state=",
+              )
+            ) {
+              writer = this;
+              capture("evidence write", this);
+            }
+            return prepare.call(this, sql);
+          });
+        const beforeCommit = vi
+          .spyOn(DatabaseSync.prototype, "exec")
+          .mockImplementation(function (this: DatabaseSync, sql) {
+            if (this === writer && sql === "COMMIT") capture("commit", this);
+            exec.call(this, sql);
+          });
+        try {
+          await finishPrivateCreate(session, prompt);
+        } finally {
+          beforeCommit.mockRestore();
+          beforeEvidenceWrite.mockRestore();
+        }
+        expect(observations.map(({ step }) => step)).toEqual(["evidence write", "commit"]);
+        for (const { inside, outside } of observations) {
+          expect(outside).toEqual(beforeTerminal);
+          expect(inside?.submitted_intent_snapshot).toBe(beforeTerminal?.submitted_intent_snapshot);
+          expect(JSON.parse(String(inside?.result))).toMatchObject({ requestId, completed: true });
+        }
+        expect(observations[0]?.inside?.evidence).toBe(beforeTerminal?.evidence);
+        expect(observations[1]?.inside).toEqual(privateClaimRow(requestId));
+      } else {
+        await finishPrivateCreate(session, prompt);
+      }
+
+      const settled = privateClaimRow(requestId);
+      expect(settled).toMatchObject({
+        phase: "resolved",
+        ledger_row_state: "resolved",
+        preservation_state: "not-applicable",
+        settlement_state: "completed",
+      });
+      expect(JSON.parse(String(settled?.submitted_intent_snapshot))).toMatchObject({
+        requestId,
+        operation: "send",
+        targetIdentity: { sessionId: session, nativeId: native, deviceId },
+      });
+      const completed = {
+        requestId,
+        sessionId: session,
+        runtimeBootId: ready.body.runtimeBootId,
+        accepted: true,
+        completed: true,
+        completionObserved: true,
+        controlOutcome: "accepted",
+      };
+      expect(JSON.parse(String(settled?.result))).toMatchObject(completed);
+      if (witness === "missing") {
+        const db = privateLedger(false);
+        try {
+          expect(
+            db
+              .prepare(
+                "UPDATE managed_commands SET evidence=json_remove(evidence,'$.agyPromptTerminal') WHERE request_id=?",
+              )
+              .run(requestId).changes,
+          ).toBe(1);
+        } finally {
+          db.close();
+        }
+      }
+      const before = privateClaimRow(requestId);
+
+      // Keep the HTTP client and its paired device, while reopening the same ledger
+      // through a fresh backend with no resident runner for the continuation.
+      await openPrivateBackend(true, undefined, true);
+      const receipt = await host.http(`/requests/${requestId}`);
+      expect(host.calls).toContainEqual({
+        method: "control.receipt",
+        params: { requestId, deviceId },
+      });
+      expect(promptFrames()).toHaveLength(2);
+      expect(acp.spawn).toHaveBeenCalledTimes(1);
+      expect(privateClaimRow(requestId)).toEqual(before);
+      if (witness === "missing") {
+        expect(receipt).toMatchObject({
+          status: 200,
+          body: {
+            found: true,
+            requestId,
+            status: "unknown",
+            completionObserved: false,
+            ack: { controlOutcome: "unknown", reason: "submitted-intent-unproven" },
+          },
+        });
+        return;
+      }
+      expect(receipt).toMatchObject({
+        status: 200,
+        body: {
+          found: true,
+          requestId,
+          sessionId: session,
+          operation: "send",
+          status: "accepted",
+          completionObserved: true,
+          ack: completed,
+        },
+      });
+      expect(JSON.parse(String(settled?.evidence))).toMatchObject({
+        agyPromptTerminal: {
+          rpcId: String(prompt.id),
+          at: expect.any(Number),
+          outcome: "completed",
+        },
+      });
+    },
+  );
+
   it
     .skipIf(process.platform === "win32")
     .each([
@@ -3997,15 +4197,19 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     if (pendingRequestId) expect(privateClaimRow(pendingRequestId)).toEqual(pending);
   });
 
-  function privateClaimRow(requestId: string) {
-    const db = privateLedger();
-    try {
-      return db
-        .prepare(`
+  function readPrivateClaimRow(db: DatabaseSync, requestId: string) {
+    return db
+      .prepare(`
         SELECT phase,ledger_row_state,preservation_state,settlement_state,result,evidence,submitted_intent_snapshot
         FROM managed_commands WHERE request_id=?
       `)
-        .get(requestId);
+      .get(requestId);
+  }
+
+  function privateClaimRow(requestId: string) {
+    const db = privateLedger();
+    try {
+      return readPrivateClaimRow(db, requestId);
     } finally {
       db.close();
     }

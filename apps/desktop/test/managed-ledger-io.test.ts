@@ -869,12 +869,10 @@ describe("managed command receipt retention", () => {
     }
   });
 
-  it("requires proof when the production observation writer completes an AGY send", () => {
-    const { dir, file } = fixture();
-    const id = ids[1]!;
+  function prepareAgyObservation(dir: string, requestId: string) {
     const facts = {
       operation: "send",
-      requestId: id,
+      requestId,
       sessionId: "session",
       deviceId: "dev-a",
       fingerprint: "fingerprint",
@@ -883,13 +881,12 @@ describe("managed command receipt retention", () => {
       runtimeBootId: "boot-a",
       nativeId: "native-observe-proof",
     };
-    const factsFor = (requestId: string) => ({ ...facts, requestId });
     const snapshot = {
       version: 1,
       operation: "send",
-      intentId: id,
-      requestId: id,
-      attemptId: id,
+      intentId: requestId,
+      requestId,
+      attemptId: requestId,
       fingerprint: "fingerprint",
       sessionId: "session",
       workspaceId: "workspace-a",
@@ -906,16 +903,23 @@ describe("managed command receipt retention", () => {
       productionEntry: "session-provider.control",
       observedAt: 1,
     };
-    const prepare = (requestId: string) => {
-      claimManagedCommand(dir, requestId, "session", "fingerprint", "dev-a", factsFor(requestId), {
-        ...snapshot,
-        intentId: requestId,
-        requestId,
-        attemptId: requestId,
-      });
-      finishManagedCommand(dir, requestId, { accepted: true, completed: false, requestId });
-    };
-    prepare(id);
+    claimManagedCommand(
+      dir,
+      requestId,
+      facts.sessionId,
+      facts.fingerprint,
+      facts.deviceId,
+      facts,
+      snapshot,
+    );
+    finishManagedCommand(dir, requestId, { accepted: true, completed: false, requestId });
+    return facts;
+  }
+
+  it("requires proof when the production observation writer completes an AGY send", () => {
+    const { dir, file } = fixture();
+    const id = ids[1]!;
+    const facts = prepareAgyObservation(dir, id);
     const observe = (terminalWitness?: Record<string, unknown>) =>
       observeManagedCommandCompletion(
         dir,
@@ -949,13 +953,13 @@ describe("managed command receipt retention", () => {
       held.close();
     }
     const completedId = ids[2]!;
-    prepare(completedId);
+    const completionFacts = prepareAgyObservation(dir, completedId);
     const completeWithWitness = () =>
       observeManagedCommandCompletion(
         dir,
         "session",
         { permitMissingRequestId: false },
-        factsFor(completedId),
+        completionFacts,
         {
           accepted: true,
           completed: true,
@@ -1483,56 +1487,92 @@ describe("managed command receipt retention", () => {
     }
   });
 
-  it("rolls back the receipt and all AGY lifecycle columns when the second update fails", () => {
-    const { dir, file } = fixture();
-    const id = ids[6]!;
-    const facts = {
-      operation: "send",
-      executionMode: "antigravity-acp-managed",
-      workspaceId: "workspace-a",
-      runtimeBootId: "boot-a",
-      nativeId: "native-second-update",
-    };
-    claimManagedCommand(dir, id, "session", "fingerprint", "dev-a", facts);
-    finishManagedCommand(dir, id, { accepted: true, completed: false, requestId: id });
-    const database = new DatabaseSync(file);
-    try {
-      const before = database
-        .prepare(
-          "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
-        )
-        .get(id);
-      const originalExec = DatabaseSync.prototype.exec;
-      const commitFailure = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
-        sql: string,
-      ) {
-        if (sql.trim() === "COMMIT") throw new Error("AGY commit failure");
-        return originalExec.call(this, sql);
-      });
+  it.each(["evidence write", "commit"] as const)(
+    "rolls back the AGY receipt, lifecycle and terminal witness when the %s fails",
+    (fault) => {
+      const { dir, file } = fixture();
+      const id = ids[6]!;
+      const facts = prepareAgyObservation(dir, id);
+      const terminal = { outcome: "completed", rpcId: "observe-terminal", at: 2 };
+      const reader = new DatabaseSync(file, { readOnly: true });
+      const read = (database: DatabaseSync) =>
+        database
+          .prepare(
+            "SELECT phase,result,ledger_row_state,preservation_state,settlement_state,evidence,submitted_intent_snapshot FROM managed_commands WHERE request_id=?",
+          )
+          .get(id);
+      const before = read(reader);
+      const prepare = DatabaseSync.prototype.prepare;
+      const exec = DatabaseSync.prototype.exec;
+      let writer: DatabaseSync | undefined;
+      let duringEvidenceWrite: ReturnType<typeof read>;
+      let duringCommit: ReturnType<typeof read>;
+      const fail = new Error(`AGY ${fault} failure`);
+      const evidenceWrite = vi
+        .spyOn(DatabaseSync.prototype, "prepare")
+        .mockImplementation(function (this: DatabaseSync, sql) {
+          if (
+            sql.startsWith(
+              "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state=",
+            )
+          ) {
+            writer = this;
+            duringEvidenceWrite = read(this);
+            if (fault === "evidence write") throw fail;
+          }
+          return prepare.call(this, sql);
+        });
+      const commit = vi
+        .spyOn(DatabaseSync.prototype, "exec")
+        .mockImplementation(function (this: DatabaseSync, sql) {
+          if (this === writer && sql === "COMMIT") {
+            duringCommit = read(this);
+            if (fault === "commit") throw fail;
+          }
+          exec.call(this, sql);
+        });
       try {
         expect(() =>
           observeManagedCommandCompletion(
             dir,
-            "session",
+            facts.sessionId,
             { permitMissingRequestId: false },
             facts,
-            { accepted: true, completed: true, completionObserved: true, requestId: id },
+            {
+              accepted: true,
+              completed: true,
+              completionObserved: true,
+              requestId: id,
+              controlOutcome: "accepted",
+            },
+            terminal,
           ),
-        ).toThrow("AGY commit failure");
+        ).toThrow(fail);
+        expect(JSON.parse(String(duringEvidenceWrite?.result))).toMatchObject({
+          requestId: id,
+          completed: true,
+        });
+        expect(duringEvidenceWrite?.evidence).toBe(before?.evidence);
+        if (fault === "commit") {
+          expect(duringCommit).toMatchObject({
+            phase: "resolved",
+            ledger_row_state: "resolved",
+            preservation_state: "not-applicable",
+            settlement_state: "completed",
+            submitted_intent_snapshot: before?.submitted_intent_snapshot,
+          });
+          expect(JSON.parse(String(duringCommit?.evidence))).toMatchObject({
+            agyPromptTerminal: terminal,
+          });
+        } else expect(duringCommit).toBeUndefined();
+        expect(read(reader)).toEqual(before);
       } finally {
-        commitFailure.mockRestore();
+        commit.mockRestore();
+        evidenceWrite.mockRestore();
+        reader.close();
       }
-      expect(
-        database
-          .prepare(
-            "SELECT phase,result,ledger_row_state,preservation_state,settlement_state FROM managed_commands WHERE request_id=?",
-          )
-          .get(id),
-      ).toEqual(before);
-    } finally {
-      database.close();
-    }
-  });
+    },
+  );
 
   it("withholds a failed native completion and preserves the three-layer fence", () => {
     const { dir, file } = fixture();

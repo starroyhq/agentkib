@@ -45,6 +45,7 @@ function requestIdOf(result: Record<string, unknown>): string | null | "invalid"
  * use one unique native evidence match, which preserves their older empty-ID
  * receipt shape without allowing a session-wide scan.
  */
+/* write-port: antigravity-private-terminal-completion */
 export function observeManagedCommandCompletion(
   database: DatabaseSync,
   dataDir: string,
@@ -125,13 +126,22 @@ export function observeManagedCommandCompletion(
         agyManaged && object(parsedEvidence)
           ? (bindAgyResultIdentity(result, parsedEvidence, identity) ?? result)
           : result;
+      // Validate the same evidence the cold reader will see after this transaction commits.
+      const completionEvidence =
+        agyManaged &&
+        identity.operation === "send" &&
+        object(parsedEvidence) &&
+        parsedEvidence.agyPromptTerminal == null &&
+        terminalWitness
+          ? { ...parsedEvidence, agyPromptTerminal: terminalWitness }
+          : parsedEvidence;
       const provenCompletion =
         !agyManaged ||
         isProvenAgySendCompletion(
           proofResult,
-          parsedEvidence,
+          completionEvidence,
           submittedIntentSnapshot,
-          terminalWitness,
+          undefined,
           identity,
         );
       const held =
@@ -171,11 +181,16 @@ export function observeManagedCommandCompletion(
             }
           : held;
       if (replayQueueEffectReceipt(row, completed)) continue;
+      const durableEvidence =
+        provenCompletion && completionEvidence !== parsedEvidence
+          ? JSON.stringify(completionEvidence)
+          : null;
       authorizeQueueEvidenceWrite("settle", row.request_id, row.request_id, [
         sessionId,
         row,
         expectedEvidence,
         completed,
+        durableEvidence,
       ]);
       database
         .prepare("UPDATE managed_commands SET phase='resolved',result=? WHERE request_id=?")
@@ -183,11 +198,12 @@ export function observeManagedCommandCompletion(
       if (agyManaged)
         database
           .prepare(
-            "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state=?,settlement_state=? WHERE request_id=?",
+            "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state=?,settlement_state=?,evidence=COALESCE(?,evidence) WHERE request_id=?",
           )
           .run(
             submittedPreservationState(completed),
             submittedSettlementState(completed),
+            durableEvidence,
             row.request_id,
           );
     }

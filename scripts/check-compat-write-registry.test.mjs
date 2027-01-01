@@ -518,7 +518,7 @@ test("blocks revived and unmarked writes and synchronized marker and registry de
     assert.deepEqual(baseline.report.newDebt, []);
     assert.deepEqual(
       baseline.report.retiredWritePorts.map(({ id }) => id),
-      ["codex-owner-wait-delivering"],
+      ["codex-owner-wait-delivering", "antigravity-private-terminal-completion"],
     );
 
     const ownerWait = join(fixture, "packages/backend/src/agents/codex/owner-wait.ts");
@@ -544,6 +544,36 @@ ${dispatchEntry}
       /retired write-port reappeared: agents\/codex\/owner-wait.ts#beforeDispatch/,
     );
     writeFileSync(ownerWait, currentOwnerWait);
+
+    const terminal = join(fixture, "packages/backend/src/sessions/managed-command-completion.ts");
+    const terminalSource = readFileSync(terminal, "utf8");
+    const writeEvidence = "      if (agyManaged)\n        database\n          .prepare(";
+    assert.equal(terminalSource.split(writeEvidence).length, 2);
+    writeFileSync(
+      terminal,
+      terminalSource.replace(
+        writeEvidence,
+        `      if (agyManaged && durableEvidence)
+        database
+          .prepare(
+            "UPDATE managed_commands SET ledger_row_state='resolved',preservation_state=?,settlement_state=? WHERE request_id=?",
+          )
+          .run(
+            submittedPreservationState(completed),
+            submittedSettlementState(completed),
+            row.request_id,
+          );
+      else ${writeEvidence.trimStart()}`,
+      ),
+    );
+    const revivedTerminal = run();
+    assert.equal(revivedTerminal.status, 1, revivedTerminal.stderr);
+    assert.deepEqual(revivedTerminal.report.newDebt, []);
+    assert.match(
+      revivedTerminal.stderr,
+      /retired write-port reappeared: sessions\/managed-command-completion.ts#observeManagedCommandCompletion/,
+    );
+    writeFileSync(terminal, terminalSource);
 
     const path = join(fixture, "packages/backend/src/sessions/queue-evidence-commit.ts");
     const marker = "  const mark = database.prepare(";

@@ -1184,6 +1184,15 @@ const groups = [
     ["writeQueueStoreRecord(database, scope, previous, verified)"],
   ],
   [
+    "sessions/managed-command-completion.ts",
+    "observeManagedCommandCompletion",
+    "permit",
+    permit("authorizeQueueEvidenceWrite("),
+    [
+      "database .prepare( \"UPDATE managed_commands SET ledger_row_state='resolved',preservation_state=?,settlement_state=?,evidence=COALESCE(?,evidence) WHERE request_id=?\", )",
+    ],
+  ],
+  [
     "sessions/serial-queue-reservation.ts",
     "authorizeHandoff",
     "permit",

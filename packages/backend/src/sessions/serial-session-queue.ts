@@ -1018,7 +1018,6 @@ export class SerialSessionQueue {
       );
     }
   }
-
   async scheduleList(onSkipped?: () => void) {
     for (const [id, permit] of this.#permits) {
       if (permit.expiresAt >= Date.now()) continue;
@@ -1319,6 +1318,7 @@ export class SerialSessionQueue {
           permit,
           () => dispatchedAt,
           verifyBeforeMark,
+          this.queuedReports?.(),
         );
       localUnwritten = false;
       const response = await observeControlClaim(

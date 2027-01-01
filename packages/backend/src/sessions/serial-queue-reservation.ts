@@ -1,3 +1,7 @@
+import { isDeepStrictEqual } from "node:util";
+import { withManagedLedgerReader } from "../managed-ledger";
+import { combineEffectSources, withEffectPreparation } from "../managed/effect-permission";
+import { captureQueuedWorkerEffect } from "../orchestration/worker-effect";
 import type { DatabaseSync } from "node:sqlite";
 import {
   REMOTE_ERROR_CODES as codes,
@@ -141,18 +145,59 @@ export function assertSerialQueueReportReady(
   if (serialQueueReportHeld(database, scope, item, reports)) throw custodyRefused("report-hold");
 }
 
+/** The mark reserves the attempt. This source still owns the final report handoff. */
+export function captureSerialQueueReportEffect(
+  dataDir: string,
+  scope: SerialQueueScope,
+  item: ClaudeHostWork,
+  reports: QueuedLeadReportAuthority | undefined,
+  dispatchedAt: () => number | undefined,
+) {
+  if (!scopeRequiresReportCustody(scope)) return;
+  const readOrigin = (database: DatabaseSync) =>
+    queuedLeadReportOrigin(database, scope.sessionId, item.id, item.originRequestId);
+  const captured = withManagedLedgerReader(
+    dataDir,
+    (database) => ({ origin: readOrigin(database) }),
+    "no-wait",
+  );
+  if (!captured) throw new Error(codes.receiptUnavailable);
+  const { origin } = captured;
+  if (origin === undefined) return;
+  if (!origin || !reports) throw custodyRefused("report-hold");
+
+  const lanes = new Set(origin.routing.sourceLaneIds);
+  if (origin.routing.quitLaneId) lanes.add(origin.routing.quitLaneId);
+  if (!lanes.size) lanes.add("");
+  const continuity = combineEffectSources(
+    ...[...lanes].map((lane) => captureQueuedWorkerEffect(dataDir, scope.sessionId, lane)),
+  );
+  return withEffectPreparation(() => {
+    if (dispatchedAt() === undefined) return;
+    const verdict = withManagedLedgerReader(
+      dataDir,
+      (database) => serialQueueReportCustody(database, scope, item, reports, false, origin).effect,
+      "no-wait",
+    );
+    if (verdict !== "send")
+      throw custodyRefused(verdict === "return" || verdict === "drop" ? "report" : "report-hold");
+  }, continuity);
+}
+
 function serialQueueReportCustody(
   database: DatabaseSync,
   scope: SerialQueueScope,
   item: ClaudeHostWork,
   reports: QueuedLeadReportAuthority | undefined,
   take: boolean,
+  expectedOrigin?: NonNullable<ReturnType<typeof queuedLeadReportOrigin>>,
 ): { effect: "ordinary" | "send" | "hold" | "drop" | "return"; report?: QueuedLeadReport } {
   if (sessionProviderDeclaration(scope.agent)?.connection?.kind === "plugin-bridge")
     return { effect: "ordinary" };
   const { originRequestId } = item;
   const agy = scopeRequiresReportCustody(scope);
   const origin = queuedLeadReportOrigin(database, scope.sessionId, item.id, originRequestId);
+  if (expectedOrigin && !isDeepStrictEqual(origin, expectedOrigin)) return { effect: "hold" };
   if (
     origin === undefined &&
     !(

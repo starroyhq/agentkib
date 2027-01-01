@@ -51,6 +51,12 @@ export const workerEffectTransferObligations = {
     "Worker approval or stop / L / ACP decision / AGY or Devin / bound-source",
     "acpDispatchGuard(0 1,callee 1,0) runWithAcpWriteAuthority(0 1 2)",
   ],
+  RAgyReportWire: [
+    "accepted report queue / R / send report / AGY / final-frame",
+    "captureDshQueuedEffect(1 2 3 5) captureSerialQueueReportEffect(0 1 2 3 4) " +
+      "queuedLeadReportOrigin(0 1 2 3) captureQueuedWorkerEffect(0 1 2) withEffectPreparation(1) " +
+      "serialQueueReportCustody(0 1 2 3 4 5) isDeepStrictEqual(0 1) combineEffectSources(0 1)",
+  ],
   ReportWithdrawal: [
     "Lead transfer / report / queue-delete / non-ACP-verification host / transaction",
     "mayWithdraw(0) control(0,operation 0,queuedSubmissionId 1,left 1,right,beforeQueueWithdrawal)",
@@ -231,8 +237,11 @@ const trackedCalls = new Map([
       "watchDshQueuePause",
       "withEffectPreparation",
       "verifyBeforeMark",
+      "captureSerialQueueReportEffect",
+      "combineEffectSources",
     ],
   ],
+  ["sessions/serial-queue-reservation.ts", ["captureQueuedWorkerEffect", "withEffectPreparation"]],
   ["sessions/serial-session-queue.ts", ["captureDshQueuedEffect", "observeControlClaim"]],
   ["sessions/serial-provider-dispatch.ts", ["dispatch", "control", "runWithAcpWriteAuthority"]],
   ["sessions/acp-dispatch-routing.ts", ["runWithAcpWriteAuthority", "requireAcpSource"]],

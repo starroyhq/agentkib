@@ -167,6 +167,18 @@ it("requires the registered Claude, Codex, DSH and common sealed port boundaries
 
 it.each([
   {
+    file: "sessions/dsh-queued-effect.ts",
+    original: "combineEffectSources(check, report)",
+    changed: "combineEffectSources(check, undefined)",
+    routes: ["RAgyReportWire"],
+  },
+  {
+    file: "sessions/serial-queue-reservation.ts",
+    original: "serialQueueReportCustody(database, scope, item, reports, false, origin).effect",
+    changed: "serialQueueReportCustody(database, scope, item, reports, false).effect",
+    routes: ["RAgyReportWire"],
+  },
+  {
     file: "orchestration-service.ts",
     original: "issueDelegatedAcpRestart(request, acpHost, source)",
     changed: "issueDelegatedAcpRestart(request, acpHost, undefined)",

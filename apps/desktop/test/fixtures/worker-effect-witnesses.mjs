@@ -19,6 +19,20 @@ const nativeWindow = "handoff";
 
 export const workerEffectWitnesses = [
   ...cases(
+    "antigravity-shared-worker-host.test.ts",
+    "RAgyReportWire",
+    "final-frame",
+    "rechecks an AGY queued report at its actual ACP handoff (%s)",
+    [
+      ["unchanged", "allow"],
+      ["pause", "withhold"],
+      ["pause then resume", "withhold"],
+      ["missing custody", "withhold"],
+      ["pause after handoff", "settle"],
+    ],
+    "darwin",
+  ),
+  ...cases(
     integration,
     "LRestartDevinCancel",
     "cancel-wire",

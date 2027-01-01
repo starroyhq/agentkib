@@ -673,6 +673,22 @@ export const workerEffectPortMigrations = [
     ],
   ],
   [
+    "sessions/dsh-queued-effect.ts",
+    "Compose the report and queue authority at the existing native handoff.",
+    [],
+    [
+      [
+        "captureDshQueuedEffect",
+        "call",
+        "captureSerialQueueReportEffect",
+        null,
+        ["dataDir", "scope", "item", "reports", "dispatchAt"],
+        null,
+      ],
+      ["captureDshQueuedEffect", "call", "combineEffectSources", null, ["check", "report"], null],
+    ],
+  ],
+  [
     "sessions/serial-provider-dispatch.ts",
     "Scheduled ACP work holds the original captured drain source.",
     [
@@ -711,6 +727,32 @@ export const workerEffectPortMigrations = [
     ],
   ],
   [
+    "sessions/serial-queue-reservation.ts",
+    "Bind the report custody and original Lead continuity to this queue attempt.",
+    [],
+    [
+      [
+        "captureSerialQueueReportEffect",
+        "call",
+        "captureQueuedWorkerEffect",
+        null,
+        ["dataDir", "scope.sessionId", "lane"],
+        null,
+      ],
+      [
+        "captureSerialQueueReportEffect",
+        "call",
+        "withEffectPreparation",
+        null,
+        [
+          '() => { if (dispatchedAt() === undefined) return; const verdict = withManagedLedgerReader( dataDir, (database) => serialQueueReportCustody(database, scope, item, reports, false, origin).effect, "no-wait", ); if (verdict !== "send") throw custodyRefused(verdict === "return" || verdict === "drop" ? "report" : "report-hold"); }',
+          "continuity",
+        ],
+        null,
+      ],
+    ],
+  ],
+  [
     "sessions/serial-session-queue.ts",
     "Queue capture supplies the same drain witness to each applicable provider.",
     [
@@ -739,7 +781,14 @@ export const workerEffectPortMigrations = [
         "call",
         "captureDshQueuedEffect",
         null,
-        ["this", "scope", "permit", "() => dispatchedAt", "verifyBeforeMark"],
+        [
+          "this",
+          "scope",
+          "permit",
+          "() => dispatchedAt",
+          "verifyBeforeMark",
+          "this.queuedReports?.()",
+        ],
         null,
         ["if !codex"],
       ],

@@ -108,6 +108,12 @@ describe("DSH effect boundary", () => {
     },
     {
       file: "sessions/serial-session-queue.ts",
+      expression: "verifyBeforeMark,\n          this.queuedReports?.(),",
+      replacement: "verifyBeforeMark,",
+      id: "capture-drain",
+    },
+    {
+      file: "sessions/serial-session-queue.ts",
       expression: "nativeEffect?.check ?? assertCurrent,",
       replacement: "assertCurrent,",
       id: "forward-drain",

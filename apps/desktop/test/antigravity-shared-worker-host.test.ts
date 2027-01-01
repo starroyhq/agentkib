@@ -1,3 +1,7 @@
+import {
+  queuedLeadReportAuthority,
+  type QueuedLeadReportAuthority,
+} from "../../../packages/backend/src/orchestration/queued-lead-report";
 import { issueDelegatedAcpRestart } from "../../../packages/backend/src/managed/effect-handoff";
 import type { WorkerRestartRequest } from "../../../packages/backend/src/orchestration-service";
 import type { SessionProviderRegistry } from "../../../packages/backend/src/session-provider";
@@ -276,6 +280,7 @@ function fixture(
   writerPid = 100,
   queuedAttachments = false,
   shallowSupport = false,
+  retainedReports?: () => QueuedLeadReportAuthority | undefined,
 ) {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-agy-worker-host-")));
   const home = path.join(root, "home");
@@ -662,7 +667,26 @@ function fixture(
     }));
   });
   const restartHost = () =>
-    new WebReadRequests(store, readers, data, () => 0n, env, publish, undefined, undefined, policy);
+    new WebReadRequests(
+      store,
+      readers,
+      data,
+      () => 0n,
+      env,
+      publish,
+      undefined,
+      undefined,
+      policy,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      retainedReports && {
+        checkDeferredCodexSend: () => "revoked",
+        deferredCodexSendResult: () => undefined,
+        serialLeadReports: retainedReports,
+      },
+    );
   const restartProcess = () => {
     const nextCommands = new Commands();
     const nextReaders = new SessionReaders(
@@ -11502,8 +11526,11 @@ async function sharedDiscardGateway(
   return { gateway, live, forwarded };
 }
 
-async function queuedReportForWithdrawal() {
-  const f = fixture();
+async function queuedReportForWithdrawal(retainAuthority = false) {
+  let authority: QueuedLeadReportAuthority | undefined;
+  const f = retainAuthority
+    ? fixture(false, false, undefined, false, 100, false, false, () => authority)
+    : fixture();
   initializeProviderWork(f.data, f.store, { AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1" });
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
@@ -11516,6 +11543,12 @@ async function queuedReportForWithdrawal() {
     paused: false,
     reason: null,
     scope: defaultLeadScope([workspaceId]),
+  });
+  authority = queuedLeadReportAuthority({
+    registry: () => leads,
+    enabled: () => true,
+    ready: () => false,
+    wake: () => {},
   });
   const origin = randomUUID();
   const reportId = randomUUID();
@@ -11566,8 +11599,114 @@ async function queuedReportForWithdrawal() {
       db.close();
     }
   };
-  return { f, sessionId, origin, reportId, text, id, key, restore, lose, persisted };
+  return { f, sessionId, origin, reportId, text, id, key, restore, lose, persisted, leads };
 }
+
+it.each([
+  "unchanged",
+  "pause",
+  "pause then resume",
+  "missing custody",
+  "pause after handoff",
+] as const)("rechecks an AGY queued report at its actual ACP handoff (%s)", async (change) => {
+  const { f, sessionId, text, id, origin, leads, lose, persisted } =
+    await queuedReportForWithdrawal(true);
+  const target = (await f.web.serialScheduleList()).find((entry) => entry.sessionId === sessionId)!;
+  expect(target.next?.itemId).toBe(id);
+  const scheduled = {
+    sessionId,
+    requestId: target.next!.requestId,
+    itemId: id,
+    deviceId: target.next!.deviceId,
+    expectedRevision: target.revision,
+    runtimeBootId: target.runtimeBootId,
+  };
+  const prepared = await f.web.serialSchedule({ ...scheduled, operation: "schedule-prepare" });
+  expect(prepared).toMatchObject({ accepted: true });
+  const calls = f.writes.length;
+  const originalReceipt = persisted().originRow;
+  expect(originalReceipt).toMatchObject({
+    request_id: origin,
+    phase: "resolved",
+    device_id: deviceId,
+  });
+  const pause = () => {
+    leads.update(sessionId, (lead) => {
+      lead.paused = true;
+      lead.reason = "user-paused";
+    });
+    expect(leads.get(sessionId)?.paused).toBe(true);
+  };
+  if (change === "pause after handoff")
+    f.observeWrite((frame) => {
+      if (frame.method === "session/prompt" && frame.params.sessionId === f.nativeId(sessionId))
+        pause();
+    });
+  const exec = DatabaseSync.prototype.exec;
+  let dispatch: DatabaseSync | undefined,
+    seen = false;
+  const observation = vi
+    .spyOn(DatabaseSync.prototype, "exec")
+    .mockImplementation(function (this: DatabaseSync, sql) {
+      if (
+        sql === "BEGIN IMMEDIATE" &&
+        !dispatch &&
+        new Error().stack?.includes("dispatchManagedCommand")
+      )
+        dispatch = this;
+      exec.call(this, sql);
+      if (!seen && sql === "COMMIT" && this === dispatch) {
+        seen = true;
+        if (change === "pause" || change === "pause then resume") {
+          pause();
+          if (change === "pause then resume") {
+            leads.update(sessionId, (lead) => {
+              lead.paused = false;
+              lead.reason = null;
+            });
+            expect(leads.get(sessionId)?.paused).toBe(false);
+          }
+        }
+        if (change === "missing custody") lose();
+      }
+    });
+  let result;
+  try {
+    result = await f.web.serialSchedule({
+      ...scheduled,
+      permitId: prepared.permitId,
+      operation: "schedule-dispatch",
+      restrictNativePolicy: false,
+    });
+  } finally {
+    observation.mockRestore();
+  }
+  expect(seen).toBe(true);
+  const healthy = change === "unchanged" || change === "pause after handoff";
+  const writes = f.writes.slice(calls).filter((frame) => frame.method === "session/prompt");
+  expect.soft(writes).toHaveLength(healthy ? 1 : 0);
+  if (healthy)
+    expect(writes[0]?.params).toMatchObject({
+      sessionId: f.nativeId(sessionId),
+      prompt: [{ type: "text", text }],
+    });
+  if (change === "pause after handoff") expect(leads.get(sessionId)?.paused).toBe(true);
+  expect(result).toMatchObject({ accepted: healthy });
+  if (!healthy) {
+    expect(f.writes.slice(calls)).toEqual([]);
+    const retained = persisted();
+    expect(retained.originRow).toMatchObject({
+      request_id: origin,
+      phase: "resolved",
+      device_id: deviceId,
+      fingerprint: originalReceipt?.fingerprint,
+      result: originalReceipt?.result,
+    });
+    expect(retained.queue.work).toContainEqual(
+      expect.objectContaining({ id, originRequestId: origin, input: text }),
+    );
+  }
+});
 
 it.each([
   "complete",

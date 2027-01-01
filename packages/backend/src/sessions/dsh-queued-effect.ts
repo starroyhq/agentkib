@@ -1,11 +1,13 @@
 import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import type { ClaudeHostWork } from "../agents/claude/claude-host-state-record";
 import { withManagedLedgerReader } from "../managed-ledger";
-import { withEffectPreparation } from "../managed/effect-permission";
+import { combineEffectSources, withEffectPreparation } from "../managed/effect-permission";
 import { readQueuedWorkerTaskOwner } from "../orchestration-turn-sources";
+import type { QueuedLeadReportAuthority } from "../orchestration/queued-lead-report";
 import { captureQueuedWorkerEffect } from "../orchestration/worker-effect";
 import { watchDshQueuePause } from "./dsh-queue-pause-epoch";
 import { sameQueuedDispatchAttempt } from "./serial-queue-dispatch";
+import { captureSerialQueueReportEffect } from "./serial-queue-reservation";
 import type { SerialQueueScope } from "./serial-queue-requests";
 import type { SerialSessionQueue } from "./serial-session-queue";
 
@@ -23,6 +25,7 @@ export function captureDshQueuedEffect(
   },
   dispatchAt: () => number | undefined,
   verifyBeforeMark: () => void,
+  reports: QueuedLeadReportAuthority | undefined,
 ) {
   const { dataDir } = host.stateStore;
   const readOwner = (requestId: string) =>
@@ -35,6 +38,7 @@ export function captureDshQueuedEffect(
   if (workerTaskRequestId && (!owner || owner.paused))
     throw new Error(REMOTE_ERROR_CODES.delegationPaused);
   const worker = owner && captureQueuedWorkerEffect(dataDir, owner.leadId, owner.laneId);
+  const report = captureSerialQueueReportEffect(dataDir, scope, item, reports, dispatchAt);
   const pause = watchDshQueuePause(dataDir, scope.key);
   const check = withEffectPreparation(
     () => {
@@ -72,5 +76,5 @@ export function captureDshQueuedEffect(
       worker?.(clock);
     },
   );
-  return { check, release: pause.release };
+  return { check: combineEffectSources(check, report), release: pause.release };
 }

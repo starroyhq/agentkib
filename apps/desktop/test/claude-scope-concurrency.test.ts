@@ -232,6 +232,13 @@ function nativeFixture() {
     file,
     entry,
     page,
+    worker: (name: string) =>
+      request.run({ name, pathSamples: 0, descriptorSamples: 0 }, () =>
+        sessions.workerEvidenceEvents(
+          { provider: "claude-code", nativeId, workspace, transcript: file },
+          1,
+        ),
+      ),
     prove: sessions.claudeBlockScope(nativeId, workspace),
     evict: () => evictReaders(dir),
   };
@@ -2564,3 +2571,132 @@ it("R11 rejects the original page epoch as soon as the append probe reads differ
     io.beforeRead = io.afterRead = undefined;
   }
 });
+
+it.each(["stable", "temporary"] as const)("R12 body sample %s", async (mode) => {
+  const { file, entry, page, evict } = nativeFixture();
+  const padding = JSON.stringify({ type: "progress", data: "x".repeat(6 * 1024) }) + "\n";
+  const short = Buffer.from(
+    entry(1, "Opening row") + entry(2, "Shared head") + padding + entry(3, "Shared tail"),
+  );
+  const pos = short.indexOf("Shared head");
+  writeFileSync(file, short);
+  const ticket = await page("ticket");
+  const alias = await page("alias");
+  expect(ticket.next_cursor).toEqual(expect.any(String));
+  expect(alias.next_cursor).toEqual(expect.any(String));
+  await evict();
+  let head = false,
+    armed = false,
+    body = false;
+  const samples: string[] = [];
+  io.beforeRead = (c) => {
+    if (
+      c.request !== "A" ||
+      c.file !== file ||
+      !head ||
+      armed ||
+      c.position !== 0 ||
+      c.size !== short.length
+    )
+      return;
+    armed = true;
+    if (mode === "temporary") overwriteNativeText(file, pos, "Edited part");
+  };
+  io.afterRead = (c) => {
+    if (c.request !== "A" || c.file !== file) return;
+    if (c.position === 0 && c.size === 4096) head = true;
+    const text =
+      c.position <= pos && pos + 11 <= c.position + c.size
+        ? c.bytes.subarray(pos - c.position, pos - c.position + 11).toString()
+        : "-";
+    samples.push([c.position, c.size, c.openingRecord ? "opening" : "data", text].join("/"));
+    if (!armed || body || c.position !== 0 || c.size !== short.length) return;
+    expect(c.openingRecord).toBe(false);
+    body = true;
+    if (mode === "temporary") overwriteNativeText(file, pos, "Shared head");
+    appendFileSync(file, entry(4, "Later row"));
+  };
+  const a = await outcome(page("A", null, 2, true));
+  io.beforeRead = undefined;
+  io.afterRead = undefined;
+  const old = await outcome(page("old", ticket.next_cursor!));
+  const twin = await outcome(page("twin", alias.next_cursor!));
+  const next =
+    "value" in a && a.value.next_cursor
+      ? await outcome(page("next", a.value.next_cursor))
+      : undefined;
+  const fresh = await outcome(page("recover", null, 6));
+  function result(x: typeof a | undefined) {
+    return x === undefined
+      ? "none"
+      : "error" in x
+        ? String(x.error)
+        : {
+            events: x.value.events.map((e) => e.content),
+            ticket: !!x.value.next_cursor,
+            sameScope: x.value.block_source_scope === scopeOf(ticket),
+          };
+  }
+  expect(body).toBe(true);
+  expect(samples).toContain("0/4096/data/Shared head");
+  expect(samples).toContain(
+    "0/" + short.length + "/data/" + (mode === "temporary" ? "Edited part" : "Shared head"),
+  );
+  expect(readFileSync(file).subarray(0, short.length)).toEqual(short);
+  expect(ticket.next_cursor).not.toEqual(alias.next_cursor);
+  expect(result(fresh)).toMatchObject({
+    sameScope: true,
+    events: ["Opening row", "Shared head", "Shared tail", "Later row"],
+  });
+  if (mode === "temporary") {
+    for (const item of [a, old, twin])
+      expect.soft(item).toMatchObject({ error: { message: stale } });
+    expect.soft(next).toBeUndefined();
+  } else {
+    expect(result(a)).toMatchObject({
+      sameScope: true,
+      events: ["Shared head", "Shared tail"],
+      ticket: true,
+    });
+    for (const item of [old, twin]) expect(result(item)).toMatchObject({ events: ["Shared head"] });
+  }
+});
+
+it.each([
+  ["page", "earlier"],
+  ["page", "later"],
+  ["worker", "earlier"],
+  ["worker", "later"],
+] as const)(
+  "R12 first independent %s read proves same-length replacement (%s)",
+  async (entryPoint, mode) => {
+    const { file, entry, page, worker } = nativeFixture();
+    writeFileSync(file, entry(1, "Generation A"));
+    // Keep both timestamps above the birth time on filesystems that move it backwards.
+    const modified = Math.ceil(Date.now() / 1000) + 30;
+    utimesSync(file, modified, modified);
+    const before = lstatSync(file, { bigint: true });
+    let replaced = false;
+    io.beforeStat = (c) => {
+      if (c.file !== file || c.request !== "A" || c.location !== "descriptor" || c.ordinal !== 2)
+        return;
+      replaced = true;
+      writeFileSync(file, entry(1, "Generation B"));
+      const nextModified = modified + (mode === "earlier" ? -10 : 10);
+      utimesSync(file, nextModified, nextModified);
+    };
+    const read = (name: string) =>
+      entryPoint === "page" ? page(name).then((value) => value.events) : worker(name);
+
+    await expect(read("A")).rejects.toThrow(stale);
+    expect(replaced).toBe(true);
+    const after = lstatSync(file, { bigint: true });
+    expect(after.ino).toBe(before.ino);
+    expect(after.birthtimeNs).toBe(before.birthtimeNs);
+    expect(after.size).toBe(before.size);
+    expect(after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs).toBe(true);
+    await expect(read("B")).resolves.toEqual([
+      expect.objectContaining({ content: "Generation B", block_identity: expect.any(Object) }),
+    ]);
+  },
+);

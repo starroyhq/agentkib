@@ -109,7 +109,11 @@ type CursorRecord = {
   page?: PageGeneration;
   release?: () => void;
 };
-type ObservePageWindow = (window: FingerprintWindow, physical: boolean) => void;
+type ObservePageWindow = (
+  window: FingerprintWindow,
+  physical: boolean,
+  retainWindow: boolean,
+) => void;
 
 function windowsConflict(left: FingerprintWindow, right: FingerprintWindow): boolean {
   const start = Math.max(left.position, right.position);
@@ -187,9 +191,9 @@ async function readExactAsync(
   const buffer = Buffer.allocUnsafe(count);
   let filled = 0;
   const observeRead =
-    fingerprint && observeWindow
-      ? (position: number, bytes: Buffer) => observeWindow({ position, bytes }, true)
-      : undefined;
+    observeWindow &&
+    ((position: number, bytes: Buffer) =>
+      observeWindow({ position, bytes }, true, fingerprint === true));
   while (filled < count) {
     const compareCache = fresh && observeRead ? fd.compareCachedRead() : undefined;
     const { bytesRead } = fresh
@@ -203,7 +207,7 @@ async function readExactAsync(
       observeRead?.(position + filled - bytesRead, buffer.subarray(filled - bytesRead, filled));
     }
   }
-  if (fingerprint) observeWindow?.({ position, bytes: buffer }, false);
+  if (fingerprint) observeWindow?.({ position, bytes: buffer }, false, true);
   return buffer;
 }
 function openHistory(file: string): number {
@@ -491,17 +495,32 @@ export class SessionPaging {
     let dependency: PageDependency | undefined;
     let delivery: PageDelivery | undefined;
     try {
-      const fd = await openSessionLog(file, read).catch((error) => {
-        if (error instanceof Error && error.message === REMOTE_ERROR_CODES.transcriptCursorStale)
-          throw error;
-        throw transcriptOpenError(error);
-      });
+      const open = () =>
+        openSessionLog(file, read).catch((error) => {
+          if (error instanceof Error && error.message === REMOTE_ERROR_CODES.transcriptCursorStale)
+            throw error;
+          throw transcriptOpenError(error);
+        });
+      const preparePageSource = (handle: SessionLogSnapshot) =>
+        read && claudeNativeId
+          ? this.claudeBlocks.preparePageSource(read, claudeNativeId, handle)
+          : undefined;
+      let fd = await open();
       try {
-        const prepared =
-          read && claudeNativeId
-            ? await this.claudeBlocks.prepare(read, claudeNativeId, fd)
-            : undefined;
-        // prepare can establish a new source. No page or ticket bytes have been consumed yet.
+        const originalScope = read?.scope;
+        const initialSource = preparePageSource(fd);
+        let prepared = initialSource ? await initialSource : undefined;
+        if (prepared && prepared.source.scope !== originalScope) {
+          if (cursor !== null) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+          // Preparing the new source retired the old byte view. Obtain both
+          // the byte view and the opening proof again before reading any page bytes.
+          const preparedScope = prepared.source.scope;
+          await fd.close();
+          fd = await open();
+          prepared = await preparePageSource(fd);
+          if (prepared?.source.scope !== preparedScope || !fd.bytesCurrent())
+            throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+        }
         if (read) dependency = this.#capturePageDependency(read, fd.bytesCurrent);
         if (cursor !== null && input && input.page !== dependency?.page)
           throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
@@ -737,11 +756,12 @@ export class SessionPaging {
     let next = page.next();
     const observeWindow =
       dependency && !context.rollout
-        ? (window: FingerprintWindow, physical: boolean) =>
+        ? (window: FingerprintWindow, physical: boolean, retainWindow: boolean) =>
             this.#observePageWindow(
               dependency,
               window,
               physical,
+              retainWindow,
               cursor !== null || retain || !!imageScanBudget,
               fd.invalidateBytes,
             )
@@ -1049,6 +1069,7 @@ export class SessionPaging {
     dependency: PageDependency,
     window: FingerprintWindow,
     physical: boolean,
+    retainWindow: boolean,
     foreground: boolean,
     invalidateBytes: () => void,
   ): void {
@@ -1067,9 +1088,12 @@ export class SessionPaging {
         else dependency.versionRejected = true;
         return;
       }
-      this.#holdWindow(dependency, previous);
-      uncovered = uncovered.flatMap((part) => outsideWindow(part, previous));
+      if (retainWindow) {
+        this.#holdWindow(dependency, previous);
+        uncovered = uncovered.flatMap((part) => outsideWindow(part, previous));
+      }
     }
+    if (!retainWindow) return;
     const bytes = uncovered.reduce((total, part) => total + part.bytes.length, 0);
     if (!bytes) return;
     this.#reservePageBytes(bytes, foreground);

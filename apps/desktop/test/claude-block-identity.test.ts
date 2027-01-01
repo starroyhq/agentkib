@@ -2308,3 +2308,30 @@ it.each(["short", "missing", "stable", "other source short"] as const)(
     }
   },
 );
+
+it.each(["earlier", "later"] as const)("R12 same-length replacement %s", async (mode) => {
+  const { file, read } = setup([assistant(uuid(2), { ...text, text: "Generation A" }, 1)]);
+  // Keep both timestamps above the birth time on filesystems that move it backwards.
+  const modified = Math.ceil(Date.now() / 1000) + 30;
+  utimesSync(file, modified, modified);
+  const first = lstatSync(file, { bigint: true });
+  io.beforePageStat = {
+    file,
+    replace: () => {
+      writeFileSync(file, encode(assistant(uuid(2), { ...text, text: "Generation B" }, 1)));
+      const nextModified = modified + (mode === "earlier" ? -10 : 10);
+      utimesSync(file, nextModified, nextModified);
+    },
+  };
+  await expect(read()).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+  const second = lstatSync(file, { bigint: true });
+  expect(second.ino).toBe(first.ino);
+  expect(second.birthtimeNs).toBe(first.birthtimeNs);
+  expect(second.size).toBe(first.size);
+  expect(second.mtimeNs !== first.mtimeNs || second.ctimeNs !== first.ctimeNs).toBe(true);
+  const stable = await read();
+  expect(stable.events[0]).toMatchObject({
+    content: "Generation B",
+    block_identity: expect.any(Object),
+  });
+});

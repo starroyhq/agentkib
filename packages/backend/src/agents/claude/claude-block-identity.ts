@@ -25,7 +25,7 @@ export type { ClaudeLogProof, ClaudeLogRead } from "./claude-log-continuity";
 
 const secret = randomBytes(32);
 const MAX_SCOPE_VERIFICATION_ATTEMPTS = 3;
-// One opening witness in prepare(), then at most one per verification attempt.
+// One opening witness in preparePageSource(), then at most one per verification attempt.
 const CLAUDE_SCOPE_READ_BUDGET = (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * CLAUDE_SOURCE_HEAD_BYTES;
 const CLAUDE_APPEND_PROBE_BUDGET =
   (1 + MAX_SCOPE_VERIFICATION_ATTEMPTS) * SESSION_LOG_APPEND_PROBE_BUDGET;
@@ -145,7 +145,7 @@ export class ClaudeBlockSources {
     return this.#continuity.observeBound(matches);
   }
 
-  async prepare(
+  async preparePageSource(
     read: ClaudeLogRead,
     nativeId: string,
     log: SessionLogSnapshot,

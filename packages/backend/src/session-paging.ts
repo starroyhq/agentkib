@@ -73,13 +73,15 @@ const SCAN_BYTES = 16 * 1024 * 1024,
   MAX_LIVE_PAGES = 2,
   MAX_CACHE_BYTES = 64 * 1024 * 1024,
   TTL = 15 * 60 * 1000;
-interface Snapshot {
-  path: string;
-  scope: string;
+interface SnapshotVersion {
   length: number;
   modified: bigint;
   changed: bigint;
   identity: string;
+}
+interface Snapshot extends SnapshotVersion {
+  path: string;
+  scope: string;
   fingerprint: string;
   rollout?: SessionLogRollout;
 }
@@ -100,6 +102,7 @@ type PageDependency = {
   windows: Set<RetainedWindow>;
   holders: number;
   reading: boolean;
+  opened?: BigIntStats;
   snapshot?: Snapshot;
   versionRejected?: true;
 };
@@ -551,7 +554,12 @@ export class SessionPaging {
               (context.claudeSourceReadBytes ?? 0) + CLAUDE_SOURCE_REOPEN_READ_BUDGET,
           };
         }
-        if (read) dependency = this.#capturePageDependency(read, fd.bytesCurrent);
+        if (read)
+          dependency = this.#capturePageDependency(
+            read,
+            fd.bytesCurrent,
+            cursor === null ? fd.opened : undefined,
+          );
         if (input && input.dependency?.page !== dependency?.page)
           throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
         const verify = async () => {
@@ -1045,7 +1053,11 @@ export class SessionPaging {
     };
   }
 
-  #capturePageDependency(read: ClaudeLogRead, bytesCurrent: () => boolean): PageDependency {
+  #capturePageDependency(
+    read: ClaudeLogRead,
+    bytesCurrent: () => boolean,
+    opened?: BigIntStats,
+  ): PageDependency {
     if (!read.pagesCurrent()) throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     const scope = read.scope;
     let page = this.#pageGenerations.get(scope);
@@ -1057,7 +1069,16 @@ export class SessionPaging {
         windows: new Set(),
         dependencies: new Set(),
       };
-      current.stopWatching = read.onPageInvalidated(() => this.#retirePageGeneration(current));
+      current.stopWatching = read.onPageInvalidated((previous) => {
+        if (!previous) this.#retirePageGeneration(current);
+        else
+          this.#invalidateSnapshotVersion(current, {
+            identity: identity(previous),
+            length: Number(previous.size),
+            modified: previous.mtimeNs,
+            changed: previous.ctimeNs,
+          });
+      });
       current.stopObservingBytes = read.watchPageBytes((position, bytes) => {
         this.#observePageBytes(current, read, { position, bytes });
       });
@@ -1071,6 +1092,7 @@ export class SessionPaging {
       windows: new Set<RetainedWindow>(),
       holders: 1,
       reading: true,
+      opened,
     };
     page.dependencies.add(dependency);
     return dependency;
@@ -1079,7 +1101,10 @@ export class SessionPaging {
   #pageDependencyCurrent(dependency?: PageDependency): boolean {
     return (
       !dependency ||
-      (!dependency.versionRejected && dependency.read.pagesCurrent() && dependency.bytesCurrent())
+      (!dependency.versionRejected &&
+        (!dependency.opened || !dependency.read.versionRejected(dependency.opened)) &&
+        dependency.read.pagesCurrent() &&
+        dependency.bytesCurrent())
     );
   }
 
@@ -1180,8 +1205,8 @@ export class SessionPaging {
     this.#dropPageGeneration(page);
   }
 
-  #invalidateSnapshotVersion(page: PageGeneration, snapshot: Snapshot): void {
-    const matches = (candidate?: Snapshot) =>
+  #invalidateSnapshotVersion(page: PageGeneration, snapshot: SnapshotVersion): void {
+    const matches = (candidate?: SnapshotVersion) =>
       candidate?.identity === snapshot.identity &&
       candidate.length === snapshot.length &&
       candidate.modified === snapshot.modified &&
@@ -1195,6 +1220,8 @@ export class SessionPaging {
         dependency.versionRejected = true;
         this.#evictCachedPage(key);
       }
+    for (const [key, { dependency }] of this.#liveReads)
+      if (dependency?.page === page && matches(dependency.snapshot)) this.#liveReads.delete(key);
   }
 
   #releasePageReader(dependency: PageDependency): void {

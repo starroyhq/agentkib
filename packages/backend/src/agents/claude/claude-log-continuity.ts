@@ -22,14 +22,17 @@ let slotOrder = 0;
 export type ClaudeOpeningRecord = { fingerprint: string; recordUnverified?: true };
 export type ClaudeLogProof = { generation: SessionLogGeneration; sequence: number };
 
+type ObservedVersion = { rejected?: true };
+
 type Lineage = {
   readonly file: string;
   readonly scope: string;
   nativeRef?: string;
   observed?: BigIntStats;
+  observedVersion: ObservedVersion;
   versionConflictThrough: number;
   pageVersion: number;
-  pageInvalidations?: Set<() => void>;
+  pageInvalidations?: Set<(previous?: BigIntStats) => void>;
   observePageBytes?: ObservePageBytes;
   opening?: ClaudeOpeningRecord;
   proof?: ClaudeLogProof;
@@ -49,6 +52,7 @@ function newLineage(file: string, observed?: BigIntStats): Lineage {
     file,
     scope: randomBytes(16).toString("base64url"),
     observed,
+    observedVersion: {},
     versionConflictThrough: -1,
     pageVersion: 0,
     cursors: 0,
@@ -75,10 +79,10 @@ function retire(slot: Slot, lineage: Lineage): void {
   notifyPageInvalidations(lineage);
 }
 
-function notifyPageInvalidations(lineage: Lineage): void {
+function notifyPageInvalidations(lineage: Lineage, previous?: BigIntStats): void {
   const listeners = lineage.pageInvalidations;
-  lineage.pageInvalidations = undefined;
-  listeners?.forEach((listener) => listener());
+  if (!previous) lineage.pageInvalidations = undefined;
+  listeners?.forEach((listener) => listener(previous));
 }
 
 function breaksContinuity(previous: BigIntStats | undefined, stat: BigIntStats): boolean {
@@ -87,9 +91,15 @@ function breaksContinuity(previous: BigIntStats | undefined, stat: BigIntStats):
 
 function recordStat(lineage: Lineage, stat: BigIntStats, sequence: number): void {
   const previous = lineage.observed;
-  if (previous?.size === stat.size && !sameSessionLogVersion(previous, stat))
-    lineage.versionConflictThrough = sequence;
+  const previousVersion = lineage.observedVersion;
   lineage.observed = stat;
+  if (previous === undefined || sameSessionLogVersion(previous, stat)) return;
+  lineage.observedVersion = {};
+  // An append leaves the previous prefix eligible. Equal-length drift disproves that version.
+  if (previous.size !== stat.size) return;
+  previousVersion.rejected = true;
+  lineage.versionConflictThrough = sequence;
+  notifyPageInvalidations(lineage, previous);
 }
 
 export function completeClaudeOpening(bytes: Buffer): ClaudeOpeningRecord | undefined {
@@ -118,7 +128,7 @@ export class ClaudeLogRead implements SessionLogObserver {
   #lineage: Lineage;
   #firstPath = true;
   #pageVersion: number;
-  readonly #sequences = new WeakMap<BigIntStats, number>();
+  readonly #samples = new WeakMap<BigIntStats, { sequence: number; version: ObservedVersion }>();
 
   constructor(
     readonly file: string,
@@ -193,7 +203,10 @@ export class ClaudeLogRead implements SessionLogObserver {
         }
         if (!overlaps) recordStat(this.#lineage, stat, sequence);
       }
-      this.#sequences.set(stat, overlaps ? this.slot.synchronousThrough : sequence);
+      this.#samples.set(stat, {
+        sequence: overlaps ? this.slot.synchronousThrough : sequence,
+        version: this.#lineage.observedVersion,
+      });
       return stat;
     });
     // Reduce this sample before the next one starts, even if its caller has already moved on.
@@ -252,8 +265,13 @@ export class ClaudeLogRead implements SessionLogObserver {
     );
   }
 
+  /** The opened sample may be rejected before its page has attached a listener. */
+  versionRejected(stat: BigIntStats): boolean {
+    return this.#samples.get(stat)?.version.rejected === true;
+  }
+
   candidate(generation: SessionLogGeneration, sample: BigIntStats): ClaudeLogProof {
-    return { generation, sequence: this.#sequences.get(sample)! };
+    return { generation, sequence: this.#samples.get(sample)!.sequence };
   }
 
   usable(proof: ClaudeLogProof): boolean {
@@ -303,7 +321,7 @@ export class ClaudeLogRead implements SessionLogObserver {
     };
   }
 
-  onPageInvalidated(listener: () => void): () => void {
+  onPageInvalidated(listener: (previous?: BigIntStats) => void): () => void {
     if (!this.pagesCurrent()) throw staleClaudeLog();
     const listeners = (this.#lineage.pageInvalidations ??= new Set());
     listeners.add(listener);

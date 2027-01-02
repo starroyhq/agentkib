@@ -12,6 +12,7 @@ export type AntigravityAttachOptions = {
   beforeNativeStart?(): void;
   beforeAttach?(): Promise<void>;
   beforeConfigure?(sessionId: string): Promise<void>;
+  onSharedCreateAcknowledged?(): void;
   stageSharedRepair?(runner: AntigravityManagedRunner): void;
   deferAttachmentEvents?: boolean;
   verifyManagedWrite?(operation: "attach" | "settings"): void;

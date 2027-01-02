@@ -509,7 +509,7 @@ export class AntigravitySharedProcess {
     }
   }
 
-  async create(target: Omit<Attach, "nativeId" | "slotId">) {
+  async create(target: Omit<Attach, "nativeId" | "slotId">, acknowledged?: () => void) {
     const connection = await this.#connection();
     return this.#operation(connection, async () => {
       const workspace = canonicalize(target.workspace);
@@ -517,8 +517,9 @@ export class AntigravitySharedProcess {
         connection.client.newSession(workspace, target.mcpServers, target.beforeDispatch),
       );
       const { sessionId } = acpObject(configuration);
-      if (typeof sessionId !== "string" || !sessionId || connection.refs.has(sessionId))
-        throw unavailable();
+      if (typeof sessionId !== "string" || !sessionId) throw unavailable();
+      acknowledged?.();
+      if (connection.refs.has(sessionId)) throw unavailable();
       const reference = {
         workspace,
         mcpServers: target.mcpServers,

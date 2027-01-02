@@ -2,6 +2,7 @@ import {
   projectSerialScheduleCandidate,
   queueWriteOnCommit,
   type QueueWriteCheck,
+  type QueueWritePreparation,
 } from "./serial-queue-schedule-candidate";
 import { stageEffectPermission } from "../managed/managed-write-epoch";
 import {
@@ -197,9 +198,7 @@ export class SerialSessionQueue {
     private readonly queuedReports?: () => QueuedLeadReportAuthority | undefined,
     private readonly environment: NodeJS.ProcessEnv = {},
     private readonly pauseDiagnostic?: (sessionId: string, event: QueuePauseDiagnostic) => void,
-    private readonly prepareQueueWrite?: (
-      scope: QueueScope,
-    ) => Promise<QueueWriteCheck | undefined> | undefined,
+    private readonly captureQueueWrite?: (scope: QueueScope) => QueueWritePreparation | undefined,
   ) {
     this.#verifyQueuedUploads = queuedUploadAdmissionVerifier(dataDir, environment);
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
@@ -550,9 +549,26 @@ export class SerialSessionQueue {
     return workerQueuePause(state);
   }
 
+  captureAcpQueueWrite(sessionId: string) {
+    return queueWriteOnCommit(() => {
+      const scope = this.scope(sessionId);
+      if (!scope) return;
+      const prepare = this.captureQueueWrite?.(scope);
+      return (
+        prepare &&
+        (async () => {
+          if (this.scope(sessionId)?.key !== scope.key)
+            throw new Error("session-workspace-mismatch");
+          return prepare();
+        })
+      );
+    });
+  }
+
   async tryQueueAcpSend(
     request: ManagedControlRequest,
     fingerprint: string,
+    prepare: QueueWritePreparation | undefined,
     blocksQueueAdd?: (id: string) => boolean,
     assertEnqueue?: () => void,
     forceQueue = false,
@@ -569,8 +585,7 @@ export class SerialSessionQueue {
     this.#assertLive(scope, live, request.expectedRevision);
     if (!request.experimentalEnabled || request.runtimeBootId !== this.bootId)
       throw new Error("stale-or-disabled-control");
-    const evidence = this.prepareQueueWrite?.(scope);
-    const verify = evidence && (await queueWriteOnCommit(evidence));
+    const verify = prepare && (await prepare());
     const busy = sessionTurnInProgress(live.status);
     const admission = personalSendAdmission(request, fingerprint, scope.workspaceId, executionMode);
     const queued = this.#store.tryQueuePersonalSend(
@@ -654,12 +669,14 @@ export class SerialSessionQueue {
       ((request.input && !acpAdd) || request.historyReferences || request.historyInputHash)
     )
       throw new Error("invalid-queue-input");
+    const prepare =
+      request.operation === "queue-add"
+        ? queueWriteOnCommit(() => this.captureQueueWrite?.(scope))
+        : undefined;
     const live = await this.live(scope.sessionId);
     if (this.scope(scope.sessionId)?.key !== scope.key)
       throw new Error("session-workspace-mismatch");
-    const evidence =
-      request.operation === "queue-add" ? this.prepareQueueWrite?.(scope) : undefined;
-    const verify = evidence && (await queueWriteOnCommit(evidence));
+    const verify = prepare && (await prepare());
     const diagnostic = recordProviderQueuePause(
       request.operation,
       scope.sessionId,
@@ -1148,8 +1165,8 @@ export class SerialSessionQueue {
       live = await this.live(scope.sessionId);
       this.#assertLive(scope, live, request.expectedRevision);
       if (!this.#dispatchReady(scope, live)) throw new Error("session-busy");
-      const evidence = this.prepareQueueWrite?.(scope);
-      verify = evidence && (await evidence);
+      const prepare = this.captureQueueWrite?.(scope);
+      verify = prepare && (await prepare());
     } catch (error) {
       if (request.operation === "schedule-prepare") throw error;
       const permit = preparedPermit();

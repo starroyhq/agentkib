@@ -383,7 +383,7 @@ export class WebReadRequests {
       deferredCodex?.serialLeadReports,
       environment,
       undefined,
-      serialProvider.prepareSerialProviderQueueWrite(this.#antigravity),
+      serialProvider.captureSerialProviderQueueWrite(this.#antigravity),
     );
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);

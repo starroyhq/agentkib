@@ -42,9 +42,9 @@ export function queueInvalidation(
     publish?.(id, "invalidate", { domains: ["queue", "receipts", "capabilities"] });
 }
 
-export function prepareSerialProviderQueueWrite(
-  provider: Pick<AntigravitySessionProvider, "agent" | "prepareQueueWrite">,
+export function captureSerialProviderQueueWrite(
+  provider: Pick<AntigravitySessionProvider, "agent" | "captureQueueWrite">,
 ) {
   return ({ agent, sessionId, workspaceId }: SerialQueueScope) =>
-    agent === provider.agent ? provider.prepareQueueWrite(sessionId, workspaceId) : undefined;
+    agent === provider.agent ? provider.captureQueueWrite(sessionId, workspaceId) : undefined;
 }

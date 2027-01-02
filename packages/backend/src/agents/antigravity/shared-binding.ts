@@ -24,7 +24,8 @@ import type { AntigravityManagedRunner } from "./antigravity-managed-runner";
 import type { AntigravityD4WriteObserver } from "./d4-write-observer";
 import { antigravitySharedProcess } from "./shared-process-host";
 import type { AntigravityDispatchStore } from "./dispatch-store";
-import { assertAntigravityOrdinaryAttachment } from "./upgrade-work";
+import { assertAntigravityOrdinaryAttachment, assertAntigravityQueueSource } from "./upgrade-work";
+import { prepareSharedWriteEvidence } from "./shared-write-evidence";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 
 export function sharedAntigravityStore(
@@ -93,15 +94,24 @@ export class AntigravitySharedBindings {
       return sharedAntigravityStore(this.host.environment, this.host.dataDir, binding.slotId);
   }
 
-  prepareQueueTarget(binding: ManagedBinding, workspace: string) {
+  captureQueueTarget(binding: ManagedBinding, workspace: string, knownIdentity: string | null) {
+    const { dataDir, environment } = this.host;
     const source = this.source(binding);
-    if (!source) throw new AcpUndispatchedError("session-unavailable");
-    // The final check may run while the queue transaction holds its write lock.
+    if (!source || !binding.slotId) throw new AcpUndispatchedError("session-unavailable");
+    const slot = antigravitySharedSlotPath(dataDir, binding.slotId);
+    const authBase = canonicalize(path.join(userHome(environment), ".gemini"));
+    const verifyObjects = prepareSharedWriteEvidence(environment, slot, authBase)(binding.nativeId);
+    // Both initial and in-transaction reads use a no-wait workspace check.
     const physical = () =>
       source.proveSharedWorkspace(binding.nativeId, workspace, 0).cliDatabaseIdentity;
     const original = physical();
+    if (knownIdentity && original !== knownIdentity)
+      throw new AcpUndispatchedError("session-open-elsewhere");
+    assertAntigravityQueueSource(this.host, binding, original);
+    verifyObjects();
     return () => {
       if (physical() !== original) throw new AcpUndispatchedError("session-open-elsewhere");
+      verifyObjects();
     };
   }
 

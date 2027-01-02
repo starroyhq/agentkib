@@ -305,7 +305,7 @@ export class AntigravityManagedRunner {
     await options.beforeAttach?.();
     const attached = await (
       options.create
-        ? shared.owner.create(target)
+        ? shared.owner.create(target, options.onSharedCreateAcknowledged)
         : shared.owner.connect({
             ...target,
             nativeId,

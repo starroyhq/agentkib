@@ -7,11 +7,22 @@ import { serialQueueItemAccess } from "./validate/serial-queue";
 
 export type QueueWriteCheck = (database?: DatabaseSync) => void;
 
-// A replay can return its committed receipt even when a new write would be refused.
-export function queueWriteOnCommit(evidence: Promise<QueueWriteCheck | undefined>) {
-  return evidence.catch((error: unknown) => () => {
+export type QueueWritePreparation = () => Promise<QueueWriteCheck | undefined>;
+
+function rejectQueueWrite(error: unknown): QueueWriteCheck {
+  return () => {
     throw error;
-  });
+  };
+}
+
+// Capture synchronously. Defer failures to a new write so committed receipts can be replayed.
+export function queueWriteOnCommit(capture: () => QueueWritePreparation | undefined) {
+  try {
+    const prepare = capture();
+    return prepare && (async () => prepare().catch(rejectQueueWrite));
+  } catch (error) {
+    return async () => rejectQueueWrite(error);
+  }
 }
 
 export function projectSerialScheduleCandidate(

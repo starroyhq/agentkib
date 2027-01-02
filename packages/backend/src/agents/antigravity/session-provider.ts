@@ -274,27 +274,43 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   queue(request: Parameters<NonNullable<AntigravityExecutor["queue"]>>[0]) {
     return this.host.queue(request);
   }
-  readonly prepareQueueWrite = async (
-    sessionId: string,
-    workspaceId: string,
-  ): Promise<SharedActionCheck | undefined> => {
+  readonly captureQueueWrite = (sessionId: string, workspaceId: string) => {
     const target = this.#targets.sharedQueueTarget(sessionId);
-    if (!target) return;
-    if (!this.acpEnabled || !target.binding.slotId || target.workspaceId !== workspaceId)
+    if (!target)
+      return async () => {
+        if (this.#targets.sharedQueueTarget(sessionId))
+          throw new AcpUndispatchedError("session-open-elsewhere");
+      };
+    const { binding, nativeId } = target;
+    if (!this.acpEnabled || !binding.slotId || target.workspaceId !== workspaceId)
       throw new AcpUndispatchedError("session-unavailable");
-    const verifyWorkspace = this.#shared.prepareQueueTarget(target.binding, target.workspace);
-    const executable = this.host.sessions.antigravityControlExecutable();
-    const shared = this.#shared.connection(executable, target.binding)?.owner;
-    if (!shared) throw new AcpUndispatchedError("session-unavailable");
-    const prove = await shared.prepareQueueWrite(target.binding.slotId, target.nativeId);
-    const verify: SharedActionCheck = (database) => {
+    const slotId = binding.slotId;
+    const resident = this.#attachments.get(sessionId);
+    const knownIdentity =
+      resident && sameTarget(resident, target) ? resident.idleCliVersion.cliDatabaseIdentity : null;
+    const verifyPhysical = this.#shared.captureQueueTarget(
+      binding,
+      target.workspace,
+      knownIdentity,
+    );
+    const verifyTarget: SharedActionCheck = (database) => {
       if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
       this.#targets.verifyBinding(sessionId, target, "dispatch-check", database);
-      verifyWorkspace();
-      prove(database);
+      verifyPhysical();
     };
-    verify();
-    return verify;
+    return async () => {
+      verifyTarget();
+      const executable = this.host.sessions.antigravityControlExecutable();
+      const owner = this.#shared.connection(executable, binding)?.owner;
+      if (!owner) throw new AcpUndispatchedError("session-unavailable");
+      const prove = await owner.prepareQueueWrite(slotId, nativeId);
+      const verify: SharedActionCheck = (database) => {
+        verifyTarget(database);
+        prove(database);
+      };
+      verify();
+      return verify;
+    };
   };
 
   #runnerBusyForDeletion(id: string): boolean {
@@ -425,6 +441,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let dispatched = false;
     let registered = false;
     let preserveUnconfirmedCreate = false;
+    let awaitingSharedRegistration = false;
     const launchRevision = this.host.launchRevision?.();
     const verifyLaunch = () => {
       if (
@@ -495,6 +512,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
                     throw new AcpUndispatchedError(REMOTE_ERROR_CODES.sessionBusy);
                 }
               : undefined,
+          onSharedCreateAcknowledged: () => {
+            awaitingSharedRegistration = true;
+          },
           beforeConfigure: async (id) => {
             await this.#checkWritable(true, useShared);
             if (privateCreate)
@@ -515,6 +535,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       const binding = registeredShared?.binding;
       let lease;
       if (binding) {
+        awaitingSharedRegistration = false;
         created = binding.sessionId;
         lease = new AntigravitySessionLease(
           acquireAntigravitySessionLease(this.host.dataDir, created),
@@ -656,7 +677,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       settleFirstSend(outcome?.accepted === true);
       return outcome ?? unconfirmed();
     } catch (error) {
-      if (error instanceof AntigravityRegistrationUnconfirmed) {
+      if (awaitingSharedRegistration || error instanceof AntigravityRegistrationUnconfirmed) {
         preserveUnconfirmedCreate = true;
         return claim.settle("prepared", unconfirmed()) ?? unconfirmed();
       }

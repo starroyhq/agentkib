@@ -1557,9 +1557,11 @@ it("C3 preserves the original receipt across retirement and a new lease on the s
     bindingHostId: initial.bindingHostId,
   });
   expect(
-    f.writes.slice(frames).filter(({ method }) =>
-      ["session/new", "session/resume", "session/close", "session/prompt"].includes(method),
-    ),
+    f.writes
+      .slice(frames)
+      .filter(({ method }) =>
+        ["session/new", "session/resume", "session/close", "session/prompt"].includes(method),
+      ),
   ).toMatchObject([
     { method: "session/resume", params: { sessionId: nativeId } },
     { method: "session/prompt", params: { sessionId: nativeId } },
@@ -4085,9 +4087,10 @@ it("C3 keeps the third session's queue head through two pending approvals", asyn
   const queued = nextQueuedPrompt();
   const sending = f.web.serialSchedule(dispatch);
   expect(await Promise.race([queued, sending])).toBeUndefined();
-  expect(prompts()).toHaveLength(0);
   expect((await f.live(a.sessionId)).status).toBe("waiting-approval");
   expect((await f.live(b.sessionId)).status).toBe("waiting-approval");
+  expect(prompts()).toHaveLength(0);
+  expect(f.receipt(fields.requestId)).not.toMatchObject({ status: "accepted" });
 
   await f.finishTurn(b.sessionId);
   expect(await sending).toMatchObject({ accepted: true });

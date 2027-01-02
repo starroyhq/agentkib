@@ -37,6 +37,7 @@ import {
   AntigravityAcp,
   type AcpEvent,
 } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
+import { AntigravityManagedRunner } from "../../../../packages/backend/src/agents/antigravity/antigravity-managed-runner";
 import { AntigravityDispatchStore } from "../../../../packages/backend/src/agents/antigravity/dispatch-store";
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
 import * as privateLease from "../../../../packages/backend/src/agents/antigravity/session-lease";
@@ -1884,11 +1885,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   it.skipIf(process.platform === "win32")(
     "reads strict-private history between transport shutdown and confirmation of process exit",
     async () => {
+      const connections = vi.spyOn(AntigravityManagedRunner, "connect");
       const { session, turns, snapshot, search } = await privateHistoryFixture();
-      const client = acp.spawn.mock.results.at(-1)?.value;
-      const retire = acp.spawn.mock.calls.at(-1)?.[4]?.beforeLoginRetirement?.();
-      if (!(client instanceof AntigravityAcp) || !retire || !client.options.afterExit)
-        throw new Error("Expected a settled private runner holding its lease");
+      const runner = await connections.mock.results.at(-1)?.value;
+      if (!(runner instanceof AntigravityManagedRunner))
+        throw new Error("Expected a private runner");
+      const client = runner.client;
+      if (!(client instanceof AntigravityAcp) || !client.options.afterExit)
+        throw new Error("Expected a private ACP transport holding its lease");
       // The stream fixture has no child. Delay only its exit signal, so the actual
       // runner closes its transport while the original lease remains outstanding.
       const exit = Promise.withResolvers<void>();
@@ -1899,7 +1903,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       };
       try {
         expect(client.transportOpen).toBe(true);
-        retire();
+        runner.close();
         expect(client.transportOpen).toBe(false);
         expect(pending).toBeDefined();
         const before = snapshot();

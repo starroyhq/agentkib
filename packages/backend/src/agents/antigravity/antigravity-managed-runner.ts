@@ -1,9 +1,11 @@
+import { AcpControlNotWritten } from "../acp/prompt-dispatch";
 import { delegatedAcpRestartEntered, type DelegatedAcpRestart } from "../../managed/effect-handoff";
 import type { AntigravityPromptTerminal } from "./prompt-terminal";
 import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
 import { antigravityQuotaNotice } from "./usage-limit-state";
 import {
   antigravityAdoptNativeMode,
+  antigravityAttachmentSettings,
   antigravityConfigOptionsOf,
   antigravityModeUpdate,
   antigravityOptionChoices,
@@ -23,7 +25,7 @@ import {
   antigravityPromptQuota,
   antigravityTurnFailure,
 } from "./antigravity-turn-failure";
-import { acpIdText, isRecord, textUpdate } from "./antigravity-frame-value";
+import { acpIdText, isRecord, textUpdate, PROMPT_STOP_REASONS } from "./antigravity-frame-value";
 import { AntigravityPromptActivity, type AntigravityActivityWriter } from "./managed-activity";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -72,13 +74,6 @@ const POLL_MS = 100;
 const MAX_CONTENT_BYTES = 512 * 1024;
 const MAX_UPDATES = 4096;
 const DISPATCHING_TURN_ID = "agentkib-prompt-dispatch-in-progress";
-const PROMPT_STOP_REASONS = new Set([
-  "end_turn",
-  "max_tokens",
-  "max_turn_requests",
-  "refusal",
-  "cancelled",
-]);
 type JsonRecord = Record<string, unknown>;
 
 export type { AntigravityAttachOptions } from "./d4-session-attach-options";
@@ -310,7 +305,7 @@ export class AntigravityManagedRunner {
     await options.beforeAttach?.();
     const attached = await (
       options.create
-        ? shared.owner.create(target)
+        ? shared.owner.create(target, options.onSharedCreateAcknowledged)
         : shared.owner.connect({
             ...target,
             nativeId,
@@ -386,7 +381,7 @@ export class AntigravityManagedRunner {
     this.#readConfig(attached);
     // A new ACP process can report defaults after loading an existing session.
     const settings = options.confirmSettings
-      ? this.#attachmentSettings(options.config)
+      ? antigravityAttachmentSettings((key) => this.option(key), options.config)
       : (options.config ?? {});
     for (const [id, value] of antigravitySettingsInOrder(settings)) {
       const verify = options.create && id === "mode";
@@ -449,6 +444,9 @@ export class AntigravityManagedRunner {
   }
   get pendingHistory(): Promise<unknown> | undefined {
     return this.#shared?.pendingHistory();
+  }
+  prepareSharedWrite() {
+    return this.#shared?.prepareWrite();
   }
   get sharedLease() {
     return this.#shared?.lease;
@@ -640,13 +638,6 @@ export class AntigravityManagedRunner {
     this.#confirmedConfig = config ?? [];
   }
 
-  #attachmentSettings(config?: Record<string, string>): Record<string, string> {
-    const model = config?.model ?? this.option("model");
-    const mode = config?.mode ?? this.option("mode");
-    if (!model || !mode) throw new AcpUndispatchedError("session-unavailable");
-    return { model, mode, ...config };
-  }
-
   #verifySettings(expected: Record<string, string>): void {
     if (Object.entries(expected).every(([id, value]) => this.option(id) === value)) return;
     // Shared close needs the operation's current write authority.
@@ -670,6 +661,7 @@ export class AntigravityManagedRunner {
     const expected = { ...this.#expectedSettings, ...changes };
     const floor = this.#settingsRevisionFloor;
     let written = false;
+    let acknowledged = false;
     this.#settingOptions = true;
     try {
       for (const [id, value] of antigravitySettingsInOrder(expected)) {
@@ -694,6 +686,7 @@ export class AntigravityManagedRunner {
                   reject,
                 );
             });
+        acknowledged = true;
         const priorOptions = this.#confirmedConfig;
         this.#readConfig(result);
         this.#verifySettings({ [id]: value });
@@ -705,6 +698,11 @@ export class AntigravityManagedRunner {
       if (floor !== this.#settingsRevisionFloor)
         throw new AcpUndispatchedError("stale-or-disabled-control");
       if (this.#expectedSettings) this.#expectedSettings = expected;
+    } catch (error) {
+      // A refusal for a later option does not erase a frame already acknowledged.
+      if (acknowledged && error instanceof AcpControlNotWritten)
+        throw new AcpUndispatchedError(error.reason);
+      throw error;
     } finally {
       this.#settingWrite = undefined;
       this.#settingOptions = false;

@@ -20,6 +20,7 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { TLSSocket } from "node:tls";
 import { TypeScriptBackend } from "@agentkib/backend";
+import { Commands } from "../../../packages/backend/src/commands";
 import {
   connectLocalRuntime,
   LOCAL_RUNTIME_IDENTITY,
@@ -226,6 +227,20 @@ it.skipIf(process.platform !== "darwin")(
   async () => {
     const setup = await fixture();
     const authBase = path.join(setup.directory, "home", ".gemini");
+    const run = Commands.prototype.run;
+    vi.spyOn(Commands.prototype, "run").mockImplementation(
+      function (this: Commands, program, args, options) {
+        if (program !== "/bin/ps") return run.call(this, program, args, options);
+        return Promise.resolve({
+          bytes: Buffer.from(`1 0 /sbin/launchd\n${process.pid} 1 /fixture/backend\n`),
+          error: "",
+          success: true,
+          truncated: false,
+          exitCode: 0,
+        });
+      },
+    );
+    const nativeId = randomUUID();
     mkdirSync(authBase);
     mkdirSync(path.join(authBase, "antigravity-cli"), { recursive: true });
     writeFileSync(
@@ -264,7 +279,7 @@ it.skipIf(process.platform !== "darwin")(
                   },
                 }
               : frame.method === "session/new"
-                ? { sessionId: "synthetic" }
+                ? { sessionId: nativeId }
                 : {};
           input.write(stringifyAcpJson({ jsonrpc: "2.0", id: frame.id, result }) + "\n");
           done();
@@ -285,7 +300,7 @@ it.skipIf(process.platform !== "darwin")(
       dataDir: setup.dataDir,
       bindingHostId: "fixture-epoch",
       executable,
-      environment: {},
+      environment: { HOME: path.dirname(authBase) },
     });
     const session = await owner.create({ workspace: setup.dataDir, onEvent: () => {} });
     const slotDir = path.join(setup.dataDir, "antigravity", "shared-slots", session.lease.slotId);

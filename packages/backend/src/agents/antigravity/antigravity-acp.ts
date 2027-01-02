@@ -11,7 +11,11 @@ import {
   type BoundAcpRestart,
   type DelegatedAcpRestart,
 } from "../../managed/effect-handoff";
-import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  combineEffectSources,
+  withEffectPreparation,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 import { AcpControlNotWritten, AcpUndispatchedError } from "../acp/prompt-dispatch";
 import {
   AcpFrameNotWritten,
@@ -52,6 +56,7 @@ import {
 
 import { bindAcpPermission, type AcpPermission } from "../acp/permission-request";
 import { authorizeAntigravityFrame, issueAntigravityWritePermit } from "./write-gate";
+import type { PrepareSharedFrame, SharedActionCheck } from "./shared-write-evidence";
 import { AcpResumeRefusals } from "./acp-resume-refusals";
 import { observeD4Write, type AntigravityD4WriteObserver } from "./d4-write-observer";
 export type { AcpProcessObservation } from "./acp-process-lifecycle";
@@ -64,107 +69,7 @@ export const MAX_ACP_PROMPT_BYTES = 64 * 1024;
 const SHARED_PROMPT_TIMEOUT_MS = 5 * 60_000;
 export type { AcpEvent, AcpId, AcpMcpServer } from "./antigravity-frame-value";
 export { AcpUndispatchedError };
-type CompactionRecord = {
-  compactionId: string;
-  position: number;
-  status: string;
-  terminal: boolean;
-  summary?: Record<string, unknown>[] | null;
-  chunks: Record<string, unknown>[];
-  error?: string | null;
-  _meta?: Record<string, unknown> | null;
-};
-const compactionTerminal = new Set(["completed", "failed", "cancelled"]);
-
-/** Preview v1 extension: omitted fields are patches; first receipt fixes timeline position. */
-export class AcpCompactionState {
-  #records = new Map<string, CompactionRecord>();
-  #nextPosition = 0;
-  get active(): boolean {
-    return [...this.#records.values()].some((record) => !record.terminal);
-  }
-  snapshot(): CompactionRecord[] {
-    return structuredClone([...this.#records.values()]);
-  }
-  isTerminal(id: string): boolean {
-    return this.#records.get(id)?.terminal === true;
-  }
-  apply(update: Record<string, unknown>): boolean {
-    const position = this.#nextPosition++;
-    const kind = update.sessionUpdate;
-    if (kind !== "compaction_update" && kind !== "compaction_summary_chunk") return false;
-    const id = update.compactionId;
-    if (typeof id !== "string" || !id.trim() || Buffer.byteLength(id) > 256)
-      throw new Error("Invalid ACP compaction ID");
-    const previous = this.#records.get(id);
-    if (kind === "compaction_summary_chunk") {
-      if (!previous || previous.terminal || previous.status !== "in_progress")
-        throw new Error("ACP compaction summary chunk outside active compaction");
-      const chunk = {
-        content: this.#content(update.content),
-        ...(Object.hasOwn(update, "_meta") ? { _meta: this.#meta(update._meta) } : {}),
-      };
-      const next = { ...previous, chunks: [...previous.chunks, chunk] };
-      this.#save(id, next);
-      return true;
-    }
-    if (typeof update.status !== "string" || !update.status || update.status.length > 128)
-      throw new Error("Invalid ACP compaction status");
-    if (previous?.terminal && update.status === "in_progress")
-      throw new Error("ACP compaction ID reused after completion");
-    const next: CompactionRecord = previous
-      ? structuredClone(previous)
-      : { compactionId: id, position, status: update.status, terminal: false, chunks: [] };
-    next.status = update.status;
-    // Unknown future statuses cannot terminate an active compaction.
-    next.terminal = next.terminal || compactionTerminal.has(update.status);
-    if (Object.hasOwn(update, "summary")) {
-      if (update.summary !== null && !Array.isArray(update.summary))
-        throw new Error("Invalid ACP compaction summary");
-      if (Array.isArray(update.summary) && update.summary.length && update.status !== "completed")
-        throw new Error("ACP compaction summary is only valid on completion");
-      next.summary =
-        update.summary === null ? null : update.summary.map((block) => this.#content(block));
-      next.chunks = [];
-    }
-    if (Object.hasOwn(update, "error")) {
-      if (update.error !== null && typeof update.error !== "string")
-        throw new Error("Invalid ACP compaction error");
-      if (typeof update.error === "string" && update.status !== "failed")
-        throw new Error("ACP compaction error is only valid on failure");
-      next.error = update.error;
-    }
-    if (Object.hasOwn(update, "_meta")) {
-      next._meta = this.#meta(update._meta);
-    }
-    this.#save(id, next);
-    return true;
-  }
-  #meta(value: unknown): Record<string, unknown> | null {
-    if (value !== null && (typeof value !== "object" || Array.isArray(value)))
-      throw new Error("Invalid ACP compaction metadata");
-    return value === null ? null : (structuredClone(value) as Record<string, unknown>);
-  }
-  #content(value: unknown): Record<string, unknown> {
-    const block = acpObject(value);
-    if (
-      typeof block.type !== "string" ||
-      !block.type ||
-      (block.type === "text" && typeof block.text !== "string")
-    )
-      throw new Error("Invalid ACP compaction content block");
-    return structuredClone(block);
-  }
-  #save(id: string, record: CompactionRecord): void {
-    if (!this.#records.has(id) && this.#records.size >= 1024)
-      throw new Error("ACP compaction history limit exceeded");
-    const records = [...this.#records.values()].filter((entry) => entry.compactionId !== id);
-    records.push(record);
-    if (record.chunks.length > 4096 || Buffer.byteLength(stringifyAcpJson(records)) > 1024 * 1024)
-      throw new Error("ACP compaction content limit exceeded");
-    this.#records.set(id, record);
-  }
-}
+export { AcpCompactionState } from "./acp-compaction-state";
 type AcpTransportOptions = {
   timeout?: number;
   deadline?: number;
@@ -176,6 +81,7 @@ type AcpTransportOptions = {
   isolateReplayUpdates?: boolean;
   traceRequest?(method: string): AcpRequestTrace | undefined;
   observeD4Write?: AntigravityD4WriteObserver;
+  checkSharedWriteDomain?(): Promise<EffectSourceCheck | void>;
   stopChild?(pid: number): void;
 };
 
@@ -219,6 +125,25 @@ export class AntigravityAcp {
   readonly #writer: Writable;
   readonly #writeFrame: ReturnType<typeof createAcpFrameWriter>;
   readonly #restartPort = {};
+  #prepareSharedFrame?: PrepareSharedFrame;
+
+  bindSharedWriteEvidence(prepare: PrepareSharedFrame): void {
+    if (!this.#shared || this.#prepareSharedFrame || this.#initialized)
+      throw new AcpUndispatchedError("session-unavailable");
+    this.#prepareSharedFrame = prepare;
+  }
+
+  async prepareSharedAction(nativeId: string): Promise<SharedActionCheck> {
+    const writer = await this.options.checkSharedWriteDomain?.();
+    this.#check();
+    const target = this.#prepareSharedFrame?.(nativeId);
+    if (!target) throw new AcpUndispatchedError("session-unavailable");
+    return (database) => {
+      target(database);
+      writer?.();
+    };
+  }
+
   constructor(
     reader: Readable,
     writer: Writable,
@@ -462,12 +387,10 @@ export class AntigravityAcp {
         "session/close",
         { sessionId: value },
         value,
-        restart
-          ? prepare
-          : () => {
-              prepare();
-              close();
-            },
+        prepare,
+        undefined,
+        undefined,
+        restart ? undefined : close,
       );
       if (shared) {
         // The close is already on the wire. Completing its old approvals is
@@ -568,7 +491,16 @@ export class AntigravityAcp {
         this.#shared && onRefused && method === "session/resume"
           ? (id, generation) => this.#resumeRefusals.remember(id, value, generation, onRefused)
           : undefined,
-      );
+      ).catch((error: unknown) => {
+        if (
+          error instanceof AcpControlNotWritten &&
+          phase &&
+          !restart &&
+          this.#shared?.phase(value) === "attaching"
+        )
+          this.#shared.setPhase(value, phase);
+        throw error;
+      });
     }, value);
   }
   /** Sets one of the session's own options (`configOptions`), such as its mode or model. */
@@ -744,8 +676,7 @@ export class AntigravityAcp {
           handoff.entered,
         );
       } else {
-        beforeDispatch?.();
-        await this.#write("ordinary", frame);
+        await this.#write("ordinary", frame, beforeDispatch);
       }
       this.#cancelled.add(value);
       await this.#cancelPermissions(value);
@@ -1243,6 +1174,7 @@ export class AntigravityAcp {
     beforeDispatch?: () => void,
     onWrite?: (id: AcpId, generation: number) => void,
     source?: EffectSourceCheck,
+    entered?: () => void,
   ): Promise<AcpId> {
     const restart = acpRestartWrite(route);
     if (this.#pending.size >= 128) throw new Error("Too many outstanding ACP requests");
@@ -1268,15 +1200,16 @@ export class AntigravityAcp {
       { jsonrpc: "2.0", id: request, method, params },
       () => {
         beforeDispatch?.();
-        if (!restart) install();
+        if (!restart && !entered) install();
       },
       onWrite && (() => onWrite(request, this.#pending.get(request)!.generation)),
       trace,
       undefined,
       source,
-      restart &&
+      (restart || entered) &&
         (() => {
-          restart.entered?.();
+          restart?.entered?.();
+          entered?.();
           install();
         }),
     ).catch((error: unknown) => {
@@ -1373,6 +1306,9 @@ export class AntigravityAcp {
     let remaining: number;
     let authorize: EffectSourceCheck;
     try {
+      const writer = this.options.checkSharedWriteDomain
+        ? await this.options.checkSharedWriteDomain()
+        : undefined;
       this.#check();
       const subject = stringifyAcpJson(value) + "\n";
       if (Buffer.byteLength(subject) > MAX_ACP_FRAME_BYTES) {
@@ -1392,6 +1328,15 @@ export class AntigravityAcp {
         this.#poison(error);
         throw error;
       }
+      const message = acpObject(value);
+      const params = isRecord(message.params) ? message.params : {};
+      const nativeId =
+        typeof params.sessionId === "string"
+          ? params.sessionId
+          : typeof message.id === "bigint" || typeof message.id === "string"
+            ? (this.#permissions.get(message.id)?.sessionId ?? null)
+            : null;
+      const target = this.#prepareSharedFrame?.(nativeId);
       if (beforeDispatch) observeD4Write(this.options.observeD4Write, "before-dispatch", value);
       const permit = beforeDispatch
         ? issueAntigravityWritePermit(
@@ -1402,11 +1347,15 @@ export class AntigravityAcp {
         : undefined;
       permit?.consume();
       if (permit) observeD4Write(this.options.observeD4Write, "permit-consumed", value);
-      authorize = (clock) =>
-        authorizeAntigravityFrame(subject, deadline, clock?.monotonic ?? Infinity);
+      // Physical checks can outlast the frame or the caller. Sample both deadlines afterward.
+      authorize = withEffectPreparation(
+        () => {
+          target?.();
+          writer?.();
+        },
+        (clock) => authorizeAntigravityFrame(subject, deadline, clock?.monotonic ?? Infinity),
+      );
       if (restart) {
-        const message = acpObject(value);
-        const params = acpObject(message.params);
         frame = {
           transport: this.#restartPort,
           ticket: sealAcpRestartFrame(
@@ -1445,7 +1394,9 @@ export class AntigravityAcp {
     } catch (error) {
       if (error instanceof AcpFrameNotWritten) {
         trace?.("not-written");
-        throw authority || restart ? new AcpControlNotWritten(error.failure) : error.failure;
+        throw authority || restart || this.#prepareSharedFrame
+          ? new AcpControlNotWritten(error.failure)
+          : error.failure;
       }
       this.#poison(error as Error);
       throw error;

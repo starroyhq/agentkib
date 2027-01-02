@@ -4,6 +4,7 @@ import type { AntigravitySessionProvider } from "../agents/antigravity/session-p
 import type { DevinSessionProvider } from "../agents/devin/session-provider";
 import type { DshHostQueue } from "../agents/dsh/dsh-host-queue";
 import type { SerialQueueTarget, SerialSessionQueue } from "./serial-session-queue";
+import type { SerialQueueScope } from "./serial-queue-requests";
 
 export function dispatchSerialProvider(
   [value, mark, restrictNativePolicy, item, drain, queued]: Parameters<
@@ -32,4 +33,18 @@ export function dispatchSerialProvider(
       ? providers.antigravity.control(value, guard, restrictNativePolicy, queued)
       : providers.devin.control(value, guard, restrictNativePolicy, queued),
   );
+}
+
+export function queueInvalidation(
+  publish: ((id: string, event: "invalidate", payload: { domains: string[] }) => void) | undefined,
+) {
+  return (id: string) =>
+    publish?.(id, "invalidate", { domains: ["queue", "receipts", "capabilities"] });
+}
+
+export function captureSerialProviderQueueWrite(
+  provider: Pick<AntigravitySessionProvider, "agent" | "captureQueueWrite">,
+) {
+  return ({ agent, sessionId, workspaceId }: SerialQueueScope) =>
+    agent === provider.agent ? provider.captureQueueWrite(sessionId, workspaceId) : undefined;
 }

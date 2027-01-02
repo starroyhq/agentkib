@@ -65,6 +65,25 @@ export function assertAntigravityOrdinaryAttachment(
   }
 }
 
+/** Queue admission cannot replace a proven source that already contradicts the current file. */
+export function assertAntigravityQueueSource(
+  host: Host,
+  binding: ManagedBinding,
+  identity: string | null,
+) {
+  const observed = withAntigravityUpgradeFacts(host, binding, ({ facts }) => ({
+    contradictory: facts.some(
+      (fact) =>
+        fact.candidate.linkedCreate &&
+        (fact.state === "zero-write" || fact.state === "settled") &&
+        fact.source &&
+        fact.source !== identity,
+    ),
+  }));
+  if ("reason" in observed) throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  if (observed.contradictory) throw new AcpUndispatchedError("session-open-elsewhere");
+}
+
 /** A pre-prompt create receipt proves absence of old prompt work for this target only. */
 export function antigravityResumeBlocker(
   host: Host,

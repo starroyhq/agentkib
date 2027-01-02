@@ -218,6 +218,9 @@ export function admitAcpSend(
     if (admission.workerQueue || admission.workerQueueBacklog)
       throw new PreWriteAdmissionBusyError();
   };
+  if (!personal) return send(value, guard);
+  if (value.allowQueue !== true) return send(value, beforeDispatch);
+  const prepare = queue.captureAcpQueueWrite(sessionId);
   const replanReturnedRefusal = async (
     result: unknown,
     request: ManagedControlRequest,
@@ -231,6 +234,7 @@ export function admitAcpSend(
       const queued = await queue.tryQueueAcpSend(
         replanned,
         replannedFingerprint,
+        prepare,
         blocksQueueAdd,
         beforeDispatch,
         true,
@@ -241,14 +245,13 @@ export function admitAcpSend(
       return queue.tryQueueAcpSend(
         replanned,
         replannedFingerprint,
+        prepare,
         blocksQueueAdd,
         beforeDispatch,
         true,
         true,
       );
   };
-  if (!personal) return send(value, guard);
-  if (value.allowQueue !== true) return send(value, beforeDispatch);
   const { allowQueue: _allowQueue, ...direct } = value;
   return admit(direct, async (request, fingerprint) => {
     const intent = sendIntent(request, fingerprint);
@@ -256,6 +259,7 @@ export function admitAcpSend(
       const queued = await queue.tryQueueAcpSend(
         intent.request,
         intent.fingerprint,
+        prepare,
         blocksQueueAdd,
         beforeDispatch,
       );
@@ -273,6 +277,7 @@ export function admitAcpSend(
           (await queue.tryQueueAcpSend(
             intent.request,
             refreshedFingerprint,
+            prepare,
             blocksQueueAdd,
             beforeDispatch,
             true,
@@ -286,6 +291,7 @@ export function admitAcpSend(
       const queued = await queue.tryQueueAcpSend(
         intent.request,
         intent.fingerprint,
+        prepare,
         blocksQueueAdd,
         beforeDispatch,
         true,

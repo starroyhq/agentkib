@@ -146,15 +146,18 @@ describe("Antigravity composer shortcuts", () => {
     expect(writeText).toHaveBeenCalledWith("first line");
   });
 
-  it("keeps a verified zero-write refusal in Slot B and disables another send", () => {
+  it.each([
+    ["session-open-elsewhere", "Can't verify session state · Not sent"],
+    ["writer-ownership-unverified", "Can’t verify write ownership"],
+  ] as const)("keeps a verified zero-write refusal (%s) in Slot B", (reason, copy) => {
     state.session = {
       ...state.session,
       notice: "notDispatched",
       noticeSource: "send",
-      noticeReason: "session-open-elsewhere",
+      noticeReason: reason,
     };
     render(<SessionReader />);
-    const notice = screen.getByText("Can't verify session state · Not sent");
+    const notice = screen.getByText(copy);
     expect(notice.closest('[data-session-status-slot="B"]')).not.toBeNull();
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("first line");
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();

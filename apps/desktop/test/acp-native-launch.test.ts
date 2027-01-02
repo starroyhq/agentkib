@@ -29,6 +29,7 @@ import * as processIdentity from "../../../packages/backend/src/mac-owned-proces
 const { macProcessExecutableIdentity } = processIdentity;
 import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
 import * as nativeProcess from "../../../packages/backend/src/native-process";
+import { Commands } from "../../../packages/backend/src/commands";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { antigravityAcpEnabled } from "../../../packages/backend/src/agents/antigravity/acp-enabled";
 import {
@@ -279,6 +280,20 @@ describe("Antigravity ACP transport exit proof", () => {
 
 describe("ACP launch boundary", () => {
   it("forwards D4 write observations through the production shared host", async () => {
+    const run = Commands.prototype.run;
+    const processTable = vi
+      .spyOn(Commands.prototype, "run")
+      .mockImplementation(function (this: Commands, program, args, options) {
+        if (program !== "/bin/ps") return run.call(this, program, args, options);
+        return Promise.resolve({
+          bytes: Buffer.from(`1 0 /sbin/launchd\n${process.pid} 1 /fixture/backend\n`),
+          error: "",
+          success: true,
+          truncated: false,
+          exitCode: 0,
+        });
+      });
+    onTestFinished(() => processTable.mockRestore());
     const { cwd, file } = fixture();
     const dataDir = realpathSync(cwd);
     const authBase = path.join(dataDir, ".gemini");
@@ -291,17 +306,40 @@ describe("ACP launch boundary", () => {
     const events: { phase: string; method: string; sessionId?: string }[] = [];
     const toNative = new PassThrough();
     const fromNative = new PassThrough();
+    const pid = 2_000_000_000;
+    const nativeId = "d15dac12-564d-47d8-a5e1-99920120d4bd";
+    const uid = process.geteuid?.() ?? 501;
+    if (!process.geteuid) {
+      Object.defineProperty(process, "geteuid", { configurable: true, value: () => uid });
+      onTestFinished(() => {
+        Reflect.deleteProperty(process, "geteuid");
+      });
+    }
     const child = Object.assign(new ChildProcess(), {
-      pid: 44221,
+      pid,
       stdin: toNative,
       stdout: fromNative,
     });
     const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockReturnValue(child);
-    const identity = vi.spyOn(processIdentity, "macProcessExecutableIdentity").mockReturnValue({
-      pid: 44221,
-      pgid: 44221,
+    const born = {
+      pid,
+      pgid: pid,
       startTime: "fixture-start",
       executable: realpathSync(file),
+    };
+    const identity = vi
+      .spyOn(processIdentity, "macProcessExecutableIdentity")
+      .mockReturnValue(born);
+    const observation = vi.spyOn(processIdentity, "macProcessObservation").mockReturnValue({
+      ...born,
+      ppid: process.pid,
+      uid,
+    });
+    const kill = process.kill;
+    const group = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+      if (target === -pid)
+        throw Object.assign(new Error("fixture process exited"), { code: "ESRCH" });
+      return kill(target, signal);
     });
     vi.mocked(execFile).mockImplementationOnce((...args) => {
       queueMicrotask(() => (args.at(-1) as (error: null) => void)(null));
@@ -323,7 +361,7 @@ describe("ACP launch boundary", () => {
                 },
               }
             : frame.method === "session/new"
-              ? { sessionId: "production-shared" }
+              ? { sessionId: nativeId }
               : {};
         fromNative.write(`${JSON.stringify({ jsonrpc: "2.0", id: frame.id, result })}\n`);
       }
@@ -350,15 +388,19 @@ describe("ACP launch boundary", () => {
           { phase: "native-frame", method: "session/new" },
         ]);
         expect(events.filter(({ method }) => method === "session/prompt")).toEqual([
-          { phase: "before-dispatch", method: "session/prompt", sessionId: "production-shared" },
-          { phase: "permit-consumed", method: "session/prompt", sessionId: "production-shared" },
-          { phase: "native-frame", method: "session/prompt", sessionId: "production-shared" },
+          { phase: "before-dispatch", method: "session/prompt", sessionId: nativeId },
+          { phase: "permit-consumed", method: "session/prompt", sessionId: nativeId },
+          { phase: "native-frame", method: "session/prompt", sessionId: nativeId },
         ]);
-        await owner.close();
+        const closed = owner.close();
+        child.emit("close", 0, null);
+        await expect(closed).resolves.toBe(true);
       });
     } finally {
       spawn.mockRestore();
       identity.mockRestore();
+      observation.mockRestore();
+      group.mockRestore();
       await closeAntigravitySharedProcesses(dataDir).catch(() => undefined);
     }
   });

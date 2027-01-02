@@ -1,31 +1,42 @@
 import path from "node:path";
 import { Commands } from "../../commands";
 import { currentWorkerAdmissionFingerprint } from "../../control-delivery-trace";
+import { AcpUndispatchedError } from "../acp/prompt-dispatch";
 import { isOwnedAcpProcess } from "../acp/native-launch";
 import { traceAntigravityAdmission, type AntigravityAdmissionCheck } from "./admission-trace";
+import {
+  observeAntigravityWriterProcesses,
+  parseAntigravityWriterProcesses,
+  type AntigravityWriterProcesses,
+} from "./writer-process-observation";
 
 const OBSERVATION_MS = 250;
 
 type WriterEvidence = "clear" | "self" | "ownership-unverified" | "process-table-unverified";
 
-/** Process presence is a conservative exclusion, never proof of a per-session lock. */
 export function antigravityWriterEvidence(
   listing: string,
   owned = isOwnedAcpProcess,
   shared = false,
   recoverable?: (pid: number, executable: string) => boolean,
 ): WriterEvidence {
+  return judgeAntigravityWriterProcesses(
+    parseAntigravityWriterProcesses(listing),
+    owned,
+    shared,
+    recoverable,
+  );
+}
+
+/** Process presence is a conservative exclusion, never proof of a per-session lock. */
+function judgeAntigravityWriterProcesses(
+  rows: AntigravityWriterProcesses | null,
+  owned: typeof isOwnedAcpProcess,
+  shared: boolean,
+  recoverable?: (pid: number, executable: string) => boolean,
+): WriterEvidence {
+  if (!rows) return "process-table-unverified";
   const cli = /^(?:agy|agy_acp_server(?:\.par|\.exe)?)$/i;
-  const rows = new Map<number, { parent: number; executable: string }>();
-  for (const line of listing.trim().split("\n")) {
-    const row = /^\s*(\d+)\s+(\d+)\s+(\S.*?)\s*$/.exec(line);
-    if (!row) return "process-table-unverified";
-    const pid = Number(row[1]);
-    const parent = Number(row[2]);
-    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parent) || rows.has(pid))
-      return "process-table-unverified";
-    rows.set(pid, { parent, executable: row[3]! });
-  }
 
   // Walk back to a registered child through only CLI processes with the same executable.
   const trusted = new Set<number>();
@@ -72,6 +83,47 @@ export function antigravityWriterPresent(
   return evidence === "process-table-unverified" ? null : evidence === "ownership-unverified";
 }
 
+/**
+ * Scope is the running backend. A process-table snapshot can discover
+ * a conflict but cannot prove that the external writer surrendered custody.
+ */
+export class AntigravitySharedWriterDomain {
+  #conflict = false;
+
+  holdConflict() {
+    this.#conflict = true;
+  }
+
+  readonly assertCurrent = () => {
+    if (this.#conflict) throw new AcpUndispatchedError("writer-ownership-unverified");
+  };
+
+  observe(evidence: WriterEvidence) {
+    if (evidence === "ownership-unverified") this.holdConflict();
+    return this.#conflict ? "writer-ownership-unverified" : null;
+  }
+
+  async sample(owned: typeof isOwnedAcpProcess) {
+    this.assertCurrent();
+    const commands = new Commands();
+    try {
+      const observed = await observeAntigravityWriterProcesses(commands);
+      const evidence = judgeAntigravityWriterProcesses(
+        observed?.has(process.pid) ? observed : null,
+        owned,
+        false,
+      );
+      this.observe(evidence);
+      this.assertCurrent();
+      if (evidence === "process-table-unverified")
+        throw new AcpUndispatchedError("writer-ownership-unverified");
+      return this.assertCurrent;
+    } finally {
+      commands.close();
+    }
+  }
+}
+
 export class AntigravityWriter {
   readonly #commands = new Commands();
   #sharedFollowing?: Promise<WriterEvidence>;
@@ -106,26 +158,31 @@ export class AntigravityWriter {
   sharedRefusal(
     recoverable?: (pid: number, executable: string) => boolean,
     check?: AntigravityAdmissionCheck,
+    domain?: AntigravitySharedWriterDomain,
   ): Promise<string | null> {
     if (!AntigravityWriter.supported()) return Promise.resolve("platform-unsupported");
-    if (recoverable) return this.#observed(this.#probe(true, recoverable), check);
+    if (recoverable) return this.#observed(this.#probe(true, recoverable), check, domain);
     if (!this.#sharedFollowing)
       this.#sharedFollowing = this.#probe(true).finally(() => {
         this.#sharedFollowing = undefined;
       });
-    return this.#observed(this.#sharedFollowing, check);
+    return this.#observed(this.#sharedFollowing, check, domain);
   }
 
   async #observed(
     evidence: WriterEvidence | Promise<WriterEvidence>,
     check?: AntigravityAdmissionCheck,
+    domain?: AntigravitySharedWriterDomain,
   ) {
     const started = performance.now();
     // A background sample can finish after the request's control context has closed.
     const fingerprint = check === "post-dispatch" ? currentWorkerAdmissionFingerprint() : undefined;
     const result = await evidence;
+    const held = domain?.observe(result);
     if (check)
       traceAntigravityAdmission({ stage: "writer-evidence", result, check }, started, fingerprint);
+    // Live metadata reports its own observation. New writes still consult the shared hold.
+    if (held && check !== "initial-live") return held;
     if (result === "process-table-unverified") return "session-unavailable";
     return result === "ownership-unverified" ? "session-open-elsewhere" : null;
   }
@@ -135,23 +192,12 @@ export class AntigravityWriter {
     recoverable?: (pid: number, executable: string) => boolean,
   ): Promise<WriterEvidence> {
     try {
-      const result = await this.#commands.run(
-        "/bin/ps",
-        ["-axww", "-o", "pid=", "-o", "ppid=", "-o", "comm="],
-        {
-          timeout: 1_000,
-          limit: 1024 * 1024,
-          allowFailure: true,
-        },
+      return judgeAntigravityWriterProcesses(
+        await observeAntigravityWriterProcesses(this.#commands),
+        isOwnedAcpProcess,
+        shared,
+        recoverable,
       );
-      return result.success && !result.truncated
-        ? antigravityWriterEvidence(
-            result.bytes.toString("utf8"),
-            isOwnedAcpProcess,
-            shared,
-            recoverable,
-          )
-        : "process-table-unverified";
     } catch {
       return "process-table-unverified";
     }

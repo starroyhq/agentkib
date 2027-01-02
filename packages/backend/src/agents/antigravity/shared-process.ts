@@ -17,6 +17,7 @@ import {
   activateSharedSlotLease,
   beginSharedSlotLease,
   readSharedSlotLease,
+  readSharedSlotLeaseForSlot,
   retireSharedSlotLease,
   sameSharedProcessIdentity,
   sharedSlotLeaseMatches,
@@ -39,6 +40,7 @@ import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 import type { AntigravityD4WriteObserver } from "./d4-write-observer";
 import { clearAntigravitySlotCredential } from "./auth-supply";
+import type { PrepareSharedFrame } from "./shared-write-evidence";
 
 const START_SPACING_MS = 15_000;
 const READ_WINDOW_MS = 1_000;
@@ -79,6 +81,8 @@ export type AntigravitySharedProcessHost = {
   inspect(pid: number): SharedProcessObservation;
   groupGone: (pgid: number) => boolean;
   terminate(process: ProcessIdentity, options: AntigravitySharedProcessOptions): Promise<boolean>;
+  prepareWriteTarget?(options: AntigravitySharedProcessOptions, slot: string): PrepareSharedFrame;
+  sampleRetiredWriteDomain?(): Promise<EffectSourceCheck | void>;
   spawn(
     options: AntigravitySharedProcessOptions,
     slotDir: string,
@@ -239,6 +243,51 @@ export class AntigravitySharedProcess {
     return (this.#closing = this.#settledExit
       ? waitForAntigravityExit(this.#settledExit)
       : Promise.resolve(!this.#uncertain));
+  }
+
+  async prepareQueueWrite(slotId: string, nativeId: string) {
+    const { authBase, dataDir, bindingHostId, launchRevision } = this.options;
+    const current = this.#current;
+    if (current?.client.transportOpen) {
+      if (current.closing || current.lease.slotId !== slotId) throw unavailable();
+      return current.client.prepareSharedAction(nativeId);
+    }
+    const revision = launchRevision?.();
+    const writer = await this.host.sampleRetiredWriteDomain?.();
+    const lease = readSharedSlotLease(dataDir, authBase);
+    const prepare = this.host.prepareWriteTarget;
+    if (
+      !prepare ||
+      lease?.state !== "retired" ||
+      lease.slotId !== slotId ||
+      lease.bindingHostId !== bindingHostId ||
+      this.#uncertain ||
+      this.#starting
+    )
+      throw unavailable();
+    const target = prepare(this.options, antigravitySharedSlotPath(dataDir, slotId))(nativeId);
+    return (database?: DatabaseSync) => {
+      const observed = database
+        ? readSharedSlotLeaseForSlot(database, slotId)
+        : readSharedSlotLease(dataDir, authBase);
+      if (
+        observed?.state !== "retired" ||
+        observed.authBase !== authBase ||
+        observed.slotId !== slotId ||
+        observed.bindingHostId !== bindingHostId ||
+        observed.leaseEpoch !== lease.leaseEpoch ||
+        observed.hostInstanceId !== lease.hostInstanceId ||
+        observed.recordedAt !== lease.recordedAt ||
+        !sameSharedProcessIdentity(observed.process, lease.process) ||
+        launchRevision?.() !== revision ||
+        this.#uncertain ||
+        this.#starting ||
+        this.#current?.client.transportOpen
+      )
+        throw unavailable();
+      target(database);
+      writer?.();
+    };
   }
 
   withSlotCustody<T>(slotId: string, nativeId: string, run: () => T): T {
@@ -460,7 +509,7 @@ export class AntigravitySharedProcess {
     }
   }
 
-  async create(target: Omit<Attach, "nativeId" | "slotId">) {
+  async create(target: Omit<Attach, "nativeId" | "slotId">, acknowledged?: () => void) {
     const connection = await this.#connection();
     return this.#operation(connection, async () => {
       const workspace = canonicalize(target.workspace);
@@ -468,8 +517,9 @@ export class AntigravitySharedProcess {
         connection.client.newSession(workspace, target.mcpServers, target.beforeDispatch),
       );
       const { sessionId } = acpObject(configuration);
-      if (typeof sessionId !== "string" || !sessionId || connection.refs.has(sessionId))
-        throw unavailable();
+      if (typeof sessionId !== "string" || !sessionId) throw unavailable();
+      acknowledged?.();
+      if (connection.refs.has(sessionId)) throw unavailable();
       const reference = {
         workspace,
         mcpServers: target.mcpServers,
@@ -571,6 +621,14 @@ export class AntigravitySharedProcess {
       });
     return {
       nativeId: id,
+      prepareWrite: async () => {
+        checked();
+        const verify = await connection.client.prepareSharedAction(id);
+        return (database?: DatabaseSync) => {
+          checked();
+          verify(database);
+        };
+      },
       lease: connection.lease,
       configuration,
       activityHistory: this.#activityHistory(connection, id, reference, created),
@@ -880,6 +938,7 @@ export class AntigravitySharedProcess {
 
   async #start(expectedSlot?: string, beforeStart?: () => void): Promise<Connection> {
     const { dataDir, authBase, bindingHostId, executable } = this.options;
+    const launchRevision = this.options.launchRevision?.();
     let unlock: (() => void) | undefined;
     let lease: SharedSlotLeaseHandle | undefined;
     let connection: Connection | undefined;
@@ -987,6 +1046,7 @@ export class AntigravitySharedProcess {
         throw new AcpUndispatchedError("control-outcome-unconfirmed");
       };
       const verifyStart = () => {
+        if (this.options.launchRevision?.() !== launchRevision) throw unavailable();
         assertCurrent?.();
         verifySlotRepairs();
         beforeStart?.();
@@ -1111,6 +1171,29 @@ export class AntigravitySharedProcess {
       leaseProcess = { pid, pgid: observed.pgid, startTime: observed.startTime };
       state = "active";
       this.#stopping.signal.throwIfAborted();
+      const slot = antigravitySharedSlotPath(dataDir, startedLease.slotId);
+      const boundConnection = connection;
+      const prepareTarget = this.host.prepareWriteTarget?.(this.options, slot);
+      client.bindSharedWriteEvidence((nativeId) => {
+        const actionRevision = this.options.launchRevision?.();
+        const target = prepareTarget?.(nativeId);
+        return (database) => {
+          const leaseCurrent = database
+            ? sharedSlotLeaseMatches(database, startedLease)
+            : withSharedSlotReader(dataDir, (reader) =>
+                sharedSlotLeaseMatches(reader, startedLease),
+              );
+          if (
+            this.#current !== boundConnection ||
+            boundConnection.closing ||
+            !boundConnection.client.transportOpen ||
+            this.options.launchRevision?.() !== actionRevision ||
+            leaseCurrent !== true
+          )
+            throw unavailable();
+          target?.(database);
+        };
+      });
       const ready = await client.initialize(verifyStart);
       const event = await client.nextEvent();
       if (event?.type !== "response" || event.id !== ready || event.error) throw unavailable();

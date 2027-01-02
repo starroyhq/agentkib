@@ -1,3 +1,4 @@
+import { AcpUndispatchedError } from "../acp/prompt-dispatch";
 import {
   antigravityPermissionRequiresFullAccess,
   isAntigravityPermissionMode,
@@ -33,6 +34,16 @@ export function antigravityAdoptNativeMode(
     expected.mode = mode;
     changed?.(mode);
   }
+}
+
+export function antigravityAttachmentSettings(
+  option: (key: string) => string | undefined,
+  config?: Record<string, string>,
+): Record<string, string> {
+  const model = config?.model ?? option("model");
+  const mode = config?.mode ?? option("mode");
+  if (!model || !mode) throw new AcpUndispatchedError("session-unavailable");
+  return { model, mode, ...config };
 }
 
 export function antigravitySettingsInOrder(values: Record<string, string>): [string, string][] {

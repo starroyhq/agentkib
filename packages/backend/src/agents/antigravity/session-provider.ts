@@ -1,5 +1,7 @@
 import { matchesDelegatedAcpRestart, type DelegatedAcpRestart } from "../../managed/effect-handoff";
+import type { SharedActionCheck } from "./shared-write-evidence";
 import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { antigravitySharedWriterDomain } from "./shared-process-host";
 import type { AntigravityQuotaSendSource } from "./quota-terminal-ownership";
 import {
   antigravityNativePublisher,
@@ -63,7 +65,7 @@ import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
 import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
 import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
-import { AntigravitySharedBindings } from "./shared-binding";
+import { AntigravityRegistrationUnconfirmed, AntigravitySharedBindings } from "./shared-binding";
 import { projectAntigravityContinuationForProvider } from "./shallow-catalog";
 import { assertSharedRunnerResumeAdmission } from "./shared-runner-admission";
 import {
@@ -272,6 +274,46 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   queue(request: Parameters<NonNullable<AntigravityExecutor["queue"]>>[0]) {
     return this.host.queue(request);
   }
+  readonly captureQueueWrite = (sessionId: string, workspaceId: string) => {
+    const target = this.#targets.sharedQueueTarget(sessionId);
+    if (!target)
+      return async () => {
+        if (this.#targets.sharedQueueTarget(sessionId))
+          throw new AcpUndispatchedError("session-open-elsewhere");
+        return undefined;
+      };
+    const { binding, nativeId } = target;
+    if (!this.acpEnabled || !binding.slotId || target.workspaceId !== workspaceId)
+      throw new AcpUndispatchedError("session-unavailable");
+    const slotId = binding.slotId;
+    const resident = this.#attachments.get(sessionId);
+    const knownIdentity =
+      resident && sameTarget(resident, target) ? resident.idleCliVersion.cliDatabaseIdentity : null;
+    const verifyPhysical = this.#shared.captureQueueTarget(
+      binding,
+      target.workspace,
+      knownIdentity,
+    );
+    const verifyTarget: SharedActionCheck = (database) => {
+      if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
+      this.#targets.verifyBinding(sessionId, target, "dispatch-check", database);
+      verifyPhysical();
+    };
+    return async () => {
+      verifyTarget();
+      const executable = this.host.sessions.antigravityControlExecutable();
+      const owner = this.#shared.connection(executable, binding)?.owner;
+      if (!owner) throw new AcpUndispatchedError("session-unavailable");
+      const prove = await owner.prepareQueueWrite(slotId, nativeId);
+      const verify: SharedActionCheck = (database) => {
+        verifyTarget(database);
+        prove(database);
+      };
+      verify();
+      return verify;
+    };
+  };
+
   #runnerBusyForDeletion(id: string): boolean {
     const runner = this.#attachments.get(id)?.runner;
     return !!runner?.connected && runner.snapshot().sendEnabled !== true;
@@ -399,6 +441,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let record: AntigravityRunnerRecord | undefined;
     let dispatched = false;
     let registered = false;
+    let preserveUnconfirmedCreate = false;
+    let awaitingSharedRegistration = false;
     const launchRevision = this.host.launchRevision?.();
     const verifyLaunch = () => {
       if (
@@ -469,6 +513,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
                     throw new AcpUndispatchedError(REMOTE_ERROR_CODES.sessionBusy);
                 }
               : undefined,
+          onSharedCreateAcknowledged: () => {
+            awaitingSharedRegistration = true;
+          },
           beforeConfigure: async (id) => {
             await this.#checkWritable(true, useShared);
             if (privateCreate)
@@ -483,12 +530,13 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       const privateBinding = pendingPrivate;
       if (privateCreate && !privateBinding) throw new AcpUndispatchedError("session-unavailable");
       const activeRunner = runner;
-      const registeredShared = privateCreate
-        ? undefined
-        : await this.#shared.register(runner, request.workspaceId, workspace);
+      const registeredShared = useShared
+        ? await this.#shared.register(runner, request.workspaceId, workspace)
+        : undefined;
       const binding = registeredShared?.binding;
       let lease;
       if (binding) {
+        awaitingSharedRegistration = false;
         created = binding.sessionId;
         lease = new AntigravitySessionLease(
           acquireAntigravitySessionLease(this.host.dataDir, created),
@@ -630,6 +678,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       settleFirstSend(outcome?.accepted === true);
       return outcome ?? unconfirmed();
     } catch (error) {
+      if (awaitingSharedRegistration || error instanceof AntigravityRegistrationUnconfirmed) {
+        preserveUnconfirmedCreate = true;
+        return claim.settle("prepared", unconfirmed()) ?? unconfirmed();
+      }
       if (!dispatched) {
         const reason =
           created && error instanceof AcpUndispatchedError && error.reason === "operation-busy"
@@ -655,7 +707,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       claim.release();
       privateCreate?.finish();
       settleFirstSend(false);
-      if (!registered) {
+      if (!registered && !preserveUnconfirmedCreate) {
         if (created) this.#attachments.forget(created, record);
         if (runner?.sharedLease) await runner.closeShared().catch(() => undefined);
         else runner?.close();
@@ -760,7 +812,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #writerRefusal(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     const writer = this.host.sessions.antigravityWriter;
     return shared
-      ? writer.sharedRefusal(this.#shared.recoverableProcess, check)
+      ? writer.sharedRefusal(
+          this.#shared.recoverableProcess,
+          check,
+          antigravitySharedWriterDomain(),
+        )
       : writer.refusal(fresh, check);
   }
   #liveRead(
@@ -1192,7 +1248,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     );
     try {
       await this.#checkWritable(true, shared);
+      const prove = await runner.prepareSharedWrite();
+      if (shared && !prove) throw new AcpUndispatchedError("session-unavailable");
       const idleCliVersion = verifyAttachment();
+      prove?.();
       if (unbound && !runner.client.transportOpen)
         throw new AcpUndispatchedError("session-unavailable");
       record = {

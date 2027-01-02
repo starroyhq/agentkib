@@ -1430,7 +1430,16 @@ export const workerEffectTransferRoutes = {
         slot(6, "source"),
         slot(7, "handoff.entered"),
       ),
-      call(acp, "cancel", "write", slot(0, '"ordinary"'), slot(1, "frame"), slot(2, null)),
+      call(
+        acp,
+        "cancel",
+        "write",
+        slot(0, '"ordinary"'),
+        slot(1, "frame"),
+        slot(2, "beforeDispatch"),
+        slot(6, null),
+        slot(7, null),
+      ),
     ],
   ),
   LRestartDevinCancel: evidence(

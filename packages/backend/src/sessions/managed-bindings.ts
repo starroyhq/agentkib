@@ -301,6 +301,7 @@ export function registerSharedManagedBinding(
   input: ManagedBindingIdentity,
   lease: SharedSlotLeaseHandle,
   now = Date.now(),
+  verify?: (database: DatabaseSync) => void,
 ): Registration {
   const identity = identitySchema.parse(input);
   if (
@@ -310,7 +311,7 @@ export function registerSharedManagedBinding(
     identity.hostId !== lease.bindingHostId
   )
     return { status: "scope-mismatch" };
-  return registerBinding(dataDir, identity, now, lease);
+  return registerBinding(dataDir, identity, now, lease, verify);
 }
 
 function registerBinding(
@@ -318,17 +319,18 @@ function registerBinding(
   identity: ManagedBindingIdentity,
   now: number,
   lease?: SharedSlotLeaseHandle,
+  verify?: (database: DatabaseSync) => void,
 ): Registration {
   const createdAt = timeSchema.parse(now);
   const database = openManagedLedger(dataDir, true);
   if (!database) throw new Error("session-unavailable");
   try {
     ensureManagedBindingSchema(database);
-    return withWrite(database, () =>
-      lease && !sharedSlotLeaseMatches(database, lease)
-        ? { status: "scope-mismatch" }
-        : registerBindingFrom(database, identity, createdAt),
-    );
+    return withWrite(database, () => {
+      if (lease && !sharedSlotLeaseMatches(database, lease)) return { status: "scope-mismatch" };
+      verify?.(database);
+      return registerBindingFrom(database, identity, createdAt);
+    });
   } finally {
     database.close();
   }

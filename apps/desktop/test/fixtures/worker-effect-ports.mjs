@@ -2110,7 +2110,7 @@ const groups = [
         ],
         null,
       ],
-      ["cancel", "call", "write", "this", ['"ordinary"', "frame"], null],
+      ["cancel", "call", "write", "this", ['"ordinary"', "frame", "beforeDispatch"], null],
     ],
   ],
   [

@@ -2,10 +2,12 @@ import { userInfo } from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { macProcessExecutableIdentity } from "../../mac-owned-process-tree";
+import { macProcessExecutableIdentity, macProcessObservation } from "../../mac-owned-process-tree";
 import { canonicalize } from "../../paths";
 import { prepareAntigravityControlLaunch } from "../acp/native-launch";
 import { traceAntigravityFrame } from "./admission-trace";
+import { AntigravitySharedWriterDomain } from "./antigravity-writer";
+import { prepareSharedWriteEvidence } from "./shared-write-evidence";
 import { AntigravityAcp, AcpUndispatchedError } from "./antigravity-acp";
 import { supplyAntigravitySlotCredential } from "./auth-supply";
 import {
@@ -23,6 +25,11 @@ import {
 export { acquireAntigravityAuthLease } from "./shared-process-ownership";
 
 const owners = new Map<string, AntigravitySharedProcess>();
+const writerDomain = new AntigravitySharedWriterDomain();
+export function antigravitySharedWriterDomain() {
+  return writerDomain;
+}
+
 const EXIT_GRACE_MS = 400;
 const EXIT_CONFIRM_MS = 2_000;
 
@@ -80,10 +87,15 @@ const host: AntigravitySharedProcessHost = {
     return terminateOwnedAntigravityGroup(owned, options.executable);
   },
   now: Date.now,
+  prepareWriteTarget: (options, slot) =>
+    prepareSharedWriteEvidence(options.environment, slot, options.authBase),
+  sampleRetiredWriteDomain: () => writerDomain.sample(() => false),
   wait: (ms, signal) => delay(ms, undefined, { signal }),
   async spawn(options, slotDir, lifecycle, beforeLoginRetirement) {
     const { dataDir, authBase, executable, environment, launchRevision } = options;
     if (canonicalize(dataDir) !== dataDir) throw new Error("session-unavailable");
+    const beforeSupply = await writerDomain.sample(() => false);
+    beforeSupply();
     ensurePrivateDirectory(path.join(dataDir, "antigravity"));
     ensurePrivateDirectory(path.join(dataDir, "antigravity", "shared-slots"));
     ensurePrivateDirectory(slotDir);
@@ -95,7 +107,10 @@ const host: AntigravitySharedProcessHost = {
       environment,
       lifecycle.signature,
     );
+    const assertWriter = await writerDomain.sample(() => false);
+    assertWriter();
     lifecycle.beforeSpawn();
+    assertWriter();
     let childIdentity: ReturnType<typeof macProcessExecutableIdentity>;
     return AntigravityAcp.spawn(
       ticket,
@@ -107,6 +122,30 @@ const host: AntigravitySharedProcessHost = {
         sharedSessions: {},
         traceRequest: traceAntigravityFrame,
         observeD4Write: options.observeD4Write,
+        async checkSharedWriteDomain() {
+          const expected = childIdentity;
+          const current = () => {
+            if (!expected) return false;
+            try {
+              const observed = macProcessObservation(expected.pid);
+              return (
+                observed?.startTime === expected.startTime &&
+                observed.pgid === expected.pgid &&
+                observed.executable === expected.executable &&
+                observed.uid === process.geteuid?.()
+              );
+            } catch {
+              return false;
+            }
+          };
+          const assertWriter = await writerDomain.sample(
+            (pid, program) => pid === expected?.pid && program === expected.executable && current(),
+          );
+          return () => {
+            assertWriter();
+            if (!current()) throw new AcpUndispatchedError("writer-ownership-unverified");
+          };
+        },
         beforeLoginRetirement,
         ownLoginRelease: lifecycle.ownLoginRelease,
         loginEnvironment: environment,

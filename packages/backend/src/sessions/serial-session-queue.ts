@@ -1,3 +1,11 @@
+import {
+  assertSerialQueueLive,
+  captureScopedQueueWrite,
+  projectSerialScheduleCandidate,
+  queueWriteOnCommit,
+  type QueueWriteCheck,
+  type QueueWritePreparation,
+} from "./serial-queue-schedule-candidate";
 import { stageEffectPermission } from "../managed/managed-write-epoch";
 import {
   controlRequest,
@@ -10,7 +18,7 @@ import {
   type SerialQueueScope as QueueScope,
 } from "./serial-queue-requests";
 export { isSerialQueueControl, type SerialQueueTarget } from "./serial-queue-requests";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   REMOTE_CAPABILITIES,
   REMOTE_CONTROL_OUTCOMES,
@@ -192,6 +200,7 @@ export class SerialSessionQueue {
     private readonly queuedReports?: () => QueuedLeadReportAuthority | undefined,
     private readonly environment: NodeJS.ProcessEnv = {},
     private readonly pauseDiagnostic?: (sessionId: string, event: QueuePauseDiagnostic) => void,
+    private readonly captureQueueWrite?: (scope: QueueScope) => QueueWritePreparation | undefined,
   ) {
     this.#verifyQueuedUploads = queuedUploadAdmissionVerifier(dataDir, environment);
     this.#store = new ClaudeHostStateStore(dataDir, bootId, {
@@ -357,20 +366,7 @@ export class SerialSessionQueue {
   }
 
   #assertLive(scope: QueueScope, live: State, expectedRevision?: number): void {
-    const current = this.scope(scope.sessionId);
-    if (
-      current?.key !== scope.key ||
-      live.sessionId !== scope.sessionId ||
-      live.workspaceId !== scope.workspaceId
-    )
-      throw new Error("session-workspace-mismatch");
-    const boot = scope.runtimeBootId ?? this.bootId;
-    if (
-      boot !== (current.runtimeBootId ?? this.bootId) ||
-      live.runtimeBootId !== boot ||
-      (expectedRevision !== undefined && expectedRevision !== live.revision)
-    )
-      throw new Error("stale-or-disabled-control");
+    assertSerialQueueLive(scope, this.scope(scope.sessionId), live, this.bootId, expectedRevision);
   }
 
   owns(sessionId: string, itemId: string): boolean {
@@ -542,9 +538,14 @@ export class SerialSessionQueue {
     return workerQueuePause(state);
   }
 
+  captureAcpQueueWrite(sessionId: string) {
+    return captureScopedQueueWrite(() => this.scope(sessionId), this.captureQueueWrite);
+  }
+
   async tryQueueAcpSend(
     request: ManagedControlRequest,
     fingerprint: string,
+    prepare: QueueWritePreparation | undefined,
     blocksQueueAdd?: (id: string) => boolean,
     assertEnqueue?: () => void,
     forceQueue = false,
@@ -561,12 +562,13 @@ export class SerialSessionQueue {
     this.#assertLive(scope, live, request.expectedRevision);
     if (!request.experimentalEnabled || request.runtimeBootId !== this.bootId)
       throw new Error("stale-or-disabled-control");
+    const verify = prepare && (await prepare());
     const busy = sessionTurnInProgress(live.status);
     const admission = personalSendAdmission(request, fingerprint, scope.workspaceId, executionMode);
     const queued = this.#store.tryQueuePersonalSend(
       scope.key,
       admission,
-      () => {
+      (database) => {
         if (!validClaudeDeviceId(request.deviceId) || live.status === "unsupported")
           throw new Error("queue-unavailable");
         if (blocksQueueAdd?.(scope.sessionId)) throw new Error("queue-add-blocked");
@@ -579,6 +581,7 @@ export class SerialSessionQueue {
         const input = acpQueueInput(request.input, request.text);
         assertEnqueue?.();
         this.#verifyQueuedUploads(scope.sessionId, request, input);
+        verify?.(database);
         return { input, requiresAttachments: Array.isArray(input) };
       },
       {
@@ -643,9 +646,14 @@ export class SerialSessionQueue {
       ((request.input && !acpAdd) || request.historyReferences || request.historyInputHash)
     )
       throw new Error("invalid-queue-input");
+    const prepare =
+      request.operation === "queue-add"
+        ? queueWriteOnCommit(() => this.captureQueueWrite?.(scope))
+        : undefined;
     const live = await this.live(scope.sessionId);
     if (this.scope(scope.sessionId)?.key !== scope.key)
       throw new Error("session-workspace-mismatch");
+    const verify = prepare && (await prepare());
     const diagnostic = recordProviderQueuePause(
       request.operation,
       scope.sessionId,
@@ -732,6 +740,7 @@ export class SerialSessionQueue {
           );
           assertEnqueue?.();
           if (acpAdd) this.#verifyQueuedUploads(scope.sessionId, request, input);
+          verify?.(database);
           const id = randomUUID();
           const item: ClaudeHostWork = {
             id,
@@ -1051,36 +1060,17 @@ export class SerialSessionQueue {
             ? next
             : null;
         const state = this.#state(scope);
-        sessions.push({
-          sessionId: scope.sessionId,
-          agent: scope.agent,
-          workspaceId: scope.workspaceId,
-          runtimeBootId: scope.runtimeBootId ?? this.bootId,
-          revision: live.revision,
-          paused: state?.paused ?? false,
-          pending: state?.work.some(isPendingWork) ?? false,
-          next: available
-            ? {
-                itemId: available.id,
-                requestId: available.requestId,
-                originRequestId: available.originRequestId,
-                ...(structuredQueueOptions[scope.agent] && {
-                  retryVersion: createHash("sha256")
-                    .update(JSON.stringify(available.input))
-                    .digest("hex"),
-                }),
-                deviceId: available.deviceId,
-                originDeviceId: available.originDeviceId,
-                editedByDeviceId: available.editedByDeviceId,
-                kind: "queue" as const,
-                requiresAttachments: serialQueueItemAccess(
-                  available,
-                  !!this.codex || !!structuredQueueOptions[scope.agent],
-                  !!this.codex,
-                ).hasAttachments,
-              }
-            : null,
-        });
+        sessions.push(
+          projectSerialScheduleCandidate(
+            scope,
+            live,
+            state,
+            available,
+            this.bootId,
+            !!this.codex,
+            state?.work.some(isPendingWork) ?? false,
+          ),
+        );
       } catch {
         onSkipped?.();
       }
@@ -1147,10 +1137,13 @@ export class SerialSessionQueue {
         return permit;
     };
     let live: State;
+    let verify: QueueWriteCheck | undefined;
     try {
       live = await this.live(scope.sessionId);
       this.#assertLive(scope, live, request.expectedRevision);
       if (!this.#dispatchReady(scope, live)) throw new Error("session-busy");
+      const prepare = this.captureQueueWrite?.(scope);
+      verify = prepare && (await prepare());
     } catch (error) {
       if (request.operation === "schedule-prepare") throw error;
       const permit = preparedPermit();
@@ -1165,7 +1158,7 @@ export class SerialSessionQueue {
     if (request.operation === "schedule-prepare") {
       this.#assertNoSerialPreflight(scope);
       if (!nativeQueueEmpty(scope, live)) return refusal(REMOTE_ERROR_CODES.workerBusy);
-      const reservation = this.#store.reserveSerial(scope, request);
+      const reservation = this.#store.reserveSerial(scope, request, verify);
       const permitId = randomUUID();
       this.#permits.set(permitId, {
         ...reservation,
@@ -1282,6 +1275,7 @@ export class SerialSessionQueue {
           permit.reservation,
           sendRequest,
           claimed.registered,
+          verify,
         );
         observeScheduledQueueTerminal(permit, dispatchedAt);
       } catch (error) {

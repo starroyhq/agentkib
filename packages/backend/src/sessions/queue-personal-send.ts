@@ -207,7 +207,7 @@ export function enqueuePersonalSend(
   database: DatabaseSync,
   state: ClaudeHostState,
   admission: PersonalSendAdmission,
-  readInput: () => { input: unknown; requiresAttachments: boolean },
+  readInput: (database: DatabaseSync) => { input: unknown; requiresAttachments: boolean },
   policy: PersonalSendQueuePolicy,
   currentRuntimeBootId: string,
   queueKey?: string,
@@ -258,7 +258,7 @@ export function enqueuePersonalSend(
     const prove = usesQueuePrivateEvidence(receiptEvidence.executionMode);
     const attemptId = prove ? privateQueueFirstAttempt(requestId, requestId) : randomUUID();
     // Queue edits can replace originRequestId. The item ID keeps its admission binding.
-    const item = { ...readInput(), id: requestId, originRequestId: requestId, deviceId };
+    const item = { ...readInput(database), id: requestId, originRequestId: requestId, deviceId };
     const queuedSubmission = appendSessionQueueInput(
       state,
       database,

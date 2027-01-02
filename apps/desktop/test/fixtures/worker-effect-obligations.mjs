@@ -88,7 +88,7 @@ export const workerEffectTransferObligations = {
   ],
   LStopAcpWire: [
     "terminal or personal / L or person / stop / ACP ordinary / cancel-wire",
-    "write(0 1 6 7) write(0 1 2)",
+    "write(0 1 6 7) write(0 1 2 6 7)",
   ],
   LRestartDevinCancel: [
     "MCP / L / restart / Devin active / cancel-wire",

@@ -53,7 +53,13 @@ const PARTIAL_SOURCE_DETAIL =
   "Some conversation sources could not be read; previous records were retained";
 
 type IndexStatus = ReturnType<SessionStore["status"]>[number];
-type SourceAttempt = NonNullable<NativeListing["sourceState"]> | "read-failed";
+type SourceAttempt =
+  | NonNullable<NativeListing["sourceState"]>
+  | "read-failed"
+  | "increment-unscanned";
+function deferredScan(attempt: SourceAttempt | undefined) {
+  return attempt === "writer-deferred" || attempt === "increment-unscanned";
+}
 type CatalogSource = {
   workspaceId: string;
   agent: SessionAgent;
@@ -295,7 +301,7 @@ export class SessionIndex {
       if (classifying) addIssue("codex", "classification-pending");
       for (const agent of refreshing) addIssue(agent, "refreshing");
       return [...new Set([...issues.keys(), ...agents])].map((agent) => {
-        const deferred = this.#sourceAttempts.get(`${workspaceId}:${agent}`) === "writer-deferred";
+        const deferred = deferredScan(this.#sourceAttempts.get(`${workspaceId}:${agent}`));
         const reasons = issues.get(agent) ?? [];
         if (deferred && !reasons.includes("not-scanned")) reasons.push("not-scanned");
         return {
@@ -314,7 +320,8 @@ export class SessionIndex {
       .filter((workspaceId) => !sessionCollection(workspaceId))
       .map((workspaceId) => {
         const status = this.store.status(workspaceId).find(({ agent }) => agent === "antigravity");
-        const attempt = this.#sourceAttempts.get(`${workspaceId}:antigravity`) ?? null;
+        const latest = this.#sourceAttempts.get(`${workspaceId}:antigravity`) ?? null;
+        const attempt = latest === "increment-unscanned" ? "not-scanned" : latest;
         const lastSuccessAt = status?.last_success_at ?? null;
         const failureReasons = sourceIssues(status).filter(isCatalogSourceReason);
         // A reloaded index knows its coverage and error, but not which list phase ran.
@@ -349,7 +356,7 @@ export class SessionIndex {
         const key = `${workspaceId}:${agent}`;
         if (now < (this.#sourceRetryAfter.get(key) ?? 0)) return false;
         return (
-          this.#sourceAttempts.get(key) === "writer-deferred" ||
+          deferredScan(this.#sourceAttempts.get(key)) ||
           (agent === "codex" && this.store.codexClassificationPending(workspaceId)) ||
           !statuses.some((status) => status.agent === agent && status.freshness === "fresh")
         );
@@ -626,6 +633,15 @@ export class SessionIndex {
           : await this.readers.list(agent, workspace);
         this.#assertCurrent(epoch);
         listing = this.readers.projectListing?.(agent, this.store, workspaceId, listing) ?? listing;
+        // A successful local scan does not prove that a previously indexed ACP-only
+        // row disappeared. Binding-owned rows were already separated by projectListing.
+        if (
+          antigravity &&
+          !listing.incomplete &&
+          listing.sourceState === "complete" &&
+          listing.retainedMetadataIds?.length
+        )
+          listing = { ...listing, incomplete: true, sourceState: "not-scanned" };
       } catch (error) {
         this.#assertCurrent(epoch);
         const reason =
@@ -670,15 +686,15 @@ export class SessionIndex {
           { metadata: listing.retainedMetadataIds, sessions: listing.retainedSessionIds },
         );
       }
-      if (antigravity)
-        this.#sourceAttempts.set(
-          retryKey,
-          listing.sourceState ?? (listing.incomplete ? "list-partial" : "complete"),
-        );
+      const attempt =
+        listing.sourceState === "not-scanned" && listing.incomplete
+          ? "increment-unscanned"
+          : (listing.sourceState ?? (listing.incomplete ? "list-partial" : "complete"));
+      if (antigravity) this.#sourceAttempts.set(retryKey, attempt);
       if (agent === "codex" && !this.store.codexClassificationPending(workspaceId))
         this.#classificationRetryAfter.delete(workspaceId);
-      if (listing.sourceState === "writer-deferred") {
-        // Keep the last recorded failure and coverage. No native list ran this time.
+      if (antigravity && deferredScan(attempt)) {
+        // Keep prior coverage and failures until the missing increment is accounted for.
         this.#deferSourceRetry(retryKey);
       } else if (
         listing.incomplete &&
@@ -706,14 +722,8 @@ export class SessionIndex {
           this.#scheduleSourceRetry(workspaceId, agent);
         else if (AUTOMATIC_SOURCE_RETRY_AGENTS.has(agent))
           this.#clearSourceRetry(workspaceId, agent);
-      } else if (
-        antigravity &&
-        !listing.incomplete &&
-        !listing.sourceFailed &&
-        listing.sourceState !== "not-scanned"
-      ) {
+      } else if (antigravity && !listing.incomplete && !listing.sourceFailed) {
         this.#sourceRetryAfter.delete(retryKey);
-        this.#sourceAttempts.set(retryKey, "complete");
       }
       if (!antigravity && !listing.incomplete && !listing.sourceFailed)
         this.#clearSourceRetry(workspaceId, agent);

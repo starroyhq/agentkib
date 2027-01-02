@@ -325,10 +325,21 @@ const locations = {
     ],
   ],
   "agy.history-reattach": [
-    ["agents/antigravity/shared-history.ts", "beforeDispatch: verify,"],
     [
       "agents/antigravity/shared-history.ts",
-      "version.cliDatabaseIdentity !== initial.version.cliDatabaseIdentity",
+      "origin.cliDatabaseIdentity !== version.cliDatabaseIdentity ||",
+    ],
+    [
+      "agents/antigravity/shared-history.ts",
+      "if (managedSessionHasUnprovenCommands(database, binding.sessionId, completed))",
+    ],
+    [
+      "agents/antigravity/history-reader.ts",
+      "if (before?.scope !== after?.scope) throw sourceChanged();",
+    ],
+    [
+      "agents/antigravity/history-reader.ts",
+      "(before && after && cliSourceIdentity(before) !== cliSourceIdentity(after))",
     ],
   ],
   "agy.settings-write": [

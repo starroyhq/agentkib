@@ -820,10 +820,9 @@ export class AntigravityTargets {
     const physical = !observing && !hint ? await this.#coldTrajectories(check) : undefined;
     if (!this.checks.enabled()) throw new AcpUndispatchedError(ANTIGRAVITY_ACP_DISABLED);
     // Compatibility: unbound default sessions still require the native directory.
-    const resolved = await this.host.sessions.resolve(
-      sessionId,
-      observing ? undefined : { requireCompleteSource: true },
-    );
+    const resolved = await this.host.sessions.resolve(sessionId, {
+      requireCompleteSource: !observing,
+    });
     if (resolved.native.agent !== "antigravity") throw new Error("session-not-antigravity");
     if (resolved.native.native_ref.startsWith("antigravity-local-v1-"))
       throw new Error("session-read-only");

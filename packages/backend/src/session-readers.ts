@@ -24,7 +24,6 @@ import { OpenClawSessions } from "./openclaw-sessions";
 import { HermesSessions } from "./hermes-sessions";
 import { OpenCodeSessions } from "./opencode-sessions";
 import { AntigravityHistory } from "./agents/antigravity/antigravity-history";
-import { ANTIGRAVITY_ACP_DISABLED } from "./agents/antigravity/acp-enabled";
 import { ProviderPolicy, type SwitchableProvider } from "./sessions/provider-policy";
 import { CursorSessions } from "./cursor-sessions";
 import { CursorIdeSessions } from "./cursor-ide-sessions";
@@ -308,6 +307,9 @@ export class SessionReaders {
 
   catalogListing(agent: SessionAgent, paths?: readonly string[]) {
     return this.#history.get(agent)?.catalogListing?.(paths);
+  }
+  setAntigravityHistoryObservation(observe: AntigravityHistory["observeTurn"]) {
+    this.#antigravity.observeTurn = observe;
   }
   setAntigravityRuntimeBootId(bootId: string) {
     this.#antigravityRuntimeBootId = bootId;
@@ -985,22 +987,9 @@ export class SessionReaders {
       if (agent !== "antigravity") return reader.list(workspace, selection.matches);
       if (selection.antigravityResolve)
         return this.#antigravity.list(workspace, selection.matches, selection.antigravityResolve);
-      if (!selection.indexedSessionIds?.length) return reader.list(workspace, selection.matches);
-      const previous = new Set(selection.indexedSessionIds);
-      const salt = this.store.identitySalt();
-      const idOf = (nativeRef: string) => sessionIdentity(salt, agent, nativeRef);
-      // Compatibility: keep the indexed App/IDE alias when bringing ACP back online.
-      const { retainUnlisted, ...listing } = await this.#antigravity.list(
-        workspace,
-        selection.matches ?? ((nativeRef) => previous.has(idOf(nativeRef))),
+      return this.#antigravity.indexedList(workspace, selection, (ref) =>
+        this.store.id(agent, ref),
       );
-      for (const { native_ref } of listing.sessions) previous.delete(idOf(native_ref));
-      if (!previous.size || !retainUnlisted) return listing;
-      // Keep summaries that are still known only through an unavailable ACP source.
-      return {
-        ...listing,
-        retainedMetadataIds: [...previous],
-      };
     }
     switch (agent) {
       case "opencode":
@@ -1035,7 +1024,10 @@ export class SessionReaders {
   antigravityCliTrajectorySnapshot() {
     return this.#antigravity.cliTrajectorySnapshot();
   }
-  async resolve(id: string, options?: { requireCompleteSource?: boolean }) {
+  async resolve(
+    id: string,
+    options?: { requireCompleteSource?: boolean; expectedHistorySourceIdentity?: string },
+  ) {
     const summary = this.store.get(id);
     if (!summary) throw new Error("Conversation metadata is no longer available");
     const agent = summary.agent;
@@ -1063,54 +1055,50 @@ export class SessionReaders {
       return { summary, ...source };
     }
     const workspace = this.store.workspacePath(summary.workspace_id);
-    if (reader?.resolve) {
-      // Resolve ownership and the transcript together for each request.
-      const lookup = reader.resolve.bind(reader, id, workspace);
-      const source = await (reader.nativeWorkspaceSource
+    const antigravity = agent === "antigravity";
+    const resolveNative = async (listed?: NativeSession) => {
+      if (!reader?.resolve) return;
+      const lookup = listed
+        ? reader.resolve.bind(reader, id, workspace, listed)
+        : reader.resolve.bind(reader, id, workspace);
+      const source = await (reader?.nativeWorkspaceSource
         ? this.observeClaudeLookup(id, workspace, false, lookup)
         : lookup());
       verifyIndexedBinding(workspace);
-      if (source) return { summary, ...source, providerResolved: true as const };
-      if (agent !== "antigravity")
-        throw new Error("Conversation transcript is no longer available");
+      if (!source) return;
+      if (
+        options?.expectedHistorySourceIdentity &&
+        source.historySourceIdentity !== options.expectedHistorySourceIdentity
+      )
+        throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
+      return { summary, ...source, providerResolved: true as const };
+    };
+    // A read-only binding must never replace the live control lookup.
+    const direct =
+      reader?.resolve && !(antigravity && options?.requireCompleteSource !== undefined);
+    if (direct) {
+      const source = await resolveNative();
+      if (source) return source;
+      if (!antigravity) throw new Error("Conversation transcript is no longer available");
     }
-    const antigravity = agent === "antigravity";
     const matches = (nativeRef: string) => this.store.id(agent, nativeRef) === id;
-    let listing;
-    try {
-      listing = await this.list(
-        agent as SessionAgent,
-        workspace,
-        antigravity
-          ? {
-              matches,
-              antigravityResolve: {
-                hint: this.store.nativeRefHint?.(id),
-                requireCompleteSource: options?.requireCompleteSource,
-              },
-            }
-          : undefined,
-      );
-    } catch (error) {
-      if (!antigravity) throw error;
-      throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
-    }
+    const listing = antigravity
+      ? await this.#antigravity.matchingListing(
+          (selection) => this.list(agent, workspace, selection),
+          matches,
+          this.store.nativeRefHint?.(id),
+          options?.requireCompleteSource,
+        )
+      : await this.list(agent as SessionAgent, workspace);
     verifyIndexedBinding(workspace);
     const native = listing.sessions.find((candidate) => matches(candidate.native_ref));
-    if (!native) {
-      if (!antigravity) throw new Error("Conversation transcript is no longer available");
-      if (!("localOnly" in listing) && !this.#antigravity.canReadAcp)
-        throw new Error(ANTIGRAVITY_ACP_DISABLED);
-      if (listing.incomplete || ("noExecutable" in listing && listing.noExecutable === true))
-        throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
-      throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
-    }
-    if (
-      options?.requireCompleteSource &&
-      (listing.sourceState ? listing.sourceState !== "complete" : listing.incomplete)
-    )
-      throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
-    return { summary, native, workspace };
+    if (antigravity)
+      this.#antigravity.assertListed(listing, native, options?.requireCompleteSource);
+    if (!native) throw new Error("Conversation transcript is no longer available");
+    const source = direct ? await resolveNative(native) : undefined;
+    if (!source && options?.expectedHistorySourceIdentity)
+      throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
+    return source ?? { summary, native, workspace };
   }
   /** Read a verified local transcript without retaining a client history cursor. */
   async workerEvidenceEvents(
@@ -1392,7 +1380,11 @@ export class SessionReaders {
         throw new Error("Conversation provider is unavailable");
     }
   }
-  async document(sessionId: string, options?: DocumentOptions): Promise<SessionDocument> {
+  async document(
+    sessionId: string,
+    options?: DocumentOptions,
+    expectedHistorySourceIdentity?: string,
+  ): Promise<SessionDocument> {
     const summary = this.store.get(sessionId);
     if (!summary) throw new Error("Conversation metadata is no longer available");
     // Readers backed by a live bridge must run in the host even during a handoff.
@@ -1402,7 +1394,7 @@ export class SessionReaders {
         throw new Error("Conversation transcript is no longer available");
       return hostReader.hostDocument(sessionId, summary, options);
     }
-    if (handoffActive()) {
+    if (handoffActive() && !expectedHistorySourceIdentity) {
       const workspace = sessionCollection(summary.workspace_id)
         ? summary.workspace_id
         : this.store.workspacePath(summary.workspace_id);
@@ -1438,7 +1430,9 @@ export class SessionReaders {
       throw new Error("Conversation transcript is no longer available");
     if (!(SESSION_AGENTS as readonly string[]).includes(summary.agent))
       throw new Error("Conversation provider is unavailable");
-    const { native, workspace, transcript } = await this.resolve(sessionId);
+    const { native, workspace, transcript } = await this.resolve(sessionId, {
+      expectedHistorySourceIdentity,
+    });
     const reader = this.#history.get(native.agent);
     if (reader?.document)
       return reader.document({ summary, native, workspace, transcript, options });

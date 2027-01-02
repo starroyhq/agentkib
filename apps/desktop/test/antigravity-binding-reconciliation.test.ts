@@ -5,7 +5,7 @@ import path from "node:path";
 import { RUNTIME_METHODS } from "@agentkib/runtime-protocol";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { antigravityLocalRef } from "../../../packages/backend/src/agents/antigravity/antigravity-local-history";
-import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
+import { AntigravityHistory } from "../../../packages/backend/src/agents/antigravity/antigravity-history";
 import { AntigravityWriter } from "../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { AntigravitySessionProvider } from "../../../packages/backend/src/agents/antigravity/session-provider";
 import { ClaudeBridge } from "../../../packages/backend/src/agents/claude/claude-bridge";
@@ -183,7 +183,7 @@ async function startLifecycle(f: ReturnType<typeof antigravityBindingReconciliat
   vi.spyOn(RemoteAgent.prototype, "start").mockResolvedValue();
   vi.spyOn(HistorySearch.prototype, "refresh").mockImplementation(() => {});
   vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
-  const list = vi.spyOn(AntigravitySessions.prototype, "list").mockResolvedValue({
+  const list = vi.spyOn(AntigravityHistory.prototype, "list").mockResolvedValue({
     incomplete: false,
     sessions: [],
   });

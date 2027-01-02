@@ -1,4 +1,8 @@
 import {
+  readAntigravityHistorySearch,
+  saveAntigravityCliHistory,
+} from "./fixtures/antigravity-history-search";
+import {
   queuedLeadReportAuthority,
   type QueuedLeadReportAuthority,
 } from "../../../packages/backend/src/orchestration/queued-lead-report";
@@ -196,6 +200,10 @@ const projectionWait = { timeout: 5_000 };
 const runCommand = Commands.prototype.run;
 
 const workspaceId = "work";
+const storedSlotEvents = [
+  { kind: "user-message", content: "Synthetic first turn" },
+  { kind: "agent-message", content: "Synthetic reply" },
+];
 const deviceId = "desktop-local";
 function protoVarint(value: number): Buffer {
   const bytes: number[] = [];
@@ -211,6 +219,22 @@ function protoText(text: string): Buffer {
   const value = Buffer.from(text);
   const nested = Buffer.concat([protoVarint(10), protoVarint(value.length), value]);
   return Buffer.concat([protoVarint(10), protoVarint(nested.length), nested]);
+}
+
+function cliEnvelope(type: 14 | 15, visible: string, mirror = visible) {
+  const blob = (tag: number, data: string | Buffer) => {
+    const value = Buffer.from(data);
+    return Buffer.concat([protoVarint(tag * 8 + 2), protoVarint(value.length), value]);
+  };
+  const value =
+    type === 14
+      ? [blob(2, visible), blob(3, blob(1, mirror)), blob(12, "internal context")]
+      : [blob(1, visible), blob(3, "internal analysis"), blob(8, mirror)];
+  return Buffer.concat([
+    Buffer.from([8, type, 32, 3]),
+    blob(5, "unrelated metadata"),
+    blob(type === 14 ? 19 : 20, Buffer.concat(value)),
+  ]);
 }
 
 /** Fault injection writes to the isolated fixture without the current-writer guards. */
@@ -816,6 +840,19 @@ function fixture(
     trajectoryFile,
     slotDirectory: () => slotDir,
     readSlotLease,
+    // Exercise explicit owner replay contention independently of the local history reader.
+    replayResident(sessionId: string) {
+      const lease = readSlotLease();
+      if (!owner || lease?.state !== "active") throw new Error("missing fixture owner");
+      return owner.history({
+        nativeId: nativeId(sessionId),
+        slotId: lease.slotId,
+        workspace,
+        beforeDispatch: () => {
+          expect(readSlotLease()).toEqual(lease);
+        },
+      });
+    },
     useWal() {
       journalMode = "wal";
     },
@@ -829,6 +866,7 @@ function fixture(
       refuseNew = true;
     },
     data,
+    env,
     store,
     duringResume(callback: (id: string) => void) {
       duringResume = callback;
@@ -2486,7 +2524,7 @@ it("advances directory activity for a delegated shared turn only on native openi
   expect(await f.activityAt(sessionId)).toBe(createdAt + 400);
   clock.mockReturnValue(createdAt + 500);
   await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
-    events: [{ kind: "agent-message", content: "Stored shared reply" }],
+    events: storedSlotEvents,
   });
   expect(await f.activityAt(sessionId)).toBe(createdAt + 400);
 });
@@ -2587,7 +2625,7 @@ it.each([
     f.storeReplyIdentity("seen-only-in-history");
     f.failNextHistoryAt(phase);
     const beforeRead = f.writes.length;
-    await expect(f.readers.events({ sessionId: a, limit: 10 })).rejects.toThrow();
+    await expect(f.replayResident(a)).rejects.toThrow();
     const historyMethods = f.writes.slice(beforeRead).map(({ method }) => method);
     expect(historyMethods).toContain("session/load");
     if (phase === "close") {
@@ -2813,9 +2851,7 @@ it.each([
 
   if (stale === "history reply" || stale === "unidentified replay") {
     if (stale === "history reply") f.storeReplyIdentity("from-history");
-    await expect(f.readers.events({ sessionId, limit: 10 })).resolves.toMatchObject({
-      events: [{ kind: "agent-message", content: "Stored shared reply" }],
-    });
+    expect(JSON.stringify(await f.replayResident(sessionId))).toContain("Stored shared reply");
   }
   if (stale.startsWith("reattached")) expect(f.confirmExit()).toBe(true);
 
@@ -3581,7 +3617,7 @@ it("refuses the first prompt when the slot identifies a different workspace", as
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(0);
 });
 
-it("reads the idle session through the shared transport while leaving the running neighbor alone", async () => {
+it("reads the idle session from the shared slot while leaving the running neighbor alone", async () => {
   const f = fixture(false, true);
   const a = await f.create();
   const b = await f.create();
@@ -3592,12 +3628,12 @@ it("reads the idle session through the shared transport while leaving the runnin
     projectionWait,
   );
   const page = await f.readers.events({ sessionId: b.sessionId, limit: 10 });
-  expect(page.events).toMatchObject([{ kind: "agent-message", content: "Stored shared reply" }]);
+  expect(page.events).toMatchObject(storedSlotEvents);
   expect(
     f.writes
       .filter(({ method }) => method === "session/set_config_option")
       .map(({ params }) => params),
-  ).toMatchObject([{ sessionId: f.nativeId(b.sessionId), configId: "mode", value: "default" }]);
+  ).toEqual([]);
   // A failed/busy history read cannot close the running session.
   await expect(f.readers.events({ sessionId: a.sessionId, limit: 10 })).rejects.toThrow(
     "session-busy",
@@ -3607,7 +3643,7 @@ it("reads the idle session through the shared transport while leaving the runnin
     f.writes
       .filter(({ method }) => method === "session/close")
       .map(({ params }) => params.sessionId),
-  ).toEqual([f.nativeId(b.sessionId), f.nativeId(b.sessionId)]);
+  ).toEqual([]);
   expect(f.launches()).toBe(1);
 });
 
@@ -3623,7 +3659,7 @@ it("keeps an active shared history read retryable without sending native frames"
   expect(await f.live(sessionId)).toMatchObject({ status: "running", stopEnabled: true });
   await f.finishTurn(sessionId);
   await expect(read()).resolves.toMatchObject({
-    events: [expect.objectContaining({ content: "Stored shared reply" })],
+    events: storedSlotEvents,
   });
 });
 
@@ -3658,7 +3694,7 @@ it("classifies shared history contention during a session restart as a busy read
     await expect(restarted).resolves.toMatchObject({ accepted: true });
   }
   await expect(read()).resolves.toMatchObject({
-    events: [expect.objectContaining({ content: "Stored shared reply" })],
+    events: storedSlotEvents,
   });
 });
 
@@ -4937,11 +4973,11 @@ it("rejects a physical trajectory swap between production proof and cold read", 
   f.retireSlotLease();
   expect(f.confirmExit()).toBe(true);
   f.dropSharedOwner();
-  const proveSharedWorkspace = AntigravityLocalStore.prototype.proveSharedWorkspace;
-  vi.spyOn(AntigravityLocalStore.prototype, "proveSharedWorkspace").mockImplementation(function (
+  const proveHistoryWorkspace = AntigravityLocalStore.prototype.proveHistoryWorkspace;
+  vi.spyOn(AntigravityLocalStore.prototype, "proveHistoryWorkspace").mockImplementation(function (
     ...args
   ) {
-    const version = proveSharedWorkspace.apply(this, args);
+    const version = proveHistoryWorkspace.apply(this, args);
     f.replaceTrajectory(f.nativeId(sessionId));
     return version;
   });
@@ -4949,11 +4985,7 @@ it("rejects a physical trajectory swap between production proof and cold read", 
     () => "resolved",
     (error: Error) => error.message,
   );
-  expect([
-    "session-history-source-changed",
-    "session-unavailable",
-    "control-outcome-unconfirmed",
-  ]).toContain(outcome);
+  expect(outcome).toBe("history-source-changed");
   const after = (() => {
     const db = openManagedLedger(f.data)!;
     try {
@@ -5858,16 +5890,16 @@ it("does not detach a resident idle Worker on every subscription poll and rechec
   expect(await version()).toBeNull();
   await f.finishTurn(sessionId);
   const first = await read();
-  expect(first.items).toMatchObject([{ content: "Stored shared reply" }]);
+  expect(first.items).toMatchObject(storedSlotEvents);
   for (let n = 0; n < 4; n++) expect(await read()).toEqual(first);
   const loads = () => f.writes.filter((frame) => frame.method === "session/load");
-  expect(loads()).toHaveLength(1);
+  expect(loads()).toHaveLength(0);
   f.appendTrajectory(nativeId);
-  await read();
-  expect(loads()).toHaveLength(2);
+  expect((await read()).items.at(-1)).toMatchObject({ content: "Synthetic appended reply" });
+  expect(loads()).toHaveLength(0);
   f.removeTrajectory(nativeId);
   await expect(read()).rejects.toThrow("session-unavailable");
-  expect(loads()).toHaveLength(2);
+  expect(loads()).toHaveLength(0);
 });
 
 it("invalidates idle history on revision, launch or database identity changes", async () => {
@@ -5912,7 +5944,7 @@ it.each([false, true])(
     await f.finishTurn(sessionId);
     const { runtimeBootId, revision } = await f.live(sessionId);
     const started = f.holdNextLoad();
-    const reading = f.readers.events({ sessionId, limit: 10 });
+    const reading = f.replayResident(sessionId);
     const release = await started;
     const requestId = randomUUID();
     const text = "dispatch during replay";
@@ -6262,7 +6294,7 @@ it("refuses a stalled replay before dispatch and never sends when it later compl
   await f.finishTurn(sessionId);
   const { runtimeBootId, revision } = await f.live(sessionId);
   const started = f.holdNextLoad();
-  const reading = f.readers.events({ sessionId, limit: 10 });
+  const reading = f.replayResident(sessionId);
   const release = await started;
   const revalidate = vi.fn();
   const entered = Promise.withResolvers<void>();
@@ -6335,9 +6367,9 @@ it("dispatches the first task to B after its history refresh restores the same c
     text: "Synthetic first delegated task for B",
   };
 
-  // The UI opens B after the dispatch snapshot and restores its settings before admission.
+  // The UI opens B after the dispatch snapshot. Reading it must not change the settings.
   await expect(f.readers.events({ sessionId: b.sessionId, limit: 10 })).resolves.toMatchObject({
-    events: [{ kind: "agent-message", content: "Stored shared reply" }],
+    events: storedSlotEvents,
   });
   expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
   f.done(f.nativeId(a.sessionId));
@@ -6505,7 +6537,7 @@ it("rechecks the writer before exposing shared settings after a resident history
   const { sessionId } = await f.create();
   await f.finishTurn(sessionId);
   const started = f.holdNextLoad();
-  const history = f.readers.events({ sessionId, limit: 10 });
+  const history = f.replayResident(sessionId);
   const release = await started;
   const settings = f.settings(sessionId);
   const other = await f.create();
@@ -11146,9 +11178,7 @@ it.each([
     events: expect.arrayContaining([expect.objectContaining({ kind: "agent-message" })]),
   });
   expect(f.launches() - launches).toBe(0);
-  expect(f.writes.slice(start).map(({ method }) => method)).toEqual(
-    cold ? [] : ["session/close", "session/load", "session/close", "session/resume"],
-  );
+  expect(f.writes.slice(start)).toEqual([]);
 });
 
 it.each([
@@ -12430,25 +12460,19 @@ it.each([
           return initialize.apply(this, args);
         });
       }
-      const blocked = !warm && (repair !== "settled" || beforeReservation || afterSpawn);
+      // History never starts a process, so spawn-time callbacks do not run.
+      const blocked = history
+        ? repair !== "settled"
+        : !warm && (repair !== "settled" || beforeReservation || afterSpawn);
       if (history) {
-        if (blocked && warm) {
-          expect(f.writes.slice(start)).toEqual([]);
-        } else {
-          const result = f.readers.events({ sessionId: a, limit: 10 });
-          if (blocked) {
-            if (history && repair === "settled")
-              await expect(result).resolves.toMatchObject({
-                events: expect.arrayContaining([
-                  expect.objectContaining({ kind: "agent-message" }),
-                ]),
-              });
-            else await expect(result).rejects.toThrow("control-outcome-unconfirmed");
-          } else
-            await expect(result).resolves.toMatchObject({
-              events: expect.arrayContaining([expect.objectContaining({ kind: "agent-message" })]),
-            });
-        }
+        const result = f.readers.events({ sessionId: a, limit: 10 });
+        if (blocked) await expect(result).rejects.toThrow("control-outcome-unconfirmed");
+        else
+          await expect(result).resolves.toMatchObject({
+            events: expect.arrayContaining([
+              expect.objectContaining({ kind: "agent-message", content: "Synthetic reply" }),
+            ]),
+          });
       } else {
         const result = await (worker
           ? worker.send()
@@ -12468,11 +12492,7 @@ it.each([
       }
       expect(f.launches() - launches).toBe(history ? 0 : warm || (blocked && !afterSpawn) ? 0 : 1);
       const methods = f.writes.slice(start).map(({ method }) => method);
-      if (blocked) expect(methods).toEqual([]);
-      else if (history)
-        expect(methods).toEqual(
-          warm ? ["session/close", "session/load", "session/close", "session/resume"] : [],
-        );
+      if (blocked || history) expect(methods).toEqual([]);
       else
         expect(methods).toEqual(
           warm && !leadSend
@@ -12960,7 +12980,7 @@ it.each(
   if (hot || kind === "ok") {
     expect(response.accepted).toBe(true);
     expect(f.launches() - launches).toBe(hot || history ? 0 : 1);
-    expect(methods).toHaveLength(hot ? (history ? 4 : 1) : history ? 0 : 5);
+    expect(methods).toHaveLength(history ? 0 : hot ? 1 : 5);
   } else {
     expect.soft(methods).toEqual([]);
     expect.soft(f.launches()).toBe(launches);
@@ -13534,13 +13554,12 @@ it.each(
     .toBe(kind === "send-without-terminal" ? "old-outcome-unconfirmed" : expectedReason);
   expect(f.writes).toHaveLength(start);
   expect(f.launches()).toBe(n);
-  const ok =
+  const page =
     route === "history"
-      ? await f.readers.events({ sessionId, limit: 10 }).then(
-          () => true,
-          () => false,
-        )
-      : (await sendSharedFixture(web, sessionId)).accepted === true;
+      ? await f.readers.events({ sessionId, limit: 10 }).catch(() => null)
+      : undefined;
+  const ok =
+    route === "history" ? !!page : (await sendSharedFixture(web, sessionId)).accepted === true;
   if (ok && route !== "history" && route !== "reopened") await f.finishTurn(sessionId);
   if (route === "reopened")
     expect(JSON.parse(String(get(terminalRequestId!).result))).toMatchObject({
@@ -13627,16 +13646,16 @@ it.each(
       blockers: [{ acceptance: "accepted", missing: expect.arrayContaining(["parent-terminal"]) }],
     });
   }
-  const coldHistoryAllowed =
-    healthy &&
-    route === "history" &&
-    !["restart-confirmed", "send-same-store", "send-in-flight-same-store"].includes(kind);
-  expect.soft(ok).toBe(coldHistoryAllowed || residentAllowed || (healthy && route !== "history"));
+  // A proven completed send/restart can now be read directly from its original slot.
+  // Check the actual page as well as the launch and transport counts below.
+  if (route === "history" && healthy)
+    expect(page).toMatchObject({ events: storedSlotEvents, warnings: [] });
+  expect.soft(ok).toBe(healthy || residentAllowed);
   expect.soft(f.launches() - n).toBe(route === "cold" && (healthy || residentAllowed) ? 1 : 0);
   expect
     .soft(f.writes.slice(start).map((frame) => frame.method))
     .toEqual(
-      coldHistoryAllowed || residentAllowed || (healthy && route !== "history")
+      healthy || residentAllowed
         ? route === "hot"
           ? ["session/prompt"]
           : route === "cold"
@@ -18570,3 +18589,178 @@ function restartFixtureWorker(
   const grant = issueDelegatedAcpRestart(request, "antigravity", source);
   return providers.restartWorker("antigravity", request, verify, source, grant);
 }
+
+it("C1 reads the hot, retiring and ownerless shared slot without sending ACP frames", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const frames = f.writes.length;
+  const launches = f.launches();
+  const lease = f.readSlotLease();
+  const page = await f.readers.events({ sessionId, limit: 1 });
+  expect(f.writes.slice(frames)).toEqual([]);
+  expect(page.events.map((event) => event.content)).toEqual(["Synthetic reply"]);
+  expect(page.next_cursor).toBeTruthy();
+  expect(page.warnings).toEqual([]);
+  f.appendTrajectory(f.nativeId(sessionId));
+  const older = await f.readers.events({ sessionId, cursor: page.next_cursor, limit: 10 });
+  expect(older.events.map((event) => event.content)).toEqual(["Synthetic first turn"]);
+  expect(older.next_cursor).toBeNull();
+  expect(f.readSlotLease()).toEqual(lease);
+  f.beginRetirement();
+  const expected = ["Synthetic first turn", "Synthetic reply", "Synthetic appended reply"];
+  const doc = await f.readers.document(sessionId);
+  expect(doc.turns.map((turn) => turn.blocks[0])).toEqual(
+    expected.map((text) => ({ type: "text", text })),
+  );
+  expect(doc.losses).toEqual([]);
+  f.confirmExit();
+  f.dropSharedOwner();
+  const cold = await f.readers.events({ sessionId, limit: 10 });
+  expect(cold.events.map((event) => event.content)).toEqual(expected);
+  const search = await readAntigravityHistorySearch(f.store, f.env, f.data, sessionId);
+  expect(search.records.map((row) => row.content)).toEqual(expected);
+  expect(f.writes.slice(frames)).toEqual([]);
+  expect(f.launches()).toBe(launches);
+});
+
+it("C1 rejects a shared cursor from another source or a replaced trajectory and marks gaps", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const b = await f.create();
+  await f.finishTurn(b.sessionId);
+  const frames = f.writes.length;
+  const { next_cursor: cursor } = await f.readers.events({ sessionId, limit: 1 });
+  expect(cursor).toBeTruthy();
+  await expect(f.readers.events({ sessionId: b.sessionId, cursor, limit: 1 })).rejects.toThrow();
+  const file = f.trajectoryFile(f.nativeId(sessionId));
+  const db = new DatabaseSync(file);
+  try {
+    const insert = db.prepare("INSERT INTO steps VALUES(?,?,?)");
+    insert.run(2, 91, protoText("not a reply"));
+    insert.run(3, 15, Buffer.from([0x0a, 0x05]));
+    insert.run(5, 15, protoText("三"));
+  } finally {
+    db.close();
+  }
+  const partial = await f.readers.events({ sessionId, limit: 10 });
+  expect(partial.events.map((e) => e.content)).toEqual([
+    "Synthetic first turn",
+    "Synthetic reply",
+    "三",
+  ]);
+  expect(partial.warnings).toContain("TRANSCRIPT_DAMAGED_LINES");
+  const doc = await f.readers.document(sessionId);
+  expect(doc.losses).toContainEqual(expect.objectContaining({ code: "damaged-record" }));
+  copyFileSync(file, file + ".other");
+  renameSync(file + ".other", file);
+  await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow();
+  expect(f.writes.slice(frames)).toEqual([]);
+});
+
+it("C1 projects only matched CLI text fields, preserves the neighboring turns and reports gaps", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const before = f.writes.length;
+  const db = new DatabaseSync(f.trajectoryFile(f.nativeId(sessionId)));
+  try {
+    db.exec(
+      "ALTER TABLE steps ADD COLUMN status INTEGER DEFAULT 3; ALTER TABLE steps ADD COLUMN step_format INTEGER DEFAULT 0",
+    );
+    const write = db.prepare("INSERT OR REPLACE INTO steps VALUES(?,?,?,?,?)");
+    write.run(0, 14, cliEnvelope(14, "user turn"), 3, 0);
+    write.run(1, 15, cliEnvelope(15, "verified answer"), 3, 0);
+    write.run(2, 15, cliEnvelope(14, "mismatched type"), 3, 0);
+    write.run(3, 15, cliEnvelope(15, "in progress"), 2, 0);
+    write.run(4, 15, cliEnvelope(15, "unknown format"), 3, 1);
+    write.run(5, 15, cliEnvelope(15, "ambiguous", "other text"), 3, 0);
+    write.run(6, 14, cliEnvelope(14, "next input"), 3, 0);
+  } finally {
+    db.close();
+  }
+  const page = await f.readers.events({ sessionId, limit: 20 });
+  expect(page.events.map((e) => e.content)).toEqual(["user turn", "verified answer", "next input"]);
+  expect(page.warnings).toEqual(["TRANSCRIPT_DAMAGED_LINES"]);
+  const result = await readAntigravityHistorySearch(f.store, f.env, f.data, sessionId);
+  expect(result.records.map((item) => item.content)).toEqual([
+    "user turn",
+    "verified answer",
+    "next input",
+  ]);
+  expect(result.limitations).toContain("damaged-record");
+  expect(f.writes.slice(before)).toEqual([]);
+});
+
+it("C1 rejects a modified prefix under the original cursor even if the file identity survives", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const before = f.writes.length;
+  const read = (cursor: string | null) => f.readers.events({ sessionId, limit: 1, cursor });
+  const cursor = (await read(null)).next_cursor;
+  expect(cursor).toBeTruthy();
+  const db = new DatabaseSync(f.trajectoryFile(f.nativeId(sessionId)));
+  try {
+    db.prepare("UPDATE steps SET step_payload=? WHERE idx=0").run(protoText("Revised input"));
+  } finally {
+    db.close();
+  }
+  await expect(read(cursor)).rejects.toThrow("TRANSCRIPT_CURSOR_STALE");
+  expect(f.writes.slice(before)).toEqual([]);
+});
+
+it("C1 discards a page if the slot changes after the worker read and before delivery", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const before = f.writes.length;
+  const read = AntigravityHistory.prototype.cliEvents;
+  let observed = false;
+  vi.spyOn(AntigravityHistory.prototype, "cliEvents").mockImplementationOnce(async function (
+    this: AntigravityHistory,
+    ...args
+  ) {
+    const page = await read.apply(this, args);
+    expect(page.events).toMatchObject(storedSlotEvents);
+    observed = true;
+    f.appendTrajectory(f.nativeId(sessionId));
+    return page;
+  });
+  await expect(f.readers.events({ sessionId, limit: 10 })).rejects.toThrow(
+    "history-source-changed",
+  );
+  expect(observed).toBe(true);
+  expect(f.writes.slice(before)).toEqual([]);
+  expect((await f.readers.events({ sessionId, limit: 10 })).events.at(-1)?.content).toBe(
+    "Synthetic appended reply",
+  );
+});
+
+it("C1 never substitutes a same-ID default trajectory after the original slot binding is lost", async () => {
+  const f = fixture();
+  const { sessionId } = await f.create();
+  await f.finishTurn(sessionId);
+  const native = f.nativeId(sessionId);
+  const before = f.writes.length;
+  saveAntigravityCliHistory(f.env.HOME!, f.workspace, native, [[14, "Wrong library"]]);
+  expect((await f.readers.events({ sessionId })).events).toMatchObject(storedSlotEvents);
+  const db = openManagedLedger(f.data, true)!;
+  try {
+    expect(
+      db.prepare("DELETE FROM managed_bindings WHERE session_id=?").run(sessionId).changes,
+    ).toBe(1);
+  } finally {
+    db.close();
+  }
+  const discovered = await f.readers.list("antigravity", f.workspace);
+  expect(discovered.sessions.map((row) => row.native_ref)).toContain(native);
+  expect(
+    f.readers.projectListing("antigravity", f.store.sessions, workspaceId, discovered),
+  ).toMatchObject({ sessions: [], incomplete: true, sourceState: "list-partial" });
+  await expect(f.readers.events({ sessionId })).rejects.toThrow("control-outcome-unconfirmed");
+  await expect(f.readers.document(sessionId)).rejects.toThrow("control-outcome-unconfirmed");
+  await expect(readAntigravityHistorySearch(f.store, f.env, f.data, sessionId)).rejects.toThrow();
+  expect(f.writes.slice(before)).toEqual([]);
+});

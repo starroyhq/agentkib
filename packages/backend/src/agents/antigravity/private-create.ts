@@ -39,7 +39,10 @@ function directory(path: string) {
 }
 
 /** Explicit isolation contract for the effective environment of the ACP child. */
-export function privateCreateScope(host: AntigravitySessionHost, workspace?: string) {
+export function privateCreateScope(
+  host: Pick<AntigravitySessionHost, "environment" | "dataDir">,
+  workspace?: string,
+) {
   const environment = { ...process.env, ...host.environment };
   const root = host.environment.AGENTKIB_ANTIGRAVITY_PRIVATE_ROOT;
   try {

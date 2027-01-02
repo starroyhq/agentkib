@@ -4,12 +4,30 @@ import { isMainThread, Worker } from "node:worker_threads";
 import { BoundedTaskQueue, currentTask } from "../../task-executor";
 import { AntigravityLocalHistory } from "./antigravity-local-history";
 
-type Method = "records" | "readEvents" | "readDocument";
+type Method = "records" | "readEvents" | "readDocument" | "cliEvents" | "cliDocument";
 type HistoryResult<K extends Method> = Awaited<ReturnType<AntigravityLocalHistory[K]>>;
 export type AntigravityHistoryRequest = {
   [K in Method]: { method: K; args: Parameters<AntigravityLocalHistory[K]> };
 }[Method];
 export type AntigravityHistoryReply = { value: unknown } | { error: string };
+
+export async function executeAntigravityHistory(
+  history: AntigravityLocalHistory,
+  input: AntigravityHistoryRequest,
+) {
+  switch (input.method) {
+    case "records":
+      return history.records(...input.args);
+    case "readEvents":
+      return history.readEvents(...input.args);
+    case "readDocument":
+      return history.readDocument(...input.args);
+    case "cliEvents":
+      return history.cliEvents(...input.args);
+    case "cliDocument":
+      return history.cliDocument(...input.args);
+  }
+}
 
 const IDLE_MS = 30_000;
 
@@ -46,12 +64,7 @@ export class AntigravityHistoryWorker {
   ): Promise<HistoryResult<K>> {
     const input = { method, args } as AntigravityHistoryRequest;
     const local = this.#direct;
-    if (local)
-      return (await (input.method === "records"
-        ? local.records(...input.args)
-        : input.method === "readEvents"
-          ? local.readEvents(...input.args)
-          : local.readDocument(...input.args))) as HistoryResult<K>;
+    if (local) return (await executeAntigravityHistory(local, input)) as HistoryResult<K>;
     return this.#queue.run<HistoryResult<K>>(async (task): Promise<HistoryResult<K>> => {
       clearTimeout(this.#idle);
       await this.#terminating;

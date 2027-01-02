@@ -74,12 +74,14 @@ import {
   AntigravityTargets,
   currentRunner,
   readableRunner,
+  sameManagedBinding,
   sameTarget,
   type AntigravityRunnerRecord,
   type AntigravityTarget,
   type LookupTarget,
 } from "./session-target";
 import { antigravityLiveRead } from "./antigravity-live-read";
+import { ActiveTurnHistoryBusy } from "../../session-stream-reconciliation";
 import * as historyObserver from "./observed-history-observer";
 import { isRecord as isObject } from "./antigravity-frame-value";
 import { readAntigravityWorkerEvents } from "./worker-events";
@@ -169,6 +171,37 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       host.dataDir,
     );
     this.#shared = new AntigravitySharedBindings(host);
+    // A busy page can retain the verified current turn. This hook never attaches,
+    // changes the session or asks the provider to replay its transcript.
+    host.sessions.setAntigravityHistoryObservation?.((binding, lease, physical, bootId) => {
+      if (bootId !== host.runtimeBootId) return;
+      const record = this.#attachments.get(binding.sessionId);
+      const attached = record?.runner.sharedLease;
+      if (
+        !attached ||
+        !record ||
+        !record.runner.connected ||
+        record.launchRevision !== host.launchRevision?.() ||
+        record.idleCliVersion.cliDatabaseIdentity !== physical ||
+        !sameManagedBinding(record.binding, binding) ||
+        attached.leaseEpoch !== lease.leaseEpoch ||
+        attached.hostInstanceId !== lease.hostInstanceId ||
+        attached.slotId !== lease.slotId ||
+        attached.bindingHostId !== lease.bindingHostId
+      )
+        return;
+      const live = record.runner.snapshot();
+      if (
+        typeof live.turnId !== "string" ||
+        !(live.stopEnabled || live.status === "outcome-unknown")
+      )
+        return;
+      return new ActiveTurnHistoryBusy(live.turnId, live.status === "outcome-unknown", (turnId) =>
+        this.#attachments.get(binding.sessionId) === record
+          ? record.runner.historyTurnItems(turnId)
+          : [],
+      );
+    });
     this.#options = new AntigravityOptions({
       ...host,
       enabled: () => this.acpEnabled,
@@ -599,7 +632,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
       void this.#dispatchStore.observeDispatch(record);
       for (let attempt = 0; attempt < 60 && !created; attempt++) {
-        const listed = await this.host.sessions.list("antigravity", workspace);
+        const listed = await this.host.sessions.list("antigravity", workspace, {
+          antigravityResolve: { hint: undefined, requireCompleteSource: true },
+        });
         if (listed.sessions.some((session) => session.native_ref === nativeId)) {
           const store = this.host.store.sessions;
           const indexed = this.host.sessions.projectListing(

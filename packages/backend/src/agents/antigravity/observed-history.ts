@@ -4,6 +4,15 @@ import { withManagedLedgerReader } from "../../managed-ledger";
 import { OBSERVED_HISTORY_ITEM_PREFIX } from "../../sessions/stream-coverage";
 
 type Item = Record<string, unknown>;
+/** Match the subscription limit while retaining the opening input as a turn boundary. */
+export function boundedHistoryTurn(values: Iterable<Item>, turnId: string) {
+  const items = [...values].filter((item) => item.turn_id === turnId);
+  if (items.length <= 100) return items;
+  const input = items.find((item) => item.kind === "user-message");
+  const recent = items.slice(-100);
+  return input && !recent.includes(input) ? [input, ...recent.slice(1)] : recent;
+}
+
 const MAX_BYTES = 256 * 1024;
 const MAX_ITEMS = 50;
 const dispatchContext = /(?:Project Agent notice:|Worker role: |Task from your Project Agent:)/;

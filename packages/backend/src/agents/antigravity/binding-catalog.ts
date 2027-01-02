@@ -1,3 +1,5 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { withManagedLedgerReader } from "../../managed-ledger";
 import { within } from "../../files";
 import { acquireManagedSessionLease } from "../../managed-session-lock";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
@@ -7,7 +9,7 @@ import {
   listManagedBindings,
   managedBindingHostId,
   readManagedBinding,
-  readManagedBindings,
+  readManagedBindingsFrom,
   type ManagedBinding,
 } from "../../sessions/managed-bindings";
 import { WorkspaceStore } from "../../workspace-store";
@@ -119,13 +121,61 @@ export class AntigravityBindingCatalog {
       throw new Error("session-unavailable");
   }
 
-  sharedSource(store: Pick<SessionStore, "identitySalt" | "id" | "get">, id: string) {
-    const current = readManagedBinding(this.dataDir, { ...scope(store), sessionId: id });
-    if (current.status === "missing") return;
+  // A missing binding is not evidence of a default-library session. A shared or
+  // private create still reserves its session ID even while its binding is unavailable.
+  #historyOwners(store: Pick<SessionStore, "identitySalt">, ids: string[]) {
+    if (!ids.length) return;
+    const owner = scope(store);
+    return withManagedLedgerReader(
+      this.dataDir,
+      (database) => {
+        database.exec("BEGIN");
+        try {
+          const bindings = readManagedBindingsFrom(database, owner, ids);
+          const unavailable = new Set<string>();
+          if (
+            database
+              .prepare("SELECT 1 FROM sqlite_schema WHERE name='managed_session_origins'")
+              .get()
+          ) {
+            const rows = database
+              .prepare(`SELECT o.session_id AS id FROM managed_session_origins o
+            LEFT JOIN managed_commands c ON c.request_id = o.create_request_id
+            WHERE o.session_id IN (SELECT value FROM json_each(?))
+              AND CASE WHEN json_valid(c.evidence) THEN
+                json_type(c.evidence,'$.agyLease') IS NOT NULL
+                OR json_type(c.evidence,'$.agyPrivateCreate') IS NOT NULL
+                ELSE 1 END`)
+              .iterate(JSON.stringify(ids));
+            for (const row of rows) {
+              const id = String(row.id);
+              const current = bindings.get(id);
+              if (
+                !current ||
+                (current.status === "active" &&
+                  current.binding.storageScope !== "shared-slot" &&
+                  !current.binding.originRequestId)
+              )
+                unavailable.add(id);
+            }
+          }
+          return { bindings, unavailable };
+        } finally {
+          database.exec("ROLLBACK");
+        }
+      },
+      "no-wait",
+    );
+  }
+
+  historyBinding(store: Pick<SessionStore, "identitySalt" | "id" | "get">, id: string) {
+    const owners = this.#historyOwners(store, [id]);
+    if (owners?.unavailable.has(id)) throw new Error("control-outcome-unconfirmed");
+    const current = owners?.bindings.get(id);
+    if (!current) return;
     if (current.status !== "active" || !eligibleAntigravityBinding(current.binding))
       throw new Error("session-unavailable");
     const { binding } = current;
-    if (binding.storageScope !== "shared-slot") return;
     const summary: HistorySummary | undefined = store.get(id) ?? undefined;
     if (
       !summary ||
@@ -133,11 +183,8 @@ export class AntigravityBindingCatalog {
       store.id(agent, binding.nativeId) !== binding.sessionId
     )
       throw new Error("session-unavailable");
-    const local = this.#source(binding);
-    const version = local.proveSharedWorkspace(binding.nativeId, binding.verifiedCwd);
     return {
       binding,
-      version,
       native: { ...projection(binding), ...summary, native_ref: binding.nativeId },
     };
   }
@@ -217,25 +264,33 @@ export class AntigravityBindingCatalog {
   }
 
   projectListing(store: SessionStore, workspaceId: string, listing: NativeListing): NativeListing {
-    const owner = scope(store);
     const ids = (ref: string) =>
       ref.startsWith(PREFIX)
         ? [store.id(agent, ref), store.id(agent, parseRef(ref).id)]
         : [store.id(agent, ref)];
     const candidates = listing.sessions.map((row) => ({ row, ids: ids(row.native_ref) }));
-    const bindings = readManagedBindings(
-      this.dataDir,
-      owner,
+    const owners = this.#historyOwners(
+      store,
       candidates.flatMap((candidate) => candidate.ids),
     );
     // A native listing cannot change a bound row. Reconciliation projects under the session lease.
     const sessions = candidates
-      .filter((candidate) => candidate.ids.every((id) => !bindings.has(id)))
+      .filter((candidate) =>
+        candidate.ids.every((id) => !owners?.bindings.has(id) && !owners?.unavailable.has(id)),
+      )
       .map(({ row }) => row);
     const retainedSessionIds = this.reconcile(store, workspaceId);
     const retained = new Set(retainedSessionIds);
     return {
       ...listing,
+      ...(owners?.unavailable.size && {
+        incomplete: true,
+        sourceState: "list-partial" as const,
+        issues: [
+          ...(listing.issues ?? []),
+          { code: REMOTE_ERROR_CODES.antigravityTrajectoryRecord, scope: "workspace" as const },
+        ],
+      }),
       sessions,
       retainedSessionIds,
       retainedMetadataIds: listing.retainedMetadataIds?.filter((id) => !retained.has(id)),

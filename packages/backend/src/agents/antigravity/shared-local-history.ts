@@ -1,323 +1,321 @@
+import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
+import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { readEventDocument, type DocumentSource } from "../../session-document-providers";
 import type { ConversationEventPage } from "../../session-events";
-import { AntigravityLocalStore } from "./antigravity-local-store";
-import { antigravitySharedSlotPath } from "./shared-slot-path";
+import {
+  type AntigravityLocalStore,
+  fields,
+  type AntigravityTrajectoryVersion,
+} from "./antigravity-local-store";
 
-const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const MAX_TEXT = 2 * 1024 * 1024;
+const MAX_PAGE = 16 * 1024 * 1024;
+const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+const changed = () => new Error(REMOTE_ERROR_CODES.historySourceChanged);
+const stale = () => new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
+const unreadable = () => new Error(REMOTE_ERROR_CODES.transcriptUnreadable);
 
-function varint(bytes: Buffer, offset: { value: number }): bigint {
-  let result = 0n;
-  for (let shift = 0n; shift < 70n; shift += 7n) {
-    if (offset.value >= bytes.length) throw new Error("session-history-invalid");
-    const byte = bytes[offset.value++]!;
-    result |= BigInt(byte & 0x7f) << shift;
-    if (byte < 0x80) return result;
-  }
-  throw new Error("session-history-invalid");
-}
-
-function printable(value: Buffer): string | null {
-  if (!value.length || value.length > MAX_TEXT) return null;
-  try {
-    const text = new TextDecoder("utf-8", { fatal: true })
-      .decode(value)
-      .replace(/^[\u0000-\u001f]+/u, "")
-      .trim();
-    if (text.length < 2 || text.includes("\u0000")) return null;
-    const printableCount = [...text].filter((char) => {
-      const code = char.codePointAt(0)!;
-      return code === 9 || code === 10 || code === 13 || code >= 32;
-    }).length;
-    return printableCount / text.length >= 0.92 ? text : null;
-  } catch {
-    return null;
-  }
-}
-
-function protobufTexts(bytes: Buffer, depth = 0): string[] {
-  if (depth > 8 || bytes.length > MAX_TEXT) return [];
-  const values: string[] = [];
-  const offset = { value: 0 };
-  try {
-    while (offset.value < bytes.length) {
-      const tag = varint(bytes, offset);
-      const wire = Number(tag & 7n);
-      if (!Number(tag >> 3n) || wire === 4) return [];
-      if (wire === 0) {
-        varint(bytes, offset);
-      } else if (wire === 1) {
-        offset.value += 8;
-      } else if (wire === 2) {
-        const length = Number(varint(bytes, offset));
-        if (!Number.isSafeInteger(length) || length < 0 || offset.value + length > bytes.length)
-          return [];
-        const value = bytes.subarray(offset.value, offset.value + length);
-        offset.value += length;
-        const text = printable(value);
-        if (text) values.push(text);
-        else values.push(...protobufTexts(value, depth + 1));
-      } else if (wire === 5) {
-        offset.value += 4;
-      } else {
-        return [];
-      }
-      if (offset.value > bytes.length) return [];
-    }
-  } catch {
-    return [];
-  }
-  return values;
-}
-
-function safeTrajectoryFile(slot: string, id: string): string {
-  if (!UUID.test(id)) throw new Error("session-unavailable");
-  const root = lstatSync(slot);
-  if (!root.isDirectory() || root.isSymbolicLink()) throw new Error("session-unavailable");
-  const file = `${slot}/conversations/${id.toLowerCase()}.db`;
-  const stat = lstatSync(file);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 512 * 1024 * 1024)
-    throw new Error("session-unavailable");
-  for (const suffix of ["-wal", "-shm", "-journal"]) {
-    try {
-      const sidecar = lstatSync(`${file}${suffix}`);
-      if (sidecar.isSymbolicLink() || !sidecar.isFile()) throw new Error("session-unavailable");
-      // A settled shared slot must have a stable, closed trajectory. Reading a live WAL
-      // would require SQLite to create or mutate a shared-memory sidecar.
-      throw new Error("session-history-source-changing");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
-  return file;
-}
-
-type ReadPhysicalSnapshot = {
-  trajectory: string;
-  slot: string;
+/** Plain data for the history worker. Neither a launcher nor a write lease crosses this boundary. */
+export type CliHistorySource = {
+  id: string;
+  file: string;
+  scope: string;
+  version: string;
   summary: string;
-  sidecars: string[];
+  root: string;
 };
-function physicalSnapshot(slot: string, id: string): ReadPhysicalSnapshot {
-  const trajectory = safeTrajectoryFile(slot, id);
-  const names = ["conversation_summaries.db", `${id.toLowerCase()}.db`];
-  const stat = (file: string) => {
-    const value = lstatSync(file, { bigint: true });
-    return `${value.dev}:${value.ino}:${value.size}:${value.mtimeNs}:${value.ctimeNs}`;
-  };
-  const sidecars: string[] = [];
-  for (const base of [path.join(slot, names[0]!), trajectory]) {
-    for (const suffix of ["-wal", "-shm", "-journal"]) {
-      try {
-        sidecars.push(`${base}${suffix}:${stat(`${base}${suffix}`)}`);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
-  }
-  return { trajectory, slot: stat(slot), summary: stat(`${slot}/${names[0]}`), sidecars };
+
+function fileVersion(file: string, directory = false) {
+  const s = lstatSync(file, { bigint: true });
+  if (directory ? !s.isDirectory() : !s.isFile()) throw changed();
+  return directory
+    ? [s.dev, s.ino].join(":")
+    : [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
 }
 
-function readTrajectory(
-  file: string,
+function checkClosed(file: string) {
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    if (lstatSync(file + suffix, { throwIfNoEntry: false }))
+      throw new Error(REMOTE_ERROR_CODES.operationBusy);
+  }
+}
+
+function verify(input: CliHistorySource) {
+  const folder = path.dirname(input.file);
+  const root = path.dirname(folder);
+  const summary = path.join(root, "conversation_summaries.db");
+  checkClosed(summary);
+  checkClosed(input.file);
+  if (
+    fileVersion(root, true) !== input.root ||
+    !lstatSync(folder).isDirectory() ||
+    fileVersion(summary) !== input.summary ||
+    JSON.stringify([fileVersion(input.file), null]) !== input.version
+  )
+    throw changed();
+}
+
+export function cliHistorySource(
+  local: AntigravityLocalStore,
   id: string,
-  cursor: string | null,
-  limit: number,
-  expectedFileId?: string,
-  slot?: string,
-  expectedSlotId?: string,
-  expectedSnapshot?: ReadPhysicalSnapshot,
-): ConversationEventPage {
-  const before = lstatSync(file, { bigint: true });
-  const fileId = `${before.dev}:${before.ino}`;
-  if (expectedFileId && fileId !== expectedFileId)
-    throw new Error("session-history-source-changed");
-  if (slot && expectedSlotId) {
-    const currentSlot = lstatSync(slot, { bigint: true });
-    if (`${currentSlot.dev}:${currentSlot.ino}` !== expectedSlotId)
-      throw new Error("session-history-source-changed");
-  }
-  if (expectedSnapshot) {
-    const current = physicalSnapshot(slot!, id);
+  version: AntigravityTrajectoryVersion,
+  owner: unknown,
+): CliHistorySource {
+  const root = local.cliRoot();
+  if (!root || !version.cli || !version.cliDatabaseIdentity || version.appIde) throw changed();
+  const file = local.trajectoryFile(id, version.cliDatabaseIdentity);
+  const directory = fileVersion(root, true);
+  const input = {
+    id,
+    file,
+    root: directory,
+    version: version.cli,
+    scope: digest([owner, id, root, directory, version.cliDatabaseIdentity]),
+    summary: fileVersion(path.join(root, "conversation_summaries.db")),
+  };
+  verify(input);
+  return input;
+}
+
+export function cliSourceIdentity(input: CliHistorySource) {
+  return digest([input.scope, input.version, input.summary]);
+}
+
+type Fields = ReturnType<typeof fields>;
+function single(values: Fields, tag: number) {
+  const matches = values.filter(({ number }) => number === tag);
+  if (matches.length !== 1) throw unreadable();
+  return matches[0]!.value;
+}
+function nested(values: Fields, tag: number) {
+  const field = single(values, tag);
+  if (!Buffer.isBuffer(field)) throw unreadable();
+  return field;
+}
+
+// The CLI envelope repeats the row type and terminal status. Only project the
+// matching public text pair. Never infer an assistant answer from tool or context fields.
+function message(bytes: Uint8Array, type: 14 | 15, format: unknown) {
+  const envelope = fields(Buffer.from(bytes));
+  let body: Buffer;
+  if (format === null && envelope.length === 1) {
+    // Compatibility: early three-column steps have a nested text-only payload.
+    const wrapped = fields(nested(envelope, 1));
+    if (wrapped.length !== 1) throw unreadable();
+    body = nested(wrapped, 1);
+  } else {
     if (
-      current.slot !== expectedSnapshot.slot ||
-      current.summary !== expectedSnapshot.summary ||
-      current.trajectory !== expectedSnapshot.trajectory ||
-      current.sidecars.join("|") !== expectedSnapshot.sidecars.join("|")
+      format !== 0 ||
+      single(envelope, 1) !== BigInt(type) ||
+      single(envelope, 4) !== 3n ||
+      envelope.some(({ number }) => number === (type === 14 ? 20 : 19))
     )
-      throw new Error("session-history-source-changed");
+      throw unreadable();
+    const value = fields(nested(envelope, type === 14 ? 19 : 20));
+    body = nested(value, type === 14 ? 2 : 1);
+    const repeated = type === 14 ? nested(fields(nested(value, 3)), 1) : nested(value, 8);
+    if (!body.equals(repeated)) throw unreadable();
   }
-  const db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+  if (!text.trim() || text.includes("\0")) throw unreadable();
+  return text;
+}
+
+type OpenSource = {
+  db: DatabaseSync;
+  input: CliHistorySource;
+  steps: ReturnType<DatabaseSync["prepare"]>;
+};
+// Compatibility: retired shared-slot steps trajectory reader
+function open(input: CliHistorySource): OpenSource {
+  verify(input);
+  const db = new DatabaseSync(pathToFileURL(input.file).href + "?immutable=1", {
     readOnly: true,
     timeout: 100,
   });
   try {
     db.exec("PRAGMA query_only=ON; BEGIN DEFERRED");
-    const tables = new Set(
-      db
-        .prepare("SELECT name FROM pragma_table_list WHERE schema='main'")
-        .all()
-        .map((row) => row.name),
-    );
-    if (!tables.has("steps")) throw new Error("session-history-invalid");
-    const start = cursor === null ? -1 : Number(cursor);
-    if (!Number.isSafeInteger(start) || start < -1) throw new Error("session-history-invalid");
-    const rows = db
-      .prepare("SELECT idx,step_type,step_payload FROM steps WHERE idx>? ORDER BY idx LIMIT ?")
-      .all(start, limit + 1);
-    const events = rows.slice(0, limit).flatMap((row) => {
-      const index = Number(row.idx);
-      const payload = row.step_payload instanceof Uint8Array ? Buffer.from(row.step_payload) : null;
-      if (!Number.isSafeInteger(index) || index < 0 || !payload) return [];
-      const text = protobufTexts(payload).find((value) => value.length > 2);
-      if (!text) return [];
-      const stepType = Number(row.step_type);
-      return [
-        {
-          id: `antigravity-shared-${id}-${index}`,
-          kind: stepType === 14 ? ("user-message" as const) : ("agent-message" as const),
-          timestamp: null,
-          content: text,
-          tool_name: null,
-          tool_status: null,
-          duration_ms: null,
-          attachment_count: 0,
-          truncated: false,
-        },
-      ];
-    });
-    const next = rows.length > limit ? String(Number(rows[limit - 1]!.idx)) : null;
-    const after = lstatSync(file, { bigint: true });
+    // Legacy test/old-slot files may only contain the summary/FTS projection.
     if (
-      before.dev !== after.dev ||
-      before.ino !== after.ino ||
-      before.size !== after.size ||
-      before.mtimeNs !== after.mtimeNs
+      !db
+        .prepare(
+          "SELECT 1 FROM pragma_table_list WHERE schema='main' AND name='steps' AND type='table'",
+        )
+        .get()
     )
-      throw new Error("session-history-source-changed");
-    if (slot && expectedSlotId) {
-      const currentSlot = lstatSync(slot, { bigint: true });
-      if (`${currentSlot.dev}:${currentSlot.ino}` !== expectedSlotId)
-        throw new Error("session-history-source-changed");
-    }
-    if (expectedSnapshot) {
-      const current = physicalSnapshot(slot!, id);
-      if (
-        current.slot !== expectedSnapshot.slot ||
-        current.summary !== expectedSnapshot.summary ||
-        current.trajectory !== expectedSnapshot.trajectory ||
-        current.sidecars.join("|") !== expectedSnapshot.sidecars.join("|")
-      )
-        throw new Error("session-history-source-changed");
-    }
-    return {
-      events,
-      next_cursor: next,
-      warnings: [],
-      block_source_scope: `antigravity-shared:${before.dev}:${before.ino}`,
-    };
-  } finally {
+      throw unreadable();
+    const columns = db.prepare("PRAGMA table_info(steps)").all();
+    if (
+      !columns.some((c) => c.name === "idx" && c.pk === 1 && c.type === "INTEGER") ||
+      !columns.some((c) => c.name === "step_payload") ||
+      !columns.some((c) => c.name === "step_type")
+    )
+      throw unreadable();
+    if (columns.filter((c) => Number(c.pk) > 0).length !== 1) throw unreadable();
+    const hasStatus = columns.some((c) => c.name === "status");
+    const hasFormat = columns.some((c) => c.name === "step_format");
+    if (hasFormat && !hasStatus) throw unreadable();
+    // Closed schema variants use the same bounded projection for the page and its proof.
+    const steps = hasFormat
+      ? db.prepare(`SELECT idx,step_type,status,coalesce(step_format,-1) AS format,length(step_payload) AS bytes,
+         CASE WHEN length(step_payload)<=? THEN step_payload END AS payload
+         FROM steps WHERE idx<? ORDER BY idx DESC LIMIT ?`)
+      : hasStatus
+        ? db.prepare(`SELECT idx,step_type,status,0 AS format,length(step_payload) AS bytes,
+         CASE WHEN length(step_payload)<=? THEN step_payload END AS payload
+         FROM steps WHERE idx<? ORDER BY idx DESC LIMIT ?`)
+        : db.prepare(`SELECT idx,step_type,3 AS status,NULL AS format,length(step_payload) AS bytes,
+         CASE WHEN length(step_payload)<=? THEN step_payload END AS payload
+         FROM steps WHERE idx<? ORDER BY idx DESC LIMIT ?`);
+    return { db, input, steps };
+  } catch (error) {
     db.close();
+    throw error;
   }
 }
 
-/**
- * Read a shared-slot trajectory without creating an ACP owner or sending a control frame.
- * The caller must prove the binding, lease retirement and physical identity before using it.
- */
-export class AntigravitySharedLocalHistory {
-  readonly #local: AntigravityLocalStore;
-  readonly #slot: string;
-
-  constructor(environment: NodeJS.ProcessEnv, dataDir: string, slotId: string) {
-    this.#slot = antigravitySharedSlotPath(dataDir, slotId);
-    this.#local = new AntigravityLocalStore(environment, undefined, {
-      sharedSlot: this.#slot,
-    });
+// A cursor names the originally visible prefix, not an offset from today's end.
+// Recheck that prefix on version changes, so appends preserve pagination while
+// edits, truncation and a different owner cannot re-label an old page.
+function prefix(source: OpenSource, top: number) {
+  const hash = createHash("sha256");
+  const rows = source.steps.iterate(MAX_TEXT, top + 1, -1);
+  for (const row of rows) {
+    hash.update(JSON.stringify([row.idx, row.step_type, row.status, row.format, row.bytes]));
+    if (row.payload instanceof Uint8Array) hash.update(row.payload);
   }
+  return hash.digest("hex");
+}
 
-  /** Legacy test/old-slot files may only contain the summary/FTS projection. */
-  supports(nativeId: string): boolean {
+type Position = { end: number; top: number; proof: string };
+function position(source: OpenSource, cursor: string | null): Position | undefined {
+  if (cursor === null) return;
+  const m =
+    /^agy-steps-v1:([a-f0-9]{64}):(\d{1,16}):(\d{1,16}):([a-f0-9]{64}):([a-f0-9]{64})$/.exec(
+      cursor,
+    );
+  if (!m || m[1] !== source.input.scope) throw stale();
+  const end = Number(m[2]),
+    top = Number(m[3]),
+    proof = m[5]!;
+  if (
+    !Number.isSafeInteger(end) ||
+    !Number.isSafeInteger(top) ||
+    end < 1 ||
+    end > top ||
+    top >= Number.MAX_SAFE_INTEGER ||
+    (m[4] !== digest(source.input.version) && prefix(source, top) !== proof)
+  )
+    throw stale();
+  return { end, top, proof };
+}
+
+function page(
+  source: OpenSource,
+  cursor: string | null,
+  limit: number,
+  internal = false,
+): ConversationEventPage {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500)
+    throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
+  const { input, steps } = source;
+  const pos = position(source, cursor);
+  const rows = steps.iterate(MAX_TEXT, pos?.end ?? Number.MAX_SAFE_INTEGER, limit + 1);
+  const warnings = new Set<string>();
+  const events: ConversationEventPage["events"] = [];
+  let oldest = pos?.end,
+    top = pos?.top,
+    count = 0,
+    bytes = 0,
+    more = false;
+  const damaged = () => warnings.add("TRANSCRIPT_DAMAGED_LINES");
+  for (const row of rows) {
+    const index = row.idx;
+    if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) throw unreadable();
+    if (oldest !== undefined && index !== oldest - 1) damaged();
+    if (
+      count === limit ||
+      (row.payload instanceof Uint8Array && bytes + row.payload.byteLength > MAX_PAGE)
+    ) {
+      more = true;
+      break;
+    }
+    oldest = index;
+    top ??= index;
+    count++;
+    if (Number(row.bytes) > MAX_TEXT) {
+      warnings.add("TRANSCRIPT_OVERSIZED_LINES");
+      continue;
+    }
+    if (
+      !(row.payload instanceof Uint8Array) ||
+      (row.step_type !== 14 && row.step_type !== 15) ||
+      row.status !== 3
+    ) {
+      damaged();
+      continue;
+    }
+    bytes += row.payload.byteLength;
     try {
-      const file = safeTrajectoryFile(this.#slot, nativeId);
-      const db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, {
-        readOnly: true,
-        timeout: 100,
+      events.push({
+        id: `antigravity-${input.scope}-${index}`,
+        kind: row.step_type === 14 ? "user-message" : "agent-message",
+        timestamp: null,
+        content: message(row.payload, row.step_type, row.format),
+        tool_name: null,
+        tool_status: null,
+        duration_ms: null,
+        attachment_count: 0,
+        truncated: false,
       });
-      try {
-        return Boolean(
-          db
-            .prepare(
-              "SELECT 1 FROM pragma_table_list WHERE schema='main' AND name='steps' AND type='table'",
-            )
-            .get(),
-        );
-      } finally {
-        db.close();
-      }
     } catch {
-      return false;
+      damaged();
     }
   }
+  if (!count) throw pos ? stale() : unreadable();
+  if (!more && oldest !== 0) damaged();
+  const next = more
+    ? [
+        "agy-steps-v1",
+        input.scope,
+        oldest,
+        top,
+        digest(input.version),
+        pos?.proof ?? (internal ? digest(null) : prefix(source, top!)),
+      ].join(":")
+    : null;
+  return {
+    events: events.reverse(),
+    next_cursor: next,
+    warnings: [...warnings],
+    block_source_scope: "antigravity:" + input.scope,
+  };
+}
 
-  events(
-    nativeId: string,
-    cursor: string | null,
-    limit: number,
-    workspace: string,
-  ): ConversationEventPage {
-    const initialSnapshot = physicalSnapshot(this.#slot, nativeId);
-    const version = this.#local.proveSharedWorkspace(nativeId, workspace);
-    const provenSnapshot = physicalSnapshot(this.#slot, nativeId);
-    if (
-      provenSnapshot.slot !== initialSnapshot.slot ||
-      provenSnapshot.summary !== initialSnapshot.summary ||
-      provenSnapshot.trajectory !== initialSnapshot.trajectory ||
-      provenSnapshot.sidecars.join("|") !== initialSnapshot.sidecars.join("|")
-    )
-      throw new Error("session-history-source-changed");
-    const slotStat = lstatSync(this.#slot, { bigint: true });
-    const snapshot = initialSnapshot;
-    return readTrajectory(
-      safeTrajectoryFile(this.#slot, nativeId),
-      nativeId,
-      cursor,
-      limit,
-      version.cliDatabaseIdentity ?? undefined,
-      this.#slot,
-      `${slotStat.dev}:${slotStat.ino}`,
-      snapshot,
-    );
+export function readCliEvents(input: CliHistorySource, cursor: string | null, limit: number) {
+  const source = open(input);
+  try {
+    const result = page(source, cursor, limit);
+    verify(input);
+    return result;
+  } finally {
+    source.db.close();
   }
+}
 
-  async document(nativeId: string, source: DocumentSource, workspace: string) {
-    const initialSnapshot = physicalSnapshot(this.#slot, nativeId);
-    const version = this.#local.proveSharedWorkspace(nativeId, workspace);
-    const provenSnapshot = physicalSnapshot(this.#slot, nativeId);
-    if (
-      provenSnapshot.slot !== initialSnapshot.slot ||
-      provenSnapshot.summary !== initialSnapshot.summary ||
-      provenSnapshot.trajectory !== initialSnapshot.trajectory ||
-      provenSnapshot.sidecars.join("|") !== initialSnapshot.sidecars.join("|")
-    )
-      throw new Error("session-history-source-changed");
-    const slotStat = lstatSync(this.#slot, { bigint: true });
-    const snapshot = initialSnapshot;
-    return readEventDocument(source, async (cursor, count) =>
-      readTrajectory(
-        safeTrajectoryFile(this.#slot, nativeId),
-        nativeId,
-        cursor,
-        count,
-        version.cliDatabaseIdentity ?? undefined,
-        this.#slot,
-        `${slotStat.dev}:${slotStat.ino}`,
-        snapshot,
-      ),
+export async function readCliDocument(input: CliHistorySource, summary: DocumentSource) {
+  const source = open(input);
+  try {
+    const document = await readEventDocument(summary, async (cursor, limit) =>
+      page(source, cursor, limit, true),
     );
+    verify(input);
+    return document;
+  } finally {
+    source.db.close();
   }
 }

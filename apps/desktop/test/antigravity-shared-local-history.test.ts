@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { AntigravitySharedLocalHistory } from "../../../packages/backend/src/agents/antigravity/shared-local-history";
+import { AntigravityLocalStore } from "../../../packages/backend/src/agents/antigravity/antigravity-local-store";
+import {
+  cliHistorySource,
+  readCliEvents,
+} from "../../../packages/backend/src/agents/antigravity/shared-local-history";
 import { antigravitySharedSlotPath } from "../../../packages/backend/src/agents/antigravity/shared-slot-path";
 
 const id = "12345678-1234-1234-1234-123456789abc";
@@ -55,8 +59,14 @@ describe("shared slot local history", () => {
       .run(1, 15, field(1, field(1, "persisted assistant")));
     trajectory.close();
 
-    const history = new AntigravitySharedLocalHistory({ HOME: root }, root, "slot-local-history");
-    expect(history.events(id, null, 10, workspace).events).toEqual([
+    const local = new AntigravityLocalStore({ HOME: root }, undefined, { sharedSlot: slot });
+    const history = cliHistorySource(
+      local,
+      id,
+      local.proveHistoryWorkspace(id, workspace),
+      workspace,
+    );
+    expect(readCliEvents(history, null, 10).events).toEqual([
       expect.objectContaining({ kind: "user-message", content: "persisted user" }),
       expect.objectContaining({ kind: "agent-message", content: "persisted assistant" }),
     ]);
@@ -76,15 +86,20 @@ describe("shared slot local history", () => {
       );
       summaries
         .prepare("INSERT INTO conversation_summaries VALUES(?,?,?,?,NULL)")
-        .run(id, JSON.stringify([pathToFileURL(workspace).href]), "smoke", "2026-12-28T00:00:00Z");
+        .run(id, "smoke", JSON.stringify([pathToFileURL(workspace).href]), "2026-12-28T00:00:00Z");
       summaries.close();
       const trajectory = path.join(slot, "conversations", `${id}.db`);
       const db = new DatabaseSync(trajectory);
-      db.exec("CREATE TABLE legacy_projection(id INTEGER)");
+      if (variant === "changing WAL sidecar")
+        db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_payload BLOB)");
+      else db.exec("CREATE TABLE legacy_projection(id INTEGER)");
       db.close();
       if (variant === "changing WAL sidecar") writeFileSync(`${trajectory}-wal`, "unstable");
-      const history = new AntigravitySharedLocalHistory({ HOME: root }, root, "slot-fail-closed");
-      expect(() => history.events(id, null, 10, workspace)).toThrow();
+      const local = new AntigravityLocalStore({ HOME: root }, undefined, { sharedSlot: slot });
+      const version = local.proveHistoryWorkspace(id, workspace);
+      expect(() =>
+        readCliEvents(cliHistorySource(local, id, version, workspace), null, 10),
+      ).toThrow(variant === "changing WAL sidecar" ? "operation_busy" : "TRANSCRIPT_UNREADABLE");
     },
   );
 });

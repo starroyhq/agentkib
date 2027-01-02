@@ -73,6 +73,9 @@ type SessionIdentity = Pick<SessionStore, "get" | "id"> &
 export type HistorySummary = NonNullable<ReturnType<SessionIdentity["get"]>>;
 
 export type HistorySource = {
+  /** Read-only proof pinned for the entire document/search read. Never a control credential. */
+  historySourceIdentity?: string;
+  historySourceRevision?: string;
   native: NativeSession;
   workspace: string;
   transcript?: string;
@@ -130,7 +133,11 @@ export type SessionHistoryProvider = {
     collection: SessionCollection,
     matches?: (nativeRef: string) => boolean,
   ): NativeListing;
-  resolve?(id: string, workspace: string): Awaitable<HistorySource | undefined>;
+  resolve?(
+    id: string,
+    workspace: string,
+    listed?: NativeSession,
+  ): Awaitable<HistorySource | undefined>;
   resolveCollection?(
     id: string,
     collection: SessionCollection,

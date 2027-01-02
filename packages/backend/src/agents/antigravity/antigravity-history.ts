@@ -12,9 +12,11 @@ import { closeAntigravitySharedProcesses } from "./shared-process-host";
 import { reconcileExitedAntigravityAuthLease } from "./shared-process-ownership";
 import { AntigravityHistoryWorker } from "./antigravity-history-worker";
 import type { NativeSession } from "../../session-store";
+import type { CliHistorySource } from "./shared-local-history";
 import type { NativeListing } from "../../sessions/history-provider";
 import type { ProviderPolicy } from "../../sessions/provider-policy";
 import { AntigravityWriter } from "./antigravity-writer";
+import { privateCreateConfigured } from "./private-create";
 import {
   ANTIGRAVITY_ACP_DISABLED,
   antigravityAcpEnabled,
@@ -24,6 +26,7 @@ import {
 export { antigravityLocalRef };
 
 export class AntigravityHistory {
+  observeTurn?: import("./shared-history").ObserveSharedTurn;
   readonly writer = new AntigravityWriter();
   #acp: AntigravitySessions;
   #acpEnabled: boolean;
@@ -31,12 +34,13 @@ export class AntigravityHistory {
   #history: AntigravityHistoryWorker;
   #local: AntigravityLocalStore;
   constructor(
-    env: NodeJS.ProcessEnv,
+    readonly environment: NodeJS.ProcessEnv,
     options: {
       workerFilename?: string;
       providerPolicy?: Pick<ProviderPolicy, "launchRevision">;
     } = {},
   ) {
+    const env = this.environment;
     this.#readPermit = antigravityReadPermit(env, options.providerPolicy);
     this.#acp = new AntigravitySessions(
       env,
@@ -75,6 +79,7 @@ export class AntigravityHistory {
   get canReadAcp() {
     return this.#readPermit() !== undefined;
   }
+  /** Legacy control-capability retry only. Directory and detail reads never schedule this. */
   async recoveryListComplete(workspace: string, permitted: () => boolean): Promise<boolean> {
     if (!permitted() || !this.canReadAcp) return false;
     const local = await this.#history.read("records", [workspace]);
@@ -105,18 +110,6 @@ export class AntigravityHistory {
   ) {
     if (this.canReadAcp && ref.startsWith(PREFIX) && !workspace)
       throw new Error("Antigravity local history cannot be exported as complete history");
-    if (
-      this.canReadAcp &&
-      !this.isAppIdeReference(ref) &&
-      !(await this.writer.refusal(true)) &&
-      !this.isAppIdeReference(ref)
-    ) {
-      try {
-        return await this.#acp.readDocument(ref, source, workspace);
-      } catch (error) {
-        if (!workspace) throw error;
-      }
-    }
     return this.readLocalDocument(ref, source, workspace);
   }
   async readLocalDocument(
@@ -130,20 +123,99 @@ export class AntigravityHistory {
       document.losses.push({ code: "source-content-truncated", count: 1 });
     return document;
   }
+  // Compatibility: keep the indexed App/IDE alias when bringing ACP back online.
+  async indexedList(
+    workspace: string,
+    selection: { matches?: (nativeRef: string) => boolean; indexedSessionIds?: readonly string[] },
+    idOf: (ref: string) => string,
+  ) {
+    if (!selection.indexedSessionIds?.length) return this.list(workspace, selection.matches);
+    const previous = new Set(selection.indexedSessionIds);
+    const { retainUnlisted, ...listing } = await this.list(
+      workspace,
+      selection.matches ?? ((ref) => previous.has(idOf(ref))),
+    );
+    for (const { native_ref } of listing.sessions) previous.delete(idOf(native_ref));
+    return previous.size && retainUnlisted
+      ? { ...listing, retainedMetadataIds: [...previous] }
+      : listing;
+  }
+  cliEvents(input: CliHistorySource, cursor: string | null, count: number) {
+    return this.#history.read("cliEvents", [input, cursor, count]);
+  }
+  cliDocument(input: CliHistorySource, source: Parameters<AntigravitySessions["readDocument"]>[1]) {
+    return this.#history.read("cliDocument", [input, source]);
+  }
+  async matchingListing(
+    list: (selection: {
+      matches: (nativeRef: string) => boolean;
+      antigravityResolve: { hint: string | undefined; requireCompleteSource?: boolean };
+    }) => Promise<NativeListing>,
+    matches: (nativeRef: string) => boolean,
+    hint: string | undefined,
+    requireCompleteSource?: boolean,
+  ) {
+    try {
+      return await list({ matches, antigravityResolve: { hint, requireCompleteSource } });
+    } catch (cause) {
+      throw new Error(
+        requireCompleteSource === undefined
+          ? REMOTE_ERROR_CODES.historySourceUnavailable
+          : REMOTE_ERROR_CODES.antigravityAcpList,
+        { cause },
+      );
+    }
+  }
+  assertListed(
+    listing: NativeListing,
+    native: NativeSession | undefined,
+    requireCompleteSource?: boolean,
+  ) {
+    if (!native) {
+      if (!("localOnly" in listing) && !this.canReadAcp) throw new Error(ANTIGRAVITY_ACP_DISABLED);
+      if (listing.incomplete || ("noExecutable" in listing && listing.noExecutable === true))
+        throw new Error(
+          requireCompleteSource === undefined
+            ? REMOTE_ERROR_CODES.historySourceUnavailable
+            : REMOTE_ERROR_CODES.antigravityAcpList,
+        );
+      throw new Error(REMOTE_ERROR_CODES.sessionUnavailable);
+    }
+    if (
+      requireCompleteSource &&
+      (listing.sourceState ? listing.sourceState !== "complete" : listing.incomplete)
+    )
+      throw new Error(REMOTE_ERROR_CODES.antigravityAcpList);
+  }
   async list(
     workspace: string,
     matches?: (nativeRef: string) => boolean,
     resolve?: { hint: string | undefined; requireCompleteSource?: boolean },
   ): Promise<NativeListing & { retainUnlisted?: true; noExecutable?: true; localOnly?: true }> {
     const hint = resolve?.hint;
-    const listing = await this.#history.read("records", [workspace]);
+    // Both the observational and mutating control paths explicitly select the native list.
+    const control = resolve?.requireCompleteSource !== undefined;
+    // Only binding reconciliation may project a strictly private trajectory.
+    const privateOnly = !control && privateCreateConfigured(this.environment);
+    const listing = await this.#history.read("records", [
+      workspace,
+      undefined,
+      !control && !privateOnly,
+    ]);
+    const cli = listing.cli;
     const unique = new Map<string, AntigravityLocalRecord>();
     for (const record of listing.records) {
       const previous = unique.get(record.id);
       if (preferLocalRecord(record, previous)) unique.set(record.id, record);
     }
     const sessions: NativeSession[] = [...unique.values()].map((record) => ({
-      native_ref: this.#localReference(record, matches),
+      // A raw CLI identity must not silently become the App copy after a source conflict.
+      native_ref: this.#localReference(
+        record,
+        matches && (privateOnly || cli?.claimedIds.has(record.id) || cli?.state === "list-failed")
+          ? (ref) => ref.startsWith(PREFIX) && matches(ref)
+          : matches,
+      ),
       agent: "antigravity",
       title: record.title,
       origin: "interactive",
@@ -166,6 +238,43 @@ export class AntigravityHistory {
         ))
     )
       return { sessions, incomplete: listing.incomplete, localOnly: true };
+    if (!control) {
+      // Only inspect the optional executable's path. Starting even a list-only ACP
+      // process can modify the original library or contend with its current owner.
+      let noExecutable = false;
+      let unscanned = !privateOnly && (!cli || cli.state === "not-scanned");
+      if (!privateOnly && this.canReadAcp) {
+        try {
+          const command = this.#acp.optionalReadCommand();
+          noExecutable = command === null;
+          // Standalone servers do not share the modern CLI's summary database.
+          if (command && (!command.args.length || cli?.state === "absent")) unscanned = true;
+        } catch {
+          unscanned = true;
+        }
+      }
+      const issues = [...listing.issues, ...(cli?.issues ?? [])];
+      const rows = [...sessions, ...(cli?.sessions ?? [])];
+      const partial =
+        listing.incomplete || cli?.state === "list-partial" || cli?.state === "list-failed";
+      const failed = partial && !rows.length && issues.some((issue) => issue.scope === "source");
+      return {
+        sessions: rows,
+        incomplete: partial || unscanned,
+        sourceState: failed
+          ? "list-failed"
+          : partial
+            ? "list-partial"
+            : unscanned || cli?.state === "absent"
+              ? "not-scanned"
+              : "complete",
+        ...(!privateOnly && { retainUnlisted: true as const }),
+        ...(failed && { sourceFailed: true }),
+        ...(noExecutable && { noExecutable: true }),
+        ...(issues.length ? { issues } : {}),
+      };
+    }
+    // The legacy control path must independently prove the target using the native list.
     const localListing = (
       sourceState: "writer-refused" | "writer-deferred" | "list-failed",
       failure?: string,
@@ -278,22 +387,8 @@ export class AntigravityHistory {
     );
   }
   async readEvents(ref: string, cursor: string | null, limit: number, workspace?: string) {
-    if (
-      !ref.startsWith(PREFIX) &&
-      this.canReadAcp &&
-      (cursor ? !cursor.startsWith(PREFIX) : !this.isAppIdeReference(ref))
-    ) {
-      const reason = await this.writer.refusal(true);
-      if (!reason && (cursor || !this.isAppIdeReference(ref))) {
-        try {
-          return await this.#acp.readEvents(ref, cursor, limit, workspace);
-        } catch (error) {
-          if (cursor || !workspace) throw error;
-        }
-      } else if (reason && cursor) {
-        throw new Error(reason);
-      }
-    }
+    if (cursor && !cursor.startsWith(PREFIX))
+      throw new Error(REMOTE_ERROR_CODES.transcriptCursorStale);
     // Compatibility: existing App/IDE aliases resolve locally across storage surfaces.
     return this.#history.read("readEvents", [ref, cursor, limit, workspace, false]);
   }

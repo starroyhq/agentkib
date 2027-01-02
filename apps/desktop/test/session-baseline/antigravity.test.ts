@@ -1,6 +1,8 @@
 import { SessionProviderRegistry } from "../../../../packages/backend/src/session-provider";
 // @vitest-environment node
 import { AntigravitySharedBindings } from "../../../../packages/backend/src/agents/antigravity/shared-binding";
+import { AntigravitySessions } from "../../../../packages/backend/src/agents/antigravity/antigravity-sessions";
+import { privateHistorySource } from "../../../../packages/backend/src/agents/antigravity/private-history-source";
 import { AntigravityWriter } from "../../../../packages/backend/src/agents/antigravity/antigravity-writer";
 import { renameSync, statSync } from "node:fs";
 import {
@@ -37,6 +39,8 @@ import {
 } from "../../../../packages/backend/src/agents/antigravity/antigravity-acp";
 import { AntigravityDispatchStore } from "../../../../packages/backend/src/agents/antigravity/dispatch-store";
 import { AntigravitySessionProvider } from "../../../../packages/backend/src/agents/antigravity/session-provider";
+import * as privateLease from "../../../../packages/backend/src/agents/antigravity/session-lease";
+import * as writeGate from "../../../../packages/backend/src/agents/antigravity/write-gate";
 import { AntigravitySharedProcess } from "../../../../packages/backend/src/agents/antigravity/shared-process";
 import * as processHost from "../../../../packages/backend/src/agents/antigravity/shared-process-host";
 import { ClaudeManagedReadOwner } from "../../../../packages/backend/src/agents/claude/claude-managed-read";
@@ -55,6 +59,7 @@ import { SessionReaders } from "../../../../packages/backend/src/session-readers
 import type { NativeSession } from "../../../../packages/backend/src/session-store";
 import {
   managedBindingHostId,
+  readManagedBinding,
   registerManagedBinding,
 } from "../../../../packages/backend/src/sessions/managed-bindings";
 import * as controlAdmission from "../../../../packages/backend/src/sessions/control-admission";
@@ -69,6 +74,7 @@ import { BackendStore } from "../../../../packages/backend/src/store";
 import { WebReadRequests } from "../../../../packages/backend/src/web-read";
 import { ClaudeHostScheduler } from "../../electron/main/web/claude-scheduler";
 import { startBackend, startHost } from "./harness";
+import { readAntigravityHistorySearch } from "../fixtures/antigravity-history-search";
 import { connectRuntimeClaudeTerminal } from "../fixtures/claude-bridge";
 
 const nativeId = "eba1a000-0000-4000-8000-000000000000";
@@ -1688,6 +1694,348 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     return { native, session, requestId: request.requestId };
   }
 
+  async function privateHistoryFixture(settle = true) {
+    await openPrivateBackend();
+    const permits = vi.spyOn(writeGate, "issueAntigravityWritePermit");
+    const sessions = vi.spyOn(privateLease, "acquireAntigravitySessionLease");
+    const libraries = vi.spyOn(privateLease, "acquireAntigravityDefaultLibraryLease");
+    const turns = [
+      "Start the private Worker",
+      "Initial private answer",
+      "Continue privately",
+      "Latest private answer",
+    ];
+    acp.onPrompt(() => {
+      const frames = promptFrames();
+      const index = 2 * (frames.length - 1);
+      const { sessionId, prompt } = frames.at(-1)!.params as {
+        sessionId: string;
+        prompt: { text: string }[];
+      };
+      expect(prompt[0]!.text).toBe(turns[index]);
+      const db = new DatabaseSync(privateTrajectory(sessionId));
+      try {
+        db.exec(
+          "CREATE TABLE IF NOT EXISTS steps(idx INTEGER PRIMARY KEY,step_type INTEGER,step_payload BLOB)",
+        );
+        for (const offset of [0, 1]) {
+          const body = Buffer.from(turns[index + offset]!);
+          const payload = Buffer.concat([
+            Buffer.from([10, body.length + 2, 10, body.length]),
+            body,
+          ]);
+          db.prepare("INSERT INTO steps VALUES(?,?,?)").run(index + offset, 14 + offset, payload);
+        }
+      } finally {
+        db.close();
+      }
+    });
+    const { session, native, requestId: createId } = await createPrivateSession();
+    const requestId = randomUUID();
+    const ready = await live(session);
+    expect(
+      await host.http("/send", {
+        sessionId: session,
+        bootId: host.bootId,
+        requestId,
+        expectedRevision: ready.body.revision,
+        text: turns[2],
+      }),
+    ).toMatchObject({ status: 200, body: { accepted: true, completed: false } });
+    expect(promptFrames()).toHaveLength(2);
+    if (settle) await finishPrivateCreate(session, promptFrames()[1]!);
+    expect(privateClaimRow(requestId)).toMatchObject({
+      settlement_state: settle ? "completed" : "withheld",
+    });
+    expect(permits).toHaveBeenCalled();
+    expect(sessions).toHaveBeenCalled();
+    expect(libraries).toHaveBeenCalled();
+    // Remove the baseline's synthetic list. A bound read must not rediscover this UUID.
+    vi.mocked(SessionReaders.prototype.list).mockRestore();
+    acp.listSessions([{ sessionId: native, cwd: workspace }]);
+    vi.spyOn(AntigravitySessions.prototype, "optionalReadCommand").mockReturnValue({
+      executable: await realpath(process.execPath),
+      args: ["acp"],
+    });
+    const list = vi.spyOn(AntigravitySessions.prototype, "list");
+    const replay = vi.spyOn(AntigravitySessions.prototype, "readReplay");
+    const writer = vi.mocked(AntigravityWriter.prototype.refusal);
+    const library = join(root, "private", "home", ".gemini", "antigravity-cli");
+    const file = privateTrajectory(native);
+    const data = join(root, "private", "backend");
+    const environment = {
+      HOME: join(root, "private", "home"),
+      AGENTKIB_ANTIGRAVITY_PRIVATE_ROOT: join(root, "private"),
+      AGENTKIB_ENABLE_ANTIGRAVITY_ACP: "1",
+      PATH: root,
+    };
+    const search = async () => {
+      const store = new BackendStore(join(data, "agentkib.db"));
+      try {
+        return await readAntigravityHistorySearch(store, environment, data, session);
+      } finally {
+        store.close();
+      }
+    };
+    const snapshot = () => {
+      const db = privateLedger();
+      try {
+        return {
+          launches: acp.spawn.mock.calls.length,
+          frames: acp.frames.length,
+          lists: list.mock.calls.length,
+          replays: replay.mock.calls.length,
+          writerChecks: writer.mock.calls.length,
+          permits: permits.mock.calls.length,
+          sessionLeases: sessions.mock.calls.length,
+          libraryLeases: libraries.mock.calls.length,
+          lease: readSharedSlotLease(data, join(root, "private", "home", ".gemini")),
+          queue: db.prepare("SELECT 1 FROM sqlite_schema WHERE name='claude_host_states'").get()
+            ? db.prepare("SELECT * FROM claude_host_states ORDER BY session_id").all()
+            : null,
+          commands: db.prepare("SELECT * FROM managed_commands ORDER BY request_id").all(),
+          origins: db.prepare("SELECT * FROM managed_session_origins ORDER BY session_id").all(),
+          bindings: db.prepare("SELECT * FROM managed_bindings ORDER BY session_id").all(),
+          files: [file, join(library, "conversation_summaries.db")].flatMap((base) =>
+            ["", "-wal", "-shm", "-journal"].map((suffix) => {
+              const info = statSync(base + suffix, { bigint: true, throwIfNoEntry: false });
+              return info && [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs];
+            }),
+          ),
+        };
+      } finally {
+        db.close();
+      }
+    };
+    return {
+      turns,
+      session,
+      requestId,
+      createId,
+      file,
+      data,
+      environment,
+      library,
+      search,
+      snapshot,
+    };
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "rechecks strict-private history binding and summary WAL without changing the source",
+    async () => {
+      const { session, data, environment, file, library, snapshot } = await privateHistoryFixture();
+      const store = new BackendStore(join(data, "agentkib.db"));
+      try {
+        const current = readManagedBinding(data, {
+          sessionId: session,
+          hostId: managedBindingHostId(store.sessions.identitySalt()),
+          provider: "antigravity",
+        });
+        if (current.status !== "active") throw new Error("Missing private fixture binding");
+        const read = () =>
+          privateHistorySource(data, environment, current.binding, (id) =>
+            store.sessions.id("antigravity", id),
+          );
+        const identity = statSync(file, { bigint: true });
+        const source = {
+          root: library,
+          version: { cliDatabaseIdentity: `${identity.dev}:${identity.ino}` },
+        };
+        expect(read()).toMatchObject(source);
+        expect(() =>
+          privateHistorySource(
+            data,
+            {
+              ...environment,
+              AGENTKIB_ANTIGRAVITY_SUPPORT: "shallow",
+            },
+            current.binding,
+            (id) => store.sessions.id("antigravity", id),
+          ),
+        ).toThrow("session-unavailable");
+        const db = new DatabaseSync(join(library, "conversation_summaries.db"));
+        try {
+          db.exec("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE");
+          const active = snapshot();
+          expect(() => read()).toThrow("operation_busy");
+          expect(snapshot()).toEqual(active);
+        } finally {
+          db.close();
+        }
+        expect(read()).toMatchObject(source);
+        const ledger = privateLedger(false);
+        try {
+          ledger
+            .prepare("UPDATE managed_bindings SET created_at = created_at + 1 WHERE session_id=?")
+            .run(session);
+        } finally {
+          ledger.close();
+        }
+        const before = snapshot();
+        expect(() => read()).toThrow("control-outcome-unconfirmed");
+        expect(snapshot()).toEqual(before);
+      } finally {
+        store.close();
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "reads strict-private history through events, document and search without ACP before and after restart",
+    async () => {
+      const { turns, session, search, snapshot } = await privateHistoryFixture();
+      for (const cold of [false, true]) {
+        if (cold) await openPrivateBackend(true, undefined, true);
+        const before = snapshot();
+        const latest = await host.http(`/events?sessionId=${session}&limit=2`);
+        expect(snapshot()).toEqual(before);
+        expect(latest).toMatchObject({
+          status: 200,
+          body: {
+            events: [
+              { kind: "user-message", content: turns[2] },
+              { kind: "agent-message", content: turns[3] },
+            ],
+            next_cursor: expect.any(String),
+          },
+        });
+        expect(
+          await backend.rpc(RUNTIME_METHODS.sessionEvents, {
+            sessionId: session,
+            cursor: latest.body.next_cursor,
+            limit: 2,
+          }),
+        ).toMatchObject({
+          events: [
+            { kind: "user-message", content: turns[0] },
+            { kind: "agent-message", content: turns[1] },
+          ],
+          next_cursor: null,
+        });
+        expect(
+          await backend.rpc(RUNTIME_METHODS.sessionDocument, { sessionId: session }),
+        ).toMatchObject({
+          turns: turns.map((text) => ({ blocks: [{ type: "text", text }] })),
+          losses: [],
+        });
+        const indexed = await search();
+        expect(indexed).toMatchObject({
+          status: "ready",
+          recordCount: turns.length,
+          limitations: [],
+        });
+        expect(indexed.records.map(({ content }) => content)).toEqual(turns);
+        expect(snapshot()).toEqual(before);
+      }
+    },
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each([
+      "missing origin",
+      "missing binding",
+      "wrong physical database",
+      "missing terminal witness",
+      "malformed terminal RPC ID",
+      "missing continuation operation",
+      "missing private marker",
+      "in-flight continuation",
+      "continuation still unresolved after restart",
+      "wrong workspace",
+      "unresolved neighbor on the same file",
+      "only a neighbor receipt naming the same file",
+    ])("withholds strict-private history with %s without attempting ACP", async (fault) => {
+    const pending =
+      fault === "in-flight continuation" || fault === "continuation still unresolved after restart";
+    const { session, createId, requestId, file, library, search, snapshot } =
+      await privateHistoryFixture(!pending);
+    if (fault !== "in-flight continuation") await openPrivateBackend(true, undefined, true);
+    if (fault === "wrong physical database") {
+      await rename(file, file + ".old");
+      await copyFile(file + ".old", file);
+    } else if (fault === "wrong workspace") {
+      const db = new DatabaseSync(join(library, "conversation_summaries.db"));
+      try {
+        expect(
+          db
+            .prepare("UPDATE conversation_summaries SET workspace_uris=?")
+            .run(JSON.stringify([pathToFileURL(root).href])).changes,
+        ).toBe(1);
+      } finally {
+        db.close();
+      }
+    } else if (!pending) {
+      const db = privateLedger(false);
+      try {
+        if (fault === "only a neighbor receipt naming the same file") {
+          const edit = db
+            .prepare(`INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,result)
+            SELECT ?,?,'neighbor','resolved',json_object('operation','send',
+              'controlOutcome','unknown', 'cliDatabaseIdentity',cli_database_identity)
+            FROM managed_session_origins WHERE session_id=?`)
+            .run(randomUUID(), randomUUID(), session);
+          expect(edit.changes).toBe(1);
+        } else if (fault === "unresolved neighbor on the same file") {
+          const neighbor = randomUUID();
+          const edit = db
+            .prepare(`INSERT INTO managed_commands(request_id,session_id,fingerprint,phase,evidence)
+            SELECT ?,?,'neighbor','dispatched',json_object('operation','create',
+              'nativeId',?, 'cliDatabaseIdentity',cli_database_identity)
+            FROM managed_session_origins WHERE session_id=?`)
+            .run(neighbor, `antigravity-create:${neighbor}`, randomUUID(), session);
+          expect(edit.changes).toBe(1);
+        } else if (fault === "missing origin") {
+          expect(
+            db.prepare("DELETE FROM managed_session_origins WHERE session_id=?").run(session)
+              .changes,
+          ).toBe(1);
+        } else if (fault === "missing binding") {
+          expect(
+            db.prepare("DELETE FROM managed_bindings WHERE session_id=?").run(session).changes,
+          ).toBe(1);
+        } else if (fault === "malformed terminal RPC ID") {
+          expect(
+            db
+              .prepare(
+                "UPDATE managed_commands SET evidence=json_set(evidence,'$.agyPromptTerminal.rpcId','unknown') WHERE request_id=?",
+              )
+              .run(requestId).changes,
+          ).toBe(1);
+        } else {
+          const [field, id] =
+            fault === "missing private marker"
+              ? ["$.agyPrivateCreate", createId]
+              : [
+                  fault === "missing continuation operation"
+                    ? "$.operation"
+                    : "$.agyPromptTerminal",
+                  requestId,
+                ];
+          expect(
+            db
+              .prepare(
+                "UPDATE managed_commands SET evidence=json_remove(evidence,?) WHERE request_id=?",
+              )
+              .run(field, id).changes,
+          ).toBe(1);
+        }
+      } finally {
+        db.close();
+      }
+    }
+    const before = snapshot();
+    await expect(
+      backend.rpc(RUNTIME_METHODS.sessionEvents, { sessionId: session }),
+    ).rejects.toThrow();
+    await expect(
+      backend.rpc(RUNTIME_METHODS.sessionDocument, { sessionId: session }),
+    ).rejects.toThrow();
+    await expect(search()).rejects.toThrow();
+    expect(snapshot()).toEqual(before);
+  });
+
   it.skipIf(process.platform === "win32").each(["present", "missing", "unproven intent"] as const)(
     "reads the original strict-private continuation after a backend restart with its terminal witness %s",
     async (witness) => {
@@ -2244,6 +2592,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     support?: "shallow" | "ordinary",
     keepDevice = false,
     target = { workspaceId: "workspace", cwd: workspace },
+    catalog: "listed" | "withheld" = support ? "listed" : "withheld",
   ) {
     const originalBoot = keepDevice ? (await live(session)).body.runtimeBootId : host.bootId;
     vi.mocked(SessionReaders.prototype.list).mockRestore();
@@ -2251,15 +2600,37 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     await writeFile(join(root, "agy"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
     acp.listSessions([{ sessionId: native, cwd: target.cwd }]);
     await openPrivateBackend(true, support, keepDevice);
+    const frames = acp.frames.length;
     const indexed = await backend.rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
       workspaceId: target.workspaceId,
       force: true,
     });
-    expect(indexed).toEqual(expect.arrayContaining([expect.objectContaining({ id: session })]));
+    expect(acp.frames.slice(frames)).toEqual([]);
+    const expected = expect.arrayContaining([expect.objectContaining({ id: session })]);
+    if (catalog === "listed") expect(indexed).toEqual(expected);
+    else {
+      expect(indexed).not.toEqual(expected);
+      // Legacy ACP discovery could cache an unbound private UUID, aliased file or
+      // contradictory workspace. Exercise the control fence with that old row too.
+      const store = new BackendStore(join(root, "private", "backend", "agentkib.db"));
+      try {
+        store.sessions.sync(
+          target.workspaceId,
+          "antigravity",
+          [{ ...nativeSessions[0]!, native_ref: native, cwd: target.cwd }],
+          false,
+        );
+        expect(store.sessions.get(session)).toMatchObject({
+          id: session,
+          workspace_id: target.workspaceId,
+        });
+      } finally {
+        store.close();
+      }
+    }
     expect(keepDevice ? (await live(session)).body.runtimeBootId : host.bootId).not.toBe(
       originalBoot,
     );
-    expect(acp.frames.some(({ method }) => method === "session/list")).toBe(true);
   }
 
   it.skipIf(process.platform === "win32").each([
@@ -3753,7 +4124,14 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       privateClaimRow(String(resolved.request_id)),
       privateClaimRow(String(pending.request_id)),
     ];
-    await rediscoverPrivateSession(native, session, "shallow");
+    await rediscoverPrivateSession(
+      native,
+      session,
+      "shallow",
+      false,
+      undefined,
+      variant.startsWith("same file") ? "withheld" : "listed",
+    );
     const ready = await live(session);
     const response = await host.http("/send", {
       sessionId: session,
@@ -3944,6 +4322,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
       "shallow",
       false,
       sameWorkspace ? undefined : { workspaceId: "target-workspace", cwd: neighborWorkspace },
+      variant === "same physical file" || variant === "cached workspace disagrees"
+        ? "withheld"
+        : "listed",
     );
     const sendId = randomUUID();
     const state = (await backend.rpc(RUNTIME_METHODS.sessionRequest, {

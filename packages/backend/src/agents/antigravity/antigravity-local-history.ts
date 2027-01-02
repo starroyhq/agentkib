@@ -2,6 +2,8 @@ import { AntigravityLocalStore, type AntigravityLocalRecord } from "./antigravit
 import { pathIdentity } from "../../paths";
 import { readEventDocument, type DocumentSource } from "../../session-document-providers";
 import { ANTIGRAVITY_ACP_DISABLED } from "./acp-enabled";
+import { readAntigravityCliDirectory } from "./cli-directory";
+import { readCliDocument, readCliEvents, type CliHistorySource } from "./shared-local-history";
 
 export const PREFIX = "antigravity-local-v1-";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -27,7 +29,7 @@ export function preferLocalRecord(
   return at > previousAt || (at === previousAt && record.surface === "app");
 }
 
-/** A read-only snapshot of Antigravity's App and IDE sources. */
+/** Read-only access to Antigravity's local sources. */
 export class AntigravityLocalHistory {
   readonly #local: AntigravityLocalStore;
 
@@ -35,9 +37,21 @@ export class AntigravityLocalHistory {
     this.#local = new AntigravityLocalStore(env);
   }
 
-  async records(workspace: string, id?: string) {
+  async records(workspace: string, id?: string, includeCli = false) {
     const listing = this.#local.list(workspace, id);
-    return { ...listing, issues: listing.issues ?? [] };
+    return {
+      ...listing,
+      issues: listing.issues ?? [],
+      ...(includeCli && { cli: await readAntigravityCliDirectory(this.#local, workspace) }),
+    };
+  }
+
+  async cliEvents(input: CliHistorySource, cursor: string | null, limit: number) {
+    return readCliEvents(input, cursor, limit);
+  }
+
+  cliDocument(input: CliHistorySource, source: DocumentSource) {
+    return readCliDocument(input, source);
   }
 
   async #resolveRecord(ref: string, workspace: string, acpEnabled: boolean) {

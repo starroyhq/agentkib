@@ -1,7 +1,8 @@
 import { parentPort, workerData } from "node:worker_threads";
-import type {
-  AntigravityHistoryRequest,
-  AntigravityHistoryReply,
+import {
+  executeAntigravityHistory,
+  type AntigravityHistoryRequest,
+  type AntigravityHistoryReply,
 } from "./antigravity-history-worker";
 import { AntigravityLocalHistory } from "./antigravity-local-history";
 
@@ -11,13 +12,7 @@ const port = parentPort;
 const history = new AntigravityLocalHistory({ HOME: environment.HOME });
 port.on("message", (input: AntigravityHistoryRequest) => {
   const send = (reply: AntigravityHistoryReply) => port.postMessage(reply);
-  void (
-    input.method === "records"
-      ? history.records(...input.args)
-      : input.method === "readEvents"
-        ? history.readEvents(...input.args)
-        : history.readDocument(...input.args)
-  ).then(
+  void executeAntigravityHistory(history, input).then(
     (value) => send({ value }),
     (error: unknown) =>
       send({ error: error instanceof Error ? error.message : "Antigravity history failed" }),

@@ -4212,8 +4212,10 @@ describe("Antigravity A3 over isolated ACP", () => {
       "healthy",
       "2026-12-02T00:00:00Z",
     );
-    const aListing = await f.readers.list("antigravity", firstWorkspace);
-    const bListing = await f.readers.list("antigravity", secondWorkspace);
+    // This compatibility fixture seeds the pre-existing ACP control directory.
+    const control = { antigravityResolve: { hint: undefined, requireCompleteSource: true } };
+    const aListing = await f.readers.list("antigravity", firstWorkspace, control);
+    const bListing = await f.readers.list("antigravity", secondWorkspace, control);
     expect(aListing.sessions.map((row) => row.native_ref)).toEqual([lowercaseId]);
     expect(bListing.sessions.map((row) => row.native_ref)).toEqual([secondNative]);
     f.store.sessions.sync(workspaceId, "antigravity", aListing.sessions);

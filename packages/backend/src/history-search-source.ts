@@ -2,7 +2,6 @@ import { REMOTE_ERROR_CODES } from "@agentkib/runtime-protocol";
 import { createHash } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat } from "node:fs/promises";
-import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { Commands } from "./commands";
 import { SessionReaders } from "./session-readers";
@@ -22,13 +21,6 @@ import { CursorSessions } from "./cursor-sessions";
 import { CursorIdeSessions } from "./cursor-ide-sessions";
 import { DevinSessions } from "./agents/devin/devin-sessions";
 import { dshSearchRecords } from "./agents/dsh/dsh-document";
-import {
-  AntigravityLocalHistoryRequired,
-  AntigravitySessions,
-} from "./agents/antigravity/antigravity-sessions";
-import { AntigravityWriter } from "./agents/antigravity/antigravity-writer";
-import { antigravityReadPermit } from "./agents/antigravity/acp-enabled";
-import { parseAntigravityReplay } from "./agents/antigravity/antigravity-replay";
 import { stringifyAcpJson } from "./acp-json";
 import { canonicalize, pathIdentity } from "./paths";
 import { belongsToWorkspace, jsonTimestamp, stableNativeRef } from "./session-history";
@@ -149,7 +141,7 @@ export async function readHistorySearchSource(
       return input.profiles;
     },
   };
-  const { readers, providerPolicy } = SessionReaders.forReadWorker(
+  const { readers } = SessionReaders.forReadWorker(
     store,
     commands,
     input.environment,
@@ -294,7 +286,7 @@ export async function readHistorySearchSource(
       if (native.availability !== "readable")
         throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
     };
-    const resolveOwned = async () => {
+    const resolveOwned = async (expectedHistorySourceIdentity?: string) => {
       check();
       if (input.summary.agent === "open-claw" && openClawBinding) {
         try {
@@ -309,7 +301,10 @@ export async function readHistorySearchSource(
         check();
       }
       try {
-        const value = await readers.resolve(input.sessionId);
+        const value = await readers.resolve(
+          input.sessionId,
+          expectedHistorySourceIdentity ? { expectedHistorySourceIdentity } : undefined,
+        );
         check();
         verifyNative(value.native);
         return value;
@@ -414,7 +409,13 @@ export async function readHistorySearchSource(
         throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
     };
     sink.fingerprint(historySourceIdentity(input, originalNative, resolved));
-    const { native, workspace, transcript } = resolved;
+    const {
+      native,
+      workspace,
+      transcript,
+      historySourceIdentity: sourceIdentity,
+      historySourceRevision: sourceVersion,
+    } = resolved;
     switch (native.agent) {
       case "codex":
       case "claude-code":
@@ -501,110 +502,40 @@ export async function readHistorySearchSource(
         break;
       }
       case "antigravity": {
-        const writer = new AntigravityWriter();
-        const permit = antigravityReadPermit(input.environment, providerPolicy);
-        const ref = native.native_ref;
-        const appHistory = () => readers.antigravityIsAppIdeReference(ref);
-        const provider = new AntigravitySessions(
-          input.environment,
-          permit,
-          async () => {
-            const refusal = await writer.refusal(true);
-            if (appHistory()) throw new AntigravityLocalHistoryRequired();
-            if (refusal) throw new Error(refusal);
-          },
-          undefined,
-          appHistory,
+        // Only App/IDE aliases may resolve without an independently verified CLI identity.
+        const local =
+          !providerResolved &&
+          sourceIdentity === undefined &&
+          readers.antigravityIsAppIdeReference(native.native_ref);
+        if (!local && (!sourceIdentity || !sourceVersion))
+          throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
+        const document = await readSourceSnapshot(sink, () =>
+          local
+            ? readers.antigravityLocalDocument(
+                native.native_ref,
+                { ...input.summary, agent: native.agent },
+                workspace,
+              )
+            : readers.document(input.sessionId, undefined, sourceIdentity),
         );
-        const cancel = () => provider.close();
-        const indexDocument = async (local: boolean) => {
-          const document = await readSourceSnapshot(sink, () =>
-            local
-              ? readers.antigravityLocalDocument(
-                  ref,
-                  { ...input.summary, agent: native.agent },
-                  workspace,
-                )
-              : readers.document(input.sessionId),
-          );
+        if (
+          document.source.agent !== native.agent ||
+          document.source.workspace_id !== input.summary.workspace_id
+        )
+          throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
+        // A gap can open or close without changing the text of any searchable turn.
+        sink.fingerprint(JSON.stringify([sourceIdentity, document.losses]));
+        const losses = new Set(document.losses.map(({ code }) => code));
+        if (local || losses.has("source-content-truncated")) {
           sink.limit("unsupported-text-content");
           sink.limit("unsupported-tool-content");
-          await emitTurns(document.turns, sink);
-        };
-        options.signal?.addEventListener("abort", cancel, { once: true });
-        try {
-          const canReplay =
-            permit() !== undefined && !appHistory() && !(await writer.refusal(true));
-          const local = appHistory();
-          const defaultReplay = canReplay && !local && provider.optionalReadCommand() !== null;
-          // The Antigravity provider resolver proves a shared-slot binding. A
-          // same-ID match in local summaries or default ACP cannot prove that source.
-          if (providerResolved && (local || defaultReplay))
-            throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
-          if (!defaultReplay) {
-            await indexDocument(local);
-            break;
-          }
-          const deadline = performance.now() + 15_000;
-          const snapshot = await readSourceSnapshot(sink, () =>
-            provider.readReplay(ref, deadline),
-          ).catch((error: unknown) => {
-            if (error instanceof AntigravityLocalHistoryRequired) return null;
-            throw error;
-          });
-          if (!snapshot) {
-            await indexDocument(true);
-            break;
-          }
-          if (pathIdentity(snapshot.session.workspace) !== pathIdentity(canonicalize(workspace)))
-            throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
-          sink.fingerprint(stringifyAcpJson(snapshot.updates));
-          // Resource bodies are attachments, even when ACP exposes them as readable text.
-          const updates = snapshot.updates.map((update) => {
-            if (
-              ["user_message_chunk", "agent_message_chunk"].includes(String(update.sessionUpdate))
-            ) {
-              const content = object(update.content);
-              // Replay groups unknown message blocks with ordinary attachment losses.
-              // Only unrecognized body structures reduce the searchable text coverage.
-              if (
-                typeof content.type === "string" &&
-                ![
-                  "text",
-                  "image",
-                  "audio",
-                  "resource",
-                  "resource_link",
-                  "thinking",
-                  "reasoning",
-                  "redacted_thinking",
-                ].includes(content.type)
-              )
-                sink.limit("unsupported-text-content");
-            }
-            if (
-              !["tool_call", "tool_call_update"].includes(String(update.sessionUpdate)) ||
-              !Array.isArray(update.content)
-            )
-              return update;
-            return {
-              ...update,
-              content: update.content.filter((raw) => {
-                const block = object(raw);
-                return block.type !== "content" || object(block.content).type !== "resource";
-              }),
-            };
-          });
-          const parsed = await readSourceSnapshot(sink, () =>
-            parseAntigravityReplay(updates, deadline),
-          );
-          if (parsed.losses.has("source-content-truncated")) sink.limit("unsupported-tool-content");
-          await emitTurns(parsed.turns, sink);
-        } finally {
-          options.signal?.removeEventListener("abort", cancel);
-          provider.close();
-          writer.close();
         }
+        if (losses.has("damaged-record")) sink.limit("damaged-record");
+        if (losses.has("orphan-tool-result")) sink.limit("unsupported-tool-content");
+        await emitTurns(document.turns, sink);
+        // An entirely unreadable snapshot cannot replace the last verified generation.
+        if (!document.turns.length || (!count && limitations.size))
+          throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
         break;
       }
       case "devin": {
@@ -655,15 +586,20 @@ export async function readHistorySearchSource(
     check();
     // Publishing and reference reads must not authorize a snapshot using only the
     // business directory cache. Recheck independent native ownership and labels.
-    const current = await resolveOwned();
+    const current = await resolveOwned(sourceIdentity);
     if (
       pathIdentity(canonicalize(current.workspace)) !== pathIdentity(canonicalize(workspace)) ||
-      current.transcript !== transcript
+      current.transcript !== transcript ||
+      current.historySourceIdentity !== sourceIdentity
     )
       throw new Error(REMOTE_ERROR_CODES.historySourceOwnerChanged);
     if ("providerResolved" in current !== providerResolved)
       throw new Error(REMOTE_ERROR_CODES.historySourceUnavailable);
-    if (nativeEvidence(current.native) !== originalNative)
+    // An append invalidates this read, but does not revoke the previous owner's cache.
+    if (
+      current.historySourceRevision !== sourceVersion ||
+      nativeEvidence(current.native) !== originalNative
+    )
       throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
     check();
     return {

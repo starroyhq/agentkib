@@ -262,7 +262,7 @@ describe("Antigravity App ownership without a per-session lock", () => {
   );
 
   it.runIf(process.platform !== "win32")(
-    "keeps App pages local when the external writer closes and still enumerates for the catalog",
+    "keeps App pages and catalog local when an external writer closes, preserving explicit control checks",
     async () => {
       const f = fixture();
       f.add();
@@ -327,8 +327,14 @@ describe("Antigravity App ownership without a per-session lock", () => {
         ]);
         expect(existsSync(log)).toBe(false);
         await expect(history.writer.refusal(true)).resolves.toBeNull();
-        const directory = await history.list(f.workspace);
+        const directory = await history.list(f.workspace, (ref) => ref === ID);
         expect(directory.sessions.map(({ native_ref }) => native_ref)).toEqual([ID]);
+        expect(directory).toMatchObject({ incomplete: true, sourceState: "not-scanned" });
+        expect(existsSync(log)).toBe(false);
+        await history.list(f.workspace, undefined, {
+          hint: undefined,
+          requireCompleteSource: true,
+        });
         expect(readFileSync(log, "utf8")).toContain("session/list");
         expect(readFileSync(log, "utf8")).not.toContain("session/load");
         expect(readFileSync(log, "utf8")).not.toContain("session/prompt");
@@ -345,10 +351,10 @@ describe("Antigravity App ownership without a per-session lock", () => {
       "first page",
       "document",
       "search",
-      "search after writer refusal",
+      "search with an external writer",
       "ACP cursor",
     ] as const)(
-    "uses the correct source for %s when a protobuf appears before native load",
+    "does not start ACP for %s when a protobuf appears before the read",
     async (read) => {
       const f = fixture();
       f.add();
@@ -360,21 +366,13 @@ describe("Antigravity App ownership without a per-session lock", () => {
       const history = new AntigravityHistory(environment, {
         providerPolicy: new ProviderPolicy(f.home, environment),
       });
-      const writer = vi.spyOn(AntigravityWriter.prototype, "refusal").mockResolvedValue(null);
-      if (read === "search after writer refusal")
-        writer.mockResolvedValueOnce(null).mockImplementationOnce(async () => {
-          renameSync(saved, trajectory);
-          return "session-open-elsewhere";
-        });
-      if (read === "ACP cursor") renameSync(saved, trajectory);
-      const loadSession = AntigravityAcp.prototype.loadSession;
-      const load = vi.spyOn(AntigravityAcp.prototype, "loadSession").mockImplementation(function (
-        this: AntigravityAcp,
-        ...args
-      ) {
-        if (existsSync(saved)) renameSync(saved, trajectory);
-        return loadSession.apply(this, args);
-      });
+      const writer = vi
+        .spyOn(AntigravityWriter.prototype, "refusal")
+        .mockResolvedValue(
+          read === "search with an external writer" ? "session-open-elsewhere" : null,
+        );
+      const load = vi.spyOn(AntigravityAcp.prototype, "loadSession");
+      const spawn = vi.spyOn(AntigravityAcp, "spawn");
       const source = {
         agent: "antigravity" as const,
         workspace_id: "workspace",
@@ -397,19 +395,21 @@ describe("Antigravity App ownership without a per-session lock", () => {
         spawned_by_session_id: null,
         forked_from_session_id: null,
       };
-      const resolution = vi.spyOn(SessionReaders.prototype, "resolve").mockResolvedValue({
-        workspace: f.workspace,
-        summary,
-        native: { ...summary, native_ref: ID },
+      const resolve = SessionReaders.prototype.resolve;
+      const resolution = vi.spyOn(SessionReaders.prototype, "resolve").mockImplementation(function (
+        this: SessionReaders,
+        ...args
+      ) {
+        if (existsSync(saved)) renameSync(saved, trajectory);
+        return resolve.apply(this, args);
       });
       try {
+        if (!read.startsWith("search")) renameSync(saved, trajectory);
         if (read === "ACP cursor") {
-          const page = await history.readEvents(ID, "antigravity-v1-2", 2, f.workspace);
-          expect(page.events.map(({ content }) => content)).toEqual(["你好", "Replay answer"]);
-          expect(readFileSync(log, "utf8")).toContain("session/load");
-          return;
-        }
-        if (read === "first page") {
+          await expect(history.readEvents(ID, "antigravity-v1-2", 2, f.workspace)).rejects.toThrow(
+            "TRANSCRIPT_CURSOR_STALE",
+          );
+        } else if (read === "first page") {
           const page = await history.readEvents(ID, null, 2, f.workspace);
           expect(page.events.map(({ content }) => content)).toEqual(["Second", "Done"]);
           expect(page.next_cursor).toMatch(/^antigravity-local-v1-/);
@@ -436,16 +436,16 @@ describe("Antigravity App ownership without a per-session lock", () => {
           );
           expect(result.status).toBe("partial");
           expect(records).toEqual(["你好\n", "Reply\n", "Second", "Done"]);
-          if (read === "search after writer refusal") {
-            expect(writer).toHaveBeenCalledTimes(2);
-            expect(load).not.toHaveBeenCalled();
-          }
+          expect(resolution).toHaveBeenCalledTimes(2);
         }
-        expect(readFileSync(log, "utf8")).toContain("session/list");
-        expect(readFileSync(log, "utf8")).not.toContain("session/load");
+        expect(writer).not.toHaveBeenCalled();
+        expect(spawn).not.toHaveBeenCalled();
+        expect(load).not.toHaveBeenCalled();
+        expect(existsSync(log)).toBe(false);
       } finally {
         await history.close();
         resolution.mockRestore();
+        spawn.mockRestore();
         load.mockRestore();
         writer.mockRestore();
         backend.close();
@@ -572,14 +572,14 @@ describe("offline Antigravity histories", () => {
       expect(index.catalogSourceStates(["workspace"])).toContainEqual(
         expect.objectContaining({
           agent: "antigravity",
-          attempt: "writer-deferred",
+          attempt: "not-scanned",
           failureReasons: [],
         }),
       );
-      // A manual refresh can recheck coverage immediately during automatic backoff.
+      // Manual refreshes use the same local sources and never recheck a writer's launch rights.
       await index.refresh({ workspaceId: "workspace", force: true });
-      expect(spawn).toHaveBeenCalledTimes(1);
-      spawn.mockClear();
+      expect(spawn).not.toHaveBeenCalled();
+      expect(writer).not.toHaveBeenCalled();
       await history.readEvents(ID, null, 20, f.workspace);
       expect(spawn).not.toHaveBeenCalled();
     } finally {
@@ -803,7 +803,7 @@ describe("offline Antigravity histories", () => {
         warnings: ["history.warning.partial"],
       });
     await expect(readers.events({ sessionId: ids[2] })).rejects.toThrow(
-      !enabled ? "antigravity-acp-disabled" : "antigravity-acp-list",
+      !enabled ? "antigravity-acp-disabled" : "history-source-unavailable",
     );
     const texts = ["你好\n", "Reply\n", "Second", "Done"];
     const target = path.join(f.home, "opencode");

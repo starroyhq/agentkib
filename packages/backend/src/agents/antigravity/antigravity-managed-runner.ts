@@ -66,7 +66,11 @@ import {
 import { observePrivateSession, observeSharedSession } from "./d4-session-launch";
 import type { AntigravityAttachOptions } from "./d4-session-attach-options";
 import type { AntigravityD4WriteObserver } from "./d4-write-observer";
-import { AntigravityObservedHistory, runnerObservedHistory } from "./observed-history";
+import {
+  AntigravityObservedHistory,
+  boundedHistoryTurn,
+  runnerObservedHistory,
+} from "./observed-history";
 const ATTACH_TIMEOUT_MS = 15_000;
 const POLL_MS = 100;
 const MAX_CONTENT_BYTES = 512 * 1024;
@@ -337,15 +341,7 @@ export class AntigravityManagedRunner {
     runner.#shared = attached;
     runner.#observedHistory = new AntigravityObservedHistory();
     runner.#cli = true;
-    attached.onTurnItems((turnId) => {
-      if (!runner?.connected || runner.#turnId !== turnId) return [];
-      const items = [...runner.#items.values()].filter((item) => item.turn_id === turnId);
-      if (items.length <= 100) return items;
-      // Keep the opening input as the turn boundary when the oldest updates roll off.
-      const input = items.find((item) => item.kind === "user-message");
-      const recent = items.slice(-100);
-      return input && !recent.includes(input) ? [input, ...recent.slice(1)] : recent;
-    });
+    attached.onTurnItems((turnId) => runner?.historyTurnItems(turnId) ?? []);
     attached.onRestored(async (value, configure) => {
       if (!runner?.connected) throw new AcpUndispatchedError("session-unavailable");
       await runner.#restoreSharedSettings(value, configure);
@@ -588,6 +584,11 @@ export class AntigravityManagedRunner {
       this.#turnId !== null &&
       this.#turnId !== DISPATCHING_TURN_ID
     );
+  }
+
+  historyTurnItems(turnId: string) {
+    if (!this.connected || this.#turnId !== turnId) return [];
+    return boundedHistoryTurn(this.#items.values(), turnId);
   }
 
   recentWorkerReplies(limit: number): JsonRecord[] {

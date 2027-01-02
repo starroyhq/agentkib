@@ -511,7 +511,7 @@ export const consumerEdges = [
   edge(
     "agy.history-reattach",
     "dispatch",
-    "assertAntigravityOrdinaryAttachment / AntigravitySharedHistory attachment",
+    "sharedHistorySource / local CLI history delivery",
     "同源原生 ID、绑定、租约、前继终局证据，无待核写冲突",
     "不发管理帧、不重挂。被动读取证明不授予原生写权。",
     agy,

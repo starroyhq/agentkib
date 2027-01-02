@@ -43,9 +43,9 @@ export interface AntigravityLocalRecord {
   /** The other surface whose summary proved this record's workspace (an App migration). */
   evidenceSurface?: AntigravityLocalSurface;
 }
-const MAX_METADATA = 2 * 1024 * 1024;
-const MAX_TOTAL = 32 * 1024 * 1024;
-const MAX_RECORDS = 10_000;
+export const MAX_METADATA = 2 * 1024 * 1024;
+export const MAX_TOTAL = 32 * 1024 * 1024;
+export const MAX_RECORDS = 10_000;
 const MAX_TRAJECTORY_ENTRIES = MAX_RECORDS * 4;
 const TRAJECTORY_SCAN_BATCH = 512;
 export const ANTIGRAVITY_NATIVE_ID_PATTERN =
@@ -64,7 +64,7 @@ function absent(error: unknown) {
 }
 
 /** Only observed summary fields are projected; arbitrary .pb trajectories are never guessed. */
-function fields(data: Buffer): Field[] {
+export function fields(data: Buffer): Field[] {
   if (data.length > MAX_METADATA) throw new Error("Antigravity summary exceeds limit");
   let at = 0;
   const integer = () => {
@@ -247,7 +247,13 @@ function boundedRead(root: string, relative: string): Buffer | null {
     closeSync(fd);
   }
 }
-function openDatabase(root: string) {
+function openDatabase(root: string, timeout = 100) {
+  return openSummary(root, timeout, false);
+}
+export function openHistoryDatabase(root: string) {
+  return openSummary(root, 0, true);
+}
+function openSummary(root: string, timeout: number, immutableOnly: boolean) {
   const name = "conversation_summaries.db";
   const maxSize = 512 * 1024 * 1024;
   const file = safeFile(root, name, maxSize);
@@ -256,6 +262,7 @@ function openDatabase(root: string) {
   const wal = sidecar("-wal"),
     shm = sidecar("-shm"),
     journal = sidecar("-journal");
+  if (immutableOnly && (wal || shm || journal)) throw new Error(REMOTE_ERROR_CODES.operationBusy);
   if (!!wal !== !!shm) throw new Error("Antigravity database sidecars are incomplete");
   // Opening a closed WAL database in ordinary read-only mode can create sidecars.
   // Keep normal locking for active writers so committed WAL entries are visible.
@@ -273,7 +280,7 @@ function openDatabase(root: string) {
   const initial = version();
   const db = new DatabaseSync(closed ? `${pathToFileURL(file).href}?immutable=1` : file, {
     readOnly: true,
-    timeout: 100,
+    timeout,
   });
   try {
     db.exec("PRAGMA query_only=ON; BEGIN DEFERRED");
@@ -288,7 +295,11 @@ function openDatabase(root: string) {
           (version() !== initial ||
             (closed && (sidecar("-wal") || sidecar("-shm") || sidecar("-journal"))))
         )
-          throw new Error("Antigravity database changed during read");
+          throw new Error(
+            immutableOnly
+              ? REMOTE_ERROR_CODES.historySourceChanged
+              : "Antigravity database changed during read",
+          );
       },
     };
   } catch (error) {
@@ -305,9 +316,9 @@ function trajectoryWorkspaceRow(database: DatabaseSync, id: string) {
     .get(id.toLowerCase());
 }
 
-function databaseWorkspaces(row: Row): string[] {
+export function databaseWorkspaces(row: Row, strict = false): string[] {
   const uriValue: unknown = JSON.parse(text(row.workspace_uris));
-  if (!Array.isArray(uriValue) || uriValue.length > 128)
+  if (!Array.isArray(uriValue) || uriValue.length > 128 || (strict && uriValue.length !== 1))
     throw new Error("Invalid Antigravity workspace metadata");
   return uriValue.map(filePath).filter((value): value is string => value !== null);
 }
@@ -370,7 +381,7 @@ export class AntigravityTrajectoryScanLimit extends Error {
   }
 }
 
-function trajectoryDirectoryState(directory: string) {
+export function trajectoryDirectoryState(directory: string) {
   const info = lstatSync(directory, { bigint: true });
   if (!info.isDirectory()) throw new Error("session-unavailable");
   return `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}`;
@@ -429,7 +440,7 @@ export class AntigravityLocalStore {
   #home() {
     return this.env.HOME ?? this.env.USERPROFILE ?? homedir();
   }
-  #cliRoot() {
+  cliRoot() {
     const slot = this.storage?.sharedSlot;
     if (!slot) return safeRoot(this.#home(), "cli");
     const info = lstatSync(slot);
@@ -438,9 +449,27 @@ export class AntigravityLocalStore {
     return slot;
   }
 
-  proveSharedWorkspace(id: string, workspace: string): AntigravityTrajectoryVersion {
+  trajectoryFile(id: string, expectedIdentity: string): string {
+    if (!ANTIGRAVITY_NATIVE_ID_PATTERN.test(id)) throw new Error("session-unavailable");
+    const root = this.cliRoot();
+    if (!root) throw new Error("session-unavailable");
+    const lower = id.toLowerCase();
+    for (const stem of this.storage || id === lower ? [lower] : [id, lower]) {
+      const entry = trajectoryFileIdentity(root, stem + ".db");
+      if (!entry) continue;
+      if (entry.fileId !== expectedIdentity) break;
+      return path.join(root, "conversations", stem + ".db");
+    }
+    throw new Error(REMOTE_ERROR_CODES.historySourceChanged);
+  }
+
+  proveSharedWorkspace(
+    id: string,
+    workspace: string,
+    timeout?: number,
+  ): AntigravityTrajectoryVersion {
     if (!this.storage) throw new Error("session-unavailable");
-    return this.#proveWorkspace(id, workspace, false);
+    return this.#proveWorkspace(id, workspace, false, timeout);
   }
 
   provePrivateWorkspace(id: string, workspace: string): AntigravityTrajectoryVersion {
@@ -448,12 +477,16 @@ export class AntigravityLocalStore {
     return this.#proveWorkspace(id, workspace, true);
   }
 
+  proveHistoryWorkspace(id: string, workspace: string): AntigravityTrajectoryVersion {
+    return this.#proveWorkspace(id, workspace, !this.storage, 0, "history");
+  }
+
   /** Read the unique workspace of a default-library trajectory from its native summary. */
   defaultTrajectory(id: string) {
     if (this.storage) return null;
     const version = this.trajectoryVersion(id, true, true);
     if (!version.cliDatabaseIdentity || version.appIde) return null;
-    const root = this.#cliRoot();
+    const root = this.cliRoot();
     const source = root && openDatabase(root);
     if (!source) return null;
     try {
@@ -472,22 +505,34 @@ export class AntigravityLocalStore {
     }
   }
 
-  #proveWorkspace(id: string, workspace: string, requireUniqueCli: boolean) {
+  #proveWorkspace(
+    id: string,
+    workspace: string,
+    requireUniqueCli: boolean,
+    timeout?: number,
+    purpose: "history" | "control" = "control",
+  ) {
+    const immutableOnly = purpose === "history";
     const version = this.trajectoryVersion(id, true, requireUniqueCli);
     if (!version.cliDatabaseIdentity || version.appIde)
       throw new Error(version.appIde ? "session-read-only" : "session-unavailable");
-    const root = this.#cliRoot();
-    const source = root && openDatabase(root);
+    const root = this.cliRoot();
+    const source =
+      root && (immutableOnly ? openHistoryDatabase(root) : openDatabase(root, timeout));
     if (!source) throw new Error("session-unavailable");
     try {
       const row = trajectoryWorkspaceRow(source.db, id);
       if (!row) throw new AntigravitySharedWorkspacePending("session-unavailable");
-      const workspaces = new Set(databaseWorkspaces(row).map(pathIdentity));
+      const workspaces = new Set(databaseWorkspaces(row, immutableOnly).map(pathIdentity));
       if (!workspaces.has(pathIdentity(workspace)) || (requireUniqueCli && workspaces.size !== 1))
         throw new Error("session-unavailable");
       source.verify();
       const current = this.trajectoryVersion(id, true, requireUniqueCli);
-      if (current.cliDatabaseIdentity !== version.cliDatabaseIdentity || current.appIde)
+      if (
+        (immutableOnly && current.cli !== version.cli) ||
+        current.cliDatabaseIdentity !== version.cliDatabaseIdentity ||
+        current.appIde
+      )
         throw new Error("session-unavailable");
       return version;
     } finally {
@@ -499,7 +544,7 @@ export class AntigravityLocalStore {
   async cliTrajectorySnapshot() {
     const candidates = new Map<string, ReturnType<typeof cliFileVersion> | null>();
     try {
-      const root = this.#cliRoot();
+      const root = this.cliRoot();
       if (!root) return candidates;
       const directory = path.join(root, "conversations");
       trajectoryDirectoryState(directory);
@@ -540,7 +585,7 @@ export class AntigravityLocalStore {
   ): AntigravityTrajectoryVersion {
     if (!ANTIGRAVITY_NATIVE_ID_PATTERN.test(id)) throw new Error("session-unavailable");
     const lower = id.toLowerCase();
-    const root = includeCli ? this.#cliRoot() : null;
+    const root = includeCli ? this.cliRoot() : null;
     const canonical = cliFileVersion(root, lower);
     // Compatibility: default CLI libraries can store the ACP UUID in lowercase.
     const exact = this.storage || lower === id ? canonical : cliFileVersion(root, id);
@@ -788,7 +833,7 @@ export class AntigravityLocalStore {
     )
       throw new Error(REMOTE_ERROR_CODES.invalidRequestDetail);
     const root = this.storage?.sharedSlot
-      ? this.#cliRoot()
+      ? this.cliRoot()
       : safeRoot(this.#home(), surface as AntigravityLocalSurface);
     const trajectory = this.storage?.sharedSlot
       ? `${id.toLowerCase()}.db`

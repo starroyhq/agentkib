@@ -29,6 +29,7 @@ import * as processIdentity from "../../../packages/backend/src/mac-owned-proces
 const { macProcessExecutableIdentity } = processIdentity;
 import { acquireManagedSessionLease } from "../../../packages/backend/src/managed-session-lock";
 import * as nativeProcess from "../../../packages/backend/src/native-process";
+import { Commands } from "../../../packages/backend/src/commands";
 import { AntigravitySessions } from "../../../packages/backend/src/agents/antigravity/antigravity-sessions";
 import { antigravityAcpEnabled } from "../../../packages/backend/src/agents/antigravity/acp-enabled";
 import {
@@ -47,6 +48,7 @@ import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/loca
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
 import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
 import { readSharedSlotLease } from "../../../packages/backend/src/sessions/shared-slot-leases";
+import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 
 vi.mock("node:child_process", async (original) => {
   const childProcess = await original<typeof import("node:child_process")>();
@@ -69,6 +71,23 @@ function fixture() {
   const file = path.join(cwd, "native");
   writeFileSync(file, "synthetic executable identity", { mode: 0o700 });
   return { cwd, file };
+}
+
+function isolateSharedWriterProcessTable() {
+  const run = Commands.prototype.run;
+  const observation = vi
+    .spyOn(Commands.prototype, "run")
+    .mockImplementation(function (this: Commands, program, args, options) {
+      if (program !== "/bin/ps") return run.call(this, program, args, options);
+      return Promise.resolve({
+        bytes: Buffer.from(`1 0 /sbin/launchd\n${process.pid} 1 /fixture/backend\n`),
+        error: "",
+        success: true,
+        truncated: false,
+        exitCode: 0,
+      });
+    });
+  onTestFinished(() => observation.mockRestore());
 }
 
 function onTransportPlatform<T>(platform: NodeJS.Platform, action: () => T): T {
@@ -278,90 +297,104 @@ describe("Antigravity ACP transport exit proof", () => {
 });
 
 describe("ACP launch boundary", () => {
-  it("forwards D4 write observations through the production shared host", async () => {
-    const { cwd, file } = fixture();
-    const dataDir = realpathSync(cwd);
-    const authBase = path.join(dataDir, ".gemini");
-    mkdirSync(authBase);
-    mkdirSync(path.join(authBase, "antigravity-cli"));
-    writeFileSync(
-      path.join(authBase, "antigravity-cli", "antigravity-oauth-token-unified"),
-      "fixture-token",
-    );
-    const events: { phase: string; method: string; sessionId?: string }[] = [];
-    const toNative = new PassThrough();
-    const fromNative = new PassThrough();
-    const child = Object.assign(new ChildProcess(), {
-      pid: 44221,
-      stdin: toNative,
-      stdout: fromNative,
-    });
-    const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockReturnValue(child);
-    const identity = vi.spyOn(processIdentity, "macProcessExecutableIdentity").mockReturnValue({
-      pid: 44221,
-      pgid: 44221,
-      startTime: "fixture-start",
-      executable: realpathSync(file),
-    });
-    vi.mocked(execFile).mockImplementationOnce((...args) => {
-      queueMicrotask(() => (args.at(-1) as (error: null) => void)(null));
-      return new ChildProcess();
-    });
-    toNative.setEncoding("utf8");
-    toNative.on("data", (chunk: string) => {
-      for (const line of chunk.trim().split("\n")) {
-        if (!line) continue;
-        const frame = JSON.parse(line) as { id?: number; method?: string };
-        const result =
-          frame.method === "initialize"
-            ? {
-                protocolVersion: 1,
-                agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
-                agentCapabilities: {
-                  loadSession: true,
-                  sessionCapabilities: { resume: {}, close: {} },
-                },
-              }
-            : frame.method === "session/new"
-              ? { sessionId: "production-shared" }
-              : {};
-        fromNative.write(`${JSON.stringify({ jsonrpc: "2.0", id: frame.id, result })}\n`);
-      }
-    });
-    try {
-      await onTransportPlatformAsync("darwin", async () => {
-        const owner = antigravitySharedProcess({
-          dataDir,
-          authBase,
-          environment: { HOME: cwd },
-          executable: realpathSync(file),
-          bindingHostId: "production-shared-observer",
-          observeD4Write: (event) => events.push(event),
-        });
-        const session = await owner.create({
-          workspace: dataDir,
-          onEvent: vi.fn(),
-          beforeDispatch: () => {},
-        });
-        await session.prompt("production shared prompt");
-        expect(events.filter(({ method }) => method === "session/new")).toEqual([
-          { phase: "before-dispatch", method: "session/new" },
-          { phase: "permit-consumed", method: "session/new" },
-          { phase: "native-frame", method: "session/new" },
-        ]);
-        expect(events.filter(({ method }) => method === "session/prompt")).toEqual([
-          { phase: "before-dispatch", method: "session/prompt", sessionId: "production-shared" },
-          { phase: "permit-consumed", method: "session/prompt", sessionId: "production-shared" },
-          { phase: "native-frame", method: "session/prompt", sessionId: "production-shared" },
-        ]);
-        await owner.close();
+  it.skipIf(process.platform !== "darwin")(
+    "forwards D4 write observations through the production shared host",
+    async () => {
+      isolateSharedWriterProcessTable();
+      const { cwd, file } = fixture();
+      const dataDir = realpathSync(cwd);
+      const authBase = path.join(dataDir, ".gemini");
+      mkdirSync(authBase);
+      mkdirSync(path.join(authBase, "antigravity-cli"));
+      writeFileSync(
+        path.join(authBase, "antigravity-cli", "antigravity-oauth-token-unified"),
+        "fixture-token",
+      );
+      const events: { phase: string; method: string; sessionId?: string }[] = [];
+      const toNative = new PassThrough();
+      const fromNative = new PassThrough();
+      const fixturePid = 2_000_000_000;
+      const child = Object.assign(new ChildProcess(), {
+        pid: fixturePid,
+        stdin: toNative,
+        stdout: fromNative,
       });
-    } finally {
-      spawn.mockRestore();
-      identity.mockRestore();
-      await closeAntigravitySharedProcesses(dataDir).catch(() => undefined);
-    }
-  });
+      const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockReturnValue(child);
+      const identity = vi.spyOn(processIdentity, "macProcessExecutableIdentity").mockReturnValue({
+        pid: fixturePid,
+        pgid: fixturePid,
+        startTime: "fixture-start",
+        executable: realpathSync(file),
+      });
+      const observed = vi.spyOn(processIdentity, "macProcessObservation").mockReturnValue({
+        pid: fixturePid,
+        pgid: fixturePid,
+        ppid: process.pid,
+        uid: process.geteuid?.() ?? 501,
+        startTime: "fixture-start",
+        executable: realpathSync(file),
+      });
+      vi.mocked(execFile).mockImplementationOnce((...args) => {
+        queueMicrotask(() => (args.at(-1) as (error: null) => void)(null));
+        return new ChildProcess();
+      });
+      toNative.setEncoding("utf8");
+      toNative.on("data", (chunk: string) => {
+        for (const line of chunk.trim().split("\n")) {
+          if (!line) continue;
+          const frame = JSON.parse(line) as { id?: number; method?: string };
+          const result =
+            frame.method === "initialize"
+              ? {
+                  protocolVersion: 1,
+                  agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+                  agentCapabilities: {
+                    loadSession: true,
+                    sessionCapabilities: { resume: {}, close: {} },
+                  },
+                }
+              : frame.method === "session/new"
+                ? { sessionId: "production-shared" }
+                : {};
+          fromNative.write(`${JSON.stringify({ jsonrpc: "2.0", id: frame.id, result })}\n`);
+        }
+      });
+      try {
+        await onTransportPlatformAsync("darwin", async () => {
+          const owner = antigravitySharedProcess({
+            dataDir,
+            authBase,
+            environment: { HOME: cwd },
+            executable: realpathSync(file),
+            bindingHostId: "production-shared-observer",
+            observeD4Write: (event) => events.push(event),
+          });
+          const session = await owner.create({
+            workspace: dataDir,
+            onEvent: vi.fn(),
+            beforeDispatch: () => {},
+          });
+          await session.prompt("production shared prompt");
+          expect(events.filter(({ method }) => method === "session/new")).toEqual([
+            { phase: "before-dispatch", method: "session/new" },
+            { phase: "permit-consumed", method: "session/new" },
+            { phase: "native-frame", method: "session/new" },
+          ]);
+          expect(events.filter(({ method }) => method === "session/prompt")).toEqual([
+            { phase: "before-dispatch", method: "session/prompt", sessionId: "production-shared" },
+            { phase: "permit-consumed", method: "session/prompt", sessionId: "production-shared" },
+            { phase: "native-frame", method: "session/prompt", sessionId: "production-shared" },
+          ]);
+          await owner.close();
+        });
+      } finally {
+        spawn.mockRestore();
+        identity.mockRestore();
+        observed.mockRestore();
+        await closeAntigravitySharedProcesses(dataDir).catch(() => undefined);
+      }
+    },
+  );
 
   it("cleans the staged credential when the slot target cannot be replaced", () => {
     const { cwd } = fixture();
@@ -394,6 +427,7 @@ describe("ACP launch boundary", () => {
   it.skipIf(process.platform !== "darwin")(
     "fails closed when shared spawn has no file credential supply",
     async () => {
+      isolateSharedWriterProcessTable();
       const { cwd, file } = fixture();
       const authBase = path.join(cwd, ".gemini");
       mkdirSync(authBase, { recursive: true });
@@ -420,12 +454,14 @@ describe("ACP launch boundary", () => {
   );
 
   it.skipIf(process.platform !== "darwin")(
-    "gives the shared Antigravity sandbox the OS login HOME while keeping the host auth and slot roots",
+    "C3 observes the real shared child roots and the intent, active and retired lease",
     async () => {
-      const { cwd, file } = fixture();
+      isolateSharedWriterProcessTable();
+      const { cwd } = fixture();
       const dataDir = realpathSync(cwd);
       const home = path.join(dataDir, "isolated home");
       const authBase = path.join(home, ".gemini");
+      const executable = realpathSync(process.execPath);
       mkdirSync(authBase, { recursive: true });
       mkdirSync(path.join(authBase, "antigravity-cli"), { recursive: true });
       writeFileSync(
@@ -441,55 +477,132 @@ describe("ACP launch boundary", () => {
         GEMINI_HOME: home,
         PATH: "/usr/bin:/bin",
       };
-      vi.stubEnv("HOME", home);
       vi.mocked(execFile).mockImplementationOnce((...args) => {
         expect(args[0]).toBe("/usr/bin/codesign");
+        expect(args[1]).toContain(executable);
         queueMicrotask(() => (args.at(-1) as (error: null) => void)(null));
         return new ChildProcess();
       });
-      const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockImplementation(() => {
-        throw new Error("stop at the native launch boundary");
-      });
-      const authSupply =
-        await import("../../../packages/backend/src/agents/antigravity/auth-supply");
-      const originalSupply = authSupply.supplyAntigravitySlotCredential;
-      const supply = vi.spyOn(authSupply, "supplyAntigravitySlotCredential");
-      supply.mockImplementation((source, target) => {
-        const supplied = originalSupply(source, target);
-        expect(readFileSync(path.join(target, "antigravity-oauth-token-unified"), "utf8")).toBe(
-          "fixture-token",
+      const observeLease = () => readSharedSlotLease(dataDir, authBase);
+      const spawnVerified = nativeLaunch.spawnVerifiedAcp;
+      let intent: ReturnType<typeof observeLease> = null;
+      let child: ChildProcess | undefined;
+      let exited: Promise<unknown> | undefined;
+      const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockImplementation((...input) => {
+        const [, , slot] = input;
+        intent = observeLease();
+        writeFileSync(
+          path.join(slot, "acp"),
+          `
+const fs = require("node:fs");
+const path = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
+const [authFlag, auth, appDataFlag, relative] = process.argv.slice(2);
+const effectiveSlot = fs.realpathSync(path.resolve(auth, relative));
+const credential = fs.readFileSync(path.join(effectiveSlot, "antigravity-oauth-token-unified"), "utf8");
+const peerLog = path.join(process.cwd(), "peer.json");
+const input = require("node:readline").createInterface({ input: process.stdin });
+const database = new DatabaseSync(${JSON.stringify(managedLedgerPath(dataDir))}, { readOnly: true });
+input.on("line", (line) => {
+  const { id, method } = JSON.parse(line);
+  if (method === "initialize") {
+    const lease = database.prepare(
+      "SELECT state, slot_id AS slotId, lease_epoch AS leaseEpoch, pid FROM managed_shared_slot_leases WHERE auth_base=?",
+    ).get(auth);
+    fs.writeFileSync(peerLog, JSON.stringify({
+      home: process.env.HOME, userProfile: process.env.USERPROFILE,
+      xdgConfig: process.env.XDG_CONFIG_HOME, xdgData: process.env.XDG_DATA_HOME,
+      geminiHome: process.env.GEMINI_HOME,
+      authFlag, auth, appDataFlag, relative, effectiveSlot, cwd: process.cwd(),
+      executable: fs.realpathSync(process.execPath), credentialSupplied: credential === "fixture-token",
+      pid: process.pid, lease,
+    }));
+  }
+  const result = method === "initialize"
+    ? {
+        protocolVersion: 1,
+        agentInfo: { name: "Antigravity ACP Server", version: "1.5.27" },
+        agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} } },
+      }
+    : method === "session/new" ? { sessionId: "fixture-shared" } : {};
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+});
+input.on("close", () => database.close());
+`,
         );
-        return supplied;
+        child = spawnVerified(...input);
+        exited = once(child, "close");
+        return child;
       });
       try {
-        const owner = antigravitySharedProcess({
+        const options = {
           dataDir,
           authBase,
           environment,
-          executable: realpathSync(file),
+          executable,
           bindingHostId: "synthetic-host",
-        });
-        await expect(owner.create({ workspace: dataDir, onEvent: vi.fn() })).rejects.toMatchObject({
-          reason: "session-unavailable",
-        });
+        };
+        const owner = antigravitySharedProcess(options);
+        const session = await owner.create({ workspace: dataDir, onEvent: vi.fn() });
+        expect(session.nativeId).toBe("fixture-shared");
         expect(spawn).toHaveBeenCalledOnce();
-        const [, args, slot, child, , , login] = spawn.mock.calls[0]!;
-        expect(child).toEqual({ HOME: userInfo().homedir, PATH: environment.PATH });
+        const [, , slot, , , , login] = spawn.mock.calls[0]!;
         expect(login).toBe(environment);
         expect(environment.HOME).toBe(home);
         expect(path.dirname(slot)).toBe(path.join(dataDir, "antigravity", "shared-slots"));
-        expect(supply).toHaveBeenCalledWith(authBase, slot);
-        expect(args).toEqual([
-          "acp",
-          "--gemini-dir",
+        const slotId = path.basename(slot);
+        expect(intent).toMatchObject({
           authBase,
-          "--app-data-dir",
-          path.relative(authBase, slot),
-        ]);
+          bindingHostId: options.bindingHostId,
+          slotId,
+          leaseEpoch: 1,
+          hostInstanceId: expect.any(String),
+          state: "intent",
+          process: null,
+        });
+        const peer = JSON.parse(readFileSync(path.join(slot, "peer.json"), "utf8"));
+        expect(peer).toStrictEqual({
+          home: userInfo().homedir,
+          authFlag: "--gemini-dir",
+          auth: authBase,
+          appDataFlag: "--app-data-dir",
+          relative: path.relative(authBase, slot),
+          effectiveSlot: realpathSync(slot),
+          cwd: realpathSync(slot),
+          executable,
+          credentialSupplied: true,
+          pid: child?.pid,
+          lease: { state: "active", slotId, leaseEpoch: 1, pid: child?.pid },
+        });
+        const birth = macProcessExecutableIdentity(peer.pid);
+        expect(birth).toMatchObject({ pid: peer.pid, pgid: peer.pid, executable });
+        const active = observeLease();
+        expect(active).toMatchObject({
+          ...intent,
+          state: "active",
+          process: { pid: peer.pid, pgid: peer.pid, startTime: birth?.startTime },
+          recordedAt: expect.any(Number),
+        });
+        expect(() =>
+          antigravitySharedProcess({ ...options, bindingHostId: "another-host" }),
+        ).toThrow("session-unavailable");
+        expect(spawn).toHaveBeenCalledOnce();
+
+        await expect(owner.close()).resolves.toBe(true);
+        await exited;
+        expect(observeLease()).toMatchObject({
+          ...active,
+          state: "retired",
+          recordedAt: expect.any(Number),
+        });
       } finally {
-        spawn.mockRestore();
-        vi.unstubAllEnvs();
-        await closeAntigravitySharedProcesses(dataDir);
+        child?.stdin?.end();
+        try {
+          await exited;
+          await closeAntigravitySharedProcesses(dataDir);
+        } finally {
+          spawn.mockRestore();
+        }
       }
     },
   );

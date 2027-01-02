@@ -2273,16 +2273,23 @@ it.each(
   const row = (await f.web.serialScheduleList()).find((entry) => entry.sessionId === sessionId);
   if (change === "unchanged") {
     expect(row?.pending).toBe(true);
+    f.removeTrajectory(nativeId);
     expect(await f.web.managedControl(request)).toEqual(result);
+    expect(f.writes).toHaveLength(offset);
+    expect(f.launches()).toBe(launches);
   } else {
     expect(row?.pending).not.toBe(true);
     expect(f.receipt(requestId)).not.toMatchObject({ status: "accepted" });
   }
 });
 
-it.each(["queue-add", "send"] as const)(
-  "C2 rechecks %s queue admission under its write lock",
-  async (operation) => {
+it.each([
+  { operation: "queue-add", evidence: "physical library" },
+  { operation: "send", evidence: "physical library" },
+  { operation: "queue-add", evidence: "native workspace" },
+] as const)(
+  "C2 rechecks $operation queue admission under its write lock ($evidence)",
+  async ({ operation, evidence }) => {
     const f = fixture();
     const { sessionId, accepted } = await f.create();
     expect(accepted).toBe(true);
@@ -2312,7 +2319,8 @@ it.each(["queue-add", "send"] as const)(
           new Error().stack?.includes("commitClaudeHostTransaction")
         ) {
           swaps++;
-          f.replaceTrajectory(nativeId);
+          if (evidence === "native workspace") f.moveSummary(nativeId);
+          else f.replaceTrajectory(nativeId);
         }
       });
     try {

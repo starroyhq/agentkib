@@ -6,6 +6,7 @@ import type { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/se
 import { workerToolTransportFailure } from "./orchestration-tool-results";
 import { createLeadCallerWait, type LeadCallerWait } from "./orchestration/caller-wait";
 import { deliverWorkerRead } from "./orchestration/worker-read-delivery";
+import { LeadMcpDelivery } from "./orchestration/lead-mcp-delivery";
 
 export type EndpointTool = {
   name: string;
@@ -104,6 +105,7 @@ export async function openLeadEndpoint(options: {
   const endpointPath = `/lead/${randomBytes(32).toString("hex")}`;
   const sessions = new Map<string, Connection>();
   const connections = new Set<Connection>();
+  const delivery = new LeadMcpDelivery();
   let closed = false;
   let host = "";
   let requests = 0;
@@ -141,7 +143,9 @@ export async function openLeadEndpoint(options: {
         }
         session.lastUsed = ++requests;
         const body = request.method === "POST" ? await readBody(request) : undefined;
-        await session.transport.handleRequest(request, response, body);
+        await delivery.serve(body, response, () =>
+          session.transport.handleRequest(request, response, body),
+        );
         return;
       }
       if (request.method !== "POST") {
@@ -174,6 +178,7 @@ export async function openLeadEndpoint(options: {
           sessions.set(id, connection);
         },
       });
+      delivery.observe(transport);
       const connection: Connection = { server, transport, lastUsed: ++requests };
       connections.add(connection);
       server.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -189,7 +194,7 @@ export async function openLeadEndpoint(options: {
           },
         })),
       }));
-      server.setRequestHandler(CallToolRequestSchema, async (message, { signal }) => {
+      server.setRequestHandler(CallToolRequestSchema, async (message, { signal, requestId }) => {
         const { name, arguments: args } = message.params;
         const input = isObject(args) ? args : {};
         const started = performance.now();
@@ -206,6 +211,7 @@ export async function openLeadEndpoint(options: {
         }
         result = deliverWorkerRead(result);
         const note = workerSendOutcomeNote(name, result);
+        delivery.reply(result, requestId, signal);
         return {
           ...(result.isError ? { isError: true } : {}),
           content: [

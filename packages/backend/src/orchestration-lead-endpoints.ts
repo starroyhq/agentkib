@@ -1,10 +1,10 @@
 import { openLeadEndpoint, type LeadEndpoint } from "./orchestration-endpoint";
 import { workerRefusal } from "./orchestration-tool-results";
 
-type Endpoint = Promise<LeadEndpoint>;
+type Endpoint = { opening: Promise<LeadEndpoint>; owner?: object };
 type Options = Parameters<typeof openLeadEndpoint>[0];
 const closeEndpoint = (endpoint: Endpoint) =>
-  endpoint.then((open) => open.close()).catch(() => undefined);
+  endpoint.opening.then((open) => open.close()).catch(() => undefined);
 
 /** Hosted MCP URLs and terminal leases belong to the current host process. */
 export class LeadEndpointRegistry {
@@ -18,30 +18,41 @@ export class LeadEndpointRegistry {
     if (endpoint) this.#retired.set(id, [...(this.#retired.get(id) ?? []), endpoint]);
   }
 
-  async open(id: string, configure: () => Options): Promise<LeadEndpoint | null> {
+  owns(id: string, owner: object): boolean {
+    return this.#current.get(id)?.owner === owner;
+  }
+
+  async open(id: string, configure: () => Options, owner?: object): Promise<LeadEndpoint | null> {
     let endpoint = this.#current.get(id);
+    if (owner && endpoint && endpoint.owner !== owner) {
+      // Invalidate the previous epoch synchronously before starting the replacement.
+      void this.revoke(id);
+      endpoint = undefined;
+    }
     if (!endpoint) {
       for (const retired of this.#takeRetired(id)) void closeEndpoint(retired);
       const epoch = this.#epochs.get(id) ?? {};
       this.#epochs.set(id, epoch);
       const options = configure();
-      endpoint = openLeadEndpoint({
+      const opening = openLeadEndpoint({
         ...options,
         call: (name, input, callerWait) =>
           this.#epochs.get(id) === epoch
             ? options.call(name, input, callerWait)
             : Promise.resolve(workerRefusal("lead-unavailable")),
       });
+      endpoint = { opening, owner };
       this.#current.set(id, endpoint);
-      void endpoint.catch(() => {
+      void opening.catch(() => {
         if (this.#current.get(id) === endpoint) this.#current.delete(id);
       });
     }
-    const open = await endpoint;
+    const open = await endpoint.opening;
     return this.#epochs.has(id) && this.#current.get(id) === endpoint ? open : null;
   }
 
-  async revoke(id: string): Promise<void> {
+  async revoke(id: string, owner?: object): Promise<void> {
+    if (owner && !this.owns(id, owner)) return;
     this.#epochs.delete(id);
     this.retire(id);
     await Promise.all(this.#takeRetired(id).map(closeEndpoint));

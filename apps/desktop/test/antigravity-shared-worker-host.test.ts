@@ -1805,6 +1805,151 @@ it("replays a production create without creating a second origin", async () => {
   }
 });
 
+it.each(["after prompt", "after origin insert", "after commit"] as const)(
+  "C3 preserves the original create across a source change %s",
+  async (when) => {
+    const f = fixture();
+    const neighbor = await f.create();
+    expect(neighbor.accepted).toBe(true);
+    await f.finishTurn(neighbor.sessionId);
+    const nativeId = randomUUID();
+    const sessionId = f.sessionForNative(nativeId);
+    const requestId = randomUUID();
+    const start = f.writes.length;
+    f.reuseNextNativeId(nativeId);
+    const identity = () => {
+      const current = statSync(f.trajectoryFile(nativeId), { bigint: true });
+      return `${current.dev}:${current.ino}`;
+    };
+    let original: string | undefined;
+    let replacements = 0;
+    const replace = () => {
+      f.replaceTrajectory(nativeId);
+      replacements++;
+    };
+    const stopObserving = f.observeWrite(({ method, params }) => {
+      if (method !== "session/prompt" || params.sessionId !== nativeId) return;
+      original = identity();
+      if (when === "after prompt") replace();
+    });
+    const prepare = DatabaseSync.prototype.prepare;
+    const originInsert = vi
+      .spyOn(DatabaseSync.prototype, "prepare")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        const statement = prepare.call(this, sql);
+        if (
+          when === "after origin insert" &&
+          sql.startsWith("INSERT INTO managed_session_origins")
+        ) {
+          const run = statement.run.bind(statement);
+          vi.spyOn(statement, "run").mockImplementation((...params) => {
+            const written = run(...params);
+            if (params[1] === requestId && written.changes === 1) replace();
+            return written;
+          });
+        }
+        return statement;
+      });
+    const exec = DatabaseSync.prototype.exec;
+    const commit = vi
+      .spyOn(DatabaseSync.prototype, "exec")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        exec.call(this, sql);
+        if (when !== "after commit" || sql !== "COMMIT" || !original || replacements) return;
+        if (!new Error().stack?.includes("settleAntigravityCreate")) return;
+        const committed = this.prepare(
+          "SELECT 1 FROM managed_session_origins WHERE create_request_id=?",
+        ).get(requestId);
+        if (committed) replace();
+      });
+    const created = await f.create(requestId).finally(() => {
+      stopObserving();
+      originInsert.mockRestore();
+      commit.mockRestore();
+    });
+    expect(replacements).toBe(1);
+    expect(original).toBeTypeOf("string");
+    expect(identity()).not.toBe(original);
+    expect(f.writes.slice(start).filter(({ method }) => method === "session/prompt")).toMatchObject(
+      [{ params: { sessionId: nativeId } }],
+    );
+    const historicallyAccepted = when === "after commit";
+    const outcome = historicallyAccepted ? "accepted" : "unknown";
+    expect.soft(created).toMatchObject({
+      requestId,
+      accepted: historicallyAccepted,
+      controlOutcome: outcome,
+      ...(!historicallyAccepted && { reason: "control-outcome-unconfirmed" }),
+    });
+    expect.soft(f.receipt(requestId)).toMatchObject({ found: true, status: outcome });
+    const rows = () => {
+      const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
+      try {
+        return {
+          claim: database
+            .prepare(`SELECT phase, ledger_row_state, result,
+            json_extract(evidence,'$.cliDatabaseIdentity') AS physical
+            FROM managed_commands WHERE request_id=?`)
+            .get(requestId),
+          origin: database
+            .prepare(`SELECT cli_database_identity, native_id
+            FROM managed_session_origins WHERE create_request_id=?`)
+            .all(requestId),
+        };
+      } finally {
+        database.close();
+      }
+    };
+    const persisted = rows();
+    expect.soft(persisted.claim).toMatchObject({
+      phase: historicallyAccepted ? "resolved" : "dispatched",
+      ledger_row_state: historicallyAccepted ? "resolved" : "dispatched",
+      physical: original,
+      ...(!historicallyAccepted && { result: null }),
+    });
+    expect
+      .soft(persisted.origin)
+      .toEqual(
+        historicallyAccepted ? [{ cli_database_identity: original, native_id: nativeId }] : [],
+      );
+    expect(f.binding(sessionId)).toMatchObject({ status: "active" });
+
+    const beforeRetry = f.writes.length;
+    expect(await f.create(requestId)).toMatchObject({ controlOutcome: outcome });
+    expect(f.writes).toHaveLength(beforeRetry);
+    f.done(nativeId);
+    await vi.waitFor(() => expect(f.writes).toHaveLength(beforeRetry), projectionWait);
+    expect(await sendSharedFixture(f.web, sessionId)).toMatchObject({ accepted: false });
+    expect(f.writes).toHaveLength(beforeRetry);
+    expect(await sendSharedFixture(f.web, neighbor.sessionId)).toMatchObject({ accepted: true });
+    await f.finishTurn(neighbor.sessionId);
+
+    await f.web.closeAsync();
+    f.confirmExit();
+    f.dropSharedOwner();
+    const restarted = f.restartProcess();
+    onTestFinished(async () => {
+      await restarted.web.closeAsync();
+      restarted.readers.close();
+      restarted.commands.close();
+    });
+    const frames = f.writes.length;
+    const launches = f.launches();
+    expect(
+      await restarted.web.sessionProviderCreate("antigravity", {
+        requestId,
+        deviceId,
+        workspaceId,
+        prompt: "Synthetic first turn",
+      }),
+    ).toMatchObject({ requestId, controlOutcome: outcome });
+    expect(f.receipt(requestId)).toMatchObject({ found: true, status: outcome });
+    expect(rows()).toEqual(persisted);
+    expect(f.writes).toHaveLength(frames);
+    expect(f.launches()).toBe(launches);
+  },
+);
+
 it("rejects a production send after the physical trajectory source is replaced", async () => {
   const f = fixture();
   const created = await f.create();

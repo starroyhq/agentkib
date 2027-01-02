@@ -640,7 +640,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       if (!created) throw new Error("antigravity-session-unconfirmed");
       record.catalogWorkspace = this.#targets.catalogWorkspace(created);
       this.#attachments.register(created, record);
-      registered = true;
+      registered = !binding;
       const outcome = claim.settle(
         "dispatched",
         result("accepted", {
@@ -649,8 +649,21 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
           nativeId: record.nativeId,
         }),
         record,
+        undefined,
+        binding &&
+          ((database, identity) => {
+            verifyLaunch();
+            this.#targets.verifyBinding(binding.sessionId, record!, "dispatch-check", database);
+            const physical = this.#shared
+              .source(binding)
+              ?.proveSharedWorkspace(nativeId, workspace, 0);
+            if (physical?.cliDatabaseIdentity !== identity)
+              throw new AcpUndispatchedError("session-open-elsewhere");
+          }),
       );
-      settleFirstSend(outcome?.accepted === true);
+      const accepted = outcome?.accepted === true;
+      registered ||= accepted;
+      settleFirstSend(accepted);
       return outcome ?? unconfirmed();
     } catch (error) {
       if (error instanceof AntigravityRegistrationUnconfirmed) {
@@ -673,16 +686,24 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       }
       // If publication failed after COMMIT, recover the committed receipt by its
       // original key. Never create a second native session to repair a lost reply.
-      if (privateCreate)
-        return (
-          replayManagedCommand(this.host.dataDir, request.requestId, fingerprint) ?? unconfirmed()
-        );
+      if (privateCreate || useShared) {
+        const replay = replayManagedCommand(this.host.dataDir, request.requestId, fingerprint);
+        if (useShared && replay?.accepted === true) {
+          registered = true;
+          settleFirstSend(true);
+        }
+        return replay ?? unconfirmed();
+      }
       return unconfirmed();
     } finally {
       claim.release();
       privateCreate?.finish();
       settleFirstSend(false);
-      if (!registered && !preserveUnconfirmedCreate) {
+      if (!registered && dispatched && created && record?.binding?.storageScope === "shared-slot") {
+        // Keep custody and the original claim. Removing this projection must not send a close.
+        this.#attachments.retire(created, record);
+        created = null;
+      } else if (!registered && !preserveUnconfirmedCreate) {
         if (created) this.#attachments.forget(created, record);
         if (runner?.sharedLease) await runner.closeShared().catch(() => undefined);
         else runner?.close();

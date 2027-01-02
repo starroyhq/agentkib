@@ -1,3 +1,5 @@
+import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { authorizeQueueEvidenceWrite } from "../../sessions/queue-evidence-commit";
 import {
   beginManagedLedgerWrite,
@@ -58,6 +60,7 @@ export function antigravityCreateInProgress(dataDir: string, row: UpgradeCommand
   return false;
 }
 
+type SharedCreateSettlement = (database: DatabaseSync, identity: string) => void;
 type PrivateCreateSettlement = {
   identity: ManagedBindingIdentity;
   verify(): void;
@@ -217,6 +220,7 @@ export function claimAntigravityCreate(
       outcome: Record<string, unknown>,
       settledRecord?: AntigravityRunnerRecord,
       privateSettlement?: PrivateCreateSettlement,
+      verifyShared?: SharedCreateSettlement,
     ) {
       const expected = phase === "prepared" ? key : dispatchedKey;
       if (expected)
@@ -230,6 +234,7 @@ export function claimAntigravityCreate(
           host.runtimeBootId,
           privateSettlement,
           intent?.privateCreate,
+          verifyShared,
         );
     },
     settleBeforeFirstPrompt(outcome: Record<string, unknown>, record: AntigravityRunnerRecord) {
@@ -414,6 +419,38 @@ function dispatchAntigravityFirstWrite(
   }
 }
 
+function verifySharedCreateSettlement(
+  database: DatabaseSync,
+  record: AntigravityRunnerRecord,
+  evidence: Record<string, unknown>,
+  outcome: Record<string, unknown>,
+  verify: SharedCreateSettlement,
+) {
+  const { binding, runner, workspaceId } = record;
+  const lease = runner.sharedLease;
+  const association = sharedCreateEvidence(record, workspaceId);
+  const identity = evidence.cliDatabaseIdentity;
+  if (
+    !binding ||
+    !lease ||
+    !association ||
+    evidence.agyCreateSessionId !== binding.sessionId ||
+    outcome.sessionId !== binding.sessionId ||
+    evidence.nativeId !== association.nativeId ||
+    evidence.workspaceId !== workspaceId ||
+    !isDeepStrictEqual(evidence.agyLease, association.agyLease) ||
+    typeof identity !== "string" ||
+    !identity ||
+    !runner.connected ||
+    !sharedSlotLeaseMatches(database, lease)
+  )
+    throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  const current = readManagedBindingFrom(database, binding);
+  if (current.status !== "active" || !sameManagedBinding(current.binding, binding))
+    throw new AcpUndispatchedError("control-outcome-unconfirmed");
+  verify(database, identity);
+}
+
 function settleAntigravityCreate(
   dataDir: string,
   key: CreateClaimKey,
@@ -424,6 +461,7 @@ function settleAntigravityCreate(
   expectedRuntimeBootId?: string,
   privateSettlement?: PrivateCreateSettlement,
   privateCreate = false,
+  verifyShared?: SharedCreateSettlement,
 ): Record<string, unknown> | undefined {
   const pending = privateCreate ? privateCreatePending : "";
   const database = openManagedLedger(
@@ -435,6 +473,9 @@ function settleAntigravityCreate(
   if (!database) throw new Error("session-unavailable");
   try {
     const persistOrigin = outcome.accepted === true && !!record;
+    const sharedSettlement = persistOrigin && record?.binding?.storageScope === "shared-slot";
+    if (sharedSettlement && (phase !== "dispatched" || !verifyShared))
+      throw new AcpUndispatchedError("control-outcome-unconfirmed");
     if (privateSettlement) {
       if (!persistOrigin || phase !== "dispatched")
         throw new AcpUndispatchedError("create-binding-unverified");
@@ -532,6 +573,15 @@ function settleAntigravityCreate(
         )
           return;
       }
+      const checkShared =
+        sharedSettlement && record && verifyShared
+          ? () =>
+              verifySharedCreateSettlement(database, record, claimEvidence, outcome, verifyShared)
+          : undefined;
+      if (checkShared) {
+        if (outcome.accepted !== true || outcome.controlOutcome !== "accepted") return;
+        checkShared();
+      }
       authorizeQueueEvidenceWrite("settle", key.requestId, claim.request_id, [
         key,
         phase,
@@ -546,7 +596,7 @@ function settleAntigravityCreate(
         settlement: submittedSettlementState(outcome),
         ...(association && { association: JSON.stringify(association) }),
       });
-      if (privateSettlement && changes !== 1)
+      if ((privateSettlement || checkShared) && changes !== 1)
         throw new AcpUndispatchedError("create-binding-unverified");
       if (changes === 1 && database.isTransaction && outcome.accepted === true && record) {
         const result = outcome;
@@ -588,7 +638,7 @@ function settleAntigravityCreate(
             Date.now(),
             "accepted-completed",
           );
-        if (privateSettlement && origin.changes !== 1)
+        if ((privateSettlement || checkShared) && origin.changes !== 1)
           throw new AcpUndispatchedError("create-origin-incomplete");
       }
       if (privateSettlement) {
@@ -615,7 +665,10 @@ function settleAntigravityCreate(
         privateSettlement.verify();
         database.exec("COMMIT");
         privateSettlement.publish(binding);
-      } else if (database.isTransaction) database.exec("COMMIT");
+      } else if (database.isTransaction) {
+        checkShared?.();
+        database.exec("COMMIT");
+      }
       if (changes === 1) {
         notifyManagedCommandResolution(dataDir, key.requestId);
         notifyD4SettlementObserver({

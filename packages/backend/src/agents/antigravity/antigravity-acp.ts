@@ -182,6 +182,7 @@ export class AntigravityAcp {
     options: AcpTransportOptions & {
       onSpawn?(client: AntigravityAcp, process: AcpProcessObservation): void;
       beforeLoginRetirement?(): (() => void) | undefined;
+      beforeProcessStart?(): void;
       ownLoginRelease?(release: () => void): void;
       loginEnvironment?: NodeJS.ProcessEnv;
     } = {},
@@ -202,6 +203,7 @@ export class AntigravityAcp {
       options.beforeLoginRetirement,
       options.ownLoginRelease,
       options.loginEnvironment,
+      options.beforeProcessStart,
     );
     const client = new AntigravityAcp(child.stdout!, child.stdin!, options);
     client.#process = new AcpProcessLifecycle(child, options);

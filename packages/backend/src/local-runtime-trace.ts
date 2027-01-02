@@ -447,6 +447,7 @@ const antigravitySharedProcessOutcomes = {
   handshake: ["ready", "failed"],
   "group-exit": ["confirmed", "waiting", "unverified"],
   "lease-retirement": ["retired", "retrying", "unverified"],
+  "credential-cleanup": ["retrying", "unverified"],
 } as const;
 
 export type AntigravitySharedProcessPhase = {

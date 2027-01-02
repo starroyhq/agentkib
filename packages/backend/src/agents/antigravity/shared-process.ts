@@ -39,7 +39,7 @@ import { traceAntigravitySharedProcess } from "./admission-trace";
 import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 import type { AntigravityD4WriteObserver } from "./d4-write-observer";
-import { clearAntigravitySlotCredential } from "./auth-supply";
+import { AntigravityCredentialCleanupPending } from "./auth-supply";
 import type { PrepareSharedFrame } from "./shared-write-evidence";
 
 const START_SPACING_MS = 15_000;
@@ -90,7 +90,10 @@ export type AntigravitySharedProcessHost = {
       onExit: () => boolean;
       signature: (outcome: "ready" | "failed" | "timeout", started: number) => void;
       ownLoginRelease: (release: () => void) => void;
+      assertOwnership(): void;
+      ownCredentialCleanup(cleanup: () => void): void;
       beforeSpawn(): void;
+      beforeProcessStart(): void;
     },
     beforeLoginRetirement: () => (() => void) | undefined,
   ): Promise<AntigravityAcp>;
@@ -947,6 +950,8 @@ export class AntigravitySharedProcess {
     let reconciling = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let releaseLogin: (() => void) | undefined;
+    let cleanupCredential: (() => void) | undefined;
+    let settled = false;
     let exitStarted: number | undefined;
     let cliVersion: string | undefined;
     let leaseProcess: ProcessIdentity | undefined;
@@ -957,7 +962,8 @@ export class AntigravitySharedProcess {
     });
 
     const settleExit = () => {
-      if (reconciling || (exited && !this.#uncertain)) return !this.#uncertain;
+      if (settled) return true;
+      if (reconciling) return false;
       if (lease)
         traceAntigravitySharedProcess(
           { stage: "group-exit", outcome: "confirmed" },
@@ -980,16 +986,24 @@ export class AntigravitySharedProcess {
         )
           throw unavailable();
         if (current?.state === "retired") {
-          // An earlier exit path may have committed the same lease. Settlement is idempotent.
+          if (
+            !lease ||
+            current.slotId !== lease.slotId ||
+            current.bindingHostId !== lease.bindingHostId ||
+            current.leaseEpoch !== lease.leaseEpoch ||
+            current.hostInstanceId !== lease.hostInstanceId ||
+            !sameSharedProcessIdentity(current.process, leaseProcess ?? null)
+          )
+            throw unavailable();
         } else if (lease) {
           if (!retireSharedSlotLease(dataDir, { ...lease, state }, this.host.now()))
             throw unavailable();
         }
         if (this.#current === connection) this.#current = undefined;
-        if (lease) clearAntigravitySlotCredential(antigravitySharedSlotPath(dataDir, lease.slotId));
-        // The lease is the authoritative retirement evidence. A later unlock or
-        // close-handle failure must not make a settled lease look active.
+        // A cleanup retry cannot change the already settled lease.
         retirementConfirmed = true;
+        cleanupCredential?.();
+        cleanupCredential = undefined;
         if (lease)
           traceAntigravitySharedProcess(
             { stage: "lease-retirement", outcome: "retired" },
@@ -1002,10 +1016,17 @@ export class AntigravitySharedProcess {
         unlock?.();
         unlock = undefined;
         this.#uncertain = undefined;
+        settled = true;
         confirmSettlement(true);
         return true;
       } catch {
         this.#uncertain = retirementConfirmed ? "cleanup" : "retirement";
+        if (retirementConfirmed)
+          traceAntigravitySharedProcess(
+            { stage: "credential-cleanup", outcome: "retrying" },
+            lease?.leaseEpoch ?? 0,
+            exitStarted,
+          );
         confirmSettlement(false);
         return false;
       } finally {
@@ -1122,7 +1143,17 @@ export class AntigravitySharedProcess {
           ownLoginRelease: (release) => {
             releaseLogin = release;
           },
+          assertOwnership: () => {
+            if (!unlock) throw unavailable();
+            assertCurrent?.();
+          },
+          ownCredentialCleanup: (cleanup) => {
+            cleanupCredential = cleanup;
+          },
           beforeSpawn: reserveBeforeSpawn,
+          beforeProcessStart: () => {
+            childStarted = true;
+          },
         },
         this.beforeLoginRetirement,
       );
@@ -1213,6 +1244,13 @@ export class AntigravitySharedProcess {
       else if (!childStarted) settleExit();
       // Without positive exit evidence, this host keeps the root locked.
       else if (!exited) this.#uncertain = "retirement";
+      if (error instanceof AntigravityCredentialCleanupPending) {
+        traceAntigravitySharedProcess(
+          { stage: "credential-cleanup", outcome: "unverified" },
+          lease?.leaseEpoch ?? 0,
+          performance.now(),
+        );
+      }
       if (error instanceof AcpUndispatchedError) throw error;
       if (
         !unlock &&

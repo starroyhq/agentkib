@@ -1,11 +1,14 @@
 // @vitest-environment node
 import { once } from "node:events";
 import { ChildProcess, execFile, type ExecFileException } from "node:child_process";
+import * as files from "node:fs";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -40,13 +43,11 @@ import {
   type AcpLaunchTicket,
 } from "../../../packages/backend/src/agents/acp/native-launch";
 import { antigravityLoginGate } from "../../../packages/backend/src/sessions/native-login-handoff";
-import {
-  clearAntigravitySlotCredential,
-  supplyAntigravitySlotCredential,
-} from "../../../packages/backend/src/agents/antigravity/auth-supply";
+import { prepareAntigravitySlotCredential } from "../../../packages/backend/src/agents/antigravity/auth-supply";
 import { startLocalRuntimeDiagnostics } from "../../../packages/backend/src/local-runtime-activity";
 import { localRuntimeTracePaths } from "../../../packages/backend/src/local-runtime-trace";
 import { registerSharedManagedBinding } from "../../../packages/backend/src/sessions/managed-bindings";
+import * as sharedSlotLeases from "../../../packages/backend/src/sessions/shared-slot-leases";
 import { readSharedSlotLease } from "../../../packages/backend/src/sessions/shared-slot-leases";
 import { managedLedgerPath } from "../../../packages/backend/src/sessions/read-delivery-database";
 
@@ -399,33 +400,104 @@ describe("ACP launch boundary", () => {
     },
   );
 
-  it("cleans the staged credential when the slot target cannot be replaced", () => {
+  it("holds an old staged credential without deleting existing slot data", () => {
     const { cwd } = fixture();
     const authBase = path.join(cwd, ".gemini");
     const slot = path.join(cwd, "slot");
-    mkdirSync(path.join(authBase, "antigravity-cli"), { recursive: true });
-    mkdirSync(slot, { recursive: true });
-    writeFileSync(
-      path.join(authBase, "antigravity-cli", "antigravity-oauth-token-unified"),
-      "token",
+    const staged = path.join(slot, "antigravity-oauth-token-unified.tmp-123");
+    const database = path.join(slot, "conversation_summaries.db");
+    mkdirSync(slot);
+    writeFileSync(staged, "isolated residue");
+    writeFileSync(database, "isolated rows");
+    expect(() => prepareAntigravitySlotCredential(authBase, slot)).toThrow(
+      "slot-credential-cleanup-unconfirmed",
     );
-    mkdirSync(path.join(slot, "antigravity-oauth-token-unified"));
-    expect(() => supplyAntigravitySlotCredential(authBase, slot)).toThrow();
-    expect(() =>
-      statSync(`${path.join(slot, "antigravity-oauth-token-unified")}.tmp-${process.pid}`),
-    ).toThrow();
+    expect(readFileSync(staged, "utf8")).toBe("isolated residue");
+    expect(readFileSync(database, "utf8")).toBe("isolated rows");
   });
 
-  it("cleans staged credentials from an older process", () => {
-    const { cwd } = fixture();
-    const authBase = path.join(cwd, ".gemini");
-    const slot = path.join(cwd, "slot");
-    mkdirSync(path.join(authBase, "antigravity-cli"), { recursive: true });
-    mkdirSync(slot, { recursive: true });
-    writeFileSync(path.join(slot, "antigravity-oauth-token-unified.tmp-123"), "stale");
-    clearAntigravitySlotCredential(slot);
-    expect(() => statSync(path.join(slot, "antigravity-oauth-token-unified.tmp-123"))).toThrow();
-  });
+  it.skipIf(process.platform !== "darwin").each(["signature", "reservation", "cleanup retry"])(
+    "C3 accounts for the startup copy when %s prevents a child",
+    async (scenario) => {
+      isolateSharedWriterProcessTable();
+      const { cwd } = fixture();
+      const dataDir = realpathSync(cwd);
+      const authBase = path.join(dataDir, ".gemini");
+      const tokenName = "antigravity-oauth-token-unified";
+      const source = path.join(authBase, "antigravity-cli", tokenName);
+      mkdirSync(path.dirname(source), { recursive: true });
+      writeFileSync(source, "fixture credential", { mode: 0o600 });
+      const roots = path.join(dataDir, "antigravity", "shared-slots");
+      const neighbor = path.join(roots, "fixture-neighbor", "conversation_summaries.db");
+      mkdirSync(path.dirname(neighbor), { recursive: true });
+      writeFileSync(neighbor, "fixture neighbor rows");
+      const signature = vi.mocked(execFile).mockImplementationOnce((...args) => {
+        const error = scenario === "signature" ? new Error("fixture signature refusal") : null;
+        queueMicrotask(() => (args.at(-1) as (error: Error | null) => void)(error));
+        return new ChildProcess();
+      });
+      const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp");
+      let target: string | undefined;
+      let cleanupAttempts = 0;
+      let failCleanup = scenario === "cleanup retry";
+      const reserve = vi
+        .spyOn(sharedSlotLeases, "beginSharedSlotLease")
+        .mockImplementationOnce((_directory, { slotId }) => {
+          target = path.join(roots, slotId, tokenName);
+          expect(readFileSync(target, "utf8")).toBe("fixture credential");
+          throw new Error("fixture reservation refusal");
+        });
+      const unlink = files.unlinkSync;
+      const cleanup = vi.spyOn(files, "unlinkSync").mockImplementation((file) => {
+        if (file === target && target !== undefined) {
+          cleanupAttempts++;
+          if (failCleanup) throw new Error("fixture cleanup unavailable");
+        }
+        return unlink(file);
+      });
+      const owner = antigravitySharedProcess({
+        dataDir,
+        authBase,
+        environment: { HOME: dataDir },
+        executable: realpathSync(process.execPath),
+        bindingHostId: "c3-startup-fixture",
+      });
+      const attempt = () => owner.create({ workspace: dataDir, onEvent: vi.fn() });
+      try {
+        await expect(attempt()).rejects.toThrow();
+        expect(signature).toHaveBeenCalled();
+        expect(spawn).not.toHaveBeenCalled();
+        expect(readSharedSlotLease(dataDir, authBase)).toBeNull();
+        if (scenario === "signature") {
+          expect(reserve).not.toHaveBeenCalled();
+          expect(readdirSync(roots)).toEqual(["fixture-neighbor"]);
+        } else {
+          expect(reserve).toHaveBeenCalledOnce();
+          expect(cleanupAttempts).toBe(1);
+          if (scenario === "cleanup retry") {
+            expect(existsSync(target!)).toBe(true);
+            expect(owner.hasProcess).toBe(true);
+            await expect(attempt()).rejects.toThrow("session-unavailable");
+            expect(reserve).toHaveBeenCalledOnce();
+            failCleanup = false;
+            await vi.waitFor(() => expect(owner.hasProcess).toBe(false), { timeout: 5_000 });
+            expect(cleanupAttempts).toBe(2);
+          }
+          expect(existsSync(target!)).toBe(false);
+          expect(readdirSync(path.dirname(target!))).toEqual([]);
+        }
+        expect(readFileSync(source, "utf8")).toBe("fixture credential");
+        expect(readFileSync(neighbor, "utf8")).toBe("fixture neighbor rows");
+        expect(readSharedSlotLease(dataDir, authBase)).toBeNull();
+      } finally {
+        failCleanup = false;
+        cleanup.mockRestore();
+        reserve.mockRestore();
+        spawn.mockRestore();
+        await closeAntigravitySharedProcesses(dataDir);
+      }
+    },
+  );
 
   it.skipIf(process.platform !== "darwin")(
     "fails closed when shared spawn has no file credential supply",
@@ -434,6 +506,10 @@ describe("ACP launch boundary", () => {
       const { cwd, file } = fixture();
       const authBase = path.join(cwd, ".gemini");
       mkdirSync(authBase, { recursive: true });
+      vi.mocked(execFile).mockImplementationOnce((...args) => {
+        queueMicrotask(() => (args.at(-1) as (error: null) => void)(null));
+        return new ChildProcess();
+      });
       const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp").mockImplementation(() => {
         throw new Error("native spawn must not be reached");
       });

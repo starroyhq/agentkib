@@ -1,43 +1,85 @@
-import { chmodSync, copyFileSync, lstatSync, readdirSync, renameSync, unlinkSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  linkSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+  type BigIntStats,
+} from "node:fs";
 import path from "node:path";
 
 const TOKEN_FILE = "antigravity-oauth-token-unified";
+const identity = ({ dev, ino, birthtimeNs }: BigIntStats) => `${dev}:${ino}:${birthtimeNs}`;
 
-/** Supply the file credential where ACP resolves --app-data-dir, without logging its value. */
-export function supplyAntigravitySlotCredential(authBase: string, slotDir: string): boolean {
-  const source = path.join(authBase, "antigravity-cli", TOKEN_FILE);
-  const target = path.join(slotDir, TOKEN_FILE);
-  const sourceStat = lstatSync(source, { throwIfNoEntry: false });
-  if (!sourceStat?.isFile() || sourceStat.isSymbolicLink()) return false;
-  const staged = `${target}.tmp-${process.pid}`;
-  try {
-    copyFileSync(source, staged);
-    chmodSync(staged, 0o600);
-    renameSync(staged, target);
-  } catch (error) {
-    try {
-      unlinkSync(staged);
-    } catch {}
-    throw error;
+export class AntigravityCredentialCleanupPending extends Error {
+  constructor() {
+    super("slot-credential-cleanup-unconfirmed");
   }
-  return true;
 }
 
-export function clearAntigravitySlotCredential(slotDir: string): void {
-  const prefix = `${path.join(slotDir, TOKEN_FILE)}.tmp-`;
-  let staged: string[] = [];
-  try {
-    staged = readdirSync(slotDir, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && path.join(slotDir, entry.name).startsWith(prefix))
-      .map((entry) => path.join(slotDir, entry.name));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  for (const file of [path.join(slotDir, TOKEN_FILE), ...staged]) {
-    try {
-      unlinkSync(file);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
+/** Own only the entries created by this startup, while the caller holds the auth lock. */
+export function prepareAntigravitySlotCredential(authBase: string, slotDir: string) {
+  const source = path.join(authBase, "antigravity-cli", TOKEN_FILE);
+  const target = path.join(slotDir, TOKEN_FILE);
+  const staged = `${target}.tmp-${randomUUID()}`;
+  const directory = lstatSync(slotDir, { bigint: true });
+  if (
+    !directory.isDirectory() ||
+    readdirSync(slotDir).some(
+      (entry) => entry === TOKEN_FILE || entry.startsWith(`${TOKEN_FILE}.tmp-`),
+    )
+  )
+    throw new AntigravityCredentialCleanupPending();
+
+  let suppliedIdentity: string | undefined;
+  let published = false;
+  const checkDirectory = () => {
+    const current = lstatSync(slotDir, { bigint: true, throwIfNoEntry: false });
+    if (!current?.isDirectory() || identity(current) !== identity(directory))
+      throw new AntigravityCredentialCleanupPending();
+  };
+  const removeOwned = (file: string) => {
+    const current = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!current) return;
+    if (!current.isFile() || identity(current) !== suppliedIdentity)
+      throw new AntigravityCredentialCleanupPending();
+    unlinkSync(file);
+  };
+  return {
+    supply() {
+      checkDirectory();
+      const original = lstatSync(source, { throwIfNoEntry: false });
+      if (!original?.isFile()) return false;
+      const sourceFd = openSync(source, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        if (!fstatSync(sourceFd).isFile()) return false;
+        const stageFd = openSync(staged, "wx", 0o600);
+        try {
+          suppliedIdentity = identity(fstatSync(stageFd, { bigint: true }));
+          writeFileSync(stageFd, readFileSync(sourceFd));
+        } finally {
+          closeSync(stageFd);
+        }
+        checkDirectory();
+        linkSync(staged, target);
+        published = true;
+        removeOwned(staged);
+        return true;
+      } finally {
+        closeSync(sourceFd);
+      }
+    },
+    cleanup() {
+      if (!suppliedIdentity) return;
+      checkDirectory();
+      if (published) removeOwned(target);
+      removeOwned(staged);
+    },
+  };
 }

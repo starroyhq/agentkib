@@ -305,6 +305,7 @@ it.skipIf(process.platform !== "darwin")(
       expect(first).toBe("shutdown");
       expect(finished).not.toHaveBeenCalled();
       expect(readSharedSlotLease(setup.dataDir, authBase)?.state).toBe("active");
+      expect(existsSync(path.join(slotDir, "antigravity-oauth-token-unified"))).toBe(true);
       expect(() => acquireAntigravityAuthLease(authBase, setup.dataDir)).toThrow(
         "session-managed-by-another-runtime",
       );
@@ -320,7 +321,7 @@ it.skipIf(process.platform !== "darwin")(
     });
     expect(existsSync(path.join(slotDir, "antigravity-oauth-token-unified"))).toBe(false);
     expect(existsSync(path.join(slotDir, "antigravity-oauth-token-unified.tmp-old-pid"))).toBe(
-      false,
+      true,
     );
     acquireAntigravityAuthLease(authBase, setup.dataDir)();
   },

@@ -9,7 +9,7 @@ import { traceAntigravityFrame } from "./admission-trace";
 import { AntigravitySharedWriterDomain } from "./antigravity-writer";
 import { prepareSharedWriteEvidence } from "./shared-write-evidence";
 import { AntigravityAcp, AcpUndispatchedError } from "./antigravity-acp";
-import { supplyAntigravitySlotCredential } from "./auth-supply";
+import { prepareAntigravitySlotCredential } from "./auth-supply";
 import {
   acquireAntigravityAuthOwnershipLease,
   antigravityProcessGroupGone,
@@ -94,19 +94,21 @@ const host: AntigravitySharedProcessHost = {
   async spawn(options, slotDir, lifecycle, beforeLoginRetirement) {
     const { dataDir, authBase, executable, environment, launchRevision } = options;
     if (canonicalize(dataDir) !== dataDir) throw new Error("session-unavailable");
-    const beforeSupply = await writerDomain.sample(() => false);
-    beforeSupply();
-    ensurePrivateDirectory(path.join(dataDir, "antigravity"));
-    ensurePrivateDirectory(path.join(dataDir, "antigravity", "shared-slots"));
-    ensurePrivateDirectory(slotDir);
-    if (!supplyAntigravitySlotCredential(authBase, slotDir))
-      throw new AcpUndispatchedError("antigravity-login-required");
     const ticket = await prepareAntigravityControlLaunch(
       executable,
       launchRevision,
       environment,
       lifecycle.signature,
     );
+    const beforeSupply = await writerDomain.sample(() => false);
+    beforeSupply();
+    lifecycle.assertOwnership();
+    ensurePrivateDirectory(path.join(dataDir, "antigravity"));
+    ensurePrivateDirectory(path.join(dataDir, "antigravity", "shared-slots"));
+    ensurePrivateDirectory(slotDir);
+    const credential = prepareAntigravitySlotCredential(authBase, slotDir);
+    lifecycle.ownCredentialCleanup(credential.cleanup);
+    if (!credential.supply()) throw new AcpUndispatchedError("antigravity-login-required");
     const assertWriter = await writerDomain.sample(() => false);
     assertWriter();
     lifecycle.beforeSpawn();
@@ -149,6 +151,7 @@ const host: AntigravitySharedProcessHost = {
         beforeLoginRetirement,
         ownLoginRelease: lifecycle.ownLoginRelease,
         loginEnvironment: environment,
+        beforeProcessStart: lifecycle.beforeProcessStart,
         afterExit: lifecycle.onExit,
         onSpawn: (_client, child) => {
           // afterExit is supplied to ACP so settlement waits for group-exit

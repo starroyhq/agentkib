@@ -250,6 +250,7 @@ export function spawnVerifiedAcp(
   retire?: () => (() => void) | undefined,
   ownLoginRelease?: (release: () => void) => void,
   loginEnvironment = env,
+  beforeProcessStart?: () => void,
 ) {
   const claim = consumeClaim(ticket);
   const executable = assertClaim(claim);
@@ -257,6 +258,7 @@ export function spawnVerifiedAcp(
   const release = login ? login.acquireClient() : undefined;
   let child: ChildProcess;
   try {
+    beforeProcessStart?.();
     child = spawn(executable, args, {
       cwd,
       env,

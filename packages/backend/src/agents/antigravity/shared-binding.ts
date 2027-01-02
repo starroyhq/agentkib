@@ -62,6 +62,12 @@ export function readActiveAntigravitySlotBindings(dataDir: string, binding: Mana
   return neighbors;
 }
 
+export class AntigravityRegistrationUnconfirmed extends AcpUndispatchedError {
+  constructor() {
+    super("control-outcome-unconfirmed");
+  }
+}
+
 export class AntigravitySharedBindings {
   constructor(
     private readonly host: {
@@ -221,7 +227,23 @@ export class AntigravitySharedBindings {
       !bindingWorkspace(store.workspaces, { ...binding, createdAt: 0, retiredAt: null })
     )
       throw new AcpUndispatchedError("session-unavailable");
-    const registered = registerSharedManagedBinding(dataDir, binding, lease);
+    let registered: ReturnType<typeof registerSharedManagedBinding>;
+    try {
+      const verify = await runner.prepareSharedWrite();
+      if (!verify) throw new AcpUndispatchedError("session-unavailable");
+      registered = registerSharedManagedBinding(dataDir, binding, lease, Date.now(), (database) => {
+        verify(database);
+        if (
+          !bindingWorkspace(store.workspaces, { ...binding, createdAt: 0, retiredAt: null }) ||
+          source.proveSharedWorkspace(nativeId, workspace).cliDatabaseIdentity !==
+            version.cliDatabaseIdentity
+        )
+          throw new AcpUndispatchedError("session-open-elsewhere");
+      });
+    } catch {
+      // session/new has already returned. Keep this original claim unresolved.
+      throw new AntigravityRegistrationUnconfirmed();
+    }
     // Native session/new must allocate a new ID, even after a connection lost its in-memory history.
     if (registered.status !== "created") throw new AcpUndispatchedError("session-unavailable");
     projectAntigravityBinding(store.sessions, registered.binding);

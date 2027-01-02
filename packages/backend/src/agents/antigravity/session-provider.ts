@@ -1,5 +1,7 @@
 import { matchesDelegatedAcpRestart, type DelegatedAcpRestart } from "../../managed/effect-handoff";
+import type { SharedActionCheck } from "./shared-write-evidence";
 import type { EffectSourceCheck } from "../../managed/effect-permission";
+import { holdAntigravitySharedWriterConflict } from "./shared-process-host";
 import type { AntigravityQuotaSendSource } from "./quota-terminal-ownership";
 import {
   antigravityNativePublisher,
@@ -63,7 +65,7 @@ import { AntigravityBindingDeletion } from "./binding-deletion";
 import { AntigravitySessionSettings } from "./session-settings-store";
 import { AntigravityOptions, projectAntigravitySettings } from "./session-options";
 import { traceAntigravityStoreCheck, type AntigravityAdmissionCheck } from "./admission-trace";
-import { AntigravitySharedBindings } from "./shared-binding";
+import { AntigravityRegistrationUnconfirmed, AntigravitySharedBindings } from "./shared-binding";
 import { projectAntigravityContinuationForProvider } from "./shallow-catalog";
 import { assertSharedRunnerResumeAdmission } from "./shared-runner-admission";
 import {
@@ -204,7 +206,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#dispatchStore = new AntigravityDispatchStore(
       localStore,
       (binding) => this.#shared.source(binding),
-      (shared, check) => this.#checkWritable(true, shared, check),
+      (shared, check) => this.#checkWritable(true, shared, check, true),
       (binding, version, database) => verifyPrivateCreateOrigin(host, binding, version, database),
     );
     this.#targets = new AntigravityTargets(host, {
@@ -272,6 +274,25 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   queue(request: Parameters<NonNullable<AntigravityExecutor["queue"]>>[0]) {
     return this.host.queue(request);
   }
+  readonly prepareQueueWrite = async (
+    sessionId: string,
+    workspaceId: string,
+  ): Promise<SharedActionCheck | undefined> => {
+    const target = this.#targets.sharedQueueTarget(sessionId);
+    if (!target) return;
+    const record = this.#attachments.get(sessionId);
+    if (!record || target.workspaceId !== workspaceId)
+      throw new AcpUndispatchedError("session-unavailable");
+    const prove = await record.runner.prepareSharedWrite();
+    if (!prove) throw new AcpUndispatchedError("session-unavailable");
+    return (database) => {
+      if (this.#attachments.get(sessionId) !== record || !this.acpEnabled)
+        throw new AcpUndispatchedError("session-unavailable");
+      this.#targets.verifyBinding(sessionId, target, "dispatch-check", database);
+      prove(database);
+    };
+  };
+
   #runnerBusyForDeletion(id: string): boolean {
     const runner = this.#attachments.get(id)?.runner;
     return !!runner?.connected && runner.snapshot().sendEnabled !== true;
@@ -374,6 +395,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let privateCreate: Awaited<ReturnType<typeof preparePrivateCreate>> | undefined;
     let pendingPrivate: ReturnType<NonNullable<typeof privateCreate>["bind"]> | undefined;
     const refusal = await this.#writerRefusal(true, useShared);
+    if (useShared && refusal === "session-open-elsewhere") holdAntigravitySharedWriterConflict();
     if (refusal) return result("not-dispatched", { reason: refusal });
     let workspace: string;
     let executable: string;
@@ -399,6 +421,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let record: AntigravityRunnerRecord | undefined;
     let dispatched = false;
     let registered = false;
+    let preserveUnconfirmedCreate = false;
     const launchRevision = this.host.launchRevision?.();
     const verifyLaunch = () => {
       if (
@@ -630,6 +653,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       settleFirstSend(outcome?.accepted === true);
       return outcome ?? unconfirmed();
     } catch (error) {
+      if (error instanceof AntigravityRegistrationUnconfirmed) {
+        preserveUnconfirmedCreate = true;
+        return claim.settle("prepared", unconfirmed()) ?? unconfirmed();
+      }
       if (!dispatched) {
         const reason =
           created && error instanceof AcpUndispatchedError && error.reason === "operation-busy"
@@ -655,7 +682,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       claim.release();
       privateCreate?.finish();
       settleFirstSend(false);
-      if (!registered) {
+      if (!registered && !preserveUnconfirmedCreate) {
         if (created) this.#attachments.forget(created, record);
         if (runner?.sharedLease) await runner.closeShared().catch(() => undefined);
         else runner?.close();
@@ -783,9 +810,16 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       (target, library) => this.#dispatchStore.quotaSourceCurrent(target, library),
     );
   }
-  async #checkWritable(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
+  async #checkWritable(
+    fresh: boolean,
+    shared = false,
+    check?: AntigravityAdmissionCheck,
+    write = false,
+  ) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     const refusal = await this.#writerRefusal(fresh, shared, check ?? "dispatch-check");
+    if (write && shared && refusal === "session-open-elsewhere")
+      holdAntigravitySharedWriterConflict();
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (refusal) throw new Error(refusal);
   }
@@ -1192,7 +1226,10 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     );
     try {
       await this.#checkWritable(true, shared);
+      const prove = await runner.prepareSharedWrite();
+      if (shared && !prove) throw new AcpUndispatchedError("session-unavailable");
       const idleCliVersion = verifyAttachment();
+      prove?.();
       if (unbound && !runner.client.transportOpen)
         throw new AcpUndispatchedError("session-unavailable");
       record = {

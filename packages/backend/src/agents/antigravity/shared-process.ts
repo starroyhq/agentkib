@@ -39,6 +39,7 @@ import { waitForAntigravityExit } from "./session-lease";
 import { antigravitySharedSlotPath } from "./shared-slot-path";
 import type { AntigravityD4WriteObserver } from "./d4-write-observer";
 import { clearAntigravitySlotCredential } from "./auth-supply";
+import type { PrepareSharedFrame } from "./shared-write-evidence";
 
 const START_SPACING_MS = 15_000;
 const READ_WINDOW_MS = 1_000;
@@ -79,6 +80,7 @@ export type AntigravitySharedProcessHost = {
   inspect(pid: number): SharedProcessObservation;
   groupGone: (pgid: number) => boolean;
   terminate(process: ProcessIdentity, options: AntigravitySharedProcessOptions): Promise<boolean>;
+  prepareWriteTarget?(options: AntigravitySharedProcessOptions, slot: string): PrepareSharedFrame;
   spawn(
     options: AntigravitySharedProcessOptions,
     slotDir: string,
@@ -571,6 +573,14 @@ export class AntigravitySharedProcess {
       });
     return {
       nativeId: id,
+      prepareWrite: async () => {
+        checked();
+        const verify = await connection.client.prepareSharedAction(id);
+        return (database?: DatabaseSync) => {
+          checked();
+          verify(database);
+        };
+      },
       lease: connection.lease,
       configuration,
       activityHistory: this.#activityHistory(connection, id, reference, created),
@@ -880,6 +890,7 @@ export class AntigravitySharedProcess {
 
   async #start(expectedSlot?: string, beforeStart?: () => void): Promise<Connection> {
     const { dataDir, authBase, bindingHostId, executable } = this.options;
+    const launchRevision = this.options.launchRevision?.();
     let unlock: (() => void) | undefined;
     let lease: SharedSlotLeaseHandle | undefined;
     let connection: Connection | undefined;
@@ -987,6 +998,7 @@ export class AntigravitySharedProcess {
         throw new AcpUndispatchedError("control-outcome-unconfirmed");
       };
       const verifyStart = () => {
+        if (this.options.launchRevision?.() !== launchRevision) throw unavailable();
         assertCurrent?.();
         verifySlotRepairs();
         beforeStart?.();
@@ -1111,6 +1123,28 @@ export class AntigravitySharedProcess {
       leaseProcess = { pid, pgid: observed.pgid, startTime: observed.startTime };
       state = "active";
       this.#stopping.signal.throwIfAborted();
+      const slot = antigravitySharedSlotPath(dataDir, startedLease.slotId);
+      const boundConnection = connection;
+      const prepareTarget = this.host.prepareWriteTarget?.(this.options, slot);
+      client.bindSharedWriteEvidence((nativeId) => {
+        const target = prepareTarget?.(nativeId);
+        return (database) => {
+          const leaseCurrent = database
+            ? sharedSlotLeaseMatches(database, startedLease)
+            : withSharedSlotReader(dataDir, (reader) =>
+                sharedSlotLeaseMatches(reader, startedLease),
+              );
+          if (
+            this.#current !== boundConnection ||
+            boundConnection.closing ||
+            !boundConnection.client.transportOpen ||
+            this.options.launchRevision?.() !== launchRevision ||
+            leaseCurrent !== true
+          )
+            throw unavailable();
+          target?.(database);
+        };
+      });
       const ready = await client.initialize(verifyStart);
       const event = await client.nextEvent();
       if (event?.type !== "response" || event.id !== ready || event.error) throw unavailable();

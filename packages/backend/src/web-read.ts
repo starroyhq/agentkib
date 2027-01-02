@@ -64,6 +64,7 @@ import type { SessionIndex } from "./session-index";
 import { managedDeleteWithReceipt } from "./sessions/control-receipts";
 import type { SessionProviderRegistry, SessionProviders } from "./session-provider";
 import { dispatchSerialProvider } from "./sessions/serial-provider-dispatch";
+import * as serialProvider from "./sessions/serial-provider-dispatch";
 import type { SessionReaders } from "./session-readers";
 import { projectIncompleteSessionSources } from "./session-source-reasons";
 import { nextCatalogActivityVersion } from "./session-catalog-stream";
@@ -376,14 +377,13 @@ export class WebReadRequests {
             dsh: this.#dshQueue,
           }),
         ),
-      (id) =>
-        this.publishConversationEvent?.(id, "invalidate", {
-          domains: ["queue", "receipts", "capabilities"],
-        }),
+      serialProvider.queueInvalidation(publishConversationEvent),
       (id) => this.#serialQueueTarget(id, true),
       undefined,
       deferredCodex?.serialLeadReports,
       environment,
+      undefined,
+      serialProvider.prepareSerialProviderQueueWrite(this.#antigravity),
     );
     if (dshProvider.bridge)
       this.#dshQueue = new DshHostQueue(this.#serialQueue, dshProvider.bridge);

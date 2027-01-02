@@ -17,6 +17,7 @@ export type DegradedWriteRefusal =
   | "control-outcome-unconfirmed"
   | "session-read-only"
   | "session-open-elsewhere"
+  | "writer-ownership-unverified"
   | "session-unavailable"
   | "control_preflight_rejected"
   | "antigravity-usage-limited";
@@ -26,6 +27,7 @@ function isWriteRefusal(reason: unknown): reason is DegradedWriteRefusal {
     reason === "control-outcome-unconfirmed" ||
     reason === "session-read-only" ||
     reason === "session-open-elsewhere" ||
+    reason === "writer-ownership-unverified" ||
     reason === "session-unavailable" ||
     reason === "control_preflight_rejected"
   );
@@ -60,6 +62,7 @@ export const antigravityDegradationCopy = {
     stoppedSend: "本次未发送 · 无法确认上次任务是否已停止",
     viewOnly: "仅可查看",
     external: "已在其他终端或应用中打开 · 本次未发送",
+    writerUnverified: "无法核实写入归属",
     unverified: "会话状态暂无法确认 · 本次未发送",
     unverifiedStatus: "状态未确认",
     settingsUnverified: "会话状态暂无法确认 · 本次设置未应用",
@@ -79,6 +82,7 @@ export const antigravityDegradationCopy = {
     stoppedSend: "本次未傳送 · 無法確認上次任務是否已停止",
     viewOnly: "僅可查看",
     external: "已在其他終端機或應用程式中開啟 · 本次未傳送",
+    writerUnverified: "無法核實寫入歸屬",
     unverified: "對話狀態暫無法確認 · 本次未傳送",
     unverifiedStatus: "狀態未確認",
     settingsUnverified: "對話狀態暫無法確認 · 本次設定未套用",
@@ -98,6 +102,7 @@ export const antigravityDegradationCopy = {
     stoppedSend: "未送信 · 前回のタスク停止を確認できません",
     viewOnly: "閲覧のみ",
     external: "他のターミナルまたはアプリで使用中 · 未送信",
+    writerUnverified: "書き込みの帰属を確認できません",
     unverified: "会話の状態を現在確認できません · 未送信",
     unverifiedStatus: "状態未確認",
     settingsUnverified: "会話の状態を現在確認できません · 設定は適用されていません",
@@ -117,6 +122,7 @@ export const antigravityDegradationCopy = {
     stoppedSend: "Not sent · Can't confirm the last task stopped",
     viewOnly: "View only",
     external: "Open in another terminal or app · Not sent",
+    writerUnverified: "Can’t verify write ownership",
     unverified: "Can't verify session state · Not sent",
     unverifiedStatus: "State unverified",
     settingsUnverified: "Can’t verify session state · Settings weren’t applied",
@@ -137,7 +143,7 @@ export const antigravityDegradationCopy = {
 export type SessionDegradationCopy = (typeof antigravityDegradationCopy)["en-US"];
 
 type ReadOnlyPresentation = "stopped" | "viewOnly" | "unverifiedStatus";
-type RefusalLabel = "stoppedSend" | "external" | "unverified";
+type RefusalLabel = "stoppedSend" | "external" | "unverified" | "writerUnverified";
 
 export type SessionDegradationState =
   | {
@@ -169,7 +175,9 @@ type Source = {
 };
 
 export function antigravitySettingsRefusal(locale: InteractionLocale, reason?: string) {
-  return isWriteRefusal(reason) ? antigravityDegradationCopy[locale].settingsUnverified : undefined;
+  const copy = antigravityDegradationCopy[locale];
+  if (reason === "writer-ownership-unverified") return copy.writerUnverified;
+  return isWriteRefusal(reason) ? copy.settingsUnverified : undefined;
 }
 
 export function antigravitySendOutcome({
@@ -236,9 +244,11 @@ export function antigravityDegradation(source: Source): SessionDegradationState 
     const label =
       refusalReason === "control-outcome-unconfirmed"
         ? "stoppedSend"
-        : current.externalTurn?.status === "running"
-          ? "external"
-          : "unverified";
+        : refusalReason === "writer-ownership-unverified"
+          ? "writerUnverified"
+          : current.externalTurn?.status === "running"
+            ? "external"
+            : "unverified";
     return { kind: presentation && observed ? "refused" : "replacement", label };
   }
   if (!presentation || !observed) {

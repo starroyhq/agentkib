@@ -479,7 +479,7 @@ export class ClaudeHostStateStore {
   tryQueuePersonalSend(
     key: string,
     admission: PersonalSendAdmission,
-    readInput: () => { input: unknown; requiresAttachments: boolean },
+    readInput: (database: DatabaseSync) => { input: unknown; requiresAttachments: boolean },
     policy: PersonalSendQueuePolicy,
     currentRuntimeBootId = this.bootId,
     scope?: SerialQueueScope,
@@ -859,7 +859,11 @@ export class ClaudeHostStateStore {
     });
   }
 
-  reserveSerial(scope: SerialQueueScope, request: SerialQueuePreparation) {
+  reserveSerial(
+    scope: SerialQueueScope,
+    request: SerialQueuePreparation,
+    verify?: (database: DatabaseSync) => void,
+  ) {
     assertSerialQueueScope(scope);
     const target = usesNativeSerialSchedule(scope) ? undefined : serialQueueBinding(scope);
     const { item, frozenProof, workerTaskRequestId, reportEffect, workerEffect } =
@@ -890,6 +894,7 @@ export class ClaudeHostStateStore {
             this.scheduling.queuedReports?.(),
           );
           const workerTaskRequestId = serialQueueWorkerTask(database, scope, item);
+          verify?.(database);
           item.status = "claimed";
           state.revision++;
           return {
@@ -967,6 +972,7 @@ export class ClaudeHostStateStore {
     reservation: SerialQueueReservation,
     request: ScheduledSend,
     registrationObserved: boolean,
+    verify?: (database: DatabaseSync) => void,
   ): number {
     const { dispatchedAt } = this.#transaction(
       scope.key,
@@ -988,6 +994,7 @@ export class ClaudeHostStateStore {
           request,
           registrationObserved,
         );
+        verify?.(database);
         item.status = "dispatched";
         item.dispatchedAt = Date.now();
         state.revision++;

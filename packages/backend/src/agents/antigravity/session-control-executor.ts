@@ -5,6 +5,7 @@ import {
   type AntigravityQuotaSendSource,
 } from "./quota-terminal-ownership";
 import {
+  AcpControlNotWritten,
   acpDispatchOutcomeUnknown,
   commitAcpDispatch,
   type AcpDispatchGuard,
@@ -521,7 +522,11 @@ export async function executeControl(
           opened || request.expectedSettingsScope !== undefined,
         );
       } catch (error) {
-        if (dispatched && error instanceof AcpUndispatchedError) {
+        if (
+          dispatched &&
+          error instanceof AcpUndispatchedError &&
+          !(error instanceof AcpControlNotWritten)
+        ) {
           settingsReadbackFailed = true;
           record.runner.close(() => {
             beforeNativeDispatch?.();

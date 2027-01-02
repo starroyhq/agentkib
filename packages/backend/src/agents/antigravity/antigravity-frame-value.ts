@@ -75,3 +75,11 @@ export type AcpEvent =
   | { type: "permission-cancelled"; id: AcpId; sessionId: string }
   | { type: "unsupported-request"; id: AcpId; method: string }
   | { type: "notification"; method: string; params: unknown };
+
+export const PROMPT_STOP_REASONS = new Set([
+  "end_turn",
+  "max_tokens",
+  "max_turn_requests",
+  "refusal",
+  "cancelled",
+]);

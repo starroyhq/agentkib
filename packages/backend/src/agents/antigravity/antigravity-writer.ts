@@ -1,6 +1,7 @@
 import path from "node:path";
 import { Commands } from "../../commands";
 import { currentWorkerAdmissionFingerprint } from "../../control-delivery-trace";
+import { AcpUndispatchedError } from "../acp/prompt-dispatch";
 import { isOwnedAcpProcess } from "../acp/native-launch";
 import { traceAntigravityAdmission, type AntigravityAdmissionCheck } from "./admission-trace";
 import {
@@ -80,6 +81,42 @@ export function antigravityWriterPresent(
 ): boolean | null {
   const evidence = antigravityWriterEvidence(listing, owned, shared, recoverable);
   return evidence === "process-table-unverified" ? null : evidence === "ownership-unverified";
+}
+
+/**
+ * Scope is the running backend. A process-table snapshot can discover
+ * a conflict but cannot prove that the external writer surrendered custody.
+ */
+export class AntigravitySharedWriterDomain {
+  #conflict = false;
+
+  holdConflict() {
+    this.#conflict = true;
+  }
+
+  readonly assertCurrent = () => {
+    if (this.#conflict) throw new AcpUndispatchedError("writer-ownership-unverified");
+  };
+
+  async sample(owned: typeof isOwnedAcpProcess) {
+    this.assertCurrent();
+    const commands = new Commands();
+    try {
+      const observed = await observeAntigravityWriterProcesses(commands);
+      const evidence = judgeAntigravityWriterProcesses(
+        observed?.has(process.pid) ? observed : null,
+        owned,
+        false,
+      );
+      if (evidence === "ownership-unverified") this.holdConflict();
+      this.assertCurrent();
+      if (evidence === "process-table-unverified")
+        throw new AcpUndispatchedError("writer-ownership-unverified");
+      return this.assertCurrent;
+    } finally {
+      commands.close();
+    }
+  }
 }
 
 export class AntigravityWriter {

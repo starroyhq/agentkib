@@ -1697,6 +1697,221 @@ it("rejects a production send after the physical trajectory source is replaced",
   ).toHaveLength(before);
 });
 
+it.each([
+  "external CLI",
+  "incomplete process table",
+  "same native App",
+  "same native IDE",
+] as const)("C2 refuses a shared send with %s and records no accepted result", async (conflict) => {
+  const f = fixture(false, false, undefined, true);
+  const { sessionId, accepted } = await f.create();
+  expect(accepted).toBe(true);
+  await f.finishTurn(sessionId);
+  const localCollision = conflict === "same native App" || conflict === "same native IDE";
+  const neighbor = localCollision ? await f.create() : undefined;
+  if (neighbor) {
+    expect(neighbor.accepted).toBe(true);
+    await f.finishTurn(neighbor.sessionId);
+  }
+  const live = await f.live(sessionId);
+  const requestId = randomUUID();
+  const offset = f.writes.length;
+  let claimObserved = false;
+  if (localCollision)
+    f.addLocalTrajectory(f.nativeId(sessionId), conflict === "same native App" ? "app" : "ide");
+  else
+    fixtureProcessTable(() => {
+      if (!claimObserved) return "1 0 /sbin/launchd\n";
+      return conflict === "external CLI" ? "1 0 /sbin/launchd\n200 1 /fixture/agy\n" : "1\n";
+    });
+
+  // Introduce the process conflict after the committed claim so early checks
+  // cannot stand in for the writer check that authorizes this dispatch.
+  const restore = installManagedClaimObserver((claim) => {
+    if (claim.requestId === requestId && claim.phase === "prepared") claimObserved = true;
+  });
+  const result = await f.web
+    .managedControl({
+      operation: "send",
+      sessionId,
+      requestId,
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "Synthetic C2 conflict",
+    })
+    .finally(restore);
+  if (!localCollision) expect(claimObserved).toBe(true);
+  expect(f.writes.slice(offset).filter(({ method }) => method === "session/prompt")).toHaveLength(
+    0,
+  );
+  expect(result).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+  expect(f.receipt(requestId)).not.toMatchObject({ found: true, status: "accepted" });
+
+  if (neighbor) {
+    const neighborLive = await f.live(neighbor.sessionId);
+    expect(
+      await f.web.managedControl({
+        operation: "send",
+        sessionId: neighbor.sessionId,
+        requestId: randomUUID(),
+        deviceId,
+        runtimeBootId: neighborLive.runtimeBootId,
+        expectedRevision: neighborLive.revision,
+        experimentalEnabled: true,
+        text: "Synthetic unaffected C2 neighbor",
+      }),
+    ).toMatchObject({ accepted: true });
+    expect(f.writes.slice(offset).filter(({ method }) => method === "session/prompt")).toEqual([
+      expect.objectContaining({
+        params: expect.objectContaining({ sessionId: f.nativeId(neighbor.sessionId) }),
+      }),
+    ]);
+    await f.finishTurn(neighbor.sessionId);
+  }
+});
+
+it("C2 refuses a settings frame on a target replaced after its initial sample", async () => {
+  const f = fixture();
+  const { sessionId, accepted } = await f.create();
+  expect(accepted).toBe(true);
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const requestId = randomUUID();
+  const offset = f.writes.length;
+  const setConfigOption = AntigravityAcp.prototype.setConfigOption;
+  const replace = vi
+    .spyOn(AntigravityAcp.prototype, "setConfigOption")
+    .mockImplementationOnce(function (this: AntigravityAcp, ...args) {
+      f.replaceTrajectory(f.nativeId(sessionId));
+      return setConfigOption.apply(this, args);
+    });
+  const result = await f.web.managedControl({
+    operation: "settings",
+    sessionId,
+    requestId,
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    model: "second",
+  });
+  expect(replace).toHaveBeenCalledTimes(1);
+  expect(
+    f.writes.slice(offset).filter(({ method }) => method === "session/set_config_option"),
+  ).toHaveLength(0);
+  expect(result).toMatchObject({
+    accepted: false,
+    controlOutcome: "not-dispatched",
+    reason: "session-open-elsewhere",
+  });
+  expect(f.receipt(requestId)).not.toMatchObject({ found: true, status: "accepted" });
+});
+
+it.each([
+  "unchanged",
+  "replaced",
+  "deadline during resample",
+  "deadline on commit",
+  "lost acknowledgement",
+] as const)("C2 checks the committed prompt at handoff (%s)", async (scenario) => {
+  const f = fixture();
+  const { sessionId, accepted } = await f.create();
+  expect(accepted).toBe(true);
+  await f.finishTurn(sessionId);
+  const live = await f.live(sessionId);
+  const nativeId = f.nativeId(sessionId);
+  const requestId = randomUUID();
+  const offset = f.writes.length;
+  let delta = 0;
+  const clocks = [...new Set([performance, globalThis.performance])].map((clock) => {
+    const now = clock.now.bind(clock);
+    return vi.spyOn(clock, "now").mockImplementation(() => now() + delta);
+  });
+  const exec = DatabaseSync.prototype.exec;
+  let dispatch: DatabaseSync | undefined;
+  let commits = 0;
+  const database = vi
+    .spyOn(DatabaseSync.prototype, "exec")
+    .mockImplementation(function (this: DatabaseSync, sql) {
+      if (sql === "BEGIN IMMEDIATE" && new Error().stack?.includes("dispatchManagedCommand"))
+        dispatch = this;
+      exec.call(this, sql);
+      if (this === dispatch && sql === "COMMIT") {
+        commits++;
+        if (scenario === "replaced") f.replaceTrajectory(nativeId);
+        if (scenario === "deadline on commit") delta = ACP_FIXTURE_TIMEOUT_MS + 1;
+      }
+    });
+  const trajectoryVersion = AntigravityLocalStore.prototype.trajectoryVersion;
+  let lateReads = 0;
+  const physical = vi
+    .spyOn(AntigravityLocalStore.prototype, "trajectoryVersion")
+    .mockImplementation(function (this: AntigravityLocalStore, ...args) {
+      const version = trajectoryVersion.apply(this, args);
+      if (
+        scenario === "deadline during resample" &&
+        commits === 1 &&
+        args[0] === nativeId &&
+        new Error().stack?.includes("assertEffectSources")
+      ) {
+        lateReads++;
+        delta = ACP_FIXTURE_TIMEOUT_MS + 1;
+      }
+      return version;
+    });
+  const stopWatching = f.observeWrite(({ method, params }) => {
+    if (
+      scenario === "lost acknowledgement" &&
+      method === "session/prompt" &&
+      params.sessionId === nativeId
+    ) {
+      f.replaceTrajectory(nativeId);
+      throw new Error("Synthetic acknowledgement lost after receipt");
+    }
+  });
+  try {
+    const result = await f.web.managedControl({
+      operation: "send",
+      sessionId,
+      requestId,
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "Synthetic C2 handoff",
+    });
+    expect(commits).toBe(1);
+    if (scenario === "deadline during resample") expect(lateReads).toBe(1);
+    const prompts = f.writes.slice(offset).filter(({ method }) => method === "session/prompt");
+    if (scenario === "unchanged") {
+      expect(prompts).toEqual([
+        expect.objectContaining({ params: expect.objectContaining({ sessionId: nativeId }) }),
+      ]);
+      expect(result).toMatchObject({ accepted: true, requestId });
+      await f.finishTurn(sessionId);
+      return;
+    }
+    const unknown = scenario === "lost acknowledgement";
+    expect(prompts).toHaveLength(unknown ? 1 : 0);
+    const outcome = unknown ? "unknown" : "not-dispatched";
+    expect(result).toMatchObject({
+      accepted: false,
+      completed: false,
+      controlOutcome: outcome,
+      ...(scenario === "replaced" && { reason: "session-open-elsewhere" }),
+      ...(scenario.startsWith("deadline") && { reason: "operation_busy" }),
+    });
+    expect(f.receipt(requestId)).toMatchObject({ found: true, status: outcome });
+  } finally {
+    stopWatching();
+    physical.mockRestore();
+    database.mockRestore();
+    clocks.forEach((clock) => clock.mockRestore());
+  }
+});
+
 it("uses every production claim identity field in later D4 identity checks", async () => {
   const f = fixture();
   const observations: ManagedClaimObservation[] = [];

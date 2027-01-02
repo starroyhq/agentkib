@@ -9,7 +9,11 @@ import {
   commitAcpDispatch,
   type AcpDispatchGuard,
 } from "../acp/prompt-dispatch";
-import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  combineEffectSources,
+  withEffectPreparation,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import {
   REMOTE_ERROR_CODES,
@@ -421,7 +425,13 @@ export async function executeControl(
             request.requestId,
           ),
         },
-        controlSource,
+        // Recheck the committed dispatch's physical source before handoff samples its clock.
+        combineEffectSources(
+          controlSource,
+          record.binding?.storageScope === "shared-slot"
+            ? withEffectPreparation(() => verify())
+            : undefined,
+        ),
       );
       void context.dispatchStore.observeDispatch(record);
     } else if (request.operation === "stop") {

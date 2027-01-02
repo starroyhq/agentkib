@@ -181,7 +181,8 @@ export class AntigravityWriter {
     const held = domain?.observe(result);
     if (check)
       traceAntigravityAdmission({ stage: "writer-evidence", result, check }, started, fingerprint);
-    if (held) return held;
+    // Live metadata reports its own observation. New writes still consult the shared hold.
+    if (held && check !== "initial-live") return held;
     if (result === "process-table-unverified") return "session-unavailable";
     return result === "ownership-unverified" ? "session-open-elsewhere" : null;
   }

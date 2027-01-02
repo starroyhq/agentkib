@@ -6,7 +6,10 @@ import {
   readManagedBindingFrom,
   type ManagedBinding,
 } from "../../sessions/managed-bindings";
-import { sessionScopeNativeIdentityHash } from "../../sessions/session-scope-registry";
+import {
+  sessionScopeNativeIdentityHash,
+  type SessionScopeRecord,
+} from "../../sessions/session-scope-registry";
 import { WorkspaceStore } from "../../workspace-store";
 import { AntigravityLocalStore } from "./antigravity-local-store";
 import { bindingWorkspace, projectAntigravityBinding } from "./binding-catalog";
@@ -21,6 +24,26 @@ type SettledCreate = {
   workspaceId: string;
   fingerprint: string;
 };
+
+export function settledAntigravityCreateId(
+  receipt: Record<string, unknown>,
+  request: SettledCreate,
+) {
+  const { sessionId } = receipt;
+  if (
+    receipt.accepted === true &&
+    receipt.completed === true &&
+    receipt.completionObserved === true &&
+    receipt.controlOutcome === "accepted" &&
+    receipt.requestId === request.requestId &&
+    receipt.deviceId === request.deviceId &&
+    receipt.workspaceId === request.workspaceId &&
+    receipt.requestFingerprint === request.fingerprint &&
+    typeof sessionId === "string" &&
+    /^[a-f0-9]{64}$/.test(sessionId)
+  )
+    return sessionId;
+}
 
 function readBinding(database: DatabaseSync, store: SessionStore, id: string, workspaceId: string) {
   const salt = store.sql.one("SELECT value FROM schema_meta WHERE key='conversation_salt'")?.value;
@@ -99,6 +122,8 @@ export function publishAntigravityCreatedScope(
   sessionId: string,
   request: SettledCreate,
 ): boolean {
+  if (store.scopeRegistry.get(sessionId)?.revokedAt) return false;
+
   const proof = withManagedLedgerReader(
     context.dataDir,
     (database) => {
@@ -134,7 +159,7 @@ export function publishAntigravityCreatedScope(
   );
   if (!proof) return false;
   const { binding, hash } = proof;
-  projectAntigravityBinding(store, binding, {
+  const registration = {
     sessionId,
     workspaceId: binding.workspaceId,
     agent,
@@ -144,6 +169,15 @@ export function publishAntigravityCreatedScope(
     sourceHostId: null,
     recordedAt: new Date(binding.createdAt).toISOString(),
     revokedAt: null,
-  });
+  } satisfies SessionScopeRecord;
+  const indexed = store.registeredCatalogScope(sessionId);
+  if (
+    indexed?.agent === agent &&
+    indexed.workspaceId === binding.workspaceId &&
+    store.scopeRegistry.allows(registration)
+  )
+    return true;
+
+  projectAntigravityBinding(store, binding, registration);
   return true;
 }

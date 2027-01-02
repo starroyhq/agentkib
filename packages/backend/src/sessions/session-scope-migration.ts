@@ -63,6 +63,12 @@ export function planSessionScopeMigration(
           : "unregistered",
     } satisfies ScopeMigrationCandidate;
   });
+  return summarizeSessionScopeMigration(candidates);
+}
+
+export function summarizeSessionScopeMigration(
+  candidates: ScopeMigrationCandidate[],
+): ScopeMigrationPlan {
   return {
     total: candidates.length,
     owned: candidates.filter(({ disposition }) => disposition === "owned").length,

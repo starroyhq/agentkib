@@ -112,7 +112,10 @@ import {
 } from "./private-create";
 import { assertNoUnboundPrivateCreate } from "./private-create-ledger";
 import { projectAntigravityBinding } from "./binding-catalog";
-import { publishAntigravityCreatedScope } from "./created-session-scope";
+import {
+  publishAntigravityCreatedScope,
+  settledAntigravityCreateId,
+} from "./created-session-scope";
 type AntigravityExecutor = SessionProviders["antigravity"];
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
   if (antigravityPermissionRequiresFullAccess(runner.option("mode")))
@@ -360,25 +363,32 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   async create(value: Record<string, unknown>): Promise<Record<string, unknown>> {
     const request = antigravityCreateSchema.parse(value);
     const fingerprint = createHash("sha256").update(stableJson(value)).digest("hex");
-    const replay = replayManagedCommand(this.host.dataDir, request.requestId, fingerprint);
-    if (replay) return replay;
+    const { requestId, deviceId, workspaceId } = request;
+    const source = { requestId, deviceId, workspaceId, fingerprint };
     const result = (outcome: "accepted" | "not-dispatched" | "unknown", extra = {}) =>
       antigravityCreateOutcome(request, fingerprint, this.host.runtimeBootId, outcome, extra);
     const unconfirmed = () => result("unknown", { reason: "control-outcome-unconfirmed" });
     const publishOwned = (sessionId: string) => {
       try {
-        return publishAntigravityCreatedScope(this.host.store.sessions, this.host, sessionId, {
-          requestId: request.requestId,
-          deviceId: request.deviceId,
-          workspaceId: request.workspaceId,
-          fingerprint,
-        });
+        return publishAntigravityCreatedScope(
+          this.host.store.sessions,
+          this.host,
+          sessionId,
+          source,
+        );
       } catch {
         // A failed index transaction leaves the settled create receipt available by its original key.
         console.warn("Antigravity settled create ownership publication deferred");
         return false;
       }
     };
+    const repairPublishedScope = (receipt: Record<string, unknown>) => {
+      const id = settledAntigravityCreateId(receipt, source);
+      if (id) publishOwned(id);
+      return receipt;
+    };
+    const replay = replayManagedCommand(this.host.dataDir, requestId, fingerprint);
+    if (replay) return repairPublishedScope(replay);
     if (!this.acpEnabled) return result("not-dispatched", { reason: ANTIGRAVITY_ACP_DISABLED });
     if (
       request.requireInteractivePermission &&
@@ -408,7 +418,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       ...request,
       privateCreate: strictPrivateCreate,
     });
-    if (claim.previous) return claim.previous;
+    if (claim.previous) return repairPublishedScope(claim.previous);
     let created: string | null = null;
     let runner: AntigravityManagedRunner | undefined;
     let record: AntigravityRunnerRecord | undefined;

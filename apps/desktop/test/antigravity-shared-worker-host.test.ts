@@ -2100,7 +2100,7 @@ it.each(["external CLI", "incomplete table", "cold attach"] as const)(
       controlOutcome: "not-dispatched",
       reason: "writer-ownership-unverified",
     });
-    expect(f.receipt(requestId)).toMatchObject({ status: "not-dispatched" });
+    expect(f.receipt(requestId)).toMatchObject({ found: false, requestId });
     if (scenario === "external CLI") expect(f.confirmExit()).toBe(true);
     const retired = await f.live(sessionId);
     const queueId = randomUUID();

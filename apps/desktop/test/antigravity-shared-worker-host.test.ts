@@ -3916,10 +3916,18 @@ it("refuses a busy first turn before session/new only when every slot awaits app
   const b = await f.create();
   expect(b.accepted).toBe(true);
   await f.awaitApproval(b.sessionId, 902n);
-  expect(await f.create()).toMatchObject({
+  const requestId = randomUUID();
+  const busy = await f.create(requestId);
+  expect(busy).toMatchObject({
+    requestId,
     accepted: false,
     controlOutcome: "not-dispatched",
     reason: "session-busy",
+  });
+  expect(f.receipt(requestId)).toMatchObject({
+    requestId,
+    operation: "create",
+    status: "not-dispatched",
   });
   expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(2);
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(2);
@@ -3927,7 +3935,14 @@ it("refuses a busy first turn before session/new only when every slot awaits app
   expect((await f.live(a.sessionId)).status).toBe("waiting-approval");
   expect((await f.live(b.sessionId)).status).toBe("waiting-approval");
   await f.finishTurn(b.sessionId);
-  expect((await f.create()).accepted).toBe(true);
+  const offset = f.writes.length;
+  expect(await f.create(requestId)).toEqual(busy);
+  expect(f.writes).toHaveLength(offset);
+  const next = await f.create();
+  expect(next.accepted).toBe(true);
+  expect(f.writes.slice(offset).filter(({ method }) => method === "session/prompt")).toMatchObject([
+    { params: { sessionId: f.nativeId(next.sessionId) } },
+  ]);
 });
 
 it("registers both Workers before their first prompt and closes or restarts only the selected session", async () => {
@@ -3953,13 +3968,16 @@ it("registers both Workers before their first prompt and closes or restarts only
   ).toBe(true);
   const { runtimeBootId, revision, turnId } = await f.live(b.sessionId);
   const authorize = vi.fn();
+  const restartRequestId = randomUUID();
+  const initialLease = f.readSlotLease();
+  const beforeRestart = f.writes.length;
   expect(
     await restartFixtureWorker(
       f.web.sessionProviders,
       {
         sessionId: b.sessionId,
         workspaceId,
-        requestId: randomUUID(),
+        requestId: restartRequestId,
         deviceId,
         runtimeBootId,
         expectedRevision: revision,
@@ -3968,8 +3986,22 @@ it("registers both Workers before their first prompt and closes or restarts only
       },
       authorize,
     ),
-  ).toMatchObject({ controlOutcome: "accepted" });
+  ).toMatchObject({ requestId: restartRequestId, controlOutcome: "accepted" });
   expect(authorize).toHaveBeenCalled();
+  const restartFrames = f.writes.slice(beforeRestart);
+  expect(restartFrames.filter(({ method }) => method === "session/prompt")).toEqual([]);
+  expect(
+    restartFrames.filter(({ method }) => method === "session/close" || method === "session/resume"),
+  ).toMatchObject([
+    { method: "session/close", params: { sessionId: bId } },
+    { method: "session/resume", params: { sessionId: bId } },
+  ]);
+  expect(f.readSlotLease()).toEqual(initialLease);
+  expect(f.receipt(restartRequestId)).toMatchObject({
+    requestId: restartRequestId,
+    sessionId: b.sessionId,
+    ack: { controlOutcome: "accepted" },
+  });
   expect(await f.live(a.sessionId)).toMatchObject({ status: "running" });
   const ready = await f.live(b.sessionId);
   const requestId = randomUUID();

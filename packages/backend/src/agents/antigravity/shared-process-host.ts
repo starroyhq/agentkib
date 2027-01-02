@@ -93,7 +93,8 @@ const host: AntigravitySharedProcessHost = {
   async spawn(options, slotDir, lifecycle, beforeLoginRetirement) {
     const { dataDir, authBase, executable, environment, launchRevision } = options;
     if (canonicalize(dataDir) !== dataDir) throw new Error("session-unavailable");
-    await writerDomain.sample(() => false);
+    const beforeSupply = await writerDomain.sample(() => false);
+    beforeSupply();
     ensurePrivateDirectory(path.join(dataDir, "antigravity"));
     ensurePrivateDirectory(path.join(dataDir, "antigravity", "shared-slots"));
     ensurePrivateDirectory(slotDir);
@@ -106,6 +107,7 @@ const host: AntigravitySharedProcessHost = {
       lifecycle.signature,
     );
     const assertWriter = await writerDomain.sample(() => false);
+    assertWriter();
     lifecycle.beforeSpawn();
     assertWriter();
     let childIdentity: ReturnType<typeof macProcessExecutableIdentity>;

@@ -769,7 +769,7 @@ function projectEvent(input: unknown): LocalRuntimeTraceEvent | undefined {
         knownStage &&
         antigravitySharedProcessOutcomes[knownStage].some((entry) => entry === outcome) &&
         counter(leaseEpoch) &&
-        leaseEpoch > 0 &&
+        (leaseEpoch > 0 || stage === "credential-cleanup") &&
         duration(durationMs)
       )
         return {

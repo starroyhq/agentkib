@@ -1,7 +1,6 @@
 // @vitest-environment node
 import { once } from "node:events";
 import { ChildProcess, execFile, type ExecFileException } from "node:child_process";
-import * as files from "node:fs";
 import {
   copyFileSync,
   existsSync,
@@ -438,23 +437,19 @@ describe("ACP launch boundary", () => {
       });
       const spawn = vi.spyOn(nativeLaunch, "spawnVerifiedAcp");
       let target: string | undefined;
-      let cleanupAttempts = 0;
-      let failCleanup = scenario === "cleanup retry";
+      let heldCopy: string | undefined;
       const reserve = vi
         .spyOn(sharedSlotLeases, "beginSharedSlotLease")
         .mockImplementationOnce((_directory, { slotId }) => {
           target = path.join(roots, slotId, tokenName);
           expect(readFileSync(target, "utf8")).toBe("fixture credential");
+          if (scenario === "cleanup retry") {
+            heldCopy = target + ".fixture-copy";
+            renameSync(target, heldCopy);
+            writeFileSync(target, "unattributed fixture entry");
+          }
           throw new Error("fixture reservation refusal");
         });
-      const unlink = files.unlinkSync;
-      const cleanup = vi.spyOn(files, "unlinkSync").mockImplementation((file) => {
-        if (file === target && target !== undefined) {
-          cleanupAttempts++;
-          if (failCleanup) throw new Error("fixture cleanup unavailable");
-        }
-        return unlink(file);
-      });
       const owner = antigravitySharedProcess({
         dataDir,
         authBase,
@@ -473,15 +468,15 @@ describe("ACP launch boundary", () => {
           expect(readdirSync(roots)).toEqual(["fixture-neighbor"]);
         } else {
           expect(reserve).toHaveBeenCalledOnce();
-          expect(cleanupAttempts).toBe(1);
           if (scenario === "cleanup retry") {
-            expect(existsSync(target!)).toBe(true);
+            expect(readFileSync(target!, "utf8")).toBe("unattributed fixture entry");
+            expect(readFileSync(heldCopy!, "utf8")).toBe("fixture credential");
             expect(owner.hasProcess).toBe(true);
             await expect(attempt()).rejects.toThrow("session-unavailable");
             expect(reserve).toHaveBeenCalledOnce();
-            failCleanup = false;
+            renameSync(heldCopy!, target!);
+            heldCopy = undefined;
             await vi.waitFor(() => expect(owner.hasProcess).toBe(false), { timeout: 5_000 });
-            expect(cleanupAttempts).toBe(2);
           }
           expect(existsSync(target!)).toBe(false);
           expect(readdirSync(path.dirname(target!))).toEqual([]);
@@ -490,8 +485,7 @@ describe("ACP launch boundary", () => {
         expect(readFileSync(neighbor, "utf8")).toBe("fixture neighbor rows");
         expect(readSharedSlotLease(dataDir, authBase)).toBeNull();
       } finally {
-        failCleanup = false;
-        cleanup.mockRestore();
+        if (target && heldCopy && existsSync(heldCopy)) renameSync(heldCopy, target);
         reserve.mockRestore();
         spawn.mockRestore();
         await closeAntigravitySharedProcesses(dataDir);

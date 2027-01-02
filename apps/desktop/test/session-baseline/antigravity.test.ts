@@ -781,6 +781,166 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
 
   const promptFrames = () => acp.frames.filter(({ method }) => method === "session/prompt");
 
+  const privateIndexPath = () => join(root, "private", "backend", "agentkib.db");
+
+  function indexedOwnership(id: string, writer?: DatabaseSync) {
+    const db = writer ?? new DatabaseSync(privateIndexPath(), { readOnly: true });
+    try {
+      return db
+        .prepare(`SELECT indexed.id,indexed.workspace_id,indexed.agent,
+          registered.scope,registered.evidence,registered.native_identity_hash,registered.revoked_at
+          FROM conversation_sessions AS indexed LEFT JOIN session_scope_registry AS registered
+          ON registered.session_id=indexed.id WHERE indexed.id=?`)
+        .get(id);
+    } finally {
+      if (!writer) db.close();
+    }
+  }
+
+  function indexedSessionId(native: string) {
+    const store = new BackendStore(privateIndexPath(), { readOnly: true });
+    try {
+      return store.sessions.id("antigravity", native);
+    } finally {
+      store.close();
+    }
+  }
+
+  const ownedIndexRow = (id: string) => ({
+    id,
+    workspace_id: "workspace",
+    agent: "antigravity",
+    scope: "owned",
+    evidence: "created",
+    native_identity_hash: expect.any(String),
+    revoked_at: null,
+  });
+
+  it.skipIf(process.platform === "win32").each(["strict-private", "shared"] as const)(
+    "registers an I1a %s create only after its own completed claim",
+    async (mode) => {
+      const support = mode === "shared" ? "shared" : undefined;
+      await openPrivateBackend(false, support);
+      const native = randomUUID();
+      const id = indexedSessionId(native);
+      const owner = mode === "shared" ? await installSharedAcp(native) : undefined;
+      if (!owner) acp.onCreate(() => newPrivateNativeSession(native));
+      const request = privateRequest();
+      let beforeFrame: ReturnType<typeof indexedOwnership>;
+      const transactions: {
+        pending: ReturnType<typeof indexedOwnership>;
+        visible: ReturnType<typeof indexedOwnership>;
+      }[] = [];
+      const exec = DatabaseSync.prototype.exec;
+      const observeCommit = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
+        this: DatabaseSync,
+        sql: string,
+      ) {
+        if (sql === "COMMIT" && this.location() === privateIndexPath()) {
+          const pending = indexedOwnership(id, this);
+          if (pending?.scope === "owned") {
+            const visible = indexedOwnership(id);
+            if (visible?.scope !== "owned") transactions.push({ pending, visible });
+          }
+        }
+        exec.call(this, sql);
+      });
+      acp.onPrompt(() => {
+        beforeFrame = indexedOwnership(id);
+      });
+      try {
+        const created = await host.http("/managed/create", request);
+        expect(created).toMatchObject({
+          status: 200,
+          body: { accepted: true, sessionId: id, nativeId: native },
+        });
+        expect(promptFrames()).toHaveLength(1);
+        if (mode === "shared") expect(beforeFrame).toMatchObject({ id, scope: null });
+        else expect(beforeFrame).toBeUndefined();
+        await finishPrivateCreate(id, promptFrames()[0]!);
+        expect(privateClaimRow(request.requestId)).toMatchObject({
+          phase: "resolved",
+          settlement_state: "completed",
+        });
+        expect(indexedOwnership(id)).toEqual(ownedIndexRow(id));
+        expect(transactions).toEqual([{ pending: ownedIndexRow(id), visible: beforeFrame }]);
+      } finally {
+        observeCommit.mockRestore();
+        await owner?.close();
+      }
+
+      await openPrivateBackend(true, support);
+      vi.stubEnv("AGENTKIB_CATALOG_SCOPE", "owned");
+      try {
+        expect(
+          await backend.rpc(RUNTIME_METHODS.workspaceSessions, { workspaceId: "workspace" }),
+        ).toContainEqual(expect.objectContaining({ id }));
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect(promptFrames()).toHaveLength(1);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "never turns an I1a ordinary index hit into self-created ownership",
+    async () => {
+      await openPrivateBackend();
+      const native = newPrivateNativeSession(randomUUID());
+      const id = indexedSessionId(native);
+      nativeSessions = [{ ...nativeSessions[0]!, native_ref: native, cwd: workspace }];
+
+      await backend.rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
+        workspaceId: "workspace",
+        force: true,
+      });
+      expect(indexedOwnership(id)).toMatchObject({ id, scope: null, evidence: null });
+      await openPrivateBackend(true);
+      await backend.rpc(RUNTIME_METHODS.refreshWorkspaceSessions, {
+        workspaceId: "workspace",
+        force: true,
+      });
+      expect(indexedOwnership(id)).toMatchObject({ id, scope: null, evidence: null });
+
+      vi.stubEnv("AGENTKIB_CATALOG_SCOPE", "owned");
+      try {
+        expect(
+          await backend.rpc(RUNTIME_METHODS.workspaceSessions, { workspaceId: "workspace" }),
+        ).not.toContainEqual(expect.objectContaining({ id }));
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect(promptFrames()).toHaveLength(0);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "verifies I1a owned scope cold and withholds the same number after physical replacement",
+    async () => {
+      await openPrivateBackend();
+      const { native, session: id } = await createPrivateSession();
+      await openPrivateBackend(true);
+      const read = () =>
+        backend.rpc(RUNTIME_METHODS.workspaceSessions, { workspaceId: "workspace" });
+
+      vi.stubEnv("AGENTKIB_CATALOG_SCOPE", "owned");
+      try {
+        expect(await read()).toContainEqual(expect.objectContaining({ id }));
+        const trajectory = privateTrajectory(native);
+        const original = await stat(trajectory, { bigint: true });
+        const replacement = trajectory + ".replacement";
+        new DatabaseSync(replacement).close();
+        await rename(replacement, trajectory);
+        expect((await stat(trajectory, { bigint: true })).ino).not.toBe(original.ino);
+        expect(await read()).not.toContainEqual(expect.objectContaining({ id }));
+        expect(indexedOwnership(id)).toEqual(ownedIndexRow(id));
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      expect(promptFrames()).toHaveLength(1);
+    },
+  );
+
   it.skipIf(process.platform === "win32")(
     "does not fall back to a shared owner when the private root is not isolated",
     async () => {

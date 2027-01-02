@@ -5,6 +5,7 @@ import type {
 
 import { sharedAntigravityHistory } from "./shared-history";
 import { AntigravityBindingCatalog } from "./binding-catalog";
+import { antigravityCatalogScopeIdentity } from "./created-session-scope";
 import path from "node:path";
 import { canonicalize } from "../../paths";
 import { userHome } from "../../mcp-config-read";
@@ -17,6 +18,11 @@ export function createAntigravityHistoryReader(
   const bindings =
     providerEnvironment &&
     new AntigravityBindingCatalog(providerEnvironment.dataDir, providerEnvironment.environment);
+  store.catalogScopeIdentitySource?.("antigravity", (index, id, workspace) =>
+    providerEnvironment
+      ? antigravityCatalogScopeIdentity(index, providerEnvironment, id, workspace)
+      : null,
+  );
   const source = (id: string) => bindings?.sharedSource(store, id);
   const shared = () =>
     sharedAntigravityHistory(context, bindings!, () => providerEnvironment?.runtimeBootId?.());

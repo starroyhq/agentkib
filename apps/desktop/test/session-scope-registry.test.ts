@@ -235,6 +235,56 @@ describe("SessionScopeRegistry", () => {
     expect(registry.generation()).toBe(2n);
   });
 
+  it("leaves an I1a nested workspace index and registration unchanged when an enclosing upsert is skipped", () => {
+    const { sql, registry } = fixture();
+    const paths = { "workspace-1": "/fixture/project", nested: "/fixture/project/nested" };
+    for (const [id, path] of Object.entries(paths))
+      sql.run(
+        "INSERT INTO workspaces(id,canonical_path,name,status,last_discovered_at) VALUES (?,?,?,'healthy','2026-12-28T00:00:00.000Z')",
+        id,
+        path,
+        id,
+      );
+    const store = new SessionStore(sql, (id) => paths[id as keyof typeof paths]);
+    const native: NativeSession = {
+      agent: "antigravity",
+      native_ref: "nested-native",
+      title: "Original nested row",
+      created_at: "2026-12-28T00:00:00.000Z",
+      updated_at: "2026-12-28T00:00:00.000Z",
+      message_count: 1,
+      git_branch: null,
+      archived: false,
+      sidechain: false,
+      availability: "readable",
+      origin: "interactive",
+    };
+    const sessionId = store.id(native.agent, native.native_ref);
+    store.sync("nested", native.agent, [native]);
+    const before = store.get(sessionId);
+    expect(before).toMatchObject({ workspace_id: "nested", title: "Original nested row" });
+    expect(registry.get(sessionId)).toBeUndefined();
+
+    expect
+      .soft(() =>
+        store.sync(
+          "workspace-1",
+          native.agent,
+          [{ ...native, title: "Attempted enclosing row", message_count: 2 }],
+          false,
+          undefined,
+          [],
+          undefined,
+          undefined,
+          owned({ sessionId, agent: native.agent }),
+        ),
+      )
+      .toThrow("session-scope-conflict");
+    expect.soft(registry.get(sessionId)).toBeUndefined();
+    expect(store.get(sessionId)).toEqual(before);
+    expect(store.list("workspace-1")).toEqual([]);
+  });
+
   it("leaves a revocation tombstone and refuses silent re-registration", () => {
     const { registry } = fixture();
     registry.register(owned());

@@ -15,10 +15,6 @@ import { resolveWorkspaceIdentity } from "./workspace-identity";
 import { readPreferences, writePreference } from "./preferences";
 import { HistorySearchWorker } from "./history-search-worker";
 import {
-  matchesSessionScope,
-  sessionScopeNativeIdentityHash,
-} from "./sessions/session-scope-registry";
-import {
   CONTENT_SEARCH_BUDGET,
   contentHash,
   emptySearchStatus,
@@ -109,14 +105,10 @@ export class HistorySearch {
   }
   #catalogScopeClaimed(sessionId: string, workspaceId: string, agent: string): boolean {
     if (!this.#catalogScopeEnabled()) return true;
-    const nativeRef = this.store.sessions.nativeRefHint(sessionId);
-    const nativeIdentityHash = nativeRef ? sessionScopeNativeIdentityHash(agent, nativeRef) : null;
-    return matchesSessionScope(this.store.sessions.scopeRegistry.get(sessionId), {
-      sessionId,
-      workspaceId,
+    return this.store.sessions.catalogScopeMatches({
+      id: sessionId,
+      workspace_id: workspaceId,
       agent,
-      scope: "owned",
-      nativeIdentityHash,
     });
   }
   #catalogScopeCurrent(entry: Entry): boolean {

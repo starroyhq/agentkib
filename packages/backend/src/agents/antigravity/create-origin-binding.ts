@@ -9,7 +9,9 @@ import {
 import type { ManagedBinding } from "../../sessions/managed-binding-record";
 import { exactBindingLease } from "./upgrade-command-proof";
 
-type OriginProfile = "private-create" | { sharedBinding: ManagedBinding };
+type OriginProfile =
+  | "private-create"
+  | { sharedBinding: ManagedBinding; requireSessionAssociation?: true };
 
 type OriginBinding = {
   sessionId: string;
@@ -107,6 +109,7 @@ export function readOriginBindingFrom(
       // Compatibility: Released non-private create evidence may omit the real session key.
       const oldNonPrivate =
         profile !== "private-create" &&
+        !(typeof profile === "object" && profile.requireSessionAssociation) &&
         !Object.hasOwn(evidence, "agyPrivateCreate") &&
         !Object.hasOwn(evidence, "agyCreateSessionId");
       if (

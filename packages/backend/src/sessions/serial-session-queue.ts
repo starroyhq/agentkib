@@ -1,4 +1,6 @@
 import {
+  assertSerialQueueLive,
+  captureScopedQueueWrite,
   projectSerialScheduleCandidate,
   queueWriteOnCommit,
   type QueueWriteCheck,
@@ -364,20 +366,7 @@ export class SerialSessionQueue {
   }
 
   #assertLive(scope: QueueScope, live: State, expectedRevision?: number): void {
-    const current = this.scope(scope.sessionId);
-    if (
-      current?.key !== scope.key ||
-      live.sessionId !== scope.sessionId ||
-      live.workspaceId !== scope.workspaceId
-    )
-      throw new Error("session-workspace-mismatch");
-    const boot = scope.runtimeBootId ?? this.bootId;
-    if (
-      boot !== (current.runtimeBootId ?? this.bootId) ||
-      live.runtimeBootId !== boot ||
-      (expectedRevision !== undefined && expectedRevision !== live.revision)
-    )
-      throw new Error("stale-or-disabled-control");
+    assertSerialQueueLive(scope, this.scope(scope.sessionId), live, this.bootId, expectedRevision);
   }
 
   owns(sessionId: string, itemId: string): boolean {
@@ -550,19 +539,7 @@ export class SerialSessionQueue {
   }
 
   captureAcpQueueWrite(sessionId: string) {
-    return queueWriteOnCommit(() => {
-      const scope = this.scope(sessionId);
-      if (!scope) return;
-      const prepare = this.captureQueueWrite?.(scope);
-      return (
-        prepare &&
-        (async () => {
-          if (this.scope(sessionId)?.key !== scope.key)
-            throw new Error("session-workspace-mismatch");
-          return prepare();
-        })
-      );
-    });
+    return captureScopedQueueWrite(() => this.scope(sessionId), this.captureQueueWrite);
   }
 
   async tryQueueAcpSend(

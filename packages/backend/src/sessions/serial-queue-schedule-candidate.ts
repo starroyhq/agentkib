@@ -25,6 +25,44 @@ export function queueWriteOnCommit(capture: () => QueueWritePreparation | undefi
   }
 }
 
+export function captureScopedQueueWrite(
+  current: () => SerialQueueScope | undefined,
+  capture?: (scope: SerialQueueScope) => QueueWritePreparation | undefined,
+) {
+  return queueWriteOnCommit(() => {
+    const scope = current();
+    if (!scope) return;
+    const prepare = capture?.(scope);
+    if (!prepare) return;
+    return async () => {
+      if (current()?.key !== scope.key) throw new Error("session-workspace-mismatch");
+      return prepare();
+    };
+  });
+}
+
+export function assertSerialQueueLive(
+  scope: SerialQueueScope,
+  current: SerialQueueScope | undefined,
+  live: Record<string, unknown>,
+  bootId: string,
+  expectedRevision?: number,
+) {
+  if (
+    current?.key !== scope.key ||
+    live.sessionId !== scope.sessionId ||
+    live.workspaceId !== scope.workspaceId
+  )
+    throw new Error("session-workspace-mismatch");
+  const boot = scope.runtimeBootId ?? bootId;
+  if (
+    boot !== (current.runtimeBootId ?? bootId) ||
+    live.runtimeBootId !== boot ||
+    (expectedRevision !== undefined && expectedRevision !== live.revision)
+  )
+    throw new Error("stale-or-disabled-control");
+}
+
 export function projectSerialScheduleCandidate(
   scope: SerialQueueScope,
   live: Record<string, unknown>,

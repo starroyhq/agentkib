@@ -280,6 +280,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       return async () => {
         if (this.#targets.sharedQueueTarget(sessionId))
           throw new AcpUndispatchedError("session-open-elsewhere");
+        return undefined;
       };
     const { binding, nativeId } = target;
     if (!this.acpEnabled || !binding.slotId || target.workspaceId !== workspaceId)

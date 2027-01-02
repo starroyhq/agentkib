@@ -421,7 +421,12 @@ export async function executeControl(
             request.requestId,
           ),
         },
-        controlSource,
+        // A committed dispatch only records intent. Recheck the same physical
+        // source at the shared transport's handoff, after the transaction.
+        combineEffectSources(
+          controlSource,
+          record.binding?.storageScope === "shared-slot" ? () => verify() : undefined,
+        ),
       );
       void context.dispatchStore.observeDispatch(record);
     } else if (request.operation === "stop") {

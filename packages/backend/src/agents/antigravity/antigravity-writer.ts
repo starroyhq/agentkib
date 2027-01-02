@@ -3,29 +3,39 @@ import { Commands } from "../../commands";
 import { currentWorkerAdmissionFingerprint } from "../../control-delivery-trace";
 import { isOwnedAcpProcess } from "../acp/native-launch";
 import { traceAntigravityAdmission, type AntigravityAdmissionCheck } from "./admission-trace";
+import {
+  observeAntigravityWriterProcesses,
+  parseAntigravityWriterProcesses,
+  type AntigravityWriterProcesses,
+} from "./writer-process-observation";
 
 const OBSERVATION_MS = 250;
 
 type WriterEvidence = "clear" | "self" | "ownership-unverified" | "process-table-unverified";
 
-/** Process presence is a conservative exclusion, never proof of a per-session lock. */
 export function antigravityWriterEvidence(
   listing: string,
   owned = isOwnedAcpProcess,
   shared = false,
   recoverable?: (pid: number, executable: string) => boolean,
 ): WriterEvidence {
+  return judgeAntigravityWriterProcesses(
+    parseAntigravityWriterProcesses(listing),
+    owned,
+    shared,
+    recoverable,
+  );
+}
+
+/** Process presence is a conservative exclusion, never proof of a per-session lock. */
+function judgeAntigravityWriterProcesses(
+  rows: AntigravityWriterProcesses | null,
+  owned: typeof isOwnedAcpProcess,
+  shared: boolean,
+  recoverable?: (pid: number, executable: string) => boolean,
+): WriterEvidence {
+  if (!rows) return "process-table-unverified";
   const cli = /^(?:agy|agy_acp_server(?:\.par|\.exe)?)$/i;
-  const rows = new Map<number, { parent: number; executable: string }>();
-  for (const line of listing.trim().split("\n")) {
-    const row = /^\s*(\d+)\s+(\d+)\s+(\S.*?)\s*$/.exec(line);
-    if (!row) return "process-table-unverified";
-    const pid = Number(row[1]);
-    const parent = Number(row[2]);
-    if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(parent) || rows.has(pid))
-      return "process-table-unverified";
-    rows.set(pid, { parent, executable: row[3]! });
-  }
 
   // Walk back to a registered child through only CLI processes with the same executable.
   const trusted = new Set<number>();
@@ -135,23 +145,12 @@ export class AntigravityWriter {
     recoverable?: (pid: number, executable: string) => boolean,
   ): Promise<WriterEvidence> {
     try {
-      const result = await this.#commands.run(
-        "/bin/ps",
-        ["-axww", "-o", "pid=", "-o", "ppid=", "-o", "comm="],
-        {
-          timeout: 1_000,
-          limit: 1024 * 1024,
-          allowFailure: true,
-        },
+      return judgeAntigravityWriterProcesses(
+        await observeAntigravityWriterProcesses(this.#commands),
+        isOwnedAcpProcess,
+        shared,
+        recoverable,
       );
-      return result.success && !result.truncated
-        ? antigravityWriterEvidence(
-            result.bytes.toString("utf8"),
-            isOwnedAcpProcess,
-            shared,
-            recoverable,
-          )
-        : "process-table-unverified";
     } catch {
       return "process-table-unverified";
     }

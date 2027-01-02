@@ -1825,7 +1825,13 @@ it("C2 refuses a settings frame on a target replaced after its initial sample", 
   expect(f.receipt(requestId)).not.toMatchObject({ found: true, status: "accepted" });
 });
 
-it("C2 checks the physical target again after dispatch commits and before the peer receives a prompt", async () => {
+it.each([
+  "unchanged",
+  "replaced",
+  "deadline during resample",
+  "deadline on commit",
+  "lost acknowledgement",
+] as const)("C2 checks the committed prompt at handoff (%s)", async (scenario) => {
   const f = fixture();
   const { sessionId, accepted } = await f.create();
   expect(accepted).toBe(true);
@@ -1834,6 +1840,11 @@ it("C2 checks the physical target again after dispatch commits and before the pe
   const nativeId = f.nativeId(sessionId);
   const requestId = randomUUID();
   const offset = f.writes.length;
+  let delta = 0;
+  const clocks = [...new Set([performance, globalThis.performance])].map((clock) => {
+    const now = clock.now.bind(clock);
+    return vi.spyOn(clock, "now").mockImplementation(() => now() + delta);
+  });
   const exec = DatabaseSync.prototype.exec;
   let dispatch: DatabaseSync | undefined;
   let commits = 0;
@@ -1845,9 +1856,39 @@ it("C2 checks the physical target again after dispatch commits and before the pe
       exec.call(this, sql);
       if (this === dispatch && sql === "COMMIT") {
         commits++;
-        f.replaceTrajectory(nativeId);
+        if (scenario === "replaced") f.replaceTrajectory(nativeId);
+        if (scenario === "deadline on commit") delta = ACP_FIXTURE_TIMEOUT_MS + 1;
       }
     });
+  const trajectoryVersion = AntigravityLocalStore.prototype.trajectoryVersion;
+  let lateReads = 0;
+  const physical = vi
+    .spyOn(AntigravityLocalStore.prototype, "trajectoryVersion")
+    .mockImplementation(function (this: AntigravityLocalStore, ...args) {
+      const version = trajectoryVersion.apply(this, args);
+      const stack = new Error().stack;
+      if (
+        scenario === "deadline during resample" &&
+        commits === 1 &&
+        args[0] === nativeId &&
+        stack?.includes("dispatch-store.ts") &&
+        stack.includes("assertEffectSources")
+      ) {
+        lateReads++;
+        delta = ACP_FIXTURE_TIMEOUT_MS + 1;
+      }
+      return version;
+    });
+  const stopWatching = f.observeWrite(({ method, params }) => {
+    if (
+      scenario === "lost acknowledgement" &&
+      method === "session/prompt" &&
+      params.sessionId === nativeId
+    ) {
+      f.replaceTrajectory(nativeId);
+      throw new Error("Synthetic acknowledgement lost after receipt");
+    }
+  });
   try {
     const result = await f.web.managedControl({
       operation: "send",
@@ -1857,21 +1898,35 @@ it("C2 checks the physical target again after dispatch commits and before the pe
       runtimeBootId: live.runtimeBootId,
       expectedRevision: live.revision,
       experimentalEnabled: true,
-      text: "Synthetic C2 change after dispatch",
+      text: "Synthetic C2 handoff",
     });
     expect(commits).toBe(1);
-    expect(f.writes.slice(offset).filter(({ method }) => method === "session/prompt")).toHaveLength(
-      0,
-    );
+    if (scenario === "deadline during resample") expect(lateReads).toBe(1);
+    const prompts = f.writes.slice(offset).filter(({ method }) => method === "session/prompt");
+    if (scenario === "unchanged") {
+      expect(prompts).toEqual([
+        expect.objectContaining({ params: expect.objectContaining({ sessionId: nativeId }) }),
+      ]);
+      expect(result).toMatchObject({ accepted: true, requestId });
+      await f.finishTurn(sessionId);
+      return;
+    }
+    const unknown = scenario === "lost acknowledgement";
+    expect(prompts).toHaveLength(unknown ? 1 : 0);
+    const outcome = unknown ? "unknown" : "not-dispatched";
     expect(result).toMatchObject({
       accepted: false,
       completed: false,
-      controlOutcome: "not-dispatched",
-      reason: "session-open-elsewhere",
+      controlOutcome: outcome,
+      ...(scenario === "replaced" && { reason: "session-open-elsewhere" }),
+      ...(scenario.startsWith("deadline") && { reason: "operation_busy" }),
     });
-    expect(f.receipt(requestId)).toMatchObject({ found: true, status: "not-dispatched" });
+    expect(f.receipt(requestId)).toMatchObject({ found: true, status: outcome });
   } finally {
+    stopWatching();
+    physical.mockRestore();
     database.mockRestore();
+    clocks.forEach((clock) => clock.mockRestore());
   }
 });
 
@@ -18943,6 +18998,7 @@ it.each([
   { boundary: "dispatch commit", age: 35_001, accepted: false, commits: 1 },
   { boundary: "pause and resume after mark", age: 35_000, accepted: false, commits: 1 },
   { boundary: "physical reply", age: 35_001, accepted: true, commits: 1 },
+  { boundary: "physical resample", age: 35_001, accepted: false, commits: 1 },
   { boundary: "lost write acknowledgement", age: 35_000, accepted: false, commits: 1 },
 ] as const)(
   "guards an Antigravity delegated approval across $boundary ($age ms)",
@@ -19030,6 +19086,25 @@ it.each([
           }
         }
       });
+    const sample = AntigravityLocalStore.prototype.trajectoryVersion;
+    const nativeId = f.nativeId(sessionId);
+    let observations = 0;
+    const resample = vi
+      .spyOn(AntigravityLocalStore.prototype, "trajectoryVersion")
+      .mockImplementation(function (this: AntigravityLocalStore, ...args) {
+        const version = sample.apply(this, args);
+        const stack = new Error().stack;
+        if (
+          boundary === "physical resample" &&
+          committed === 1 &&
+          args[0] === nativeId &&
+          stack?.includes("assertEffectSources")
+        ) {
+          observations++;
+          clock.mockReturnValue(started + age);
+        }
+        return version;
+      });
     const originalPush = f.writes.push;
     const physical = vi.spyOn(f.writes, "push").mockImplementation(function (...frames) {
       const matches = frames.some(({ id, method }) => id === approval && method === undefined);
@@ -19065,6 +19140,10 @@ it.each([
         ...(refused && { reason }),
       });
       expect.soft(committed).toBe(commits);
+      if (boundary === "physical resample") {
+        expect(observations).toBe(1);
+        expect(approvalReplies()).toHaveLength(0);
+      }
       expect
         .soft(approvalReplies())
         .toMatchObject(
@@ -19087,6 +19166,7 @@ it.each([
         expect(approvalReplies()).toHaveLength(0);
       }
     } finally {
+      resample.mockRestore();
       physical.mockRestore();
       db.mockRestore();
       clock.mockRestore();

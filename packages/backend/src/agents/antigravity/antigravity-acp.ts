@@ -11,7 +11,11 @@ import {
   type BoundAcpRestart,
   type DelegatedAcpRestart,
 } from "../../managed/effect-handoff";
-import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  combineEffectSources,
+  withEffectPreparation,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 import { AcpControlNotWritten, AcpUndispatchedError } from "../acp/prompt-dispatch";
 import {
   AcpFrameNotWritten,
@@ -1343,15 +1347,14 @@ export class AntigravityAcp {
         : undefined;
       permit?.consume();
       if (permit) observeD4Write(this.options.observeD4Write, "permit-consumed", value);
-      authorize = (clock) => {
-        target?.();
-        writer?.(clock);
-        authorizeAntigravityFrame(
-          subject,
-          deadline,
-          Math.max(clock?.monotonic ?? Infinity, performance.now()),
-        );
-      };
+      // Physical checks can outlast the frame or the caller. Sample both deadlines afterward.
+      authorize = withEffectPreparation(
+        () => {
+          target?.();
+          writer?.();
+        },
+        (clock) => authorizeAntigravityFrame(subject, deadline, clock?.monotonic ?? Infinity),
+      );
       if (restart) {
         frame = {
           transport: this.#restartPort,

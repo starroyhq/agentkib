@@ -10,7 +10,11 @@ import {
   commitAcpDispatch,
   type AcpDispatchGuard,
 } from "../acp/prompt-dispatch";
-import { combineEffectSources, type EffectSourceCheck } from "../../managed/effect-permission";
+import {
+  combineEffectSources,
+  withEffectPreparation,
+  type EffectSourceCheck,
+} from "../../managed/effect-permission";
 import { finishManagedCommandWithAuthority } from "../../managed/transition-commit";
 import {
   REMOTE_ERROR_CODES,
@@ -422,11 +426,12 @@ export async function executeControl(
             request.requestId,
           ),
         },
-        // A committed dispatch only records intent. Recheck the same physical
-        // source at the shared transport's handoff, after the transaction.
+        // Recheck the committed dispatch's physical source before handoff samples its clock.
         combineEffectSources(
           controlSource,
-          record.binding?.storageScope === "shared-slot" ? () => verify() : undefined,
+          record.binding?.storageScope === "shared-slot"
+            ? withEffectPreparation(() => verify())
+            : undefined,
         ),
       );
       void context.dispatchStore.observeDispatch(record);

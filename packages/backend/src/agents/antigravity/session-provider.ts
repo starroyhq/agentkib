@@ -1,7 +1,7 @@
 import { matchesDelegatedAcpRestart, type DelegatedAcpRestart } from "../../managed/effect-handoff";
 import type { SharedActionCheck } from "./shared-write-evidence";
 import type { EffectSourceCheck } from "../../managed/effect-permission";
-import { holdAntigravitySharedWriterConflict } from "./shared-process-host";
+import { antigravitySharedWriterDomain } from "./shared-process-host";
 import type { AntigravityQuotaSendSource } from "./quota-terminal-ownership";
 import {
   antigravityNativePublisher,
@@ -206,7 +206,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     this.#dispatchStore = new AntigravityDispatchStore(
       localStore,
       (binding) => this.#shared.source(binding),
-      (shared, check) => this.#checkWritable(true, shared, check, true),
+      (shared, check) => this.#checkWritable(true, shared, check),
       (binding, version, database) => verifyPrivateCreateOrigin(host, binding, version, database),
     );
     this.#targets = new AntigravityTargets(host, {
@@ -282,15 +282,19 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     if (!target) return;
     if (!this.acpEnabled || !target.binding.slotId || target.workspaceId !== workspaceId)
       throw new AcpUndispatchedError("session-unavailable");
+    const verifyWorkspace = this.#shared.prepareQueueTarget(target.binding, target.workspace);
     const executable = this.host.sessions.antigravityControlExecutable();
     const shared = this.#shared.connection(executable, target.binding)?.owner;
     if (!shared) throw new AcpUndispatchedError("session-unavailable");
     const prove = await shared.prepareQueueWrite(target.binding.slotId, target.nativeId);
-    return (database) => {
+    const verify = (database?: DatabaseSync) => {
       if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
       this.#targets.verifyBinding(sessionId, target, "dispatch-check", database);
+      verifyWorkspace();
       prove(database);
     };
+    verify();
+    return verify;
   };
 
   #runnerBusyForDeletion(id: string): boolean {
@@ -395,7 +399,6 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     let privateCreate: Awaited<ReturnType<typeof preparePrivateCreate>> | undefined;
     let pendingPrivate: ReturnType<NonNullable<typeof privateCreate>["bind"]> | undefined;
     const refusal = await this.#writerRefusal(true, useShared);
-    if (useShared && refusal === "session-open-elsewhere") holdAntigravitySharedWriterConflict();
     if (refusal) return result("not-dispatched", { reason: refusal });
     let workspace: string;
     let executable: string;
@@ -506,9 +509,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       const privateBinding = pendingPrivate;
       if (privateCreate && !privateBinding) throw new AcpUndispatchedError("session-unavailable");
       const activeRunner = runner;
-      const registeredShared = privateCreate
-        ? undefined
-        : await this.#shared.register(runner, request.workspaceId, workspace);
+      const registeredShared = useShared
+        ? await this.#shared.register(runner, request.workspaceId, workspace)
+        : undefined;
       const binding = registeredShared?.binding;
       let lease;
       if (binding) {
@@ -787,7 +790,11 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   #writerRefusal(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     const writer = this.host.sessions.antigravityWriter;
     return shared
-      ? writer.sharedRefusal(this.#shared.recoverableProcess, check)
+      ? writer.sharedRefusal(
+          this.#shared.recoverableProcess,
+          check,
+          antigravitySharedWriterDomain(),
+        )
       : writer.refusal(fresh, check);
   }
   #liveRead(
@@ -810,16 +817,9 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
       (target, library) => this.#dispatchStore.quotaSourceCurrent(target, library),
     );
   }
-  async #checkWritable(
-    fresh: boolean,
-    shared = false,
-    check?: AntigravityAdmissionCheck,
-    write = false,
-  ) {
+  async #checkWritable(fresh: boolean, shared = false, check?: AntigravityAdmissionCheck) {
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     const refusal = await this.#writerRefusal(fresh, shared, check ?? "dispatch-check");
-    if (write && shared && refusal === "session-open-elsewhere")
-      holdAntigravitySharedWriterConflict();
     if (!this.acpEnabled) throw new Error(ANTIGRAVITY_ACP_DISABLED);
     if (refusal) throw new Error(refusal);
   }

@@ -2,7 +2,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { macProcessExecutableIdentity } from "../../mac-owned-process-tree";
 import { managedSessionHasUnknownCommands, withManagedLedgerReader } from "../../managed-ledger";
-import { readSharedSlotLease } from "../../sessions/shared-slot-leases";
+import { readSharedSlotLease, type SharedSlotLeaseHandle } from "../../sessions/shared-slot-leases";
 import { canonicalize } from "../../paths";
 import { userHome } from "../../mcp-config-read";
 import {
@@ -91,6 +91,18 @@ export class AntigravitySharedBindings {
   source(binding: Pick<ManagedBinding, "storageScope" | "slotId"> | undefined) {
     if (binding?.storageScope === "shared-slot" && binding.slotId)
       return sharedAntigravityStore(this.host.environment, this.host.dataDir, binding.slotId);
+  }
+
+  prepareQueueTarget(binding: ManagedBinding, workspace: string) {
+    const source = this.source(binding);
+    if (!source) throw new AcpUndispatchedError("session-unavailable");
+    // The final check may run while the queue transaction holds its write lock.
+    const physical = () =>
+      source.proveSharedWorkspace(binding.nativeId, workspace, 0).cliDatabaseIdentity;
+    const original = physical();
+    return () => {
+      if (physical() !== original) throw new AcpUndispatchedError("session-open-elsewhere");
+    };
   }
 
   /** Starting an existing physical slot requires every bound neighbor to be settled. */
@@ -185,8 +197,22 @@ export class AntigravitySharedBindings {
   }
 
   async register(runner: AntigravityManagedRunner, workspaceId: string, workspace: string) {
-    const lease = runner.sharedLease;
-    if (!lease) return undefined;
+    try {
+      const lease = runner.sharedLease;
+      if (!lease) throw new AcpUndispatchedError("session-unavailable");
+      return await this.#register(runner, lease, workspaceId, workspace);
+    } catch {
+      // The shared runner already received session/new. Keep this original claim unresolved.
+      throw new AntigravityRegistrationUnconfirmed();
+    }
+  }
+
+  async #register(
+    runner: AntigravityManagedRunner,
+    lease: SharedSlotLeaseHandle,
+    workspaceId: string,
+    workspace: string,
+  ) {
     const { dataDir, environment, store } = this.host;
     const nativeId = runner.sessionId;
     const binding = {
@@ -227,23 +253,23 @@ export class AntigravitySharedBindings {
       !bindingWorkspace(store.workspaces, { ...binding, createdAt: 0, retiredAt: null })
     )
       throw new AcpUndispatchedError("session-unavailable");
-    let registered: ReturnType<typeof registerSharedManagedBinding>;
-    try {
-      const verify = await runner.prepareSharedWrite();
-      if (!verify) throw new AcpUndispatchedError("session-unavailable");
-      registered = registerSharedManagedBinding(dataDir, binding, lease, Date.now(), (database) => {
+    const verify = await runner.prepareSharedWrite();
+    if (!verify) throw new AcpUndispatchedError("session-unavailable");
+    const registered = registerSharedManagedBinding(
+      dataDir,
+      binding,
+      lease,
+      Date.now(),
+      (database) => {
         verify(database);
         if (
           !bindingWorkspace(store.workspaces, { ...binding, createdAt: 0, retiredAt: null }) ||
-          source.proveSharedWorkspace(nativeId, workspace).cliDatabaseIdentity !==
+          source.proveSharedWorkspace(nativeId, workspace, 0).cliDatabaseIdentity !==
             version.cliDatabaseIdentity
         )
           throw new AcpUndispatchedError("session-open-elsewhere");
-      });
-    } catch {
-      // session/new has already returned. Keep this original claim unresolved.
-      throw new AntigravityRegistrationUnconfirmed();
-    }
+      },
+    );
     // Native session/new must allocate a new ID, even after a connection lost its in-memory history.
     if (registered.status !== "created") throw new AcpUndispatchedError("session-unavailable");
     projectAntigravityBinding(store.sessions, registered.binding);

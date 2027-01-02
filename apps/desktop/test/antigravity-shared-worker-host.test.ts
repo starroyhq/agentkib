@@ -320,6 +320,9 @@ function fixture(
     undefined,
     policy,
   );
+  vi.spyOn(processHost, "antigravitySharedWriterDomain").mockReturnValue(
+    new AntigravitySharedWriterDomain(),
+  );
   if (!realWriter) vi.spyOn(readers.antigravityWriter, "sharedRefusal").mockResolvedValue(null);
   vi.spyOn(AntigravityHistory.prototype, "controlExecutable").mockReturnValue(
     realpathSync(process.execPath),
@@ -2047,6 +2050,88 @@ it.each([false, true])(
   },
 );
 
+it.each(["external CLI", "incomplete table", "cold attach"] as const)(
+  "C2 preserves an early shared writer observation across attempts (%s)",
+  async (scenario) => {
+    const domain = new AntigravitySharedWriterDomain();
+    const f = fixture(false, false, undefined, true, 100, false, false, undefined, () =>
+      domain.sample(() => false),
+    );
+    vi.mocked(processHost.antigravitySharedWriterDomain).mockReturnValue(domain);
+    const quiet = `1 0 /sbin/launchd\n${process.pid} 1 /fixture/backend\n`;
+    fixtureProcessTable(() => quiet);
+    const { sessionId, accepted } = await f.create();
+    expect(accepted).toBe(true);
+    await f.finishTurn(sessionId);
+    if (scenario === "cold attach") expect(f.confirmExit()).toBe(true);
+    const live = await f.live(sessionId);
+    const offset = f.writes.length;
+    const send = (requestId: string, revision: number) =>
+      f.web.managedControl({
+        operation: "send",
+        sessionId,
+        requestId,
+        deviceId,
+        runtimeBootId: live.runtimeBootId,
+        expectedRevision: revision,
+        experimentalEnabled: true,
+        text: "C2 writer observation",
+      });
+    const incomplete = scenario === "incomplete table";
+    fixtureProcessTable(() => (incomplete ? "1\n" : `${quiet}200 1 /fixture/agy\n`));
+    const first = await send(randomUUID(), live.revision);
+    expect(first).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+    expect(f.writes).toHaveLength(offset);
+    fixtureProcessTable(() => quiet);
+    const current = await f.live(sessionId);
+    const requestId = randomUUID();
+    const second = await send(requestId, current.revision);
+    const prompts = f.writes.slice(offset).filter(({ method }) => method === "session/prompt");
+    expect(prompts).toHaveLength(incomplete ? 1 : 0);
+    expect(second).toMatchObject({ accepted: incomplete });
+    expect(first).toMatchObject({
+      reason: incomplete ? "session-unavailable" : "writer-ownership-unverified",
+    });
+    if (incomplete) {
+      await f.finishTurn(sessionId);
+      return;
+    }
+    expect(second).toMatchObject({
+      controlOutcome: "not-dispatched",
+      reason: "writer-ownership-unverified",
+    });
+    expect(f.receipt(requestId)).toMatchObject({ status: "not-dispatched" });
+    if (scenario === "external CLI") expect(f.confirmExit()).toBe(true);
+    const retired = await f.live(sessionId);
+    const queueId = randomUUID();
+    await expect(
+      f.web.managedControl({
+        operation: "queue-add",
+        sessionId,
+        requestId: queueId,
+        deviceId,
+        runtimeBootId: retired.runtimeBootId,
+        expectedRevision: retired.revision,
+        experimentalEnabled: true,
+        text: "C2 retain refusal for a retired slot",
+      }),
+    ).rejects.toThrow("writer-ownership-unverified");
+    expect(f.receipt(queueId)).not.toMatchObject({ status: "accepted" });
+    expect(f.writes).toHaveLength(offset);
+
+    const neighbor = fixture(false, false, undefined, true);
+    vi.mocked(processHost.antigravitySharedWriterDomain).mockReturnValue(domain);
+    fixtureProcessTable(() => quiet);
+    expect(await neighbor.create()).toMatchObject({
+      accepted: false,
+      controlOutcome: "not-dispatched",
+      reason: "writer-ownership-unverified",
+    });
+    expect(neighbor.launches()).toBe(0);
+    expect(neighbor.writes).toEqual([]);
+  },
+);
+
 it.each(["session/close", "session/resume"] as const)(
   "C2 checks restart %s in the actual delivery permit",
   async (refusedMethod) => {
@@ -2091,31 +2176,107 @@ it.each(["session/close", "session/resume"] as const)(
   },
 );
 
-it("C2 registration refuses a physical replacement under the registration write lock", async () => {
-  const f = fixture();
-  const nativeId = randomUUID();
+it.each(["physical replacement", "retired lease", "moved workspace"] as const)(
+  "C2 preserves the native create when registration loses %s evidence",
+  async (scenario) => {
+    const f = fixture(scenario === "moved workspace");
+    const nativeId = randomUUID();
+    const requestId = randomUUID();
+    f.reuseNextNativeId(nativeId);
+    const exec = DatabaseSync.prototype.exec;
+    let swaps = 0;
+    const write = vi
+      .spyOn(DatabaseSync.prototype, "exec")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        const registering =
+          sql === "BEGIN IMMEDIATE" && !swaps && new Error().stack?.includes("registerBinding");
+        if (registering && scenario === "retired lease") {
+          swaps++;
+          f.retireSlotLease();
+        }
+        exec.call(this, sql);
+        if (registering && scenario === "physical replacement") {
+          swaps++;
+          f.replaceTrajectory(nativeId);
+        }
+      });
+    try {
+      expect(await f.create(requestId)).toMatchObject({
+        accepted: false,
+        controlOutcome: "unknown",
+      });
+      expect(swaps).toBe(scenario === "moved workspace" ? 0 : 1);
+      expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(1);
+      expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(0);
+      expect(f.binding(f.sessionForNative(nativeId))).toMatchObject({ status: "missing" });
+      expect(f.receipt(requestId)).toMatchObject({ found: true, status: "unknown" });
+      const frames = [...f.writes];
+      expect(await f.create(requestId)).toMatchObject({ requestId, controlOutcome: "unknown" });
+      expect(f.writes).toEqual(frames);
+    } finally {
+      write.mockRestore();
+    }
+  },
+);
+
+it.each(
+  ["resident", "retired"].flatMap((state) =>
+    ["unchanged", "missing library", "moved workspace", "replaced library"].map((change) => ({
+      state,
+      change,
+    })),
+  ),
+)("C2 verifies a $state queue target after sampling ($change)", async ({ state, change }) => {
+  const domain = new AntigravitySharedWriterDomain();
+  let duringSample: (() => void) | undefined;
+  const f = fixture(false, false, undefined, false, 100, false, false, undefined, async () => {
+    duringSample?.();
+    return domain.sample(() => false);
+  });
+  fixtureProcessTable(() => `1 0 /sbin/launchd\n${process.pid} 1 /fixture/backend\n`);
+  const { sessionId, accepted } = await f.create();
+  expect(accepted).toBe(true);
+  await f.finishTurn(sessionId);
+  if (state === "retired") expect(f.confirmExit()).toBe(true);
+  expect(f.readSlotLease()?.state).toBe(state === "retired" ? "retired" : "active");
+  const live = await f.live(sessionId);
+  const nativeId = f.nativeId(sessionId);
   const requestId = randomUUID();
-  f.reuseNextNativeId(nativeId);
-  const exec = DatabaseSync.prototype.exec;
-  let swaps = 0;
-  const write = vi
-    .spyOn(DatabaseSync.prototype, "exec")
-    .mockImplementation(function (this: DatabaseSync, sql) {
-      exec.call(this, sql);
-      if (sql === "BEGIN IMMEDIATE" && !swaps && new Error().stack?.includes("registerBinding")) {
-        swaps++;
-        f.replaceTrajectory(nativeId);
-      }
-    });
-  try {
-    expect(await f.create(requestId)).toMatchObject({ accepted: false, controlOutcome: "unknown" });
-    expect(swaps).toBe(1);
-    expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(1);
-    expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(0);
-    expect(f.binding(f.sessionForNative(nativeId))).toMatchObject({ status: "missing" });
-    expect(f.receipt(requestId)).toMatchObject({ found: true, status: "unknown" });
-  } finally {
-    write.mockRestore();
+  const offset = f.writes.length;
+  const launches = f.launches();
+  let samples = 0;
+  duringSample = () => {
+    duringSample = undefined;
+    samples++;
+    if (change === "missing library") f.removeTrajectory(nativeId);
+    if (change === "moved workspace") f.moveSummary(nativeId);
+    if (change === "replaced library") f.replaceTrajectory(nativeId);
+  };
+  const request = {
+    operation: "queue-add",
+    sessionId,
+    requestId,
+    deviceId,
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text: "C2 preserve original queue target",
+  };
+  const result = await f.web.managedControl(request).catch((error: Error) => ({
+    accepted: false,
+    reason: error.message,
+  }));
+  expect(samples).toBe(1);
+  expect(result).toMatchObject({ accepted: change === "unchanged" });
+  expect(f.writes).toHaveLength(offset);
+  expect(f.launches()).toBe(launches);
+  const row = (await f.web.serialScheduleList()).find((entry) => entry.sessionId === sessionId);
+  if (change === "unchanged") {
+    expect(row?.pending).toBe(true);
+    expect(await f.web.managedControl(request)).toEqual(result);
+  } else {
+    expect(row?.pending).not.toBe(true);
+    expect(f.receipt(requestId)).not.toMatchObject({ status: "accepted" });
   }
 });
 
@@ -2239,6 +2400,107 @@ it("C2 samples the queue handoff again after a successful reservation", async ()
     next: { itemId: fields.itemId, requestId: fields.requestId },
   });
 });
+
+it.each(["reserveSerial", "dispatchSerial"] as const)(
+  "C2 checks physical identity inside the %s transaction",
+  async (point) => {
+    const f = fixture();
+    const { sessionId, accepted } = await f.create();
+    expect(accepted).toBe(true);
+    const live = await f.live(sessionId);
+    const initial = await f.web.managedControl({
+      operation: "queue-add",
+      sessionId,
+      requestId: randomUUID(),
+      deviceId,
+      runtimeBootId: live.runtimeBootId,
+      expectedRevision: live.revision,
+      experimentalEnabled: true,
+      text: "C2 verify the existing queue item under lock",
+    });
+    expect(initial).toMatchObject({ accepted: true });
+    await f.finishTurn(sessionId);
+    const current = () =>
+      f.web.serialScheduleList().then((rows) => rows.find((row) => row.sessionId === sessionId));
+    const row = await current();
+    if (!row?.next) throw new Error("Expected original queue item");
+    const fields = {
+      sessionId,
+      requestId: row.next.requestId,
+      deviceId: row.next.deviceId,
+      runtimeBootId: row.runtimeBootId,
+      expectedRevision: row.revision,
+      itemId: row.next.itemId,
+    };
+    const exec = DatabaseSync.prototype.exec;
+    const offset = f.writes.length;
+    const oldStackLimit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 60;
+    let target: DatabaseSync | undefined;
+    let dispatched = 0;
+    const transaction = vi
+      .spyOn(DatabaseSync.prototype, "exec")
+      .mockImplementation(function (this: DatabaseSync, sql) {
+        exec.call(this, sql);
+        if (!target && sql === "BEGIN IMMEDIATE" && new Error().stack?.includes(point)) {
+          target = this;
+          const file = path.join(f.slotDirectory(), "conversation_summaries.db");
+          renameSync(file, file + ".before-c2");
+          copyFileSync(file + ".before-c2", file);
+        }
+        if (this === target && sql === "COMMIT") {
+          const row = this.prepare(`SELECT json_extract(item.value,'$.status') AS status
+            FROM claude_host_states, json_each(record,'$.work') AS item
+            WHERE json_extract(item.value,'$.id')=?`).get(fields.itemId);
+          if (row?.status === "dispatched") dispatched++;
+        }
+      });
+    const refused = (error: Error) => ({
+      accepted: false,
+      reason: error.message,
+      permitId: undefined,
+    });
+    try {
+      const permit = await f.web
+        .serialSchedule({ ...fields, operation: "schedule-prepare" })
+        .catch(refused);
+      if (point === "reserveSerial") {
+        expect.soft(permit).toMatchObject({ accepted: false });
+        expect.soft(permit.permitId).toBeUndefined();
+      } else {
+        expect(permit).toMatchObject({ accepted: true, permitId: expect.any(String) });
+        const result = await f.web
+          .serialSchedule({
+            ...fields,
+            operation: "schedule-dispatch",
+            permitId: permit.permitId,
+            restrictNativePolicy: false,
+          })
+          .catch(refused);
+        expect.soft(result).toMatchObject({ accepted: false });
+      }
+    } finally {
+      transaction.mockRestore();
+      Error.stackTraceLimit = oldStackLimit;
+    }
+    expect(target).toBeDefined();
+    expect(dispatched).toBe(0);
+    expect(f.writes).toHaveLength(offset);
+    expect(await current()).toMatchObject({ pending: true });
+    const ledger = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    try {
+      expect(
+        ledger
+          .prepare(`SELECT json_extract(item.value,'$.status') AS status
+            FROM claude_host_states, json_each(record,'$.work') AS item
+            WHERE json_extract(item.value,'$.id')=?`)
+          .get(fields.itemId),
+      ).toMatchObject({ status: "pending" });
+    } finally {
+      ledger.close();
+    }
+  },
+);
 
 it("C2 checks the reattached slot again before publishing its runner", async () => {
   const f = fixture();

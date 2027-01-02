@@ -247,7 +247,7 @@ function boundedRead(root: string, relative: string): Buffer | null {
     closeSync(fd);
   }
 }
-function openDatabase(root: string) {
+function openDatabase(root: string, timeout = 100) {
   const name = "conversation_summaries.db";
   const maxSize = 512 * 1024 * 1024;
   const file = safeFile(root, name, maxSize);
@@ -273,7 +273,7 @@ function openDatabase(root: string) {
   const initial = version();
   const db = new DatabaseSync(closed ? `${pathToFileURL(file).href}?immutable=1` : file, {
     readOnly: true,
-    timeout: 100,
+    timeout,
   });
   try {
     db.exec("PRAGMA query_only=ON; BEGIN DEFERRED");
@@ -438,9 +438,13 @@ export class AntigravityLocalStore {
     return slot;
   }
 
-  proveSharedWorkspace(id: string, workspace: string): AntigravityTrajectoryVersion {
+  proveSharedWorkspace(
+    id: string,
+    workspace: string,
+    timeout?: number,
+  ): AntigravityTrajectoryVersion {
     if (!this.storage) throw new Error("session-unavailable");
-    return this.#proveWorkspace(id, workspace, false);
+    return this.#proveWorkspace(id, workspace, false, timeout);
   }
 
   provePrivateWorkspace(id: string, workspace: string): AntigravityTrajectoryVersion {
@@ -472,12 +476,12 @@ export class AntigravityLocalStore {
     }
   }
 
-  #proveWorkspace(id: string, workspace: string, requireUniqueCli: boolean) {
+  #proveWorkspace(id: string, workspace: string, requireUniqueCli: boolean, timeout?: number) {
     const version = this.trajectoryVersion(id, true, requireUniqueCli);
     if (!version.cliDatabaseIdentity || version.appIde)
       throw new Error(version.appIde ? "session-read-only" : "session-unavailable");
     const root = this.#cliRoot();
-    const source = root && openDatabase(root);
+    const source = root && openDatabase(root, timeout);
     if (!source) throw new Error("session-unavailable");
     try {
       const row = trajectoryWorkspaceRow(source.db, id);

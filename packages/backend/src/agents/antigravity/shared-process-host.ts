@@ -26,8 +26,8 @@ export { acquireAntigravityAuthLease } from "./shared-process-ownership";
 
 const owners = new Map<string, AntigravitySharedProcess>();
 const writerDomain = new AntigravitySharedWriterDomain();
-export function holdAntigravitySharedWriterConflict() {
-  writerDomain.holdConflict();
+export function antigravitySharedWriterDomain() {
+  return writerDomain;
 }
 
 const EXIT_GRACE_MS = 400;

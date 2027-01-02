@@ -98,6 +98,11 @@ export class AntigravitySharedWriterDomain {
     if (this.#conflict) throw new AcpUndispatchedError("writer-ownership-unverified");
   };
 
+  observe(evidence: WriterEvidence) {
+    if (evidence === "ownership-unverified") this.holdConflict();
+    return this.#conflict ? "writer-ownership-unverified" : null;
+  }
+
   async sample(owned: typeof isOwnedAcpProcess) {
     this.assertCurrent();
     const commands = new Commands();
@@ -108,7 +113,7 @@ export class AntigravitySharedWriterDomain {
         owned,
         false,
       );
-      if (evidence === "ownership-unverified") this.holdConflict();
+      this.observe(evidence);
       this.assertCurrent();
       if (evidence === "process-table-unverified")
         throw new AcpUndispatchedError("writer-ownership-unverified");
@@ -153,26 +158,30 @@ export class AntigravityWriter {
   sharedRefusal(
     recoverable?: (pid: number, executable: string) => boolean,
     check?: AntigravityAdmissionCheck,
+    domain?: AntigravitySharedWriterDomain,
   ): Promise<string | null> {
     if (!AntigravityWriter.supported()) return Promise.resolve("platform-unsupported");
-    if (recoverable) return this.#observed(this.#probe(true, recoverable), check);
+    if (recoverable) return this.#observed(this.#probe(true, recoverable), check, domain);
     if (!this.#sharedFollowing)
       this.#sharedFollowing = this.#probe(true).finally(() => {
         this.#sharedFollowing = undefined;
       });
-    return this.#observed(this.#sharedFollowing, check);
+    return this.#observed(this.#sharedFollowing, check, domain);
   }
 
   async #observed(
     evidence: WriterEvidence | Promise<WriterEvidence>,
     check?: AntigravityAdmissionCheck,
+    domain?: AntigravitySharedWriterDomain,
   ) {
     const started = performance.now();
     // A background sample can finish after the request's control context has closed.
     const fingerprint = check === "post-dispatch" ? currentWorkerAdmissionFingerprint() : undefined;
     const result = await evidence;
+    const held = domain?.observe(result);
     if (check)
       traceAntigravityAdmission({ stage: "writer-evidence", result, check }, started, fingerprint);
+    if (held) return held;
     if (result === "process-table-unverified") return "session-unavailable";
     return result === "ownership-unverified" ? "session-open-elsewhere" : null;
   }

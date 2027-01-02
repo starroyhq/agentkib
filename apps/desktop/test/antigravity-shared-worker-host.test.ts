@@ -429,6 +429,7 @@ function fixture(
       wait: async () => {},
       prepareWriteTarget: (options, slot) =>
         prepareSharedWriteEvidence(options.environment, slot, options.authBase),
+      sampleRetiredWriteDomain: checkSharedWriteDomain,
       async spawn(_options, slot, lifecycle) {
         beforeSpawn?.();
         lifecycle.beforeSpawn();
@@ -1933,6 +1934,24 @@ it.each(["App", "incomplete table"] as const)(
       f.writes.slice(offset).filter(({ method }) => method === "session/set_config_option"),
     ).toHaveLength(observation === "App" ? 0 : 1);
     expect(retry).toMatchObject({ accepted: observation !== "App" });
+    if (observation === "App") {
+      expect(f.confirmExit()).toBe(true);
+      const retired = await f.live(created.sessionId);
+      const requestId = randomUUID();
+      await expect(
+        f.web.managedControl({
+          operation: "queue-add",
+          sessionId: created.sessionId,
+          requestId,
+          deviceId,
+          runtimeBootId: retired.runtimeBootId,
+          expectedRevision: retired.revision,
+          experimentalEnabled: true,
+          text: "Synthetic C2 retired queue",
+        }),
+      ).rejects.toThrow("writer-ownership-unverified");
+      expect(f.receipt(requestId)).not.toMatchObject({ status: "accepted" });
+    }
   },
 );
 

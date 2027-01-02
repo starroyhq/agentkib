@@ -1146,10 +1146,10 @@ export class SerialSessionQueue {
     let verify: QueueWriteCheck | undefined;
     try {
       live = await this.live(scope.sessionId);
-      const evidence = this.prepareQueueWrite?.(scope);
-      verify = evidence && (await evidence);
       this.#assertLive(scope, live, request.expectedRevision);
       if (!this.#dispatchReady(scope, live)) throw new Error("session-busy");
+      const evidence = this.prepareQueueWrite?.(scope);
+      verify = evidence && (await evidence);
     } catch (error) {
       if (request.operation === "schedule-prepare") throw error;
       const permit = preparedPermit();

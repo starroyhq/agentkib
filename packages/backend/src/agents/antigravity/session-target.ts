@@ -702,7 +702,7 @@ export class AntigravityTargets {
   sharedQueueTarget(sessionId: string) {
     const binding = this.#managedBinding(sessionId, "dispatch-check");
     if (binding?.storageScope !== "shared-slot") return;
-    return this.#boundTarget(binding, "dispatch-check");
+    return { ...this.#boundTarget(binding, "dispatch-check"), binding };
   }
 
   boundRecoveryTarget(sessionId: string, workspaceId: string) {

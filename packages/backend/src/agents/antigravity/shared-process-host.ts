@@ -89,6 +89,7 @@ const host: AntigravitySharedProcessHost = {
   now: Date.now,
   prepareWriteTarget: (options, slot) =>
     prepareSharedWriteEvidence(options.environment, slot, options.authBase),
+  sampleRetiredWriteDomain: () => writerDomain.sample(() => false),
   wait: (ms, signal) => delay(ms, undefined, { signal }),
   async spawn(options, slotDir, lifecycle, beforeLoginRetirement) {
     const { dataDir, authBase, executable, environment, launchRevision } = options;

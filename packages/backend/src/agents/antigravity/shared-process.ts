@@ -17,6 +17,7 @@ import {
   activateSharedSlotLease,
   beginSharedSlotLease,
   readSharedSlotLease,
+  readSharedSlotLeaseForSlot,
   retireSharedSlotLease,
   sameSharedProcessIdentity,
   sharedSlotLeaseMatches,
@@ -81,6 +82,7 @@ export type AntigravitySharedProcessHost = {
   groupGone: (pgid: number) => boolean;
   terminate(process: ProcessIdentity, options: AntigravitySharedProcessOptions): Promise<boolean>;
   prepareWriteTarget?(options: AntigravitySharedProcessOptions, slot: string): PrepareSharedFrame;
+  sampleRetiredWriteDomain?(): Promise<EffectSourceCheck | void>;
   spawn(
     options: AntigravitySharedProcessOptions,
     slotDir: string,
@@ -241,6 +243,51 @@ export class AntigravitySharedProcess {
     return (this.#closing = this.#settledExit
       ? waitForAntigravityExit(this.#settledExit)
       : Promise.resolve(!this.#uncertain));
+  }
+
+  async prepareQueueWrite(slotId: string, nativeId: string) {
+    const { authBase, dataDir, bindingHostId, launchRevision } = this.options;
+    const current = this.#current;
+    if (current?.client.transportOpen) {
+      if (current.closing || current.lease.slotId !== slotId) throw unavailable();
+      return current.client.prepareSharedAction(nativeId);
+    }
+    const revision = launchRevision?.();
+    const writer = await this.host.sampleRetiredWriteDomain?.();
+    const lease = readSharedSlotLease(dataDir, authBase);
+    const prepare = this.host.prepareWriteTarget;
+    if (
+      !prepare ||
+      lease?.state !== "retired" ||
+      lease.slotId !== slotId ||
+      lease.bindingHostId !== bindingHostId ||
+      this.#uncertain ||
+      this.#starting
+    )
+      throw unavailable();
+    const target = prepare(this.options, antigravitySharedSlotPath(dataDir, slotId))(nativeId);
+    return (database?: DatabaseSync) => {
+      const observed = database
+        ? readSharedSlotLeaseForSlot(database, slotId)
+        : readSharedSlotLease(dataDir, authBase);
+      if (
+        observed?.state !== "retired" ||
+        observed.authBase !== authBase ||
+        observed.slotId !== slotId ||
+        observed.bindingHostId !== bindingHostId ||
+        observed.leaseEpoch !== lease.leaseEpoch ||
+        observed.hostInstanceId !== lease.hostInstanceId ||
+        observed.recordedAt !== lease.recordedAt ||
+        !sameSharedProcessIdentity(observed.process, lease.process) ||
+        launchRevision?.() !== revision ||
+        this.#uncertain ||
+        this.#starting ||
+        this.#current?.client.transportOpen
+      )
+        throw unavailable();
+      target(database);
+      writer?.();
+    };
   }
 
   withSlotCustody<T>(slotId: string, nativeId: string, run: () => T): T {
@@ -1127,6 +1174,7 @@ export class AntigravitySharedProcess {
       const boundConnection = connection;
       const prepareTarget = this.host.prepareWriteTarget?.(this.options, slot);
       client.bindSharedWriteEvidence((nativeId) => {
+        const actionRevision = this.options.launchRevision?.();
         const target = prepareTarget?.(nativeId);
         return (database) => {
           const leaseCurrent = database
@@ -1138,7 +1186,7 @@ export class AntigravitySharedProcess {
             this.#current !== boundConnection ||
             boundConnection.closing ||
             !boundConnection.client.transportOpen ||
-            this.options.launchRevision?.() !== launchRevision ||
+            this.options.launchRevision?.() !== actionRevision ||
             leaseCurrent !== true
           )
             throw unavailable();

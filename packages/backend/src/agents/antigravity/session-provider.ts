@@ -280,14 +280,14 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
   ): Promise<SharedActionCheck | undefined> => {
     const target = this.#targets.sharedQueueTarget(sessionId);
     if (!target) return;
-    const record = this.#attachments.get(sessionId);
-    if (!record || target.workspaceId !== workspaceId)
+    if (!this.acpEnabled || !target.binding.slotId || target.workspaceId !== workspaceId)
       throw new AcpUndispatchedError("session-unavailable");
-    const prove = await record.runner.prepareSharedWrite();
-    if (!prove) throw new AcpUndispatchedError("session-unavailable");
+    const executable = this.host.sessions.antigravityControlExecutable();
+    const shared = this.#shared.connection(executable, target.binding)?.owner;
+    if (!shared) throw new AcpUndispatchedError("session-unavailable");
+    const prove = await shared.prepareQueueWrite(target.binding.slotId, target.nativeId);
     return (database) => {
-      if (this.#attachments.get(sessionId) !== record || !this.acpEnabled)
-        throw new AcpUndispatchedError("session-unavailable");
+      if (!this.acpEnabled) throw new AcpUndispatchedError("session-unavailable");
       this.#targets.verifyBinding(sessionId, target, "dispatch-check", database);
       prove(database);
     };

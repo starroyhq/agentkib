@@ -20,6 +20,7 @@ import {
   summarizeSessionScopeMigration,
 } from "./session-scope-migration";
 import {
+  type SessionScopeRecord,
   SESSION_SCOPE_REGISTRY_META_TABLE,
   SESSION_SCOPE_REGISTRY_TABLE,
 } from "./session-scope-registry";
@@ -33,10 +34,12 @@ export function inspectSessionScopeMigration(store: Pick<BackendStore, "sql" | "
   database.exec("BEGIN DEFERRED");
   try {
     const rows = [
-      ...sql.rows("SELECT id,workspace_id,agent,created_at,updated_at FROM conversation_sessions"),
+      ...sql.rows(
+        "SELECT id,workspace_id,agent,created_at,updated_at FROM conversation_sessions ORDER BY id",
+      ),
       ...(hasTable("conversation_collection_sessions")
         ? sql.rows(
-            "SELECT id,workspace_id,agent,created_at,updated_at FROM conversation_collection_sessions",
+            "SELECT id,workspace_id,agent,created_at,updated_at FROM conversation_collection_sessions ORDER BY id",
           )
         : []),
     ];
@@ -48,7 +51,7 @@ export function inspectSessionScopeMigration(store: Pick<BackendStore, "sql" | "
     const counts = new Map<string, number>();
     const ids = rows.map(({ id }) => String(id));
     for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
-    const records =
+    const records: ReadonlyMap<string, SessionScopeRecord> =
       typeof registryGeneration === "bigint" && registryGeneration >= 0n
         ? sessions.scopeRegistry.readForSessions(ids)
         : new Map();

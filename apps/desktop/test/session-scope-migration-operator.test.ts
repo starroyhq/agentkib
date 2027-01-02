@@ -13,6 +13,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -37,6 +39,11 @@ import { sessionScopeNativeIdentityHash } from "../../../packages/backend/src/se
 const timestamp = "2026-12-28T00:00:00Z";
 const marker = "synthetic-migration-marker";
 const backendBundle = path.resolve("dist-electron/backend.cjs");
+const waitForIndexing = (assertion: () => Promise<void>) =>
+  vi.waitFor(assertion, { timeout: 5_000 });
+const { createIsolatedWorkerEnvironment } = createRequire(import.meta.url)(
+  "../scripts/backend-worker-smoke-environment.cjs",
+) as { createIsolatedWorkerEnvironment(root: string): NodeJS.ProcessEnv };
 
 function fixture() {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), "ak-scope-migration-")));
@@ -46,8 +53,7 @@ function fixture() {
   for (const directory of [home, project, archive]) mkdirSync(directory, { mode: 0o700 });
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const environment = {
-    HOME: home,
-    USERPROFILE: home,
+    ...createIsolatedWorkerEnvironment(home),
     PATH: root,
     HERMES_HOME: home,
     CODEX_HOME: path.join(home, "codex"),
@@ -87,9 +93,15 @@ function fixture() {
     "healthy",
     timestamp,
   );
-  const rows = new HermesSessions(environment).list(project).sessions.map(({ session }) => session);
+  const sources = new HermesSessions(environment).list(project).sessions;
+  const refs = new Map(
+    sources.flatMap(({ source, session }) =>
+      source.type === "sqlite" ? [[source.sessionId, session.native_ref] as const] : [],
+    ),
+  );
+  const rows = sources.map(({ session }) => session);
   store.sessions.sync("workspace", "hermes", rows);
-  const id = (nativeId: string) => store.sessions.id("hermes", nativeId);
+  const id = (nativeId: string) => store.sessions.id("hermes", refs.get(nativeId)!);
   const register = (nativeId: string) =>
     store.sessions.scopeRegistry.register({
       sessionId: id(nativeId),
@@ -97,7 +109,7 @@ function fixture() {
       agent: "hermes",
       scope: "owned",
       evidence: "created",
-      nativeIdentityHash: sessionScopeNativeIdentityHash("hermes", nativeId),
+      nativeIdentityHash: sessionScopeNativeIdentityHash("hermes", refs.get(nativeId)!),
       sourceHostId: null,
       recordedAt: timestamp,
       revokedAt: null,
@@ -126,7 +138,7 @@ it(
     const query = () =>
       search.request(searchMethods.query, { query: marker }) as Promise<HistorySearchResult>;
     search.refresh(undefined, true);
-    await vi.waitFor(async () => expect((await query()).hits).toHaveLength(3));
+    await waitForIndexing(async () => expect((await query()).hits).toHaveLength(3));
     const backupFile = path.join(f.archive, "older.sqlite");
     const opening = await prepareSessionScopeMigration(search, backupFile);
     expect(opening).toMatchObject({
@@ -156,17 +168,32 @@ it(
       "2026-12-28T00:01:00Z",
     );
     for (let count = 0; count < 2; count++) {
+      const cache = new DatabaseSync(search.filename);
+      try {
+        cache.exec("PRAGMA busy_timeout=1000");
+        cache.prepare("INSERT INTO metadata VALUES(?,?)").run("fixture-cache-tag", "discard me");
+      } finally {
+        cache.close();
+      }
       expect(await rollbackSessionScopeMigration(search, backupFile)).toMatchObject({
         total: 3,
         owned: 1,
         unregistered: 2,
         registryGeneration: "3",
       });
-      await vi.waitFor(async () => {
+      await waitForIndexing(async () => {
         expect((await query()).hits.map(({ location }) => location.sessionId)).toEqual([
           f.id("kept"),
         ]);
       });
+      const rebuilt = new DatabaseSync(search.filename, { readOnly: true });
+      try {
+        expect(
+          rebuilt.prepare("SELECT value FROM metadata WHERE key=?").get("fixture-cache-tag"),
+        ).toBeUndefined();
+      } finally {
+        rebuilt.close();
+      }
       expect(f.store.sessions.listCatalog("workspace").map(({ id }) => id)).toEqual([f.id("kept")]);
       expect(f.store.sessions.scopeRegistry.get(f.id("revoked"))).toEqual(tombstone);
       expect(f.store.sessions.scopeRegistry.generation()).toBe(3n);
@@ -226,6 +253,20 @@ it.skipIf(process.platform === "win32")(
   { timeout: 25_000 },
   async () => {
     const f = fixture();
+    const listener = createServer().listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    const { port } = listener.address() as AddressInfo;
+    const closed = once(listener, "close");
+    listener.close();
+    await closed;
+    writeFileSync(
+      path.join(f.root, "preferences.json"),
+      JSON.stringify({
+        session_index_enabled: true,
+        session_content_search_enabled: false,
+        mcp_network: { port, lan_enabled: false, lan_risk_accepted: false },
+      }),
+    );
     try {
       f.store.sql.database.exec(
         "DROP TABLE session_scope_registry; DROP TABLE session_scope_registry_meta",

@@ -941,11 +941,29 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
-  it.skipIf(process.platform === "win32").each(["unchanged", "replaced", "revoked"] as const)(
-    "handles I1b settled create replay with %s ownership evidence",
-    async (change) => {
-      await openPrivateBackend();
-      const { native, session: id, requestId } = await createPrivateSession();
+  it.skipIf(process.platform === "win32").each([
+    ["strict-private", "unchanged"],
+    ["shared", "unchanged"],
+    ["strict-private", "replaced"],
+    ["strict-private", "revoked"],
+  ] as const)(
+    "handles I1b %s settled create replay with %s ownership evidence",
+    async (mode, change) => {
+      await openPrivateBackend(false, mode === "shared" ? "shared" : undefined);
+      const native = randomUUID();
+      const owner = mode === "shared" ? await installSharedAcp(native) : undefined;
+      if (!owner) acp.onCreate(() => newPrivateNativeSession(native));
+      const submitted = privateRequest();
+      const { requestId } = submitted;
+      let id: string;
+      try {
+        const created = await host.http("/managed/create", submitted);
+        expect(created).toMatchObject({ status: 200, body: { accepted: true, completed: true } });
+        id = String(created.body.sessionId);
+        await finishPrivateCreate(id, promptFrames()[0]!);
+      } finally {
+        await owner?.close();
+      }
       const request = host.calls
         .filter(({ method }) => method === RUNTIME_METHODS.sessionRequest)
         .map(({ params }) => params as Record<string, unknown>)
@@ -977,7 +995,9 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
         expect(indexedOwnership(id)).toBeUndefined();
 
         if (change === "unchanged") {
-          await expect(replay({ ...request, deviceId: "another-device" })).rejects.toThrow();
+          await expect(replay({ ...request, deviceId: "another-device" })).rejects.toThrow(
+            "request-id-reused-with-different-input",
+          );
           expect(indexedOwnership(id)).toBeUndefined();
         } else if (change === "replaced") {
           const path = privateTrajectory(native);
@@ -1021,11 +1041,20 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           expect(scopeRegistry.get(id)?.revokedAt).toBe(revokedAt);
           expect(scopeRegistry.generation()).toBeGreaterThan(originalGeneration);
         }
+        stopObservingIndex?.();
+        stopObservingIndex = undefined;
+        const exec = DatabaseSync.prototype.exec;
+        let repeatIndexWrites = 0;
+        const observeRepeat = vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
+          this: DatabaseSync,
+          sql: string,
+        ) {
+          if (sql === "BEGIN IMMEDIATE" && this.location() === privateIndexPath())
+            repeatIndexWrites++;
+          exec.call(this, sql);
+        });
+        stopObservingIndex = () => observeRepeat.mockRestore();
         const generation = scopeRegistry.generation();
-        const beforeRepeat = independent.sql.one(
-          "SELECT last_indexed_at FROM conversation_sessions WHERE id=?",
-          id,
-        );
         expect(await replay()).toMatchObject({
           requestId,
           sessionId: id,
@@ -1033,9 +1062,7 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
           completed: true,
         });
         expect(scopeRegistry.generation()).toBe(generation);
-        expect(
-          independent.sql.one("SELECT last_indexed_at FROM conversation_sessions WHERE id=?", id),
-        ).toEqual(beforeRepeat);
+        expect(repeatIndexWrites).toBe(0);
         expect(acp.frames.filter(({ method }) => method === "session/new")).toHaveLength(1);
         expect(promptFrames()).toHaveLength(1);
       } finally {

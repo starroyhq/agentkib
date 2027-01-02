@@ -1483,6 +1483,104 @@ it("persists the real session origin from the production create settlement", asy
   await f.finishTurn(created.sessionId);
 });
 
+it("C3 preserves the original receipt across retirement and a new lease on the same slot", async () => {
+  const f = fixture();
+  const requestId = randomUUID();
+  const created = await f.create(requestId);
+  expect(created).toMatchObject({ accepted: true });
+  const { sessionId } = created;
+  await f.finishTurn(sessionId);
+  const nativeId = f.nativeId(sessionId);
+  const binding = f.binding(sessionId);
+  const initial = f.readSlotLease();
+  if (initial?.state !== "active" || binding.status !== "active")
+    throw new Error("Expected an active original lease and binding");
+
+  const identity = () => {
+    const stat = statSync(f.trajectoryFile(nativeId), { bigint: true });
+    return `${stat.dev}:${stat.ino}`;
+  };
+  const physical = identity();
+  const original = () => {
+    const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
+    try {
+      return {
+        claim: database
+          .prepare("SELECT phase, evidence, result FROM managed_commands WHERE request_id=?")
+          .get(requestId),
+        origin: database
+          .prepare("SELECT * FROM managed_session_origins WHERE session_id=?")
+          .get(sessionId),
+      };
+    } finally {
+      database.close();
+    }
+  };
+  const first = original();
+  const receipt = f.receipt(requestId);
+  expect(first.claim).toMatchObject({ phase: "resolved" });
+  expect(JSON.parse(String(first.claim?.evidence))).toMatchObject({
+    agyLease: {
+      leaseEpoch: initial.leaseEpoch,
+      slotId: initial.slotId,
+      bindingHostId: initial.bindingHostId,
+      hostInstanceId: initial.hostInstanceId,
+    },
+    cliDatabaseIdentity: physical,
+  });
+  expect(first.origin).toMatchObject({
+    create_request_id: requestId,
+    native_id: nativeId,
+    cli_database_identity: physical,
+  });
+  expect(receipt).toMatchObject({ requestId, operation: "create", status: "accepted" });
+
+  await f.web.closeAsync();
+  expect(f.confirmExit()).toBe(true);
+  expect(f.readSlotLease()).toMatchObject({
+    state: "retired",
+    leaseEpoch: initial.leaseEpoch,
+    slotId: initial.slotId,
+  });
+  f.dropSharedOwner();
+  const restarted = f.restartProcess();
+  onTestFinished(async () => {
+    await restarted.web.closeAsync();
+    restarted.readers.close();
+    restarted.commands.close();
+  });
+
+  const frames = f.writes.length;
+  const launches = f.launches();
+  expect(f.receipt(requestId)).toEqual(receipt);
+  expect(original()).toEqual(first);
+  expect(f.writes).toHaveLength(frames);
+  expect(f.launches()).toBe(launches);
+  await expect(sendSharedFixture(restarted.web, sessionId)).resolves.toMatchObject({
+    accepted: true,
+  });
+  expect(f.launches()).toBe(launches + 1);
+  expect(f.readSlotLease()).toMatchObject({
+    state: "active",
+    leaseEpoch: initial.leaseEpoch + 1,
+    slotId: initial.slotId,
+    bindingHostId: initial.bindingHostId,
+  });
+  expect(
+    f.writes.slice(frames).filter(({ method }) =>
+      ["session/new", "session/resume", "session/close", "session/prompt"].includes(method),
+    ),
+  ).toMatchObject([
+    { method: "session/resume", params: { sessionId: nativeId } },
+    { method: "session/prompt", params: { sessionId: nativeId } },
+  ]);
+  await f.finishTurn(sessionId);
+  expect(f.binding(sessionId)).toEqual(binding);
+  expect(identity()).toBe(physical);
+  expect(original()).toEqual(first);
+  expect(f.receipt(requestId)).toEqual(receipt);
+});
+
 it("refuses continuation when the production origin binding is removed", async () => {
   const f = fixture();
   const createRequestId = randomUUID();
@@ -10181,12 +10279,19 @@ it.each([
         });
       };
       const checked = persistedRows();
+      const checkedBinding = f.binding(sessionId);
+      const checkedLease = f.readSlotLease();
+      const checkedLaunches = f.launches();
       const result = await check();
       if (recoveryMayAttach)
         expect(result).toEqual({ status: "verified", attachment: "eligible-for-send" });
       else expect(result).toMatchObject({ status: "blocked" });
+      expect(await check()).toEqual(result);
       await cold.catchUp(Date.now() + 5_000);
       expect(f.writes).toEqual(residentFrames);
+      expect(f.launches()).toBe(checkedLaunches);
+      expect(f.readSlotLease()).toEqual(checkedLease);
+      expect(f.binding(sessionId)).toEqual(checkedBinding);
       expect(persistedRows()).toEqual(checked);
 
       if (!recoveryMayAttach) {

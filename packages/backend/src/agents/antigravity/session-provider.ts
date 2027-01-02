@@ -112,6 +112,7 @@ import {
 } from "./private-create";
 import { assertNoUnboundPrivateCreate } from "./private-create-ledger";
 import { projectAntigravityBinding } from "./binding-catalog";
+import { publishAntigravityCreatedScope } from "./created-session-scope";
 type AntigravityExecutor = SessionProviders["antigravity"];
 function requireInteractiveMode(runner: AntigravityManagedRunner): void {
   if (antigravityPermissionRequiresFullAccess(runner.option("mode")))
@@ -364,6 +365,20 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
     const result = (outcome: "accepted" | "not-dispatched" | "unknown", extra = {}) =>
       antigravityCreateOutcome(request, fingerprint, this.host.runtimeBootId, outcome, extra);
     const unconfirmed = () => result("unknown", { reason: "control-outcome-unconfirmed" });
+    const publishOwned = (sessionId: string) => {
+      try {
+        return publishAntigravityCreatedScope(this.host.store.sessions, this.host, sessionId, {
+          requestId: request.requestId,
+          deviceId: request.deviceId,
+          workspaceId: request.workspaceId,
+          fingerprint,
+        });
+      } catch {
+        // A failed index transaction leaves the settled create receipt available by its original key.
+        console.warn("Antigravity settled create ownership publication deferred");
+        return false;
+      }
+    };
     if (!this.acpEnabled) return result("not-dispatched", { reason: ANTIGRAVITY_ACP_DISABLED });
     if (
       request.requireInteractivePermission &&
@@ -584,7 +599,8 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
               privateBinding.verify(false);
             },
             publish: (binding) => {
-              projectAntigravityBinding(this.host.store.sessions, binding);
+              if (!publishOwned(binding.sessionId))
+                projectAntigravityBinding(this.host.store.sessions, binding);
               privateRecord.binding = binding;
               privateRecord.catalogWorkspace = this.#targets.catalogWorkspace(sessionId);
               activeRunner.observeManagedTurn(this.host.observeTurn(sessionId));
@@ -627,6 +643,7 @@ export class AntigravitySessionProvider implements AntigravityExecutor, TypedSes
         }),
         record,
       );
+      if (binding && outcome?.accepted === true) publishOwned(binding.sessionId);
       settleFirstSend(outcome?.accepted === true);
       return outcome ?? unconfirmed();
     } catch (error) {

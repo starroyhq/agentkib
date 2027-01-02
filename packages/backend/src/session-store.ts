@@ -29,6 +29,12 @@ import {
   type DeleteProtectionIndexWrite,
 } from "./sessions/delete-protection-index";
 type Agent = (typeof AGENTS)[number];
+type CatalogScopeRow = { id: string; workspace_id: string; agent: string };
+type CatalogScopeIdentitySource = (
+  store: SessionStore,
+  id: string,
+  workspaceId: string,
+) => string | null;
 export function sessionIdentity(salt: string, agent: Agent, nativeRef: string): string {
   return createHmac("sha256", salt)
     .update(`conversation:${agent === "open-claw" ? "openclaw" : agent}:${nativeRef}`)
@@ -205,25 +211,46 @@ export class SessionStore {
         );
     return rows.map(sessionRow);
   }
+  #catalogScopeIdentities = new Map<string, CatalogScopeIdentitySource>();
+
+  catalogScopeIdentitySource(agent: Agent, resolve: CatalogScopeIdentitySource) {
+    this.#catalogScopeIdentities.set(agent, resolve);
+  }
+
   /** Catalog-only source read. Scope filtering is opt-in and does not change SessionStore.list. */
   listCatalog(id: string, scope: SessionScope = "owned") {
     return this.filterCatalogRows(this.list(id), scope);
   }
-  filterCatalogRows<T extends { id: string; workspace_id: string; agent: string }>(
-    rows: readonly T[],
-    scope: SessionScope = "owned",
-  ) {
+  filterCatalogRows<T extends CatalogScopeRow>(rows: readonly T[], scope: SessionScope = "owned") {
     if (!rows.length) return [] as T[];
     const registrations = this.scopeRegistry.readForSessions(rows.map(({ id }) => id));
-    return rows.filter(({ id, workspace_id, agent }) => {
-      const nativeRef = this.nativeRefHint(id);
-      return matchesSessionScope(registrations.get(id), {
-        sessionId: id,
-        workspaceId: workspace_id,
-        agent,
-        scope,
-        nativeIdentityHash: nativeRef ? sessionScopeNativeIdentityHash(agent, nativeRef) : null,
-      });
+    return rows.filter((row) => {
+      const registration = registrations.get(row.id);
+      return !!registration && this.catalogScopeMatches(row, scope, registration);
+    });
+  }
+
+  catalogScopeMatches(
+    row: CatalogScopeRow,
+    scope: SessionScope = "owned",
+    registration: SessionScopeRecord | undefined = this.scopeRegistry.get(row.id),
+  ) {
+    const { id, workspace_id, agent } = row;
+    if (!registration || registration.revokedAt !== null) return false;
+    const physicalIdentity = this.#catalogScopeIdentities.get(agent)?.(this, id, workspace_id);
+    if (
+      physicalIdentity === null ||
+      (physicalIdentity !== undefined && registration.sourceHostId !== null)
+    )
+      return false;
+    const nativeRef = physicalIdentity === undefined ? this.nativeRefHint(id) : undefined;
+    return matchesSessionScope(registration, {
+      sessionId: id,
+      workspaceId: workspace_id,
+      agent,
+      scope,
+      nativeIdentityHash:
+        physicalIdentity ?? (nativeRef ? sessionScopeNativeIdentityHash(agent, nativeRef) : null),
     });
   }
   scopeRows<T extends { id: string; workspace_id: string; agent: string }>(
@@ -779,7 +806,27 @@ export class SessionStore {
               workspace,
             );
         }
-        if (scopeRecord) this.scopeRegistry.registerInTransaction(scopeRecord);
+        if (scopeRecord) {
+          const row = this.sql.one(
+            `SELECT workspace_id, agent FROM ${table} WHERE id=?`,
+            scopeRecord.sessionId,
+          );
+          if (row?.workspace_id !== workspace || row.agent !== agent)
+            throw new SessionScopeConflictError("session-scope-conflict");
+          const identity = this.#catalogScopeIdentities.get(agent)?.(
+            this,
+            scopeRecord.sessionId,
+            workspace,
+          );
+          if (
+            identity !== undefined &&
+            (identity === null || identity !== scopeRecord.nativeIdentityHash)
+          )
+            throw new SessionScopeConflictError("session-scope-conflict");
+          const generation = this.scopeRegistry.generation();
+          const registered = this.scopeRegistry.registerInTransaction(scopeRecord);
+          changed ||= registered.registryGeneration !== generation;
+        }
         return { changed: changed || checkCommitted, afterCommit };
       },
       {

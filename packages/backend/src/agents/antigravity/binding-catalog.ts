@@ -3,6 +3,7 @@ import { acquireManagedSessionLease } from "../../managed-session-lock";
 import { canonicalize, lexicalPathIdentity } from "../../paths";
 import type { NativeSession, SessionStore } from "../../session-store";
 import type { HistorySummary, NativeListing } from "../../sessions/history-provider";
+import type { SessionScopeRecord } from "../../sessions/session-scope-registry";
 import {
   listManagedBindings,
   managedBindingHostId,
@@ -73,8 +74,22 @@ function projection(binding: ManagedBinding): NativeSession {
   };
 }
 
-export function projectAntigravityBinding(store: SessionStore, binding: ManagedBinding) {
-  store.sync(binding.workspaceId, agent, [projection(binding)], false);
+export function projectAntigravityBinding(
+  store: SessionStore,
+  binding: ManagedBinding,
+  scopeRecord?: SessionScopeRecord,
+) {
+  store.sync(
+    binding.workspaceId,
+    agent,
+    [projection(binding)],
+    false,
+    undefined,
+    [],
+    undefined,
+    undefined,
+    scopeRecord,
+  );
 }
 
 function canProject(

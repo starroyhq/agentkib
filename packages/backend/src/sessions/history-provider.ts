@@ -162,7 +162,9 @@ export type SessionHistoryProvider = {
 };
 
 export type SessionHistoryContext = {
-  store: SessionIdentity & Pick<SessionStore, "identitySalt">;
+  store: SessionIdentity &
+    Pick<SessionStore, "identitySalt"> &
+    Partial<Pick<SessionStore, "catalogScopeIdentitySource">>;
   providerEnvironment?: {
     dataDir: string;
     environment: NodeJS.ProcessEnv;

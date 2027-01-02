@@ -941,6 +941,111 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
     },
   );
 
+  it.skipIf(process.platform === "win32").each(["unchanged", "replaced", "revoked"] as const)(
+    "handles I1b settled create replay with %s ownership evidence",
+    async (change) => {
+      await openPrivateBackend();
+      const { native, session: id, requestId } = await createPrivateSession();
+      const request = host.calls
+        .filter(({ method }) => method === RUNTIME_METHODS.sessionRequest)
+        .map(({ params }) => params as Record<string, unknown>)
+        .find((params) => params.requestId === requestId && params.operation === "provider-create");
+      expect(request?.deviceId).toEqual(expect.any(String));
+      const replay = (fields = request) =>
+        backend.rpc(RUNTIME_METHODS.sessionRequest, { host: { request: fields } });
+
+      const independent = new BackendStore(privateIndexPath());
+      const { scopeRegistry } = independent.sessions;
+      const revokedAt = "2027-01-02T10:00:00.000Z";
+      const originalGeneration = scopeRegistry.generation();
+      let revokedBeforeWrite = false;
+      let stopObservingIndex: (() => void) | undefined;
+      vi.stubEnv("AGENTKIB_CATALOG_SCOPE", "owned");
+      const catalog = () =>
+        backend.rpc(RUNTIME_METHODS.workspaceSessions, { workspaceId: "workspace" });
+      try {
+        await backend.rpc(RUNTIME_METHODS.clearSessionIndex, { workspaceId: "workspace" });
+        expect(indexedOwnership(id)).toBeUndefined();
+        expect(scopeRegistry.get(id)?.revokedAt).toBeNull();
+        expect(await catalog()).not.toContainEqual(expect.objectContaining({ id }));
+        expect(
+          await backend.rpc(RUNTIME_METHODS.controlReceipt, {
+            requestId,
+            deviceId: request?.deviceId,
+          }),
+        ).toMatchObject({ status: "accepted", completionObserved: true });
+        expect(indexedOwnership(id)).toBeUndefined();
+
+        if (change === "unchanged") {
+          await expect(replay({ ...request, deviceId: "another-device" })).rejects.toThrow();
+          expect(indexedOwnership(id)).toBeUndefined();
+        } else if (change === "replaced") {
+          const path = privateTrajectory(native);
+          await copyFile(path, `${path}.replacement`);
+          await rename(`${path}.replacement`, path);
+        } else {
+          // Serialize a competing registry transaction ahead of the replay's actual index writer.
+          const exec = DatabaseSync.prototype.exec;
+          const beforeIndexWrite = vi
+            .spyOn(DatabaseSync.prototype, "exec")
+            .mockImplementation(function (this: DatabaseSync, sql: string) {
+              if (
+                !revokedBeforeWrite &&
+                sql === "BEGIN IMMEDIATE" &&
+                this.location() === privateIndexPath()
+              ) {
+                revokedBeforeWrite = true;
+                scopeRegistry.revoke(id, revokedAt);
+              }
+              exec.call(this, sql);
+            });
+          stopObservingIndex = () => beforeIndexWrite.mockRestore();
+        }
+
+        expect(await replay()).toMatchObject({
+          requestId,
+          sessionId: id,
+          accepted: true,
+          completed: true,
+        });
+        if (change === "unchanged") {
+          expect(indexedOwnership(id)).toEqual(ownedIndexRow(id));
+          expect(await catalog()).toContainEqual(expect.objectContaining({ id }));
+          expect(scopeRegistry.generation()).toBe(originalGeneration);
+        } else {
+          expect(indexedOwnership(id)).toBeUndefined();
+          expect(await catalog()).not.toContainEqual(expect.objectContaining({ id }));
+        }
+        if (change === "revoked") {
+          expect(revokedBeforeWrite).toBe(true);
+          expect(scopeRegistry.get(id)?.revokedAt).toBe(revokedAt);
+          expect(scopeRegistry.generation()).toBeGreaterThan(originalGeneration);
+        }
+        const generation = scopeRegistry.generation();
+        const beforeRepeat = independent.sql.one(
+          "SELECT last_indexed_at FROM conversation_sessions WHERE id=?",
+          id,
+        );
+        expect(await replay()).toMatchObject({
+          requestId,
+          sessionId: id,
+          accepted: true,
+          completed: true,
+        });
+        expect(scopeRegistry.generation()).toBe(generation);
+        expect(
+          independent.sql.one("SELECT last_indexed_at FROM conversation_sessions WHERE id=?", id),
+        ).toEqual(beforeRepeat);
+        expect(acp.frames.filter(({ method }) => method === "session/new")).toHaveLength(1);
+        expect(promptFrames()).toHaveLength(1);
+      } finally {
+        stopObservingIndex?.();
+        independent.close();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it.skipIf(process.platform === "win32")(
     "does not fall back to a shared owner when the private root is not isolated",
     async () => {

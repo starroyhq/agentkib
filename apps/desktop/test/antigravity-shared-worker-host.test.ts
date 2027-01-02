@@ -2403,6 +2403,18 @@ it.each(
     expect(f.writes).toHaveLength(frames);
     expect(f.launches()).toBe(launches);
     expect.soft(result).toMatchObject({ accepted: file === "unchanged" });
+    const queueItems = () => {
+      const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
+      try {
+        return database
+          .prepare(`SELECT json_extract(item.value, '$.input') AS input
+            FROM claude_host_states, json_each(record, '$.work') AS item
+            WHERE json_extract(item.value, '$.originRequestId')=?`)
+          .all(request.requestId);
+      } finally {
+        database.close();
+      }
+    };
     const receipt = f.receipt(request.requestId);
     const row = (await f.web.serialScheduleList()).find((entry) => entry.sessionId === sessionId);
     if (file === "unchanged") {
@@ -2410,9 +2422,11 @@ it.each(
       expect(row).toMatchObject({ pending: true });
       replace();
       expect(await f.web.managedControl(request)).toEqual(result);
+      expect(queueItems()).toEqual([{ input: request.text }]);
     } else {
       expect.soft(receipt).not.toMatchObject({ status: "accepted" });
       expect.soft(row?.pending).not.toBe(true);
+      expect.soft(queueItems()).toEqual([]);
     }
     expect(f.writes).toHaveLength(frames);
     expect(f.launches()).toBe(launches);

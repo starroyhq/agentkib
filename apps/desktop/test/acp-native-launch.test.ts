@@ -314,6 +314,7 @@ describe("ACP launch boundary", () => {
       const toNative = new PassThrough();
       const fromNative = new PassThrough();
       const fixturePid = 2_000_000_000;
+      const nativeId = "d15dac12-564d-47d8-a5e1-99920120d4bd";
       const child = Object.assign(new ChildProcess(), {
         pid: fixturePid,
         stdin: toNative,
@@ -354,7 +355,7 @@ describe("ACP launch boundary", () => {
                   },
                 }
               : frame.method === "session/new"
-                ? { sessionId: "production-shared" }
+                ? { sessionId: nativeId }
                 : {};
           fromNative.write(`${JSON.stringify({ jsonrpc: "2.0", id: frame.id, result })}\n`);
         }
@@ -381,11 +382,13 @@ describe("ACP launch boundary", () => {
             { phase: "native-frame", method: "session/new" },
           ]);
           expect(events.filter(({ method }) => method === "session/prompt")).toEqual([
-            { phase: "before-dispatch", method: "session/prompt", sessionId: "production-shared" },
-            { phase: "permit-consumed", method: "session/prompt", sessionId: "production-shared" },
-            { phase: "native-frame", method: "session/prompt", sessionId: "production-shared" },
+            { phase: "before-dispatch", method: "session/prompt", sessionId: nativeId },
+            { phase: "permit-consumed", method: "session/prompt", sessionId: nativeId },
+            { phase: "native-frame", method: "session/prompt", sessionId: nativeId },
           ]);
-          await owner.close();
+          const closed = owner.close();
+          child.emit("close", 0, null);
+          await expect(closed).resolves.toBe(true);
         });
       } finally {
         spawn.mockRestore();

@@ -4043,6 +4043,76 @@ it("refuses a busy first turn before session/new only when every slot awaits app
   ]);
 });
 
+it("C3 keeps the third session's queue head through two pending approvals", async () => {
+  const f = fixture();
+  const { sessionId, accepted } = await f.create();
+  expect(accepted).toBe(true);
+  await f.finishTurn(sessionId);
+  const a = await f.create();
+  expect(a.accepted).toBe(true);
+  await f.awaitApproval(a.sessionId, 901n);
+  const b = await f.create();
+  expect(b.accepted).toBe(true);
+  await f.awaitApproval(b.sessionId, 902n);
+
+  const live = await f.live(sessionId);
+  const lease = f.readSlotLease();
+  const offset = f.writes.length;
+  const prompts = () => f.writes.slice(offset).filter(({ method }) => method === "session/prompt");
+  const text = "Synthetic queue head held by shared capacity";
+  const added = await f.web.managedControl({
+    operation: "queue-add",
+    sessionId,
+    deviceId,
+    requestId: randomUUID(),
+    runtimeBootId: live.runtimeBootId,
+    expectedRevision: live.revision,
+    experimentalEnabled: true,
+    text,
+  });
+  expect(added).toMatchObject({ accepted: true, queuedSubmission: { id: expect.any(String) } });
+  const itemId = (added.queuedSubmission as { id: string }).id;
+  const scheduled = (await f.web.serialScheduleList()).find((row) => row.sessionId === sessionId);
+  if (!scheduled?.next) throw new Error("Expected the original queue head");
+  expect(scheduled.next.itemId).toBe(itemId);
+  const fields = {
+    sessionId,
+    requestId: scheduled.next.requestId,
+    deviceId: scheduled.next.deviceId,
+    runtimeBootId: scheduled.runtimeBootId,
+    expectedRevision: scheduled.revision,
+    itemId,
+  };
+  const permit = await f.web.serialSchedule({ ...fields, operation: "schedule-prepare" });
+  expect(permit).toMatchObject({ accepted: true });
+  expect(prompts()).toHaveLength(0);
+  const dispatch = {
+    ...fields,
+    operation: "schedule-dispatch",
+    permitId: permit.permitId,
+    restrictNativePolicy: false,
+  };
+  const queued = nextQueuedPrompt();
+  const sending = f.web.serialSchedule(dispatch);
+  expect(await Promise.race([queued, sending])).toBeUndefined();
+  expect(prompts()).toHaveLength(0);
+  expect((await f.live(a.sessionId)).status).toBe("waiting-approval");
+  expect((await f.live(b.sessionId)).status).toBe("waiting-approval");
+
+  await f.finishTurn(b.sessionId);
+  expect(await sending).toMatchObject({ accepted: true });
+  expect(prompts()).toMatchObject([
+    { params: { sessionId: f.nativeId(sessionId), prompt: [{ type: "text", text }] } },
+  ]);
+  expect(f.receipt(fields.requestId)).toMatchObject({ requestId: fields.requestId, sessionId });
+  expect((await f.live(a.sessionId)).status).toBe("waiting-approval");
+  expect(f.readSlotLease()).toEqual(lease);
+  await f.finishTurn(sessionId);
+  await f.web.serialSchedule(dispatch).catch(() => undefined);
+  expect(prompts()).toHaveLength(1);
+  await f.finishTurn(a.sessionId);
+});
+
 it("registers both Workers before their first prompt and closes or restarts only the selected session", async () => {
   const f = fixture();
   const a = await f.create();

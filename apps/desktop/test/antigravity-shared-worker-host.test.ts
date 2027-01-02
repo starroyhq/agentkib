@@ -1411,6 +1411,12 @@ it("persists the real session origin from the production create settlement", asy
     expect(options).toMatchObject({ timeout: 1_000, limit: 1024 * 1024, allowFailure: true });
   }
   expect(created).toMatchObject({ accepted: true, sessionId: expect.any(String) });
+  const nativeId = f.nativeId(created.sessionId);
+  const lease = f.readSlotLease();
+  const binding = f.binding(created.sessionId);
+  if (lease?.state !== "active" || binding.status !== "active")
+    throw new Error("fixture create requires a live lease and binding");
+  const trajectory = statSync(f.trajectoryFile(nativeId), { bigint: true });
   const database = new DatabaseSync(f.ledgerFile, { readOnly: true });
   try {
     const origin = database
@@ -1421,16 +1427,37 @@ it("persists the real session origin from the production create settlement", asy
       )
       .get(created.sessionId) as Record<string, unknown> | undefined;
     const claim = database
-      .prepare("SELECT fingerprint FROM managed_commands WHERE request_id=?")
-      .get(requestId) as { fingerprint?: string } | undefined;
+      .prepare("SELECT phase,fingerprint,evidence FROM managed_commands WHERE request_id=?")
+      .get(requestId);
+    expect(claim).toMatchObject({ phase: "resolved", fingerprint: expect.any(String) });
+    const evidence = JSON.parse(String(claim?.evidence));
+    expect(evidence).toMatchObject({
+      agyCreateSessionId: created.sessionId,
+      nativeId,
+      workspaceId,
+      cliDatabaseIdentity: `${trajectory.dev}:${trajectory.ino}`,
+      agyLease: {
+        bindingHostId: lease.bindingHostId,
+        bindingCreatedAt: binding.binding.createdAt,
+        slotId: lease.slotId,
+        leaseEpoch: lease.leaseEpoch,
+        hostInstanceId: lease.hostInstanceId,
+      },
+    });
+    expect(binding.binding).toMatchObject({
+      nativeId,
+      workspaceId,
+      slotId: lease.slotId,
+      hostId: lease.bindingHostId,
+    });
     expect(origin).toMatchObject({
       session_id: created.sessionId,
       create_request_id: requestId,
-      native_id: f.nativeId(created.sessionId),
+      native_id: nativeId,
       device_id: deviceId,
       workspace_id: workspaceId,
       runtime_boot_id: expect.any(String),
-      cli_database_identity: expect.any(String),
+      cli_database_identity: evidence.cliDatabaseIdentity,
       request_fingerprint: claim?.fingerprint,
       claim_id: `antigravity-create:${requestId}`,
       origin_state: "accepted-completed",
@@ -6003,53 +6030,83 @@ it("settles an upgrade refusal before preparation and replays it by request", as
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(1);
 });
 
-it("preserves the shared first-write identity when the create result is lost", async () => {
-  const f = fixture();
-  const { sessionId: neighbor } = await f.create();
-  await f.finishTurn(neighbor);
-  const otherBinding = f.binding(neighbor);
-  if (otherBinding.status !== "active") throw new Error("expected active neighbor");
-  const id = randomUUID();
-  const ledger = openManagedLedger(f.data, true)!;
-  onTestFinished(() => ledger.close());
-  ledger.exec(`CREATE TRIGGER fail_create_result BEFORE UPDATE OF result ON managed_commands
-    WHEN NEW.request_id='${id}' BEGIN SELECT RAISE(ABORT, 'fixture lost create result'); END`);
+it.each(["lost settlement", "retired lease"] as const)(
+  "C3 preserves the shared first-write identity after %s and a cold reopen",
+  async (boundary) => {
+    const f = fixture();
+    const { sessionId: neighbor } = await f.create();
+    await f.finishTurn(neighbor);
+    const otherBinding = f.binding(neighbor);
+    if (otherBinding.status !== "active") throw new Error("expected active neighbor");
+    const id = randomUUID();
+    const ledger = openManagedLedger(f.data, true)!;
+    onTestFinished(() => {
+      if (ledger.isOpen) ledger.close();
+    });
+    if (boundary === "retired lease") f.onFirstPrompt(() => f.retireSlotLease());
+    else
+      ledger.exec(`CREATE TRIGGER fail_create_result BEFORE UPDATE OF result ON managed_commands
+      WHEN NEW.request_id='${id}' BEGIN SELECT RAISE(ABORT, 'fixture lost create result'); END`);
 
-  const beforeCreate = f.writes.length;
-  await expect(f.create(id)).resolves.toMatchObject({ controlOutcome: "unknown" });
-  const frames = f.writes.slice(beforeCreate).filter(({ method }) => method === "session/prompt");
-  expect(frames).toHaveLength(1);
-  const nativeId = frames[0].params.sessionId;
-  const sessionId = f.sessionForNative(nativeId);
-  const binding = f.binding(sessionId);
-  if (binding.status !== "active") throw new Error("expected active binding");
-  const row = ledger
-    .prepare("SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?")
-    .get(id)!;
-  expect(row).toMatchObject({
-    session_id: `antigravity-create:${id}`,
-    phase: "dispatched",
-    result: null,
-  });
-  expect(JSON.parse(String(row.evidence))).toMatchObject({
-    agyCreateSessionId: sessionId,
-    workspaceId,
-    nativeId,
-    agyLease: {
-      bindingHostId: binding.binding.hostId,
-      bindingCreatedAt: binding.binding.createdAt,
-      slotId: binding.binding.slotId,
-      leaseEpoch: 1,
-      hostInstanceId: expect.any(String),
-    },
-  });
-  const nextBoot = { dataDir: f.data, runtimeBootId: randomUUID() };
-  expect(hasAntigravityUpgradeWork(nextBoot, binding.binding)).toBe(true);
-  expect(hasAntigravityUpgradeWork(nextBoot, otherBinding.binding)).toBe(false);
-  const beforeReplay = f.writes.length;
-  await expect(f.create(id)).resolves.toMatchObject({ controlOutcome: "unknown" });
-  expect(f.writes).toHaveLength(beforeReplay);
-});
+    const beforeCreate = f.writes.length;
+    await expect(f.create(id)).resolves.toMatchObject({ controlOutcome: "unknown" });
+    const frames = f.writes.slice(beforeCreate).filter(({ method }) => method === "session/prompt");
+    expect(frames).toHaveLength(1);
+    const nativeId = frames[0].params.sessionId;
+    const sessionId = f.sessionForNative(nativeId);
+    const binding = f.binding(sessionId);
+    if (binding.status !== "active") throw new Error("expected active binding");
+    const row = ledger
+      .prepare("SELECT session_id,phase,result,evidence FROM managed_commands WHERE request_id=?")
+      .get(id)!;
+    expect(row).toMatchObject({
+      session_id: `antigravity-create:${id}`,
+      phase: "dispatched",
+      result: null,
+    });
+    expect(JSON.parse(String(row.evidence))).toMatchObject({
+      agyCreateSessionId: sessionId,
+      workspaceId,
+      nativeId,
+      agyLease: {
+        bindingHostId: binding.binding.hostId,
+        bindingCreatedAt: binding.binding.createdAt,
+        slotId: binding.binding.slotId,
+        leaseEpoch: 1,
+        hostInstanceId: expect.any(String),
+      },
+    });
+    const nextBoot = { dataDir: f.data, runtimeBootId: randomUUID() };
+    expect(hasAntigravityUpgradeWork(nextBoot, binding.binding)).toBe(true);
+    expect(hasAntigravityUpgradeWork(nextBoot, otherBinding.binding)).toBe(false);
+    expect(
+      ledger.prepare("SELECT 1 FROM managed_session_origins WHERE create_request_id=?").get(id),
+    ).toBeUndefined();
+    ledger.close();
+    expect(f.confirmExit()).toBe(true);
+    await f.web.closeAsync();
+    f.dropSharedOwner();
+    const restarted = f.restartProcess();
+    onTestFinished(async () => {
+      await restarted.web.closeAsync();
+      restarted.readers.close();
+      restarted.commands.close();
+    });
+    const launches = f.launches();
+    const beforeReplay = f.writes.length;
+    await expect(
+      restarted.web.sessionProviderCreate("antigravity", {
+        requestId: id,
+        deviceId,
+        workspaceId,
+        prompt: "Synthetic first turn",
+      }),
+    ).resolves.toMatchObject({ requestId: id, controlOutcome: "unknown" });
+    expect(f.writes).toHaveLength(beforeReplay);
+    expect(f.launches()).toBe(launches);
+    expect(f.receipt(id)).toMatchObject({ requestId: id, status: "unknown" });
+  },
+);
 
 it("refuses the first prompt when the ledger cannot bind the original create claim", async () => {
   const f = fixture();

@@ -7,6 +7,8 @@ import { workerTools } from "../orchestration-tools";
 import type { LeadCallerWait } from "./caller-wait";
 import type { LaneHost } from "./lane-host";
 import { authorizeWorkerRead } from "./worker-read-delivery";
+import { workerReadLaneMatches } from "./worker-reads";
+import { stageLeadMcpReadWitness } from "./lead-mcp-delivery";
 
 type Proof<T> =
   | { readonly kind: "verified"; readonly value: T }
@@ -48,6 +50,7 @@ export type AntigravityLeadReadStatus =
 
 /** The integration may add this branch only after proving a separate write authorization. */
 export type AntigravityLeadStatus = AntigravityLeadReadStatus | { state: "write-ready" };
+export type AntigravityLeadAttachment = { end(): Promise<void> };
 
 type Dependencies = {
   registry: LeadRegistry;
@@ -71,7 +74,7 @@ type Attempt = {
   grant: Grant;
   pending?: Promise<LeadEndpoint | null>;
   endpoint?: LeadEndpoint;
-  mounted?: boolean;
+  attachment?: AntigravityLeadAttachment;
   witnessed: Set<ReadTool>;
 };
 
@@ -104,7 +107,11 @@ export class AntigravityLeadReadiness {
     const current = this.#observe();
     if ("state" in current) return current;
     const attempt = this.#attempt;
-    if (!attempt?.mounted || !sameGrant(attempt.grant, current))
+    if (
+      !attempt?.attachment ||
+      !this.deps.endpoints.owns(this.sessionId, attempt) ||
+      !sameGrant(attempt.grant, current)
+    )
       return { state: "registered-pending" };
     return { state: attempt.witnessed.size === readOnlyTools.length ? "read-ready" : "mounted" };
   }
@@ -113,24 +120,27 @@ export class AntigravityLeadReadiness {
   async open(): Promise<LeadToolRegistration | null> {
     const grant = this.#observe();
     if ("state" in grant) {
-      if (this.#attempt) await this.revoke();
+      if (this.#attempt) await this.#retireAttempt(this.#attempt);
       return null;
     }
 
     let attempt = this.#attempt;
     if (!attempt || !sameGrant(attempt.grant, grant)) {
-      // revoke() invalidates both the local proof and registry epoch before awaiting closure.
-      void this.revoke();
+      if (attempt) void this.#retireAttempt(attempt);
       attempt = { grant, witnessed: new Set() };
       this.#attempt = attempt;
       const opening = attempt;
       attempt.pending = this.deps.endpoints
-        .open(this.sessionId, () => ({
-          serverName: this.deps.serverName,
-          instructions: "Read the current project's assigned workers and dispatch receipts.",
-          tools: readOnlyTools,
-          call: (name, input, callerWait) => this.#call(opening, name, input, callerWait),
-        }))
+        .open(
+          this.sessionId,
+          () => ({
+            serverName: this.deps.serverName,
+            instructions: "Read the current project's assigned workers and dispatch receipts.",
+            tools: readOnlyTools,
+            call: (name, input, callerWait) => this.#call(opening, name, input, callerWait),
+          }),
+          opening,
+        )
         .catch(() => null);
     }
 
@@ -139,22 +149,35 @@ export class AntigravityLeadReadiness {
       attempt.endpoint = endpoint;
       return endpoint;
     }
-    if (this.#attempt === attempt) await this.revoke();
+    await this.#retireAttempt(attempt);
     return null;
   }
 
   /** Consume only the endpoint carried by the acknowledged native attachment. */
-  acknowledgeAttachment(registration: LeadToolRegistration): boolean {
+  acknowledgeAttachment(registration: LeadToolRegistration): AntigravityLeadAttachment | null {
     const attempt = this.#attempt;
-    if (!attempt || !this.#current(attempt) || attempt.endpoint !== registration) return false;
-    attempt.mounted = true;
-    return true;
+    if (
+      !attempt ||
+      attempt.attachment ||
+      !this.#current(attempt) ||
+      attempt.endpoint !== registration
+    )
+      return null;
+    const attachment = { end: () => this.#retireAttempt(attempt) };
+    attempt.attachment = attachment;
+    return attachment;
   }
 
-  /** Called after committed revocation or when the native attachment ends. */
+  /** Role-wide revocation. Native attachment end uses its own handle. */
   revoke(): Promise<void> {
     this.#attempt = undefined;
     return this.deps.endpoints.revoke(this.sessionId);
+  }
+
+  #retireAttempt(attempt: Attempt): Promise<void> {
+    if (this.#attempt !== attempt) return Promise.resolve();
+    this.#attempt = undefined;
+    return this.deps.endpoints.revoke(this.sessionId, attempt);
   }
 
   #observe(): AntigravityLeadReadStatus | Grant {
@@ -180,7 +203,8 @@ export class AntigravityLeadReadiness {
   }
 
   #current(attempt: Attempt) {
-    if (this.#attempt !== attempt) return false;
+    if (this.#attempt !== attempt || !this.deps.endpoints.owns(this.sessionId, attempt))
+      return false;
     const current = this.#observe();
     return !("state" in current) && sameGrant(attempt.grant, current);
   }
@@ -192,14 +216,16 @@ export class AntigravityLeadReadiness {
     callerWait: LeadCallerWait,
   ): Promise<EndpointResult> {
     if (name !== "worker_list" && name !== "worker_read") return workerRefusal("tool-not-offered");
-    const current = () => attempt.mounted === true && this.#current(attempt);
+    const attachment = attempt.attachment;
+    const current = () => attachment !== undefined && this.#current(attempt);
     if (!current()) return workerRefusal("lead-unavailable");
     if (!attempt.endpoint?.validateToolInput?.(name, input))
       return workerRefusal(codes.invalidRequestDetail);
 
     const lead = this.deps.registry.observeLead(this.sessionId);
-    if (!lead || (name === "worker_read" && !lead.lanes.some(({ name }) => name === input.worker)))
-      return workerRefusal("worker-not-assigned");
+    const lane =
+      name === "worker_read" ? lead?.lanes.find(({ name }) => name === input.worker) : undefined;
+    if (!lead || (name === "worker_read" && !lane)) return workerRefusal("worker-not-assigned");
 
     // The MCP transport consumes this staged projection through deliverWorkerRead.
     return authorizeWorkerRead(
@@ -211,8 +237,13 @@ export class AntigravityLeadReadiness {
         const project = await this.deps.read(lead, name, input, callerWait);
         return (latest) => {
           const { result, verified } = project(latest);
-          if (verified && !result.isError) attempt.witnessed.add(name);
-          return result;
+          if (!verified || result.isError) return result;
+          return stageLeadMcpReadWitness(result, () => {
+            if (!current()) return;
+            const settledLead = this.deps.registry.observeLead(this.sessionId);
+            if (settledLead && (!lane || workerReadLaneMatches(this.deps.lanes, settledLead, lane)))
+              attempt.witnessed.add(name);
+          });
         };
       },
       true,

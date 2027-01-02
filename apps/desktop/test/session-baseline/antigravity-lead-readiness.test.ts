@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { REMOTE_ERROR_CODES as codes } from "@agentkib/runtime-protocol";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { Server as HttpServer, ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +20,7 @@ import {
   AntigravityLeadReadiness,
   type AntigravityLeadEvidence,
 } from "../../../../packages/backend/src/orchestration/antigravity-lead-readiness";
+import type { LeadCallerWait } from "../../../../packages/backend/src/orchestration/caller-wait";
 import type { LaneHost } from "../../../../packages/backend/src/orchestration/lane-host";
 
 const requireBackend = createRequire(
@@ -27,9 +29,11 @@ const requireBackend = createRequire(
 type McpClient = {
   connect(transport: object): Promise<void>;
   close(): Promise<void>;
-  callTool(request: { name: string; arguments: Record<string, unknown> }): Promise<{
-    content: unknown;
-  }>;
+  callTool(
+    request: { name: string; arguments: Record<string, unknown> },
+    resultSchema?: undefined,
+    options?: { signal: AbortSignal },
+  ): Promise<{ content: unknown }>;
   listTools(): Promise<{ tools: { name: string }[] }>;
 };
 const { Client } = requireBackend("@modelcontextprotocol/sdk/client/index.js") as {
@@ -37,7 +41,7 @@ const { Client } = requireBackend("@modelcontextprotocol/sdk/client/index.js") a
 };
 const { StreamableHTTPClientTransport } = requireBackend(
   "@modelcontextprotocol/sdk/client/streamableHttp.js",
-) as { StreamableHTTPClientTransport: new (url: URL) => object };
+) as { StreamableHTTPClientTransport: new (url: URL, options: { fetch: typeof fetch }) => object };
 
 const sessionId = "agy-lead";
 const workspaceId = "workspace";
@@ -47,8 +51,13 @@ type Server = { type: string; name: string; url: string };
 type Frame = { method: string; id: number | string; params?: { mcpServers?: Server[] } };
 type AgentAction = (client: McpClient) => Promise<unknown>;
 
-async function callTool(client: McpClient, name: string, args: Record<string, unknown> = {}) {
-  const result = await client.callTool({ name, arguments: args });
+async function callTool(
+  client: McpClient,
+  name: string,
+  args: Record<string, unknown> = {},
+  signal?: AbortSignal,
+) {
+  const result = await client.callTool({ name, arguments: args }, undefined, signal && { signal });
   if (!Array.isArray(result.content)) throw new Error("Missing MCP content");
   const block = result.content[0] as { text: string };
   return JSON.parse(block.text) as Record<string, unknown>;
@@ -57,6 +66,15 @@ async function callTool(client: McpClient, name: string, args: Record<string, un
 /** The controlled ACP peer uses only the URL sent by the real runner on its attachment frame. */
 function acpPeer() {
   const frames: Frame[] = [];
+  let cancelled: ((status: number) => void) | undefined;
+  const observeFetch: typeof fetch = async (request, init) => {
+    const response = await fetch(request, init);
+    if (typeof init?.body === "string") {
+      const { method } = JSON.parse(init.body) as { method?: string };
+      if (method === "notifications/cancelled") cancelled?.(response.status);
+    }
+    return response;
+  };
   let prompt:
     | {
         action: AgentAction;
@@ -97,7 +115,9 @@ function acpPeer() {
             const client = new Client({ name: "controlled-agy-peer", version: "1" });
             try {
               if (!endpoint) throw new Error("ACP attachment advertised no MCP endpoint");
-              await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url)));
+              await client.connect(
+                new StreamableHTTPClientTransport(new URL(endpoint.url), { fetch: observeFetch }),
+              );
               resolve(await action(client));
             } catch (error) {
               reject(error);
@@ -130,6 +150,14 @@ function acpPeer() {
   return {
     frames,
     spawn,
+    cancellation() {
+      const response = Promise.withResolvers<number>();
+      cancelled = (status) => {
+        cancelled = undefined;
+        response.resolve(status);
+      };
+      return response.promise;
+    },
     async prompt(runner: AntigravityManagedRunner, action: AgentAction) {
       const completed = Promise.withResolvers<unknown>();
       const applied = Promise.withResolvers<void>();
@@ -140,13 +168,15 @@ function acpPeer() {
         complete: applied.resolve,
       };
       const turn = runner.send("Read-only fixture turn", Number(runner.snapshot().revision));
-      try {
-        const [result] = await Promise.all([completed.promise, turn]);
-        return result;
-      } finally {
-        await turn;
-        await applied.promise;
-      }
+      const [reply] = await Promise.all([
+        completed.promise.then(
+          (value) => ({ kind: "value" as const, value }),
+          (error: unknown) => ({ kind: "error" as const, error }),
+        ),
+        turn.then(() => applied.promise),
+      ]);
+      if (reply.kind === "error") throw reply.error;
+      return reply.value;
     },
   };
 }
@@ -180,22 +210,35 @@ async function fixture() {
     },
   };
   let workerWorkspace = workspaceId;
-  let wait: { entered: () => void; exit: Promise<void> } | undefined;
+  let wait:
+    | {
+        entered: (caller: LeadCallerWait) => void;
+        exit: Promise<void>;
+        projected: () => void;
+      }
+    | undefined;
   let verified = true;
-  const read = vi.fn(async (_lead: unknown, tool: string) => {
-    wait?.entered();
-    await wait?.exit;
-    return () => ({
-      verified,
-      result: {
-        text: JSON.stringify(
-          tool === "worker_list"
-            ? { workers: [{ name: "worker-1" }] }
-            : { replies: [{ text: replyMarker }] },
-        ),
-      },
-    });
-  });
+  const read = vi.fn(
+    async (_lead: unknown, tool: string, _input: unknown, caller: LeadCallerWait) => {
+      const pending = wait;
+      wait = undefined;
+      pending?.entered(caller);
+      await pending?.exit;
+      return () => {
+        pending?.projected();
+        return {
+          verified,
+          result: {
+            text: JSON.stringify(
+              tool === "worker_list"
+                ? { workers: [{ name: "worker-1" }] }
+                : { replies: [{ text: replyMarker }] },
+            ),
+          },
+        };
+      };
+    },
+  );
   const lanes: LaneHost = {
     control: async () => {
       throw new Error("Unexpected control");
@@ -210,14 +253,17 @@ async function fixture() {
           : null,
     workspaces: () => [{ id: workspaceId, name: "Test" }],
   };
-  const readiness = new AntigravityLeadReadiness(sessionId, {
-    registry,
-    endpoints,
-    lanes,
-    serverName: "agentkib_workers",
-    observe: () => evidence.current,
-    read,
-  });
+  function makeReadiness(observe = () => evidence.current) {
+    return new AntigravityLeadReadiness(sessionId, {
+      registry,
+      endpoints,
+      lanes,
+      serverName: "agentkib_workers",
+      observe,
+      read,
+    });
+  }
+  const readiness = makeReadiness();
 
   return {
     readiness,
@@ -225,6 +271,7 @@ async function fixture() {
     evidence,
     registry,
     read,
+    makeReadiness,
     setWorkerWorkspace: (value: string) => {
       workerWorkspace = value;
     },
@@ -232,10 +279,19 @@ async function fixture() {
       verified = value;
     },
     holdNextRead() {
-      const entered = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<LeadCallerWait>();
       const exit = Promise.withResolvers<void>();
-      wait = { entered: entered.resolve, exit: exit.promise };
-      return { entered: entered.promise, release: exit.resolve };
+      const projected = Promise.withResolvers<void>();
+      wait = { entered: entered.resolve, exit: exit.promise, projected: projected.resolve };
+      return { entered: entered.promise, release: exit.resolve, projected: projected.promise };
+    },
+    changeRuntime() {
+      const { source } = evidence.current;
+      if (source.kind !== "verified") throw new Error("Missing current source for runtime change");
+      evidence.current = {
+        ...evidence.current,
+        source: { kind: "verified", value: { ...source.value, runtimeGeneration: Symbol() } },
+      };
     },
     register() {
       const createdAt = "2027-01-02T00:00:00Z";
@@ -281,7 +337,7 @@ async function fixture() {
       );
       runners.push(runner);
       if (registration && acknowledge)
-        expect(readiness.acknowledgeAttachment(registration)).toBe(true);
+        expect(readiness.acknowledgeAttachment(registration)).not.toBeNull();
       return runner;
     },
   };
@@ -312,7 +368,8 @@ it("registers without frames and advances only after delivered reads on the atta
     reason: "lead-unavailable",
   });
   expect(f.read).not.toHaveBeenCalled();
-  expect(f.readiness.acknowledgeAttachment(endpoint!)).toBe(true);
+  expect(f.readiness.acknowledgeAttachment(endpoint!)).not.toBeNull();
+  expect(f.readiness.acknowledgeAttachment(endpoint!)).toBeNull();
   expect(f.readiness.status()).toEqual({ state: "mounted" });
 
   expect(
@@ -359,6 +416,200 @@ it.each(["ordinary", "worker"] as const)(
   },
 );
 
+it("keeps an MCP read cancelled before delivery from counting as readiness", async () => {
+  const f = await fixture();
+  f.register();
+  const runner = await f.attach(await f.readiness.open());
+  await f.peer.prompt(runner, (client) => callTool(client, "worker_list"));
+  expect(f.readiness.status().state).toBe("mounted");
+
+  const controller = new AbortController();
+  const waiting = f.holdNextRead();
+  const cancellation = f.peer.cancellation();
+  const result = f.peer.prompt(runner, async (client) => {
+    await expect(
+      callTool(client, "worker_read", { worker: "worker-1" }, controller.signal),
+    ).rejects.toThrow("cancelled");
+    return cancellation;
+  });
+  try {
+    const caller = await waitForReadStart(waiting.entered, result);
+    expect(caller.abandoned()).toBe(false);
+    controller.abort("cancelled");
+    expect(await cancellation).toBe(202);
+    expect(caller.abandoned()).toBe(true);
+  } finally {
+    waiting.release();
+  }
+  await Promise.all([waiting.projected, result]);
+  expect(f.readiness.status().state).toBe("mounted");
+  expect(
+    await f.peer.prompt(runner, (client) =>
+      callTool(client, "worker_read", { worker: "worker-1" }),
+    ),
+  ).toEqual({ replies: [{ text: replyMarker }] });
+  expect(f.readiness.status().state).toBe("read-ready");
+});
+
+function waitForReadStart<T>(entered: Promise<T>, result: Promise<unknown>): Promise<T> {
+  return Promise.race([
+    entered,
+    result.then(() => {
+      throw new Error("The ACP turn finished before reaching the expected MCP read");
+    }),
+  ]);
+}
+
+it("does not carry a successfully written old MCP reply into a new attachment", async () => {
+  const f = await fixture();
+  f.register();
+  const first = (await f.readiness.open())!;
+  const oldRunner = await f.attach(first);
+  await f.peer.prompt(oldRunner, (client) => callTool(client, "worker_list"));
+
+  const waiting = f.holdNextRead();
+  const result = f.peer.prompt(oldRunner, (client) =>
+    callTool(client, "worker_read", { worker: "worker-1" }),
+  );
+  await waitForReadStart(waiting.entered, result);
+
+  // Delay only the real Node HTTP finish notification. The SDK peer still receives the body.
+  const port = Number(new URL(first.url).port);
+  const finish = Promise.withResolvers<() => void>();
+  const emit = ServerResponse.prototype.emit;
+  let intercepted = false;
+  const events = vi.spyOn(ServerResponse.prototype, "emit").mockImplementation(function (
+    this: ServerResponse,
+    event: string | symbol,
+    ...args: unknown[]
+  ) {
+    if (
+      !intercepted &&
+      event === "finish" &&
+      this.req.socket.localPort === port &&
+      this.statusCode === 200
+    ) {
+      intercepted = true;
+      finish.resolve(() => Reflect.apply(emit, this, [event, ...args]));
+      return true;
+    }
+    return Reflect.apply(emit, this, [event, ...args]);
+  });
+  waiting.release();
+  const deliverFinish = await waitForReadStart(finish.promise, result);
+  let runner: AntigravityManagedRunner;
+  try {
+    expect(await result).toEqual({ replies: [{ text: replyMarker }] });
+    expect(f.readiness.status().state).toBe("mounted");
+    f.changeRuntime();
+    const second = await f.readiness.open();
+    expect(second?.url).not.toBe(first.url);
+    runner = await f.attach(second);
+    await f.peer.prompt(runner, (client) => callTool(client, "worker_list"));
+  } finally {
+    events.mockRestore();
+    deliverFinish();
+  }
+  expect(f.readiness.status().state).toBe("mounted");
+  await f.peer.prompt(runner, (client) => callTool(client, "worker_read", { worker: "worker-1" }));
+  expect(f.readiness.status().state).toBe("read-ready");
+});
+
+it("keeps the new MCP endpoint after old attachment ends", async () => {
+  const f = await fixture();
+  f.register();
+  const first = (await f.readiness.open())!;
+  const oldRunner = await f.attach(first, false);
+  const oldMount = f.readiness.acknowledgeAttachment(first)!;
+  f.changeRuntime();
+  const second = (await f.readiness.open())!;
+  expect(second.url).not.toBe(first.url);
+  expect(f.readiness.acknowledgeAttachment(first)).toBeNull();
+  const runner = await f.attach(second, false);
+  const currentMount = f.readiness.acknowledgeAttachment(second)!;
+  expect(
+    await f.peer.prompt(runner, (client) =>
+      callTool(client, "worker_read", { worker: "worker-1" }),
+    ),
+  ).toEqual({ replies: [{ text: replyMarker }] });
+  expect(f.readiness.status().state).toBe("mounted");
+  await f.peer.prompt(runner, (client) => callTool(client, "worker_list"));
+  expect(f.readiness.status().state).toBe("read-ready");
+
+  oldRunner.close();
+  await oldMount.end();
+  const observed = await f.peer
+    .prompt(runner, (client) => callTool(client, "worker_list"))
+    .then(
+      () => "received",
+      () => "closed",
+    );
+  expect([f.readiness.status().state, observed]).toEqual(["read-ready", "received"]);
+
+  await currentMount.end();
+  expect(f.readiness.status().state).toBe("registered-pending");
+  await expect(
+    f.peer.prompt(runner, (client) => callTool(client, "worker_list")),
+  ).rejects.toThrow();
+});
+
+it("keeps a different readiness instance's MCP endpoint after the old owner ends", async () => {
+  const f = await fixture();
+  f.register();
+  const oldEvidence = f.evidence.current;
+  const previous = f.makeReadiness(() => oldEvidence);
+  const first = (await previous.open())!;
+  const oldRunner = await f.attach(first, false);
+  const oldMount = previous.acknowledgeAttachment(first)!;
+  f.changeRuntime();
+  const next = (await f.readiness.open())!;
+  expect(next.url).not.toBe(first.url);
+  const runner = await f.attach(next);
+
+  oldRunner.close();
+  await oldMount.end();
+  await expect(f.peer.prompt(runner, (client) => callTool(client, "worker_list"))).resolves.toEqual(
+    {
+      workers: [{ name: "worker-1" }],
+    },
+  );
+  expect(f.readiness.status().state).toBe("mounted");
+});
+
+it("leaves the new owner's MCP endpoint in place when an old pending open finishes", async () => {
+  const f = await fixture();
+  f.register();
+  const oldEvidence = f.evidence.current;
+  const previous = f.makeReadiness(() => oldEvidence);
+  const resumeListen = Promise.withResolvers<() => void>();
+  const listen = HttpServer.prototype.listen;
+  vi.spyOn(HttpServer.prototype, "listen").mockImplementationOnce(function (
+    this: HttpServer,
+    ...parameters: Parameters<HttpServer["listen"]>
+  ) {
+    resumeListen.resolve(() => Reflect.apply(listen, this, parameters));
+    return this;
+  });
+
+  const stale = previous.open();
+  const release = await waitForReadStart(resumeListen.promise, stale);
+  let runner: AntigravityManagedRunner;
+  try {
+    f.changeRuntime();
+    const replacement = await f.readiness.open();
+    expect(replacement).not.toBeNull();
+    runner = await f.attach(replacement);
+  } finally {
+    release();
+  }
+  expect(await stale).toBeNull();
+  await expect(f.peer.prompt(runner, (client) => callTool(client, "worker_list"))).resolves.toEqual(
+    {
+      workers: [{ name: "worker-1" }],
+    },
+  );
+});
+
 it.each([
   ["source", codes.sessionUnavailable],
   ["scope", codes.workspaceNotAuthorized],
@@ -389,11 +640,11 @@ it("revokes a real endpoint and requires new mounting and readback after the sam
   ).rejects.toThrow();
   f.register();
   expect(f.readiness.status()).toEqual({ state: "registered-pending" });
-  expect(f.readiness.acknowledgeAttachment(first)).toBe(false);
+  expect(f.readiness.acknowledgeAttachment(first)).toBeNull();
 
   const renewed = (await f.readiness.open())!;
   expect(renewed.url).not.toBe(first.url);
-  expect(f.readiness.acknowledgeAttachment(first)).toBe(false);
+  expect(f.readiness.acknowledgeAttachment(first)).toBeNull();
   const newRunner = await f.attach(renewed);
   expect(f.readiness.status()).toEqual({ state: "mounted" });
   await f.peer.prompt(newRunner, async (client) => {
@@ -419,7 +670,7 @@ it.each([
     const result = f.peer.prompt(runner, (client) =>
       callTool(client, "worker_read", { worker: "worker-1" }),
     );
-    await waiting.entered;
+    await waitForReadStart(waiting.entered, result);
     const { source, scope, role } = f.evidence.current;
     if (change === "laneWorkspace") f.setWorkerWorkspace("other");
     else if (change === "registration" && role.kind === "lead")

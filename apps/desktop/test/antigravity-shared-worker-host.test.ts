@@ -4436,7 +4436,8 @@ it("records both shared turns as unknown on a bad ACP frame and resumes their or
 
 it("refuses the first prompt when the slot identifies a different workspace", async () => {
   const f = fixture(true);
-  expect(await f.create()).toMatchObject({ accepted: false, controlOutcome: "not-dispatched" });
+  expect(await f.create()).toMatchObject({ accepted: false, controlOutcome: "unknown" });
+  expect(f.writes.filter(({ method }) => method === "session/new")).toHaveLength(1);
   expect(f.writes.filter(({ method }) => method === "session/prompt")).toHaveLength(0);
 });
 

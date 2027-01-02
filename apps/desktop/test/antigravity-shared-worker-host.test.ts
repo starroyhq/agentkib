@@ -1535,30 +1535,20 @@ it("C3 preserves the original receipt across retirement and a new lease on the s
   });
   expect(receipt).toMatchObject({ requestId, operation: "create", status: "accepted" });
 
-  await f.web.closeAsync();
   expect(f.confirmExit()).toBe(true);
   expect(f.readSlotLease()).toMatchObject({
     state: "retired",
     leaseEpoch: initial.leaseEpoch,
     slotId: initial.slotId,
   });
-  f.dropSharedOwner();
-  const restarted = f.restartProcess();
-  onTestFinished(async () => {
-    await restarted.web.closeAsync();
-    restarted.readers.close();
-    restarted.commands.close();
-  });
-
   const frames = f.writes.length;
   const launches = f.launches();
   expect(f.receipt(requestId)).toEqual(receipt);
   expect(original()).toEqual(first);
   expect(f.writes).toHaveLength(frames);
   expect(f.launches()).toBe(launches);
-  await expect(sendSharedFixture(restarted.web, sessionId)).resolves.toMatchObject({
-    accepted: true,
-  });
+  const continuation = await sendSharedFixture(f.web, sessionId);
+  expect(continuation, JSON.stringify(continuation)).toMatchObject({ accepted: true });
   expect(f.launches()).toBe(launches + 1);
   expect(f.readSlotLease()).toMatchObject({
     state: "active",

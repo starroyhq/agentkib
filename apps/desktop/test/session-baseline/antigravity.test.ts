@@ -1882,6 +1882,47 @@ describe("Antigravity session baseline through HTTP, backend RPC and ACP frames"
   );
 
   it.skipIf(process.platform === "win32")(
+    "reads strict-private history between transport shutdown and confirmation of process exit",
+    async () => {
+      const { session, turns, snapshot, search } = await privateHistoryFixture();
+      const client = acp.spawn.mock.results.at(-1)?.value;
+      const retire = acp.spawn.mock.calls.at(-1)?.[4]?.beforeLoginRetirement?.();
+      if (!(client instanceof AntigravityAcp) || !retire || !client.options.afterExit)
+        throw new Error("Expected a settled private runner holding its lease");
+      // The stream fixture has no child. Delay only its exit signal, so the actual
+      // runner closes its transport while the original lease remains outstanding.
+      const exit = Promise.withResolvers<void>();
+      const confirm = client.options.afterExit;
+      let pending: Promise<void> | undefined;
+      client.options.afterExit = () => {
+        pending = exit.promise.then(confirm);
+      };
+      try {
+        expect(client.transportOpen).toBe(true);
+        retire();
+        expect(client.transportOpen).toBe(false);
+        expect(pending).toBeDefined();
+        const before = snapshot();
+        expect(await host.http(`/events?sessionId=${session}&limit=4`)).toMatchObject({
+          status: 200,
+          body: { events: turns.map((content) => ({ content })), warnings: [] },
+        });
+        expect(
+          await backend.rpc(RUNTIME_METHODS.sessionDocument, { sessionId: session }),
+        ).toMatchObject({
+          turns: turns.map((text) => ({ blocks: [{ type: "text", text }] })),
+          losses: [],
+        });
+        expect((await search()).records.map(({ content }) => content)).toEqual(turns);
+        expect(snapshot()).toEqual(before);
+      } finally {
+        exit.resolve();
+        await pending;
+      }
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
     "reads strict-private history through events, document and search without ACP before and after restart",
     async () => {
       const { turns, session, search, snapshot } = await privateHistoryFixture();
